@@ -6,8 +6,12 @@ test "Semispace copying GC with in-cage LOS and same-frame catch root preservati
         assert init_vm(mut ctx, CageConfig.compact_stress(1024, 4096, 256, true))
         defer destroy_vm(mut ctx)
 
-        // Outer frame reserves 3 permanent roots `[0..3)`:
-        // slot 0 = surviving record, slot 1 = in-cage LOS large array (>= 8 KiB), slot 2 = catch slot.
+        assert ctx.stack_limit != 0
+        assert std.mem.size_of<RtSlabTables>() == 48
+        assert std.mem.size_of<RtGcTables>() == 48
+        assert std.mem.size_of<RtAuxTables>() == 48
+        assert std.mem.size_of<RtRealmStats>() == 48
+
         let .Some((outer_base, outer_end)) = frame_enter(mut ctx, 3) else {
             assert false
             return
@@ -25,19 +29,16 @@ test "Semispace copying GC with in-cage LOS and same-frame catch root preservati
         root_set(ctx, r0, vein.abi.Val.from_obj(rec_id))
         assert record_set_slot(mut ctx, rec_id, 0, vein.abi.box_f64(42.5))
 
-        // 1024 slots * 8B + 16B header = 8208B >= 8192B -> lands in non-moving in-cage LOS!
-        let .Some(los_arr_id) = alloc_array(mut ctx, 1024, vein.abi.Val.array_hole()) else {
+        let .Some(los_arr_id) = alloc_array_holes(mut ctx, 1024) else {
             assert false
             return
         }
         assert los_arr_id.raw >= ctx.los_start_id && los_arr_id.raw < ctx.los_limit_id
         root_set(ctx, r1, vein.abi.Val.from_obj(los_arr_id))
 
-        // Link LOS[7] -> Nursery record (tests LOS dirty barrier + LOS->Nursery pointer forwarding!).
         let cur_rec = root_get(ctx, r0)
         assert array_set(mut ctx, los_arr_id, 7, cur_rec)
 
-        // Simulate a nested callee frame `[3..6)` that allocates an error object and throws!
         let .Some((inner_base, inner_end)) = frame_enter(mut ctx, 3) else {
             assert false
             return
@@ -50,13 +51,11 @@ test "Semispace copying GC with in-cage LOS and same-frame catch root preservati
         assert record_set_slot(mut ctx, err_obj, 0, vein.abi.box_f64(500.0))
         set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(err_obj))
 
-        // Same-frame catch in outer frame rewinds strictly to `outer_end` (3), NOT `outer_base` (0)!
         let caught = frame_catch_reset(mut ctx, outer_end, r2)
         assert ctx.roots_top == 3
         assert ctx.exc_has == 0
         assert caught.as_obj() is .Some(_)
 
-        // Trigger multiple moving GCs inside the `catch` block by allocating fresh objects!
         for step in 0u64..8u64 {
             let .Some(tmp_str) = alloc_string(mut ctx, b"catch-alloc", 11) else {
                 assert false
@@ -66,8 +65,6 @@ test "Semispace copying GC with in-cage LOS and same-frame catch root preservati
             let _ = step
         }
 
-        // Verify LOS object did NOT move, while Nursery record and caught object survived 10 ping-pong flips,
-        // and verify one more flip moves `r0` into the opposite semispace and updates `LOS[7]` in place!
         let post_los_id = root_get(ctx, r1).as_obj() ?? vein.abi.ObjId.null()
         assert post_los_id == los_arr_id
         let even_rec_id = root_get(ctx, r0).as_obj() ?? vein.abi.ObjId.null()
@@ -124,19 +121,16 @@ test "SlabTable TypedArray subarray strong edges and concurrent per-request I/O 
         }
         root_set(ctx, r_sub, vein.abi.Val.from_obj(sub_id))
 
-        // Drop direct references to `ArrayBuffer` AND `parent_view`; ONLY `subarray` remains rooted!
         root_set(ctx, r_buf, vein.abi.Val.undefined())
         root_set(ctx, r_view, vein.abi.Val.undefined())
 
         collect_garbage(mut ctx)
         collect_garbage(mut ctx)
 
-        // Subview strong `buffer_id` kept external slab alive across 2 moving collections!
         assert live_slab_count(ctx) == 1
         let live_sub = root_get(ctx, r_sub).as_obj() ?? vein.abi.ObjId.null()
         assert typed_view_read_u8(mut ctx, live_sub, 0) == .Some(0xa5)
 
-        // Submit two concurrent async I/O requests on the subview's underlying ArrayBuffer!
         let .Some(req1) = io_submit(mut ctx, r_sub) else {
             assert false
             return
@@ -146,7 +140,6 @@ test "SlabTable TypedArray subarray strong edges and concurrent per-request I/O 
             return
         }
 
-        // Attempt to detach/transfer while `active_io_reqs == 2` must Fail-Loud with TypeError!
         let sub_hdr = raw_read_header(ctx.heap_base, live_sub)
         root_set(ctx, r_buf, vein.abi.Val.from_obj(vein.abi.ObjId { raw: sub_hdr.aux_len() }))
         assert !array_buffer_detach(mut ctx, r_buf)
@@ -156,25 +149,20 @@ test "SlabTable TypedArray subarray strong edges and concurrent per-request I/O 
         assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
         clear_error(mut ctx)
 
-        // Drop ALL JS references (`r_buf` and `r_sub`), leaving ONLY the 2 in-flight I/O leases!
         root_set(ctx, r_buf, vein.abi.Val.undefined())
         root_set(ctx, r_sub, vein.abi.Val.undefined())
         collect_garbage(mut ctx)
         assert live_slab_count(ctx) == 1
 
-        // Finish req1: req2 is still active, so external slab MUST remain alive!
         assert io_finish(mut ctx, req1)
-        // Duplicate completion of req1 must be rejected cleanly without decrementing req2!
         assert !io_finish(mut ctx, req1)
         collect_garbage(mut ctx)
         assert live_slab_count(ctx) == 1
 
-        // Finish req2: now owner is unreachable on next GC and `active_io_reqs == 0` -> slab freed!
         assert io_finish(mut ctx, req2)
         collect_garbage(mut ctx)
         assert live_slab_count(ctx) == 0
 
-        // Verify clean `transfer` when `active_io_reqs == 0` atomically moves bytes without double-free.
         let .Some(b2) = alloc_array_buffer(mut ctx, 16) else {
             assert false
             return
@@ -200,7 +188,7 @@ test "SlabTable TypedArray subarray strong edges and concurrent per-request I/O 
     }
 }
 
-test "Sealed staticPROT_READ snapshot, TDZ_UNINIT construction prefix, and Receiver write rules (R04, R05)" {
+test "Sealed static PROT_READ snapshot, TDZ_UNINIT construction prefix, and Receiver write rules (R04, R05)" {
     provide { std.Unsafe, SysMem } {
         let ctx = vein.abi.VmCtx.zeroed()
         assert init_vm(mut ctx, CageConfig.compact_stress(512, 1024, 64, true))
@@ -213,7 +201,6 @@ test "Sealed staticPROT_READ snapshot, TDZ_UNINIT construction prefix, and Recei
         let r_proto = vein.abi.RootIdx { raw: 0 }
         let r_inst = vein.abi.RootIdx { raw: 1 }
 
-        // Allocate builtin prototype in static snapshot `[2 .. static_end_id)`, populate slot 0, then hardware-seal PROT_READ!
         let .Some(proto_id) = alloc_static_record(
             mut ctx,
             1,
@@ -228,14 +215,12 @@ test "Sealed staticPROT_READ snapshot, TDZ_UNINIT construction prefix, and Recei
         assert record_set_slot(mut ctx, proto_id, 1, vein.abi.box_f64(200.0))
         assert seal_static_region(mut ctx)
 
-        // Writing directly to sealed `PROT_READ` builtin must software-fail with TypeError (never SIGSEGV)!
         assert !record_set_slot(mut ctx, proto_id, 0, vein.abi.box_f64(999.0))
         assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
         clear_error(mut ctx)
 
         root_set(ctx, r_proto, vein.abi.Val.from_obj(proto_id))
 
-        // Allocate unfinished sealed class instance (`INIT_DONE == 0`, slots pre-filled with `TDZ_UNINIT`).
         let .Some(inst_id) = alloc_record(
             mut ctx,
             10,
@@ -249,19 +234,16 @@ test "Sealed staticPROT_READ snapshot, TDZ_UNINIT construction prefix, and Recei
         root_set(ctx, r_inst, vein.abi.Val.from_obj(inst_id))
         assert !record_is_init_done(ctx, inst_id)
 
-        // R04: Mid-construction lookup on uninitialized derived field (`TDZ_UNINIT`) treats it as absent and sees prototype!
         let mid_desc = lookup_slot_chain(ctx, inst_id, 1)
         assert mid_desc.kind_and_flags == vein.abi.PROP_DATA
         assert mid_desc.payload_val == vein.abi.box_f64(200.0).bits
 
-        // Initialize derived field and mark `INIT_DONE = 1`.
         assert record_set_slot(mut ctx, inst_id, 1, vein.abi.box_f64(777.0))
         mark_record_init_done(ctx, inst_id)
         assert record_is_init_done(ctx, inst_id)
         let done_desc = lookup_slot_chain(ctx, inst_id, 1)
         assert done_desc.payload_val == vein.abi.box_f64(777.0).bits
 
-        // R05: Redefining/deleting on sealed class fails loudly, while plain `{}` shadowing succeeds!
         assert !check_define_or_delete_target(mut ctx, inst_id)
         clear_error(mut ctx)
         let .Some(open_obj) = alloc_record(mut ctx, 2, vein.abi.OBJ_FLAG_INIT_DONE, 2, .Some(r_proto)) else {
@@ -271,6 +253,199 @@ test "Sealed staticPROT_READ snapshot, TDZ_UNINIT construction prefix, and Recei
         assert check_define_or_delete_target(mut ctx, open_obj)
         assert record_set_slot(mut ctx, open_obj, 0, vein.abi.box_f64(4.0))
         assert lookup_slot_chain(ctx, open_obj, 0).payload_val == vein.abi.box_f64(4.0).bits
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "alloc_array_rooted preserves forwarded Nursery fill across moving GC for Nursery and LOS arrays" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 4096, 64, true))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r_fill = vein.abi.RootIdx { raw: 0 }
+        let r_arr1 = vein.abi.RootIdx { raw: 1 }
+        let r_arr2 = vein.abi.RootIdx { raw: 2 }
+
+        let .Some(orig_rec) = alloc_record(mut ctx, 7, vein.abi.OBJ_FLAG_INIT_DONE, 1, .None) else {
+            assert false
+            return
+        }
+        assert record_set_slot(mut ctx, orig_rec, 0, vein.abi.box_f64(1234.5))
+        root_set(ctx, r_fill, vein.abi.Val.from_obj(orig_rec))
+
+        assert alloc_array(mut ctx, 1, vein.abi.Val.from_obj(orig_rec)) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        clear_error(mut ctx)
+
+        let .Some(small_arr) = alloc_array_rooted(mut ctx, 1, r_fill) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_arr1, vein.abi.Val.from_obj(small_arr))
+        let moved_rec_1 = root_get(ctx, r_fill).as_obj() ?? vein.abi.ObjId.null()
+        assert moved_rec_1.raw != 0 && moved_rec_1 != orig_rec
+        assert array_get(ctx, small_arr, 0) == vein.abi.Val.from_obj(moved_rec_1)
+        assert record_get_slot(ctx, moved_rec_1, 0) == vein.abi.box_f64(1234.5)
+
+        let .Some(los_arr) = alloc_array_rooted(mut ctx, 1022, r_fill) else {
+            assert false
+            return
+        }
+        assert los_arr.raw >= ctx.los_start_id && los_arr.raw < ctx.los_limit_id
+        root_set(ctx, r_arr2, vein.abi.Val.from_obj(los_arr))
+        let moved_rec_2 = root_get(ctx, r_fill).as_obj() ?? vein.abi.ObjId.null()
+        assert moved_rec_2.raw != 0 && moved_rec_2 != moved_rec_1
+        assert array_get(ctx, los_arr, 0) == vein.abi.Val.from_obj(moved_rec_2)
+        assert array_get(ctx, los_arr, 1021) == vein.abi.Val.from_obj(moved_rec_2)
+        assert record_get_slot(ctx, moved_rec_2, 0) == vein.abi.box_f64(1234.5)
+
+        collect_garbage(mut ctx)
+        let moved_rec_3 = root_get(ctx, r_fill).as_obj() ?? vein.abi.ObjId.null()
+        let live_small = root_get(ctx, r_arr1).as_obj() ?? vein.abi.ObjId.null()
+        assert moved_rec_3 != moved_rec_2
+        assert array_get(ctx, live_small, 0) == vein.abi.Val.from_obj(moved_rec_3)
+        assert array_get(ctx, los_arr, 1021) == vein.abi.Val.from_obj(moved_rec_3)
+        assert record_get_slot(ctx, moved_rec_3, 0) == vein.abi.box_f64(1234.5)
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "LOS rejects u32-truncating word counts and coalesces adjacent free blocks with tail rollback" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 2048, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+        let r1 = vein.abi.RootIdx { raw: 1 }
+
+        let .Some(b0) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r0, vein.abi.Val.from_obj(b0))
+        let .Some(b1) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r1, vein.abi.Val.from_obj(b1))
+
+        root_set(ctx, r0, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+
+        assert alloc_cage_words(mut ctx, 4_294_967_297, false) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_OOM_HEAP
+        clear_error(mut ctx)
+
+        root_set(ctx, r1, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+        assert ctx.los_top_id == ctx.los_start_id
+
+        let .Some(full16k) = alloc_array_holes(mut ctx, 2046) else {
+            assert false
+            return
+        }
+        assert full16k.raw == ctx.los_start_id
+
+        frame_leave(mut ctx, base)
+    }
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 3072, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+        let r1 = vein.abi.RootIdx { raw: 1 }
+        let r2 = vein.abi.RootIdx { raw: 2 }
+
+        let .Some(a0) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r0, vein.abi.Val.from_obj(a0))
+        let .Some(a1) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r1, vein.abi.Val.from_obj(a1))
+        let .Some(a2) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r2, vein.abi.Val.from_obj(a2))
+
+        root_set(ctx, r0, vein.abi.Val.undefined())
+        root_set(ctx, r1, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+
+        let .Some(merged) = alloc_array_holes(mut ctx, 2046) else {
+            assert false
+            return
+        }
+        assert merged.raw == a0.raw
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "SlabTable/IoReq/IoPin O(1) slot reuse and external slab byte GC pressure trigger" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 2048, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 2) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+
+        for _ in 0u64..1000u64 {
+            let .Some(ab) = alloc_array_buffer(mut ctx, 256) else {
+                assert false
+                return
+            }
+            root_set(ctx, r0, vein.abi.Val.from_obj(ab))
+            let .Some(req) = io_submit(mut ctx, r0) else {
+                assert false
+                return
+            }
+            assert io_finish(mut ctx, req)
+            assert array_buffer_detach(mut ctx, r0)
+            root_set(ctx, r0, vein.abi.Val.undefined())
+            collect_garbage(mut ctx)
+        }
+
+        assert external_slab_bytes_count(ctx) == 0
+        assert slab_table_len(ctx) <= 4
+        assert io_req_table_len(ctx) <= 4
+        assert io_pin_table_len(ctx) <= 4
+
+        let gc_before = ctx.gc_count
+        for _ in 0u64..32u64 {
+            let .Some(_) = alloc_array_buffer(mut ctx, 1_048_576) else {
+                assert false
+                return
+            }
+        }
+        assert ctx.gc_count > gc_before
+        assert live_slab_count(ctx) <= 4
+        assert slab_table_len(ctx) <= 4
 
         frame_leave(mut ctx, base)
     }

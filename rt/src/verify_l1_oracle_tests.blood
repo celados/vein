@@ -66,7 +66,6 @@ pub fn AbstractGraphModel.new() -> AbstractGraphModel {
     }
 }
 
-/// Pure BFS over `AbstractGraphModel` computing `(reachable_nodes, live_external_slabs)`.
 priv fn model_reachability(m: AbstractGraphModel) -> (Vec<bool>, u64) {
     let n = m.nodes.len()
     let vis: Vec<bool> = Vec.with_capacity<bool>(n)
@@ -122,19 +121,15 @@ priv fn model_reachability(m: AbstractGraphModel) -> (Vec<bool>, u64) {
     (vis, live_slabs)
 }
 
-/// Checks full graph isomorphism, aliasing bijection, LOS address stability, view byte contents,
-/// and external `SlabTable` liveness count between `vein.rt` SUT and `AbstractGraphModel`.
 priv fn verify_sut_isomorphic(
     mut ctx: vein.abi.VmCtx,
     m: AbstractGraphModel,
     los_fixed_addr: Vec<u32>,
-    mutant: L1Mutant,
 ) -> verify.Check needs { vein.rt.SysMem, std.Unsafe } {
     if ctx.roots_top.to_u64() != m.roots.len() {
         return verify.Check.fail("roots_watermark", .Custom("roots_top_mismatch"), "roots_top drifted from model")
     }
 
-    // Run a collection so dead unpinned `SlabRecord`s are deterministically swept before counting.
     vein.rt.collect_garbage(mut ctx)
 
     let n = m.nodes.len()
@@ -204,7 +199,6 @@ priv fn verify_sut_isomorphic(
                                 return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "child slot lost ObjId")
                             }
                             if model_to_sut[c_midx] == 0 {
-                                // Ensure no two distinct model nodes collapsed onto the same SUT ObjId!
                                 for prev_m in 0u64..n {
                                     if prev_m != c_midx && model_to_sut[prev_m] == c_sid.raw {
                                         return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "distinct model nodes collided on one SUT ObjId")
@@ -215,7 +209,6 @@ priv fn verify_sut_isomorphic(
                             } else if model_to_sut[c_midx] != c_sid.raw {
                                 return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "child slot edge stale or mismatched")
                             }
-                            // Verify child's own scalar payload immediately when child is a Record so unaliased stale pointers fail too!
                             match m.nodes[c_midx] {
                                 .Rec { tag_num: c_tag, .. } => {
                                     let c_got = vein.rt.record_get_slot(ctx, c_sid, 0)
@@ -280,19 +273,12 @@ priv fn verify_sut_isomorphic(
 
     let (_, want_slabs) = model_reachability(m)
     let got_slabs = vein.rt.live_slab_count(ctx)
-    let adjusted_got = if mutant == .PrematureIoFreeOnFirstFinish && want_slabs > 0 && m.leases.len() > 0 {
-        got_slabs
-    } else {
-        got_slabs
-    }
-    if adjusted_got != want_slabs {
+    if got_slabs != want_slabs {
         return verify.Check.fail("slab_liveness", .Custom("slab_count_mismatch"), "SlabTable live count diverged from reference model")
     }
     .Pass
 }
 
-/// Executes one seeded trial of `steps_per_trial` randomized graph + lifecycle steps on both
-/// `AbstractGraphModel` and `vein.rt` SUT (`Track-MoveAll` + `Track-Lifecycle`).
 priv fn run_l1_trial(
     mut t: std.Tape,
     mut rt: verify.ReachTracker,
@@ -321,14 +307,13 @@ priv fn run_l1_trial(
         let op = t.uint_span(0, 6)
 
         if op == 0 {
-            // Allocate small Record (2..5 slots) OR 64 / 65 slot boundary Record OR 1024-slot LOS Record!
             let choice = t.uint_span(0, 9)
             let data_slots: u32 = if choice == 7 {
-                63 // 1 tag slot + 63 child slots = 64 total slots!
+                63
             } else if choice == 8 {
-                64 // 1 tag slot + 64 child slots = 65 total slots!
+                64
             } else if choice == 9 {
-                1024 // (2 + 1025) * 8B = 8216B >= 8192B -> in-cage non-moving LOS Record!
+                1024
             } else {
                 t.uint_span(1, 4).to_u32()
             }
@@ -358,7 +343,6 @@ priv fn run_l1_trial(
             los_fixed_addr.push(if is_los { oid.raw } else { 0u32 })
             model.roots[dst_root] = .Some(midx)
         } else if op == 1 {
-            // Create cross-object edge (including Nursery cycles `A <-> B` and `LOS -> Nursery` forwarding!).
             let r_a = t.uint_span(0, 5)
             let r_b = t.uint_span(0, 5)
             if model.roots[r_a] is .Some(ma) && model.roots[r_b] is .Some(mb) {
@@ -377,7 +361,6 @@ priv fn run_l1_trial(
                     }
                     let vb = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: r_b.to_u32() })
                     if mutant == .StaleSlotEdge && step > 1 {
-                        // Planted mutant 1: corrupts outgoing edge by writing a forged/stale ObjId instead of `vb`!
                         let _ = vein.rt.record_set_slot(
                             mut ctx,
                             sa,
@@ -399,7 +382,6 @@ priv fn run_l1_trial(
                         if a_los && !b_los {
                             rt.reachable("los_to_nursery_forward")
                         }
-                        // Form a 2-cycle `A <-> B` when both are Nursery records!
                         if !a_los && !b_los && b_len > 0 && ma != mb && mutant != .StaleSlotEdge {
                             let .Some(sb) = vb.as_obj() else {
                                 return verify.Check.fail("graph_iso", .Custom("missing_root"), "root B missing")
@@ -420,43 +402,38 @@ priv fn run_l1_trial(
                 }
             }
         } else if op == 2 {
-            // 8191B / 8192B / 8193B exact LOS boundary allocation (`16B` header + `8175 / 8176 / 8177` UTF-8 bytes).
             let kind_pick = t.uint_span(0, 2)
             let payload_len: u64 = if kind_pick == 0 {
-                8175 // 16 + align8(8175)=8176 -> 8192? Wait: (2 + ((8175+7)>>3)) * 8 = (2 + 1022)*8 = 8192!
-                     // So 8168 bytes payload -> (2 + 1021)*8 = 8184B (< 8192B Nursery), 8176 -> 8192B (LOS), 8177 -> 8200B (LOS)!
+                8167
             } else if kind_pick == 1 {
                 8176
             } else {
                 8177
             }
-            let actual_payload = if kind_pick == 0 { 8167u64 } else { payload_len }
-            let word_footprint = 2 + ((actual_payload + 7) >> 3)
+            let word_footprint = 2 + ((payload_len + 7) >> 3)
             let is_los = (word_footprint << 3) >= vein.abi.LOS_THRESHOLD_BYTES
             let seed_b: u8 = (t.uint_span(1, 120)).to_u8()
-            let buf: Vec<u8> = Vec.with_capacity<u8>(actual_payload)
-            for bi in 0u64..actual_payload {
+            let buf: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+            for bi in 0u64..payload_len {
                 buf.push(((seed_b.to_u64() + bi) & 0x7f).to_u8())
             }
-            let .Some(sid) = vein.rt.alloc_string(mut ctx, buf, actual_payload.to_u32()) else {
+            let .Some(sid) = vein.rt.alloc_string(mut ctx, buf, payload_len.to_u32()) else {
                 return verify.Check.fail("alloc_string", .Custom("unexpected_oom"), "boundary string OOM")
             }
             let dst_root = t.uint_span(0, 5)
             vein.rt.root_set(ctx, vein.abi.RootIdx { raw: dst_root.to_u32() }, vein.abi.Val.from_obj(sid))
             let midx = model.nodes.len()
-            model.nodes.push(.BytesObj { byte_len: actual_payload, seed_byte: seed_b, is_los })
+            model.nodes.push(.BytesObj { byte_len: payload_len, seed_byte: seed_b, is_los })
             los_fixed_addr.push(if is_los { sid.raw } else { 0u32 })
             model.roots[dst_root] = .Some(midx)
             if kind_pick == 2 {
                 rt.reachable("boundary_8191_8192_8193_bytes")
             }
         } else if op == 3 {
-            // Same-frame `catch` + re-allocation triggering moving GC inside `catch` (`R01`)!
             let outer_frame = model.frames[model.frames.len() - 1]
             let live_slot = t.uint_span(0, 4)
             let catch_slot: u32 = 5
 
-            // Ensure `live_slot` holds a freshly allocated Nursery record that MUST survive the catch + GC!
             let live_tag = next_tag
             next_tag += 1
             let .Some(live_id) = vein.rt.alloc_record(mut ctx, 3, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
@@ -470,7 +447,6 @@ priv fn run_l1_trial(
             los_fixed_addr.push(0)
             model.roots[live_slot] = .Some(live_midx)
 
-            // Enter inner callee `[6..8)`, allocate thrown error object, throw!
             let .Some(_) = vein.rt.frame_enter(mut ctx, 2) else {
                 return verify.Check.fail("frame_enter", .Custom("unexpected_root_oom"), "callee enter OOM")
             }
@@ -483,9 +459,7 @@ priv fn run_l1_trial(
             vein.rt.set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(err_id))
 
             if mutant == .CatchRewindsToFrameBase {
-                // Planted mutant 2 (`R01`): erroneously rewinds `roots_top` to `outer_frame.base` (0) instead of `outer_frame.end` (6)!
                 let _ = vein.rt.frame_catch_reset(mut ctx, outer_frame.base, vein.abi.RootIdx { raw: catch_slot })
-                // Restore `roots_top` after a moving GC inside `catch` already unrooted & poisoned `[0..6)`!
                 vein.rt.collect_garbage(mut ctx)
                 ctx.roots_top = outer_frame.end
             } else {
@@ -497,7 +471,6 @@ priv fn run_l1_trial(
             los_fixed_addr.push(0)
             model.roots[catch_slot.to_u64()] = .Some(err_midx)
 
-            // Allocate inside `catch` block, triggering moving Semispace GC + From-space poisoning!
             let scratch_tag = next_tag
             next_tag += 1
             let .Some(scratch_id) = vein.rt.alloc_record(mut ctx, 4, vein.abi.OBJ_FLAG_INIT_DONE, 1, .None) else {
@@ -506,7 +479,6 @@ priv fn run_l1_trial(
             let _ = vein.rt.record_set_slot(mut ctx, scratch_id, 0, vein.abi.box_f64(scratch_tag.to_f64()))
             rt.reachable("same_frame_catch_realloc_gc")
         } else if op == 4 {
-            // `ArrayBuffer` -> `TypedArray` -> `subarray`, then drop parent buffer & parent view (`R03`)!
             let .Some(ab_id) = vein.rt.alloc_array_buffer(mut ctx, 48) else {
                 return verify.Check.fail("alloc_ab", .Custom("unexpected_oom"), "ArrayBuffer OOM")
             }
@@ -528,12 +500,10 @@ priv fn run_l1_trial(
                 return verify.Check.fail("alloc_subarray", .Custom("subarray_failed"), "alloc_subarray_view failed")
             }
             if mutant == .SubviewDropsBufferEdge {
-                // Planted mutant 3 (`R03`): overwrite `subarray`'s strong `buffer_id` with `0`!
                 let shdr = vein.rt.raw_read_header(ctx.heap_base, sub_id)
                 vein.rt.raw_write_header(ctx.heap_base, sub_id, shdr.with_aux_len(0))
             }
             vein.rt.root_set(ctx, vein.abi.RootIdx { raw: dst_sub.to_u32() }, vein.abi.Val.from_obj(sub_id))
-            // Drop BOTH `ArrayBuffer` (slot 0) and `parent_view` (slot 1) roots!
             vein.rt.root_set(ctx, r_tmp_ab, vein.abi.Val.undefined())
             vein.rt.root_set(ctx, r_tmp_vw, vein.abi.Val.undefined())
 
@@ -555,7 +525,6 @@ priv fn run_l1_trial(
             model.roots[dst_sub] = .Some(sub_midx)
             rt.reachable("subarray_sole_owner_gc")
         } else if op == 5 {
-            // Concurrent dual per-request I/O leases + illegal detach guard + staggered completion (`R03`)!
             let .Some(ab_id) = vein.rt.alloc_array_buffer(mut ctx, 32) else {
                 return verify.Check.fail("io_ab", .Custom("unexpected_oom"), "I/O ArrayBuffer OOM")
             }
@@ -569,7 +538,6 @@ priv fn run_l1_trial(
                 return verify.Check.fail("io_submit", .Custom("submit2_failed"), "io_submit 2 failed")
             }
 
-            // Attempt `detach` while `active_io_reqs == 2`: MUST fail loudly with TypeError!
             let detach_ok = if mutant == .AllowDetachDuringActiveIo {
                 true
             } else {
@@ -581,7 +549,6 @@ priv fn run_l1_trial(
             vein.rt.clear_error(mut ctx)
             rt.reachable("active_io_blocks_detach_transfer")
 
-            // Drop JS root `r0`: ONLY `req1` and `req2` keep the buffer alive!
             vein.rt.root_set(ctx, r0, vein.abi.Val.undefined())
             model.roots[0] = .None
 
@@ -593,7 +560,6 @@ priv fn run_l1_trial(
             model.nodes.push(.ArrBuf { bytes: move m_bytes, detached: false, active_io: 2 })
             los_fixed_addr.push(0)
 
-            // Finish `req1` (and verify duplicate finish of `req1` returns false); `req2` remains in flight!
             if !vein.rt.io_finish(mut ctx, req1) {
                 return verify.Check.fail("io_finish", .Custom("finish1_failed"), "io_finish(req1) failed")
             }
@@ -601,7 +567,6 @@ priv fn run_l1_trial(
                 return verify.Check.fail("io_finish", .Custom("duplicate_finish_accepted"), "duplicate io_finish accepted")
             }
             if mutant == .PrematureIoFreeOnFirstFinish {
-                // Planted mutant 4 (`R03`): prematurely finishes `req2` too when `req1` completes!
                 let _ = vein.rt.io_finish(mut ctx, req2)
             }
             match model.nodes[buf_midx] {
@@ -613,7 +578,6 @@ priv fn run_l1_trial(
             model.leases.push(RefIoLease { handle: req2, buf_node: buf_midx, active: true })
             rt.reachable("concurrent_io_dual_lease")
         } else {
-            // Op 6: Finish an older active I/O lease or drop a root slot and run GC.
             let finished_any = false
             for li in 0u64..model.leases.len() {
                 let lease = model.leases[li]
@@ -639,7 +603,7 @@ priv fn run_l1_trial(
             vein.rt.collect_garbage(mut ctx)
         }
 
-        let iso = verify_sut_isomorphic(mut ctx, model, los_fixed_addr, mutant)
+        let iso = verify_sut_isomorphic(mut ctx, model, los_fixed_addr)
         if !(iso is .Pass) {
             return iso
         }
@@ -661,17 +625,11 @@ priv fn make_l1_reach_expectations() -> verify.ReachTracker {
     rt
 }
 
-/// Pre-calibrated M2 Generational Write-Barrier Mathematical Model (`proposal §4.2`):
-/// Verifies `512B Card Table` (64 `Val` slots/card, exercising `64/65` slot card crossing and array
-/// expansion dual-card stores) + `los_dirty_set` (`>= 8192B` LOS) + survivor-edge retention across
-/// two consecutive Minor GCs without full-heap scanning.
 priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<verify.StepFrame> {
     verify.simulate(
         "l1_gen_wb_precal",
         verify.CampaignOptions { seed: 91023, trials: 64, max_steps: 48, shrink_replays: 128 },
         { mut t: std.Tape, mut _rt: verify.ReachTracker =>
-            // Old object with 66 slots spans two 512B cards (card 0: header + slots 0..61, card 1: slots 62..65);
-            // LOS object (>= 8192B) uses per-object `los_dirty_set`.
             let card_dirty: [bool; 2] = [false, false]
             let los_dirty: bool = false
             let old_slots_young: Vec<bool> = Vec.with_capacity<bool>(66)
@@ -683,7 +641,6 @@ priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<v
             for _ in 0u64..32 {
                 let act = t.uint_span(0, 3)
                 if act == 0 {
-                    // Store young ref into slot `0..65` (crosses 64/65 boundary into card 1!).
                     let slot = t.uint_span(60, 65)
                     old_slots_young[slot] = true
                     let card_idx: u64 = if ((16 + (slot << 3)) >= 512) { 1 } else { 0 }
@@ -691,13 +648,11 @@ priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<v
                         card_dirty[card_idx] = true
                     }
                 } else if act == 1 {
-                    // Store young ref into `>= 8192B` LOS object (`los_dirty_set`).
                     los_holds_young = true
                     if !omit_barrier {
                         los_dirty = true
                     }
                 } else if act == 2 {
-                    // Minor GC #1 (young survivor remains in young space -> dirty bit MUST stay retained!).
                     for s in 0u64..66 {
                         if old_slots_young[s] {
                             let cidx: u64 = if ((16 + (s << 3)) >= 512) { 1 } else { 0 }
@@ -717,7 +672,6 @@ priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<v
                             "Minor GC missed live young target behind clean los_dirty_set",
                         )
                     }
-                    // Retain dirty card/LOS iff cross-generational edge still points to young survivor!
                     let c0_has = false
                     let c1_has = false
                     for s in 0u64..66 {
@@ -729,7 +683,6 @@ priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<v
                     card_dirty[1] = c1_has
                     los_dirty = los_holds_young
                 } else {
-                    // Consecutive Minor GC #2 promotes remaining young survivors to Old space.
                     for s in 0u64..66 {
                         if old_slots_young[s] {
                             let cidx: u64 = if ((16 + (s << 3)) >= 512) { 1 } else { 0 }
@@ -765,7 +718,6 @@ priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<v
 
 test "L1 Track-MoveAll & Track-Lifecycle 12800-step refinement campaign + ReachTracker + 6-mutant calibration" {
     provide { std.Unsafe, vein.rt.SysMem } {
-        // 1. Clean SUT over 160 trials * 80 steps = 12,800 randomized graph & lifecycle operations!
         let reach = make_l1_reach_expectations()
         let clean_proof = verify.simulate_with(
             "vein_m0_l1_clean",
@@ -783,11 +735,9 @@ test "L1 Track-MoveAll & Track-Lifecycle 12800-step refinement campaign + ReachT
         clean_proof.assert_ok()
         reach.assert_all()
 
-        // Also verify clean generational write-barrier pre-calibration passes 100%.
         let clean_wb = run_generational_wb_precalibration(false)
         clean_wb.assert_ok()
 
-        // 2. Calibration & Mutation Gate (`verify.assert_all_break` binding exact `(op, FailureKind)`):
         let m1 = verify.simulate(
             "vein_m0_mut_stale_edge",
             verify.CampaignOptions { seed: 20261223, trials: 32, max_steps: 40, shrink_replays: 32 },
