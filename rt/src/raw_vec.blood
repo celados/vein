@@ -1,0 +1,100 @@
+namespace vein.rt
+
+/// Cage-external `malloc`-backed growable table for `Copy` records owned by a `VmCtx` Realm.
+/// Stored outside Blood's per-call scratch arena so state persists deterministically across
+/// `@export` slow-path calls with zero global mutable state and clean per-Realm teardown.
+@repr(C) @derive(Copy)
+pub struct RawTable<T> {
+    pub ptr: u64
+    pub len: u64
+    pub cap: u64
+}
+
+pub fn RawTable.empty<T>() -> RawTable<T> {
+    RawTable { ptr: 0, len: 0, cap: 0 }
+}
+
+pub fn RawTable.free_storage<T>(mut tbl: RawTable<T>) needs { SysMem } {
+    if tbl.ptr != 0 {
+        SysMem.c_free(tbl.ptr)
+    }
+    tbl.ptr = 0
+    tbl.len = 0
+    tbl.cap = 0
+}
+
+@overflow(wrap)
+pub fn RawTable.reserve<T: std.Copy>(mut tbl: RawTable<T>, needed: u64) -> bool needs { SysMem } {
+    if needed <= tbl.cap {
+        return true
+    }
+    let elem_sz = std.mem.size_of<T>()
+    let next_cap = if tbl.cap == 0 {
+        if needed < 16 { 16 } else { needed }
+    } else {
+        let doubled = tbl.cap * 2
+        if doubled < needed { needed } else { doubled }
+    }
+    let bytes = next_cap * elem_sz
+    let next_ptr = SysMem.c_malloc(std.ffi.CSize.from_u64(bytes))
+    if next_ptr == 0 {
+        return false
+    }
+    if tbl.ptr != 0 {
+        if tbl.len > 0 {
+            let _ = SysMem.c_memcpy(next_ptr, tbl.ptr, std.ffi.CSize.from_u64(tbl.len * elem_sz))
+        }
+        SysMem.c_free(tbl.ptr)
+    }
+    tbl.ptr = next_ptr
+    tbl.cap = next_cap
+    true
+}
+
+pub fn RawTable.push<T: std.Copy>(mut tbl: RawTable<T>, move item: T) -> Option<u64> needs { SysMem, std.Unsafe } {
+    if !tbl.reserve(tbl.len + 1) {
+        return .None
+    }
+    let idx = tbl.len
+    std.ffi.MutPtr.from_raw<T>(tbl.ptr).write_at(idx, move item)
+    tbl.len = idx + 1
+    .Some(idx)
+}
+
+pub fn RawTable.push_within_cap<T: std.Copy>(mut tbl: RawTable<T>, move item: T) -> bool needs { std.Unsafe } {
+    if tbl.len >= tbl.cap {
+        return false
+    }
+    std.ffi.MutPtr.from_raw<T>(tbl.ptr).write_at(tbl.len, move item)
+    tbl.len += 1
+    true
+}
+
+@overflow(wrap)
+pub fn RawTable.insert_at<T: std.Copy>(mut tbl: RawTable<T>, idx: u64, move item: T) -> bool needs { SysMem, std.Unsafe } requires idx <= tbl.len {
+    if !tbl.reserve(tbl.len + 1) {
+        return false
+    }
+    let p = std.ffi.MutPtr.from_raw<T>(tbl.ptr)
+    let cur = tbl.len
+    while cur > idx {
+        let prev = std.ffi.Ptr.from_raw<T>(tbl.ptr).read_at(cur - 1)
+        p.write_at(cur, move prev)
+        cur -= 1
+    }
+    p.write_at(idx, move item)
+    tbl.len += 1
+    true
+}
+
+pub fn RawTable.get_at<T: std.Copy>(tbl: RawTable<T>, idx: u64) -> T needs { std.Unsafe } requires idx < tbl.len {
+    std.ffi.Ptr.from_raw<T>(tbl.ptr).read_at(idx)
+}
+
+pub fn RawTable.set_at<T: std.Copy>(tbl: RawTable<T>, idx: u64, move item: T) needs { std.Unsafe } requires idx < tbl.len {
+    std.ffi.MutPtr.from_raw<T>(tbl.ptr).write_at(idx, move item)
+}
+
+pub fn RawTable.clear<T>(mut tbl: RawTable<T>) {
+    tbl.len = 0
+}

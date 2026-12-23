@@ -1,0 +1,501 @@
+namespace vein.rt
+
+test "Semispace copying GC with in-cage LOS and same-frame catch root preservation (R01, R02)" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 4096, 256, true))
+        defer destroy_vm(mut ctx)
+
+        assert ctx.stack_limit != 0
+        assert std.mem.size_of<RtSlabTables>() == 48
+        assert std.mem.size_of<RtGcTables>() == 48
+        assert std.mem.size_of<RtAuxTables>() == 48
+        assert std.mem.size_of<RtRealmStats>() == 48
+
+        let .Some((outer_base, outer_end)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        assert outer_base == 0 && outer_end == 3
+
+        let r0 = vein.abi.RootIdx { raw: 0 }
+        let r1 = vein.abi.RootIdx { raw: 1 }
+        let r2 = vein.abi.RootIdx { raw: 2 }
+
+        let .Some(rec_id) = alloc_record(mut ctx, 9, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+            assert false
+            return
+        }
+        root_set(ctx, r0, vein.abi.Val.from_obj(rec_id))
+        assert record_set_slot(mut ctx, rec_id, 0, vein.abi.box_f64(42.5))
+
+        let .Some(los_arr_id) = alloc_array_holes(mut ctx, 1024) else {
+            assert false
+            return
+        }
+        assert los_arr_id.raw >= ctx.los_start_id && los_arr_id.raw < ctx.los_limit_id
+        root_set(ctx, r1, vein.abi.Val.from_obj(los_arr_id))
+
+        let cur_rec = root_get(ctx, r0)
+        assert array_set(mut ctx, los_arr_id, 7, cur_rec)
+
+        let .Some((inner_base, inner_end)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        assert inner_base == 3 && inner_end == 6
+        let .Some(err_obj) = alloc_record(mut ctx, 99, vein.abi.OBJ_FLAG_INIT_DONE, 1, .None) else {
+            assert false
+            return
+        }
+        assert record_set_slot(mut ctx, err_obj, 0, vein.abi.box_f64(500.0))
+        set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(err_obj))
+
+        let caught = frame_catch_reset(mut ctx, outer_end, r2)
+        assert ctx.roots_top == 3
+        assert ctx.exc_has == 0
+        assert caught.as_obj() is .Some(_)
+
+        for step in 0u64..8u64 {
+            let .Some(tmp_str) = alloc_string(mut ctx, b"catch-alloc", 11) else {
+                assert false
+                return
+            }
+            assert string_equals_bytes(ctx, tmp_str, b"catch-alloc")
+            let _ = step
+        }
+
+        let post_los_id = root_get(ctx, r1).as_obj() ?? vein.abi.ObjId.null()
+        assert post_los_id == los_arr_id
+        let even_rec_id = root_get(ctx, r0).as_obj() ?? vein.abi.ObjId.null()
+        assert even_rec_id.raw != 0
+        assert array_get(ctx, post_los_id, 7) == vein.abi.Val.from_obj(even_rec_id)
+        assert record_get_slot(ctx, even_rec_id, 0) == vein.abi.box_f64(42.5)
+
+        collect_garbage(mut ctx)
+        let odd_rec_id = root_get(ctx, r0).as_obj() ?? vein.abi.ObjId.null()
+        assert odd_rec_id.raw != 0 && odd_rec_id != even_rec_id
+        assert array_get(ctx, post_los_id, 7) == vein.abi.Val.from_obj(odd_rec_id)
+        assert record_get_slot(ctx, odd_rec_id, 0) == vein.abi.box_f64(42.5)
+
+        let post_err_id = root_get(ctx, r2).as_obj() ?? vein.abi.ObjId.null()
+        assert record_get_slot(ctx, post_err_id, 0) == vein.abi.box_f64(500.0)
+        assert moved_objects_count(ctx) >= 20
+
+        frame_leave(mut ctx, outer_base)
+        assert ctx.roots_top == 0
+    }
+}
+
+test "SlabTable TypedArray subarray strong edges and concurrent per-request I/O pinning (R03)" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 2048, 128, true))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        let r_buf = vein.abi.RootIdx { raw: 0 }
+        let r_view = vein.abi.RootIdx { raw: 1 }
+        let r_sub = vein.abi.RootIdx { raw: 2 }
+        let r_xfer = vein.abi.RootIdx { raw: 3 }
+
+        let .Some(buf_id) = alloc_array_buffer(mut ctx, 64) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_buf, vein.abi.Val.from_obj(buf_id))
+
+        let .Some(view_id) = alloc_typed_view(mut ctx, r_buf, 8, 32, vein.abi.VIEW_ELEM_U8) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_view, vein.abi.Val.from_obj(view_id))
+        assert typed_view_write_u8(mut ctx, view_id, 4, 0xa5)
+
+        let .Some(sub_id) = alloc_subarray_view(mut ctx, r_view, 4, 8) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_sub, vein.abi.Val.from_obj(sub_id))
+
+        root_set(ctx, r_buf, vein.abi.Val.undefined())
+        root_set(ctx, r_view, vein.abi.Val.undefined())
+
+        collect_garbage(mut ctx)
+        collect_garbage(mut ctx)
+
+        assert live_slab_count(ctx) == 1
+        let live_sub = root_get(ctx, r_sub).as_obj() ?? vein.abi.ObjId.null()
+        assert typed_view_read_u8(mut ctx, live_sub, 0) == .Some(0xa5)
+
+        let .Some(req1) = io_submit(mut ctx, r_sub) else {
+            assert false
+            return
+        }
+        let .Some(req2) = io_submit(mut ctx, r_sub) else {
+            assert false
+            return
+        }
+
+        let sub_hdr = raw_read_header(ctx.heap_base, live_sub)
+        root_set(ctx, r_buf, vein.abi.Val.from_obj(vein.abi.ObjId { raw: sub_hdr.aux_len() }))
+        assert !array_buffer_detach(mut ctx, r_buf)
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        clear_error(mut ctx)
+        assert array_buffer_transfer(mut ctx, r_buf, 128) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        clear_error(mut ctx)
+
+        root_set(ctx, r_buf, vein.abi.Val.undefined())
+        root_set(ctx, r_sub, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+        assert live_slab_count(ctx) == 1
+
+        assert io_finish(mut ctx, req1)
+        assert !io_finish(mut ctx, req1)
+        collect_garbage(mut ctx)
+        assert live_slab_count(ctx) == 1
+
+        assert io_finish(mut ctx, req2)
+        collect_garbage(mut ctx)
+        assert live_slab_count(ctx) == 0
+
+        let .Some(b2) = alloc_array_buffer(mut ctx, 16) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_buf, vein.abi.Val.from_obj(b2))
+        let .Some(v2) = alloc_typed_view(mut ctx, r_buf, 0, 16, vein.abi.VIEW_ELEM_U8) else {
+            assert false
+            return
+        }
+        assert typed_view_write_u8(mut ctx, v2, 3, 0x7e)
+        let .Some(b3) = array_buffer_transfer(mut ctx, r_buf, 32) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_xfer, vein.abi.Val.from_obj(b3))
+        let .Some(v3) = alloc_typed_view(mut ctx, r_xfer, 0, 32, vein.abi.VIEW_ELEM_U8) else {
+            assert false
+            return
+        }
+        assert typed_view_read_u8(mut ctx, v3, 3) == .Some(0x7e)
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "Sealed static PROT_READ snapshot, TDZ_UNINIT construction prefix, and Receiver write rules (R04, R05)" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(512, 1024, 64, true))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r_proto = vein.abi.RootIdx { raw: 0 }
+        let r_inst = vein.abi.RootIdx { raw: 1 }
+
+        let .Some(proto_id) = alloc_static_record(
+            mut ctx,
+            1,
+            vein.abi.OBJ_FLAG_INIT_DONE | vein.abi.OBJ_FLAG_SEALED_BUILTIN,
+            2,
+            vein.abi.ObjId.null(),
+        ) else {
+            assert false
+            return
+        }
+        assert record_set_slot(mut ctx, proto_id, 0, vein.abi.box_f64(100.0))
+        assert record_set_slot(mut ctx, proto_id, 1, vein.abi.box_f64(200.0))
+        assert seal_static_region(mut ctx)
+
+        assert !record_set_slot(mut ctx, proto_id, 0, vein.abi.box_f64(999.0))
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        clear_error(mut ctx)
+
+        root_set(ctx, r_proto, vein.abi.Val.from_obj(proto_id))
+
+        let .Some(inst_id) = alloc_record(
+            mut ctx,
+            10,
+            vein.abi.OBJ_FLAG_SEALED_CLASS,
+            2,
+            .Some(r_proto),
+        ) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_inst, vein.abi.Val.from_obj(inst_id))
+        assert !record_is_init_done(ctx, inst_id)
+
+        let mid_desc = lookup_slot_chain(ctx, inst_id, 1)
+        assert mid_desc.kind_and_flags == vein.abi.PROP_DATA
+        assert mid_desc.payload_val == vein.abi.box_f64(200.0).bits
+
+        assert record_set_slot(mut ctx, inst_id, 1, vein.abi.box_f64(777.0))
+        mark_record_init_done(ctx, inst_id)
+        assert record_is_init_done(ctx, inst_id)
+        let done_desc = lookup_slot_chain(ctx, inst_id, 1)
+        assert done_desc.payload_val == vein.abi.box_f64(777.0).bits
+
+        assert !check_define_or_delete_target(mut ctx, inst_id)
+        clear_error(mut ctx)
+        let .Some(open_obj) = alloc_record(mut ctx, 2, vein.abi.OBJ_FLAG_INIT_DONE, 2, .Some(r_proto)) else {
+            assert false
+            return
+        }
+        assert check_define_or_delete_target(mut ctx, open_obj)
+        assert record_set_slot(mut ctx, open_obj, 0, vein.abi.box_f64(4.0))
+        assert lookup_slot_chain(ctx, open_obj, 0).payload_val == vein.abi.box_f64(4.0).bits
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "alloc_array_rooted preserves forwarded Nursery fill across moving GC for Nursery and LOS arrays" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 4096, 64, true))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r_fill = vein.abi.RootIdx { raw: 0 }
+        let r_arr1 = vein.abi.RootIdx { raw: 1 }
+        let r_arr2 = vein.abi.RootIdx { raw: 2 }
+
+        let .Some(orig_rec) = alloc_record(mut ctx, 7, vein.abi.OBJ_FLAG_INIT_DONE, 1, .None) else {
+            assert false
+            return
+        }
+        assert record_set_slot(mut ctx, orig_rec, 0, vein.abi.box_f64(1234.5))
+        root_set(ctx, r_fill, vein.abi.Val.from_obj(orig_rec))
+
+        assert alloc_array(mut ctx, 1, vein.abi.Val.from_obj(orig_rec)) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        clear_error(mut ctx)
+
+        let .Some(small_arr) = alloc_array_rooted(mut ctx, 1, r_fill) else {
+            assert false
+            return
+        }
+        root_set(ctx, r_arr1, vein.abi.Val.from_obj(small_arr))
+        let moved_rec_1 = root_get(ctx, r_fill).as_obj() ?? vein.abi.ObjId.null()
+        assert moved_rec_1.raw != 0 && moved_rec_1 != orig_rec
+        assert array_get(ctx, small_arr, 0) == vein.abi.Val.from_obj(moved_rec_1)
+        assert record_get_slot(ctx, moved_rec_1, 0) == vein.abi.box_f64(1234.5)
+
+        let .Some(los_arr) = alloc_array_rooted(mut ctx, 1022, r_fill) else {
+            assert false
+            return
+        }
+        assert los_arr.raw >= ctx.los_start_id && los_arr.raw < ctx.los_limit_id
+        root_set(ctx, r_arr2, vein.abi.Val.from_obj(los_arr))
+        let moved_rec_2 = root_get(ctx, r_fill).as_obj() ?? vein.abi.ObjId.null()
+        assert moved_rec_2.raw != 0 && moved_rec_2 != moved_rec_1
+        assert array_get(ctx, los_arr, 0) == vein.abi.Val.from_obj(moved_rec_2)
+        assert array_get(ctx, los_arr, 1021) == vein.abi.Val.from_obj(moved_rec_2)
+        assert record_get_slot(ctx, moved_rec_2, 0) == vein.abi.box_f64(1234.5)
+
+        collect_garbage(mut ctx)
+        let moved_rec_3 = root_get(ctx, r_fill).as_obj() ?? vein.abi.ObjId.null()
+        let live_small = root_get(ctx, r_arr1).as_obj() ?? vein.abi.ObjId.null()
+        assert moved_rec_3 != moved_rec_2
+        assert array_get(ctx, live_small, 0) == vein.abi.Val.from_obj(moved_rec_3)
+        assert array_get(ctx, los_arr, 1021) == vein.abi.Val.from_obj(moved_rec_3)
+        assert record_get_slot(ctx, moved_rec_3, 0) == vein.abi.box_f64(1234.5)
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "LOS rejects u32-truncating word counts and coalesces adjacent free blocks with tail rollback" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 2048, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+        let r1 = vein.abi.RootIdx { raw: 1 }
+
+        let .Some(b0) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r0, vein.abi.Val.from_obj(b0))
+        let .Some(b1) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r1, vein.abi.Val.from_obj(b1))
+
+        root_set(ctx, r0, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+
+        assert alloc_cage_words(mut ctx, 4_294_967_297, false) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_OOM_HEAP
+        clear_error(mut ctx)
+
+        root_set(ctx, r1, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+        assert ctx.los_top_id == ctx.los_start_id
+
+        let .Some(full16k) = alloc_array_holes(mut ctx, 2046) else {
+            assert false
+            return
+        }
+        assert full16k.raw == ctx.los_start_id
+
+        frame_leave(mut ctx, base)
+    }
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 3072, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+        let r1 = vein.abi.RootIdx { raw: 1 }
+        let r2 = vein.abi.RootIdx { raw: 2 }
+
+        let .Some(a0) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r0, vein.abi.Val.from_obj(a0))
+        let .Some(a1) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r1, vein.abi.Val.from_obj(a1))
+        let .Some(a2) = alloc_array_holes(mut ctx, 1022) else {
+            assert false
+            return
+        }
+        root_set(ctx, r2, vein.abi.Val.from_obj(a2))
+
+        root_set(ctx, r0, vein.abi.Val.undefined())
+        root_set(ctx, r1, vein.abi.Val.undefined())
+        collect_garbage(mut ctx)
+
+        let .Some(merged) = alloc_array_holes(mut ctx, 2046) else {
+            assert false
+            return
+        }
+        assert merged.raw == a0.raw
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "SlabTable/IoReq/IoPin O(1) slot reuse and external slab byte GC pressure trigger" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 2048, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 2) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+
+        for _ in 0u64..1000u64 {
+            let .Some(ab) = alloc_array_buffer(mut ctx, 256) else {
+                assert false
+                return
+            }
+            root_set(ctx, r0, vein.abi.Val.from_obj(ab))
+            let .Some(req) = io_submit(mut ctx, r0) else {
+                assert false
+                return
+            }
+            assert io_finish(mut ctx, req)
+            assert array_buffer_detach(mut ctx, r0)
+            root_set(ctx, r0, vein.abi.Val.undefined())
+            collect_garbage(mut ctx)
+        }
+
+        assert external_slab_bytes_count(ctx) == 0
+        assert slab_table_len(ctx) <= 4
+        assert io_req_table_len(ctx) <= 4
+        assert io_pin_table_len(ctx) <= 4
+
+        let gc_before = ctx.gc_count
+        for _ in 0u64..32u64 {
+            let .Some(_) = alloc_array_buffer(mut ctx, 1_048_576) else {
+                assert false
+                return
+            }
+        }
+        assert ctx.gc_count > gc_before
+        assert live_slab_count(ctx) <= 4
+        assert slab_table_len(ctx) <= 4
+
+        frame_leave(mut ctx, base)
+    }
+}
+
+test "IoReq slot permanently retires at gen == u32::MAX preventing wraparound collision" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(1024, 2048, 64, false))
+        defer destroy_vm(mut ctx)
+
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+            assert false
+            return
+        }
+        let r0 = vein.abi.RootIdx { raw: 0 }
+        let .Some(ab) = alloc_array_buffer(mut ctx, 64) else {
+            assert false
+            return
+        }
+        root_set(ctx, r0, vein.abi.Val.from_obj(ab))
+
+        let .Some(req0) = io_submit(mut ctx, r0) else {
+            assert false
+            return
+        }
+        assert vein.abi.unpack_lo_u32(req0) == 0 && vein.abi.unpack_hi_u32(req0) == 1
+        assert io_finish(mut ctx, req0)
+
+        let io_reqs = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read().io_reqs
+        let free_rec = io_reqs.get_at(0)
+        io_reqs.set_at(0, move IoReqRecord { slab_idx: free_rec.slab_idx, pin_slot: 0, gen: std.u32.MAX - 1, active: 0 })
+
+        let .Some(req_max) = io_submit(mut ctx, r0) else {
+            assert false
+            return
+        }
+        assert vein.abi.unpack_lo_u32(req_max) == 0 && vein.abi.unpack_hi_u32(req_max) == std.u32.MAX
+        assert !io_finish(mut ctx, req0)
+        assert io_finish(mut ctx, req_max)
+
+        let .Some(req_next) = io_submit(mut ctx, r0) else {
+            assert false
+            return
+        }
+        assert vein.abi.unpack_lo_u32(req_next) == 1 && vein.abi.unpack_hi_u32(req_next) == 1
+        assert !io_finish(mut ctx, req_max)
+        assert !io_finish(mut ctx, req0)
+        assert io_finish(mut ctx, req_next)
+
+        frame_leave(mut ctx, base)
+    }
+}

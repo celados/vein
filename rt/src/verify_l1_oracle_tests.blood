@@ -1,0 +1,826 @@
+namespace vein.verify
+
+@derive(Copy, Eq, Show)
+pub enum L1Mutant {
+    Clean
+    StaleSlotEdge
+    CatchRewindsToFrameBase
+    SubviewDropsBufferEdge
+    PrematureIoFreeOnFirstFinish
+    AllowDetachDuringActiveIo
+}
+
+@derive(Eq)
+pub enum RefNode {
+    Rec {
+        tag_num: u64
+        slots: Vec<Option<u64>>
+        is_los: bool
+    }
+    BytesObj {
+        byte_len: u64
+        seed_byte: u8
+        is_los: bool
+    }
+    ArrBuf {
+        bytes: Vec<u8>
+        detached: bool
+        active_io: u32
+    }
+    View {
+        buf_node: u64
+        offset: u64
+        len: u64
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RefFrame {
+    pub base: u32
+    pub end: u32
+}
+
+@derive(Copy, Eq)
+pub struct RefIoLease {
+    pub handle: u64
+    pub buf_node: u64
+    pub active: bool
+}
+
+pub struct AbstractGraphModel {
+    pub nodes: Vec<RefNode>
+    pub roots: Vec<Option<u64>>
+    pub frames: Vec<RefFrame>
+    pub leases: Vec<RefIoLease>
+}
+
+pub fn AbstractGraphModel.new() -> AbstractGraphModel {
+    AbstractGraphModel {
+        nodes: [],
+        roots: [Option<u64>.None, Option<u64>.None, Option<u64>.None, Option<u64>.None, Option<u64>.None, Option<u64>.None],
+        frames: [RefFrame { base: 0, end: 6 }],
+        leases: [],
+    }
+}
+
+priv fn model_reachability(m: AbstractGraphModel) -> (Vec<bool>, u64) {
+    let n = m.nodes.len()
+    let vis: Vec<bool> = Vec.with_capacity<bool>(n)
+    for _ in 0u64..n {
+        vis.push(false)
+    }
+    let work: Vec<u64> = []
+    for r in m.roots {
+        if r is .Some(idx) && idx < n && !vis[idx] {
+            vis[idx] = true
+            work.push(idx)
+        }
+    }
+    for lease in m.leases {
+        if lease.active && lease.buf_node < n && !vis[lease.buf_node] {
+            vis[lease.buf_node] = true
+            work.push(lease.buf_node)
+        }
+    }
+    while work.len() > 0 {
+        let last = work.len() - 1
+        let cur = work[last]
+        work.truncate(last)
+        match m.nodes[cur] {
+            .Rec { slots, .. } => {
+                for child_opt in slots {
+                    if child_opt is .Some(cidx) && cidx < n && !vis[cidx] {
+                        vis[cidx] = true
+                        work.push(cidx)
+                    }
+                }
+            }
+            .View { buf_node, .. } => {
+                if buf_node < n && !vis[buf_node] {
+                    vis[buf_node] = true
+                    work.push(buf_node)
+                }
+            }
+            _ => {}
+        }
+    }
+    let live_slabs: u64 = 0
+    for i in 0u64..n {
+        match m.nodes[i] {
+            .ArrBuf { detached, active_io, .. } => {
+                if !detached && (vis[i] || active_io > 0) {
+                    live_slabs += 1
+                }
+            }
+            _ => {}
+        }
+    }
+    (vis, live_slabs)
+}
+
+priv fn verify_sut_isomorphic(
+    mut ctx: vein.abi.VmCtx,
+    m: AbstractGraphModel,
+    los_fixed_addr: Vec<u32>,
+) -> verify.Check needs { vein.rt.SysMem, std.Unsafe } {
+    if ctx.roots_top.to_u64() != m.roots.len() {
+        return verify.Check.fail("roots_watermark", .Custom("roots_top_mismatch"), "roots_top drifted from model")
+    }
+
+    vein.rt.collect_garbage(mut ctx)
+
+    let n = m.nodes.len()
+    let model_to_sut: Vec<u32> = Vec.with_capacity<u32>(n)
+    for _ in 0u64..n {
+        model_to_sut.push(0)
+    }
+    let queue: Vec<(u64, vein.abi.ObjId)> = []
+
+    for rslot in 0u64..m.roots.len() {
+        let sut_val = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: rslot.to_u32() })
+        match m.roots[rslot] {
+            .None => {
+                if sut_val.bits != vein.abi.VAL_UNDEFINED_BITS {
+                    return verify.Check.fail("graph_iso", .Custom("unexpected_non_undef_root"), "expected undefined root")
+                }
+            }
+            .Some(midx) => {
+                let .Some(sid) = sut_val.as_obj() else {
+                    return verify.Check.fail("same_frame_catch", .Custom("catch_root_corrupted"), "live model root lost ObjId in SUT")
+                }
+                if sid.raw == 0 {
+                    return verify.Check.fail("same_frame_catch", .Custom("catch_root_corrupted"), "null ObjId in live root")
+                }
+                if model_to_sut[midx] == 0 {
+                    model_to_sut[midx] = sid.raw
+                    queue.push((midx, sid))
+                } else if model_to_sut[midx] != sid.raw {
+                    return verify.Check.fail("graph_iso", .Custom("alias_divergence"), "aliased roots diverged after moving GC")
+                }
+            }
+        }
+    }
+
+    while queue.len() > 0 {
+        let last = queue.len() - 1
+        let (midx, sid) = queue[last]
+        queue.truncate(last)
+
+        let in_los_region = sid.raw >= ctx.los_start_id && sid.raw < ctx.los_top_id
+        let in_nursery_region = sid.raw >= ctx.nursery_from_id && sid.raw < ctx.nursery_top_id
+
+        match m.nodes[midx] {
+            .Rec { tag_num, slots, is_los } => {
+                if is_los {
+                    if !in_los_region || (los_fixed_addr[midx] != 0 && los_fixed_addr[midx] != sid.raw) {
+                        return verify.Check.fail("los_stability", .Custom("los_moved_or_misplaced"), "LOS record moved or left LOS")
+                    }
+                } else if !in_nursery_region {
+                    return verify.Check.fail("nursery_bounds", .Custom("nursery_outside_active_space"), "small record outside active semispace")
+                }
+                let tag_got = vein.rt.record_get_slot(ctx, sid, 0)
+                let tag_want = vein.abi.box_f64(tag_num.to_f64())
+                if tag_got != tag_want {
+                    return verify.Check.fail("same_frame_catch", .Custom("catch_root_corrupted"), "record scalar tag slot corrupted")
+                }
+                for s_i in 0u64..slots.len() {
+                    let c_val = vein.rt.record_get_slot(ctx, sid, (s_i + 1).to_u32())
+                    match slots[s_i] {
+                        .None => {
+                            if c_val.bits != vein.abi.VAL_UNDEFINED_BITS {
+                                return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "expected undefined child slot")
+                            }
+                        }
+                        .Some(c_midx) => {
+                            let .Some(c_sid) = c_val.as_obj() else {
+                                return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "child slot lost ObjId")
+                            }
+                            if model_to_sut[c_midx] == 0 {
+                                for prev_m in 0u64..n {
+                                    if prev_m != c_midx && model_to_sut[prev_m] == c_sid.raw {
+                                        return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "distinct model nodes collided on one SUT ObjId")
+                                    }
+                                }
+                                model_to_sut[c_midx] = c_sid.raw
+                                queue.push((c_midx, c_sid))
+                            } else if model_to_sut[c_midx] != c_sid.raw {
+                                return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "child slot edge stale or mismatched")
+                            }
+                            match m.nodes[c_midx] {
+                                .Rec { tag_num: c_tag, .. } => {
+                                    let c_got = vein.rt.record_get_slot(ctx, c_sid, 0)
+                                    if c_got != vein.abi.box_f64(c_tag.to_f64()) {
+                                        return verify.Check.fail("graph_iso", .Custom("slot_edge_mismatch"), "child slot points to poisoned or wrong record")
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            .BytesObj { byte_len, seed_byte, is_los } => {
+                if is_los {
+                    if !in_los_region || (los_fixed_addr[midx] != 0 && los_fixed_addr[midx] != sid.raw) {
+                        return verify.Check.fail("los_stability", .Custom("los_moved_or_misplaced"), "8192B+ string moved or missed LOS")
+                    }
+                } else if !in_nursery_region {
+                    return verify.Check.fail("nursery_bounds", .Custom("nursery_outside_active_space"), "8191B string missed Nursery")
+                }
+                let hdr = vein.rt.raw_read_header(ctx.heap_base, sid)
+                if hdr.kind() != vein.abi.KIND_STRING || hdr.aux_len().to_u64() != byte_len {
+                    return verify.Check.fail("bytes_verify", .Custom("string_header_corrupt"), "string header mismatch")
+                }
+                let paddr = vein.abi.cage_addr(ctx.heap_base, sid) + 16
+                if byte_len > 0 {
+                    let b0 = vein.rt.raw_read_u8(paddr, 0)
+                    let blast = vein.rt.raw_read_u8(paddr, byte_len - 1)
+                    let want_last: u8 = ((seed_byte.to_u64() + byte_len - 1) & 0x7f).to_u8()
+                    if b0 != (seed_byte & 0x7f) || blast != want_last {
+                        return verify.Check.fail("bytes_verify", .Custom("string_payload_corrupt"), "string payload mismatch")
+                    }
+                }
+            }
+            .ArrBuf { .. } => {}
+            .View { buf_node, offset, len } => {
+                match m.nodes[buf_node] {
+                    .ArrBuf { bytes, detached, .. } => {
+                        if detached {
+                            if vein.rt.typed_view_read_u8(mut ctx, sid, 0) is .Some(_) {
+                                return verify.Check.fail("typed_view_read", .Custom("detached_read_succeeded"), "detached view read must fail")
+                            }
+                            vein.rt.clear_error(mut ctx)
+                        } else if len > 0 {
+                            let .Some(got0) = vein.rt.typed_view_read_u8(mut ctx, sid, 0) else {
+                                return verify.Check.fail("typed_view_read", .Custom("dangling_or_missing_slab"), "live subview lost backing slab")
+                            }
+                            let .Some(got_end) = vein.rt.typed_view_read_u8(mut ctx, sid, len - 1) else {
+                                return verify.Check.fail("typed_view_read", .Custom("dangling_or_missing_slab"), "live subview end read failed")
+                            }
+                            if got0 != bytes[offset] || got_end != bytes[offset + len - 1] {
+                                return verify.Check.fail("typed_view_read", .Custom("dangling_or_missing_slab"), "subview byte mismatch")
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let (_, want_slabs) = model_reachability(m)
+    let got_slabs = vein.rt.live_slab_count(ctx)
+    if got_slabs != want_slabs {
+        return verify.Check.fail("slab_liveness", .Custom("slab_count_mismatch"), "SlabTable live count diverged from reference model")
+    }
+    .Pass
+}
+
+priv fn run_l1_trial(
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    steps_per_trial: u64,
+    mutant: L1Mutant,
+) -> verify.Check needs { vein.rt.SysMem, std.Unsafe } {
+    let ctx = vein.abi.VmCtx.zeroed()
+    if !vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(16384, 32768, 256, true)) {
+        return verify.Check.fail("init", .Custom("vm_init_failed"), "init_vm failed")
+    }
+    defer vein.rt.destroy_vm(mut ctx)
+
+    let .Some((base0, end0)) = vein.rt.frame_enter(mut ctx, 6) else {
+        return verify.Check.fail("init", .Custom("frame_enter_failed"), "root frame enter failed")
+    }
+    if base0 != 0 || end0 != 6 {
+        return verify.Check.fail("init", .Custom("bad_initial_frame"), "unexpected initial frame bounds")
+    }
+
+    let model = AbstractGraphModel.new()
+    let los_fixed_addr: Vec<u32> = []
+    let next_tag: u64 = 1
+
+    for step in 0u64..steps_per_trial {
+        let _ = rt.always("roots_watermark_valid", ctx.roots_top.to_u64() == model.roots.len())
+        let op = t.uint_span(0, 6)
+
+        if op == 0 {
+            let choice = t.uint_span(0, 9)
+            let data_slots: u32 = if choice == 7 {
+                63
+            } else if choice == 8 {
+                64
+            } else if choice == 9 {
+                1024
+            } else {
+                t.uint_span(1, 4).to_u32()
+            }
+            let total_slots = 1 + data_slots
+            if total_slots == 64 || total_slots == 65 {
+                rt.reachable("boundary_64_65_slots")
+            }
+            let is_los = ((2 + total_slots.to_u64()) << 3) >= vein.abi.LOS_THRESHOLD_BYTES
+            let .Some(oid) = vein.rt.alloc_record(mut ctx, 1, vein.abi.OBJ_FLAG_INIT_DONE, total_slots, .None) else {
+                return verify.Check.fail("alloc_record", .Custom("unexpected_oom"), "alloc_record OOM")
+            }
+            let tag = next_tag
+            next_tag += 1
+            let _ = vein.rt.record_set_slot(mut ctx, oid, 0, vein.abi.box_f64(tag.to_f64()))
+            for si in 1u32..total_slots {
+                let _ = vein.rt.record_set_slot(mut ctx, oid, si, vein.abi.Val.undefined())
+            }
+            let dst_root = t.uint_span(0, 5)
+            vein.rt.root_set(ctx, vein.abi.RootIdx { raw: dst_root.to_u32() }, vein.abi.Val.from_obj(oid))
+
+            let m_slots: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(data_slots.to_u64())
+            for _ in 0u32..data_slots {
+                m_slots.push(.None)
+            }
+            let midx = model.nodes.len()
+            model.nodes.push(.Rec { tag_num: tag, slots: move m_slots, is_los })
+            los_fixed_addr.push(if is_los { oid.raw } else { 0u32 })
+            model.roots[dst_root] = .Some(midx)
+        } else if op == 1 {
+            let r_a = t.uint_span(0, 5)
+            let r_b = t.uint_span(0, 5)
+            if model.roots[r_a] is .Some(ma) && model.roots[r_b] is .Some(mb) {
+                let a_info: Option<(u64, bool)> = match model.nodes[ma] {
+                    .Rec { slots, is_los, .. } => .Some((slots.len(), is_los)),
+                    _ => .None,
+                }
+                let b_info: Option<(u64, bool)> = match model.nodes[mb] {
+                    .Rec { slots, is_los, .. } => .Some((slots.len(), is_los)),
+                    _ => .None,
+                }
+                if a_info is .Some((a_len, a_los)) && a_len > 0 {
+                    let s_idx = t.uint_span(0, a_len - 1)
+                    let .Some(sa) = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: r_a.to_u32() }).as_obj() else {
+                        return verify.Check.fail("graph_iso", .Custom("missing_root"), "root A missing")
+                    }
+                    let vb = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: r_b.to_u32() })
+                    if mutant == .StaleSlotEdge && step > 1 {
+                        let _ = vein.rt.record_set_slot(
+                            mut ctx,
+                            sa,
+                            (s_idx + 1).to_u32(),
+                            vein.abi.Val.from_obj(vein.abi.ObjId { raw: ctx.nursery_alt_start_id }),
+                        )
+                    } else {
+                        let _ = vein.rt.record_set_slot(mut ctx, sa, (s_idx + 1).to_u32(), vb)
+                    }
+                    match model.nodes[ma] {
+                        .Rec { tag_num, slots, is_los } => {
+                            let next_slots = slots.clone()
+                            next_slots[s_idx] = .Some(mb)
+                            model.nodes[ma] = .Rec { tag_num, slots: move next_slots, is_los }
+                        }
+                        _ => {}
+                    }
+                    if b_info is .Some((b_len, b_los)) {
+                        if a_los && !b_los {
+                            rt.reachable("los_to_nursery_forward")
+                        }
+                        if !a_los && !b_los && b_len > 0 && ma != mb && mutant != .StaleSlotEdge {
+                            let .Some(sb) = vb.as_obj() else {
+                                return verify.Check.fail("graph_iso", .Custom("missing_root"), "root B missing")
+                            }
+                            let va = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: r_a.to_u32() })
+                            let _ = vein.rt.record_set_slot(mut ctx, sb, 1, va)
+                            match model.nodes[mb] {
+                                .Rec { tag_num, slots, is_los } => {
+                                    let next_b_slots = slots.clone()
+                                    next_b_slots[0] = .Some(ma)
+                                    model.nodes[mb] = .Rec { tag_num, slots: move next_b_slots, is_los }
+                                }
+                                _ => {}
+                            }
+                            rt.reachable("move_nursery_cycle")
+                        }
+                    }
+                }
+            }
+        } else if op == 2 {
+            let kind_pick = t.uint_span(0, 2)
+            let payload_len: u64 = if kind_pick == 0 {
+                8167
+            } else if kind_pick == 1 {
+                8176
+            } else {
+                8177
+            }
+            let word_footprint = 2 + ((payload_len + 7) >> 3)
+            let is_los = (word_footprint << 3) >= vein.abi.LOS_THRESHOLD_BYTES
+            let seed_b: u8 = (t.uint_span(1, 120)).to_u8()
+            let buf: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+            for bi in 0u64..payload_len {
+                buf.push(((seed_b.to_u64() + bi) & 0x7f).to_u8())
+            }
+            let .Some(sid) = vein.rt.alloc_string(mut ctx, buf, payload_len.to_u32()) else {
+                return verify.Check.fail("alloc_string", .Custom("unexpected_oom"), "boundary string OOM")
+            }
+            let dst_root = t.uint_span(0, 5)
+            vein.rt.root_set(ctx, vein.abi.RootIdx { raw: dst_root.to_u32() }, vein.abi.Val.from_obj(sid))
+            let midx = model.nodes.len()
+            model.nodes.push(.BytesObj { byte_len: payload_len, seed_byte: seed_b, is_los })
+            los_fixed_addr.push(if is_los { sid.raw } else { 0u32 })
+            model.roots[dst_root] = .Some(midx)
+            if kind_pick == 2 {
+                rt.reachable("boundary_8191_8192_8193_bytes")
+            }
+        } else if op == 3 {
+            let outer_frame = model.frames[model.frames.len() - 1]
+            let live_slot = t.uint_span(0, 4)
+            let catch_slot: u32 = 5
+
+            let live_tag = next_tag
+            next_tag += 1
+            let .Some(live_id) = vein.rt.alloc_record(mut ctx, 3, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+                return verify.Check.fail("alloc_record", .Custom("unexpected_oom"), "live_id OOM")
+            }
+            let _ = vein.rt.record_set_slot(mut ctx, live_id, 0, vein.abi.box_f64(live_tag.to_f64()))
+            let _ = vein.rt.record_set_slot(mut ctx, live_id, 1, vein.abi.Val.undefined())
+            vein.rt.root_set(ctx, vein.abi.RootIdx { raw: live_slot.to_u32() }, vein.abi.Val.from_obj(live_id))
+            let live_midx = model.nodes.len()
+            model.nodes.push(.Rec { tag_num: live_tag, slots: [Option<u64>.None], is_los: false })
+            los_fixed_addr.push(0)
+            model.roots[live_slot] = .Some(live_midx)
+
+            let .Some(_) = vein.rt.frame_enter(mut ctx, 2) else {
+                return verify.Check.fail("frame_enter", .Custom("unexpected_root_oom"), "callee enter OOM")
+            }
+            let err_tag = next_tag
+            next_tag += 1
+            let .Some(err_id) = vein.rt.alloc_record(mut ctx, 99, vein.abi.OBJ_FLAG_INIT_DONE, 1, .None) else {
+                return verify.Check.fail("alloc_record", .Custom("unexpected_oom"), "err_id OOM")
+            }
+            let _ = vein.rt.record_set_slot(mut ctx, err_id, 0, vein.abi.box_f64(err_tag.to_f64()))
+            vein.rt.set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(err_id))
+
+            if mutant == .CatchRewindsToFrameBase {
+                let _ = vein.rt.frame_catch_reset(mut ctx, outer_frame.base, vein.abi.RootIdx { raw: catch_slot })
+                vein.rt.collect_garbage(mut ctx)
+                ctx.roots_top = outer_frame.end
+            } else {
+                let _ = vein.rt.frame_catch_reset(mut ctx, outer_frame.end, vein.abi.RootIdx { raw: catch_slot })
+            }
+
+            let err_midx = model.nodes.len()
+            model.nodes.push(.Rec { tag_num: err_tag, slots: [], is_los: false })
+            los_fixed_addr.push(0)
+            model.roots[catch_slot.to_u64()] = .Some(err_midx)
+
+            let scratch_tag = next_tag
+            next_tag += 1
+            let .Some(scratch_id) = vein.rt.alloc_record(mut ctx, 4, vein.abi.OBJ_FLAG_INIT_DONE, 1, .None) else {
+                return verify.Check.fail("alloc_record", .Custom("unexpected_oom"), "catch alloc OOM")
+            }
+            let _ = vein.rt.record_set_slot(mut ctx, scratch_id, 0, vein.abi.box_f64(scratch_tag.to_f64()))
+            rt.reachable("same_frame_catch_realloc_gc")
+        } else if op == 4 {
+            let .Some(ab_id) = vein.rt.alloc_array_buffer(mut ctx, 48) else {
+                return verify.Check.fail("alloc_ab", .Custom("unexpected_oom"), "ArrayBuffer OOM")
+            }
+            let r_tmp_ab = vein.abi.RootIdx { raw: 0 }
+            let r_tmp_vw = vein.abi.RootIdx { raw: 1 }
+            let dst_sub = t.uint_span(2, 4)
+            vein.rt.root_set(ctx, r_tmp_ab, vein.abi.Val.from_obj(ab_id))
+
+            let .Some(vw_id) = vein.rt.alloc_typed_view(mut ctx, r_tmp_ab, 8, 24, vein.abi.VIEW_ELEM_U8) else {
+                return verify.Check.fail("alloc_view", .Custom("view_failed"), "alloc_typed_view failed")
+            }
+            vein.rt.root_set(ctx, r_tmp_vw, vein.abi.Val.from_obj(vw_id))
+            let b0: u8 = (t.uint_span(10, 240)).to_u8()
+            let b7: u8 = (b0 ^ 0x5a)
+            let _ = vein.rt.typed_view_write_u8(mut ctx, vw_id, 4, b0)
+            let _ = vein.rt.typed_view_write_u8(mut ctx, vw_id, 11, b7)
+
+            let .Some(sub_id) = vein.rt.alloc_subarray_view(mut ctx, r_tmp_vw, 4, 8) else {
+                return verify.Check.fail("alloc_subarray", .Custom("subarray_failed"), "alloc_subarray_view failed")
+            }
+            if mutant == .SubviewDropsBufferEdge {
+                let shdr = vein.rt.raw_read_header(ctx.heap_base, sub_id)
+                vein.rt.raw_write_header(ctx.heap_base, sub_id, shdr.with_aux_len(0))
+            }
+            vein.rt.root_set(ctx, vein.abi.RootIdx { raw: dst_sub.to_u32() }, vein.abi.Val.from_obj(sub_id))
+            vein.rt.root_set(ctx, r_tmp_ab, vein.abi.Val.undefined())
+            vein.rt.root_set(ctx, r_tmp_vw, vein.abi.Val.undefined())
+
+            let m_bytes: Vec<u8> = Vec.with_capacity<u8>(48)
+            for _ in 0u64..48 {
+                m_bytes.push(0)
+            }
+            m_bytes[12] = b0
+            m_bytes[19] = b7
+            let buf_midx = model.nodes.len()
+            model.nodes.push(.ArrBuf { bytes: move m_bytes, detached: false, active_io: 0 })
+            los_fixed_addr.push(0)
+            let sub_midx = model.nodes.len()
+            model.nodes.push(.View { buf_node: buf_midx, offset: 12, len: 8 })
+            los_fixed_addr.push(0)
+
+            model.roots[0] = .None
+            model.roots[1] = .None
+            model.roots[dst_sub] = .Some(sub_midx)
+            rt.reachable("subarray_sole_owner_gc")
+        } else if op == 5 {
+            let .Some(ab_id) = vein.rt.alloc_array_buffer(mut ctx, 32) else {
+                return verify.Check.fail("io_ab", .Custom("unexpected_oom"), "I/O ArrayBuffer OOM")
+            }
+            let r0 = vein.abi.RootIdx { raw: 0 }
+            vein.rt.root_set(ctx, r0, vein.abi.Val.from_obj(ab_id))
+
+            let .Some(req1) = vein.rt.io_submit(mut ctx, r0) else {
+                return verify.Check.fail("io_submit", .Custom("submit1_failed"), "io_submit 1 failed")
+            }
+            let .Some(req2) = vein.rt.io_submit(mut ctx, r0) else {
+                return verify.Check.fail("io_submit", .Custom("submit2_failed"), "io_submit 2 failed")
+            }
+
+            let detach_ok = if mutant == .AllowDetachDuringActiveIo {
+                true
+            } else {
+                vein.rt.array_buffer_detach(mut ctx, r0)
+            }
+            if detach_ok {
+                return verify.Check.fail("io_detach_guard", .Custom("detach_allowed_under_io"), "detach succeeded while active_io_reqs > 0")
+            }
+            vein.rt.clear_error(mut ctx)
+            rt.reachable("active_io_blocks_detach_transfer")
+
+            vein.rt.root_set(ctx, r0, vein.abi.Val.undefined())
+            model.roots[0] = .None
+
+            let m_bytes: Vec<u8> = Vec.with_capacity<u8>(32)
+            for _ in 0u64..32 {
+                m_bytes.push(0)
+            }
+            let buf_midx = model.nodes.len()
+            model.nodes.push(.ArrBuf { bytes: move m_bytes, detached: false, active_io: 2 })
+            los_fixed_addr.push(0)
+
+            if !vein.rt.io_finish(mut ctx, req1) {
+                return verify.Check.fail("io_finish", .Custom("finish1_failed"), "io_finish(req1) failed")
+            }
+            if vein.rt.io_finish(mut ctx, req1) {
+                return verify.Check.fail("io_finish", .Custom("duplicate_finish_accepted"), "duplicate io_finish accepted")
+            }
+            if mutant == .PrematureIoFreeOnFirstFinish {
+                let _ = vein.rt.io_finish(mut ctx, req2)
+            }
+            match model.nodes[buf_midx] {
+                .ArrBuf { bytes, detached, .. } => {
+                    model.nodes[buf_midx] = .ArrBuf { bytes: bytes.clone(), detached, active_io: 1 }
+                }
+                _ => {}
+            }
+            model.leases.push(RefIoLease { handle: req2, buf_node: buf_midx, active: true })
+            rt.reachable("concurrent_io_dual_lease")
+        } else {
+            let finished_any = false
+            for li in 0u64..model.leases.len() {
+                let lease = model.leases[li]
+                if lease.active {
+                    let _ = vein.rt.io_finish(mut ctx, lease.handle)
+                    model.leases[li] = RefIoLease { handle: lease.handle, buf_node: lease.buf_node, active: false }
+                    match model.nodes[lease.buf_node] {
+                        .ArrBuf { bytes, detached, active_io } => {
+                            let next_io = if active_io > 0 { active_io - 1 } else { 0 }
+                            model.nodes[lease.buf_node] = .ArrBuf { bytes: bytes.clone(), detached, active_io: next_io }
+                        }
+                        _ => {}
+                    }
+                    finished_any = true
+                    break
+                }
+            }
+            if !finished_any {
+                let drop_slot = t.uint_span(0, 5)
+                vein.rt.root_set(ctx, vein.abi.RootIdx { raw: drop_slot.to_u32() }, vein.abi.Val.undefined())
+                model.roots[drop_slot] = .None
+            }
+            vein.rt.collect_garbage(mut ctx)
+        }
+
+        let iso = verify_sut_isomorphic(mut ctx, model, los_fixed_addr)
+        if !(iso is .Pass) {
+            return iso
+        }
+    }
+    .Pass
+}
+
+priv fn make_l1_reach_expectations() -> verify.ReachTracker {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Always, "roots_watermark_valid")
+    rt.expect(.Reachable, "move_nursery_cycle")
+    rt.expect(.Reachable, "los_to_nursery_forward")
+    rt.expect(.Reachable, "boundary_64_65_slots")
+    rt.expect(.Reachable, "boundary_8191_8192_8193_bytes")
+    rt.expect(.Reachable, "same_frame_catch_realloc_gc")
+    rt.expect(.Reachable, "subarray_sole_owner_gc")
+    rt.expect(.Reachable, "concurrent_io_dual_lease")
+    rt.expect(.Reachable, "active_io_blocks_detach_transfer")
+    rt
+}
+
+priv fn run_generational_wb_precalibration(omit_barrier: bool) -> verify.Proof<verify.StepFrame> {
+    verify.simulate(
+        "l1_gen_wb_precal",
+        verify.CampaignOptions { seed: 91023, trials: 64, max_steps: 48, shrink_replays: 128 },
+        { mut t: std.Tape, mut _rt: verify.ReachTracker =>
+            let card_dirty: [bool; 2] = [false, false]
+            let los_dirty: bool = false
+            let old_slots_young: Vec<bool> = Vec.with_capacity<bool>(66)
+            for _ in 0u64..66 {
+                old_slots_young.push(false)
+            }
+            let los_holds_young: bool = false
+
+            for _ in 0u64..32 {
+                let act = t.uint_span(0, 3)
+                if act == 0 {
+                    let slot = t.uint_span(60, 65)
+                    old_slots_young[slot] = true
+                    let card_idx: u64 = if ((16 + (slot << 3)) >= 512) { 1 } else { 0 }
+                    if !(omit_barrier && card_idx == 1) {
+                        card_dirty[card_idx] = true
+                    }
+                } else if act == 1 {
+                    los_holds_young = true
+                    if !omit_barrier {
+                        los_dirty = true
+                    }
+                } else if act == 2 {
+                    for s in 0u64..66 {
+                        if old_slots_young[s] {
+                            let cidx: u64 = if ((16 + (s << 3)) >= 512) { 1 } else { 0 }
+                            if !card_dirty[cidx] {
+                                return verify.Check.fail(
+                                    "gen_write_barrier",
+                                    .Custom("unmarked_young_target"),
+                                    "Minor GC missed live young target behind clean 512B card",
+                                )
+                            }
+                        }
+                    }
+                    if los_holds_young && !los_dirty {
+                        return verify.Check.fail(
+                            "gen_write_barrier",
+                            .Custom("unmarked_young_target"),
+                            "Minor GC missed live young target behind clean los_dirty_set",
+                        )
+                    }
+                    let c0_has = false
+                    let c1_has = false
+                    for s in 0u64..66 {
+                        if old_slots_young[s] {
+                            if ((16 + (s << 3)) >= 512) { c1_has = true } else { c0_has = true }
+                        }
+                    }
+                    card_dirty[0] = c0_has
+                    card_dirty[1] = c1_has
+                    los_dirty = los_holds_young
+                } else {
+                    for s in 0u64..66 {
+                        if old_slots_young[s] {
+                            let cidx: u64 = if ((16 + (s << 3)) >= 512) { 1 } else { 0 }
+                            if !card_dirty[cidx] {
+                                return verify.Check.fail(
+                                    "gen_write_barrier",
+                                    .Custom("unmarked_young_target"),
+                                    "Second consecutive Minor GC lost retained survivor dirty card",
+                                )
+                            }
+                            old_slots_young[s] = false
+                        }
+                    }
+                    if los_holds_young {
+                        if !los_dirty {
+                            return verify.Check.fail(
+                                "gen_write_barrier",
+                                .Custom("unmarked_young_target"),
+                                "Second consecutive Minor GC lost retained los_dirty_set",
+                            )
+                        }
+                        los_holds_young = false
+                    }
+                    card_dirty[0] = false
+                    card_dirty[1] = false
+                    los_dirty = false
+                }
+            }
+            .Pass
+        },
+    )
+}
+
+test "L1 Track-MoveAll & Track-Lifecycle 12800-step refinement campaign + ReachTracker + 6-mutant calibration" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let reach = make_l1_reach_expectations()
+        let clean_proof = verify.simulate_with(
+            "vein_m0_l1_clean",
+            verify.CampaignOptions {
+                seed: 20261223,
+                trials: 160,
+                max_steps: 80,
+                shrink_replays: 64,
+            },
+            mut reach,
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 80, .Clean)
+            },
+        )
+        clean_proof.assert_ok()
+        reach.assert_all()
+
+        let clean_wb = run_generational_wb_precalibration(false)
+        clean_wb.assert_ok()
+
+        let m1 = verify.simulate(
+            "vein_m0_mut_stale_edge",
+            verify.CampaignOptions { seed: 20261223, trials: 32, max_steps: 40, shrink_replays: 32 },
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 40, .StaleSlotEdge)
+            },
+        )
+        let m2 = verify.simulate(
+            "vein_m0_mut_catch_base",
+            verify.CampaignOptions { seed: 20261223, trials: 32, max_steps: 40, shrink_replays: 32 },
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 40, .CatchRewindsToFrameBase)
+            },
+        )
+        let m3 = verify.simulate(
+            "vein_m0_mut_subview_edge",
+            verify.CampaignOptions { seed: 20261223, trials: 32, max_steps: 40, shrink_replays: 32 },
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 40, .SubviewDropsBufferEdge)
+            },
+        )
+        let m4 = verify.simulate(
+            "vein_m0_mut_premature_io",
+            verify.CampaignOptions { seed: 20261223, trials: 32, max_steps: 40, shrink_replays: 32 },
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 40, .PrematureIoFreeOnFirstFinish)
+            },
+        )
+        let m5 = verify.simulate(
+            "vein_m0_mut_io_detach",
+            verify.CampaignOptions { seed: 20261223, trials: 32, max_steps: 40, shrink_replays: 32 },
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 40, .AllowDetachDuringActiveIo)
+            },
+        )
+        let m6 = run_generational_wb_precalibration(true)
+
+        verify.assert_all_break([
+            verify.breaks(
+                "stale_slot_edge",
+                m1,
+                verify.BreakOptions { op: .Some("graph_iso"), kind: .Some(.Custom("slot_edge_mismatch")) },
+            ),
+            verify.breaks(
+                "catch_rewinds_to_frame_base",
+                m2,
+                verify.BreakOptions { op: .Some("same_frame_catch"), kind: .Some(.Custom("catch_root_corrupted")) },
+            ),
+            verify.breaks(
+                "subview_drops_buffer_edge",
+                m3,
+                verify.BreakOptions { op: .Some("typed_view_read"), kind: .Some(.Custom("dangling_or_missing_slab")) },
+            ),
+            verify.breaks(
+                "premature_io_free_on_first_finish",
+                m4,
+                verify.BreakOptions { op: .Some("slab_liveness"), kind: .Some(.Custom("slab_count_mismatch")) },
+            ),
+            verify.breaks(
+                "allow_detach_during_active_io",
+                m5,
+                verify.BreakOptions { op: .Some("io_detach_guard"), kind: .Some(.Custom("detach_allowed_under_io")) },
+            ),
+            verify.breaks(
+                "missing_generational_write_barrier",
+                m6,
+                verify.BreakOptions { op: .Some("gen_write_barrier"), kind: .Some(.Custom("unmarked_young_target")) },
+            ),
+        ])
+    }
+}
+
+test "L1 dual-seed exploration sweep" (seed: u64) {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let proof = verify.simulate(
+            "vein_m0_l1_seeded",
+            verify.CampaignOptions {
+                seed: seed.wrapping_add(777),
+                trials: 8,
+                max_steps: 40,
+                shrink_replays: 32,
+            },
+            { mut t: std.Tape, mut rt: verify.ReachTracker =>
+                run_l1_trial(mut t, mut rt, 40, .Clean)
+            },
+        )
+        proof.assert_ok()
+    }
+}
