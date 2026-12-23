@@ -178,7 +178,7 @@ pub struct RtSideState {
     pub free_pin_head: u32
 }
 
-priv const SIDE_ALLOC_BYTES: u64 = 336
+priv const SIDE_ALLOC_BYTES: u64 = OFF_NURSERY_LEDGER + 64
 
 priv fn load_slab_tables(h: u64) -> RtSlabTables needs { std.Unsafe } {
     std.ffi.Ptr.from_raw<RtSlabTables>(h).read()
@@ -379,6 +379,7 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
     ctx.next_symbol_id = 1
     ctx.runtime_handle = side_ptr
     ctx.gc_count = 0
+    init_alloc_accounting(ctx, semi_words)
     true
 }
 
@@ -730,6 +731,7 @@ pub fn alloc_cage_words(mut ctx: vein.abi.VmCtx, words: u64, force_los: bool) ->
         collect_gc_core(mut ctx, true)
     }
     if is_los {
+        charge_los_alloc(ctx, words)
         if try_alloc_los_words(mut ctx, words) is .Some(id) {
             return .Some(id)
         }
@@ -1278,18 +1280,7 @@ pub fn alloc_symbol(mut ctx: vein.abi.VmCtx) -> Option<vein.abi.SymbolId> {
 
 /// Allocates a 24B `ArrayBuffer` wrapper inside the movable cage backed by a non-moving external `SlabRecord` (`R03`).
 pub fn alloc_array_buffer(mut ctx: vein.abi.VmCtx, byte_len: u64) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let nursery_bytes = ((ctx.nursery_limit_id - ctx.nursery_from_id).to_u64()) << 3
-    if load_realm_stats(ctx.runtime_handle).external_slab_bytes >= nursery_bytes {
-        if immix_block_count(ctx) > 0 && (ctx.gc_flags & vein.abi.GC_FLAG_STRESS_MOVE_ALL) == 0 {
-            collect_minor_garbage(mut ctx)
-            if load_realm_stats(ctx.runtime_handle).external_slab_bytes >= nursery_bytes {
-                collect_major_garbage(mut ctx)
-            }
-        } else {
-            collect_garbage(mut ctx)
-        }
-    }
-
+    collect_for_external_pressure(mut ctx, byte_len)
     let alloc_sz = if byte_len == 0 { 1u64 } else { byte_len }
     let raw_ptr = SysMem.c_malloc(std.ffi.CSize.from_u64(alloc_sz))
     if raw_ptr == 0 {
@@ -1332,6 +1323,7 @@ pub fn alloc_array_buffer(mut ctx: vein.abi.VmCtx, byte_len: u64) -> Option<vein
     }
     side.external_slab_bytes += byte_len
     store_side(ctx, side)
+    charge_external_alloc(mut ctx, byte_len)
 
     let hdr = vein.abi.HeapHeader.make(
         vein.abi.KIND_ARRAY_BUFFER,
@@ -1341,7 +1333,7 @@ pub fn alloc_array_buffer(mut ctx: vein.abi.VmCtx, byte_len: u64) -> Option<vein
         byte_len,
     )
     raw_write_header(ctx.heap_base, id, hdr)
-    raw_write_u64(vein.abi.cage_addr(ctx.heap_base, id), 2, 0)
+    raw_write_u64(vein.abi.cage_addr(ctx.heap_base, id), 2, raw_ptr)
     .Some(id)
 }
 
@@ -1396,7 +1388,7 @@ pub fn alloc_typed_view(
     let hdr = vein.abi.HeapHeader.make(
         vein.abi.KIND_TYPED_VIEW,
         vein.abi.OBJ_FLAG_INIT_DONE,
-        0,
+        elem_kind.to_u16(),
         live_buf_id.raw,
         byte_len,
     )
@@ -1451,7 +1443,7 @@ pub fn alloc_subarray_view(
     let sub_hdr = vein.abi.HeapHeader.make(
         vein.abi.KIND_TYPED_VIEW,
         vein.abi.OBJ_FLAG_INIT_DONE,
-        0,
+        elem_kind.to_u16(),
         live_buf_raw,
         sub_byte_len,
     )
@@ -1695,6 +1687,7 @@ pub fn array_buffer_detach(mut ctx: vein.abi.VmCtx, buf_root: vein.abi.RootIdx) 
     rec.detached = 1
     side.slabs.set_at(slab_idx.to_u64(), move rec)
     store_side(ctx, side)
+    raw_write_u64(vein.abi.cage_addr(ctx.heap_base, buf_id), 2, 0)
     true
 }
 
@@ -1746,6 +1739,7 @@ pub fn array_buffer_transfer(
     old_rec.detached = 1
     side.slabs.set_at(old_slab_idx.to_u64(), move old_rec)
     store_side(ctx, side)
+    raw_write_u64(vein.abi.cage_addr(ctx.heap_base, post_old_id), 2, 0)
     .Some(new_buf_id)
 }
 

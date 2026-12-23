@@ -105,7 +105,8 @@ priv enum HeapRef {
     BuiltinFn(u64)
     Err(u64)
     Promise(u64)
-    BytesView(u64)
+    View(u64)
+    Buffer(u64)
 }
 
 @derive(Copy, Eq)
@@ -268,6 +269,7 @@ priv enum ToPrimAction {
     PropGet { dst: RegId, target: vein.abi.Val, receiver: vein.abi.Val }
     PropSet { target: vein.abi.Val, val: vein.abi.Val }
     PropSetRecv { dst: RegId, target: vein.abi.Val, val: vein.abi.Val, receiver: vein.abi.Val }
+    ViewSet { ok_dst: Option<RegId>, view: vein.abi.Val, key: vein.abi.Val }
     PropDelete { dst: RegId, target: vein.abi.Val }
     PropHasOwn { dst: RegId, target: vein.abi.Val }
     PropDefineData { target: vein.abi.Val, val: vein.abi.Val, writable: bool, allow_sealed_setup: bool }
@@ -326,7 +328,8 @@ pub struct MirVm {
     priv max_call_depth: u64
     priv max_steps: u64
     priv argv: Vec<str>
-    priv bytes_views: Vec<Vec<u8>>
+    priv views: Vec<VmView>
+    priv buffers: Vec<VmBuffer>
     priv regexps: Vec<vein.rt.CompiledRegExp>
     priv io_loop: u64
     priv sqlite_reg: u64
@@ -347,7 +350,10 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         esm.push(move slots)
         cjs.push(.Unloaded)
     }
-    let protos: Vec<Option<vein.abi.ObjId>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None]
+    let protos: Vec<Option<vein.abi.ObjId>> = []
+    while protos.len() <= realm_proto_idx(.ArrayBuffer) {
+        protos.push(.None)
+    }
     MirVm {
         heap_refs: [],
         strs: [],
@@ -379,7 +385,8 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         max_call_depth: DEFAULT_MAX_CALL_DEPTH,
         max_steps: DEFAULT_MAX_STEPS,
         argv: [],
-        bytes_views: [],
+        views: [],
+        buffers: [],
         regexps: [],
         io_loop: 0,
         sqlite_reg: 0,
@@ -605,23 +612,7 @@ priv fn error_kind_name(kind: MirErrorKind) -> str {
 }
 
 priv fn js_num_to_str(x: f64) -> str {
-    if x.is_nan() {
-        return "NaN"
-    }
-    if x == std.f64.INFINITY {
-        return "Infinity"
-    }
-    if x == std.f64.NEG_INFINITY {
-        return "-Infinity"
-    }
-    if x == 0.0 {
-        return "0"
-    }
-    if x.trunc() == x && x >= -9_007_199_254_740_991.0 && x <= 9_007_199_254_740_991.0 {
-        let iv = x.to_i64()
-        return "$iv"
-    }
-    "$x"
+    vein.abi.js_number_to_str(x)
 }
 
 priv fn val_to_str(vm: MirVm, v: vein.abi.Val) -> str {
@@ -992,6 +983,8 @@ priv fn realm_proto_idx(kind: RealmProtoKind) -> u64 {
         .RangeError => 8,
         .SyntaxError => 9,
         .ReferenceError => 10,
+        .TypedView { elem_kind } => 10 + elem_kind.to_u64(),
+        .ArrayBuffer => 20,
     }
 }
 
@@ -1270,6 +1263,8 @@ priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
         .Str(_) => if vm.realm_protos[2] is .Some(p2) { .Some(p2) } else { vm.realm_protos[0] },
         .Promise(_) => if vm.realm_protos[4] is .Some(p4) { .Some(p4) } else { vm.realm_protos[0] },
         .Err(ei) => vm_error_proto_of(vm, vm.errs[ei].kind),
+        .View(vi) => vm.realm_protos[realm_proto_idx(.TypedView { elem_kind: vm.views[vi].kind })],
+        .Buffer(_) => vm.realm_protos[realm_proto_idx(.ArrayBuffer)],
         _ => .None,
     }
 }
@@ -1342,29 +1337,21 @@ priv fn lookup_prop_chain(
                 }
                 next_proto = if vm.arrs[ai].proto is .Some(p) { .Some(p) } else if vm.realm_protos[1] is .Some(p1) { .Some(p1) } else { vm.realm_protos[0] }
             }
-            .BytesView(bi) => {
-                if key == "length" || key == "byteLength" {
+            .View(vi) => {
+                if vm_view_own_data(vm, vi, key) is .Some((val, writable)) {
+                    return .FoundData { holder: cur, val, writable }
+                }
+                next_proto = get_obj_proto(vm, cur)
+            }
+            .Buffer(bi) => {
+                if key == "byteLength" {
                     return .FoundData {
                         holder: cur,
-                        val: vein.abi.box_f64(vm.bytes_views[bi].len().to_f64()),
+                        val: vein.abi.box_f64(vm.buffers[bi].bytes.len().to_f64()),
                         writable: false,
                     }
                 }
-                if key == "byteOffset" {
-                    return .FoundData {
-                        holder: cur,
-                        val: vein.abi.box_f64(0.0),
-                        writable: false,
-                    }
-                }
-                if parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len() {
-                    return .FoundData {
-                        holder: cur,
-                        val: vein.abi.box_f64(vm.bytes_views[bi][idx].to_f64()),
-                        writable: true,
-                    }
-                }
-                next_proto = vm.realm_protos[0]
+                next_proto = get_obj_proto(vm, cur)
             }
             .Closure(ci) => {
                 let p_len = vm.closures[ci].props.len()
@@ -1457,12 +1444,8 @@ priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
             }
             false
         }
-        .BytesView(bi) => {
-            if key == "length" || key == "byteLength" || key == "byteOffset" {
-                return true
-            }
-            parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len()
-        }
+        .View(vi) => vm_view_own_data(vm, vi, key) is .Some(_),
+        .Buffer(_) => key == "byteLength",
         .Closure(ci) => {
             for pi in 0u64..vm.closures[ci].props.len() {
                 if vm.closures[ci].props[pi].key == key {
@@ -1626,9 +1609,9 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
             }
             keys
         }
-        .BytesView(bi) => {
+        .View(vi) => {
             let keys: Vec<str> = []
-            for i in 0u64..vm.bytes_views[bi].len() {
+            for i in 0u64..vm_view_live_len(vm, vi) {
                 keys.push("$i")
             }
             keys
@@ -1909,14 +1892,7 @@ priv fn set_own_data_prop(
             vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
             .Ok(())
         }
-        .BytesView(bi) => {
-            if parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len() {
-                let n = val_to_number(vm, val)
-                let u32_v = to_uint32_js(n)
-                vm.bytes_views[bi][idx] = (u32_v & 0xff).to_u8()
-            }
-            .Ok(())
-        }
+        .View(vi) => vm_view_set_by_key(mut vm, vi, key, val),
         .Closure(ci) => {
             for pi in 0u64..vm.closures[ci].props.len() {
                 if vm.closures[ci].props[pi].key == key {
@@ -3078,6 +3054,15 @@ priv fn finish_to_prim_action(
         .PropSetRecv { dst, target, val, receiver } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
             exec_prop_set_recv_with_key(mut vm, prog, dst, target, prop_key_from_val(vm, prim), val, receiver)
+        }
+        .ViewSet { ok_dst, view, key } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let vid = view.as_obj() ?? vein.abi.ObjId.null()
+            if set_own_data_prop(mut vm, vid, prop_key_from_val(vm, key), prim) is .Err(msg) {
+                return .Some(alloc_type_or_sealed_err(mut vm, msg))
+            }
+            if ok_dst is .Some(dst) { frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)) }
+            .None
         }
         .PropDelete { dst, target } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
@@ -4482,6 +4467,28 @@ priv fn exec_math_op(
         .ToBoolean => {
             frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(val_to_boolean(vm, a0)))
         }
+        .Hypot => {
+            let x = val_to_number(vm, a0)
+            let y = val_to_number(vm, a1)
+            let r = if x.is_infinite() || y.is_infinite() { std.f64.INFINITY } else { x.hypot(y) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Atan2 => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).atan2(val_to_number(vm, a1)))),
+        .Sin => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).sin())),
+        .Cos => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).cos())),
+        .Tan => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).tan())),
+        .Asin => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).asin())),
+        .Acos => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).acos())),
+        .Atan => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).atan())),
+        .Exp => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).exp())),
+        .Log => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).ln())),
+        .Log2 => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).log2())),
+        .Log10 => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).log10())),
+        .Cbrt => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).cbrt())),
+        .Sinh => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).sinh())),
+        .Cosh => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).cosh())),
+        .Tanh => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).tanh())),
+        .Fround => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).to_f32().to_f64())),
     }
     .None
 }
@@ -4771,6 +4778,11 @@ priv fn exec_prop_set_with_key(
     let .Some(oid) = receiver.as_obj() else {
         return .Some(alloc_error_val(mut vm, .TypeError, "Cannot set properties of non-object"))
     }
+    if vm_view_set_needs_number(vm, receiver, kstr, v) {
+        let key = alloc_str_val(mut vm, kstr.clone())
+        push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .None, view: receiver, key })
+        return .None
+    }
     match lookup_prop_chain(mut vm, oid, kstr) {
         .FoundAccessor { setter, .. } => {
             if setter is .Some(sfn) && is_callable_val(vm, sfn) {
@@ -4831,6 +4843,11 @@ priv fn exec_prop_set_recv_with_key(
             if get_heap_ref(vm, rid) is .Some(.Obj(roi)) && vm.objs[roi].sealed_builtin {
                 return .Some(alloc_sealed_error_val(mut vm, "Cannot write property on sealed builtin object"))
             }
+            if vm_view_set_needs_number(vm, recv, kstr, v) {
+                let key = alloc_str_val(mut vm, kstr.clone())
+                push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .Some(dst), view: recv, key })
+                return .None
+            }
             match set_own_data_prop(mut vm, rid, kstr, v) {
                 .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
                 .Err(msg) => {
@@ -4849,6 +4866,11 @@ priv fn exec_prop_set_recv_with_key(
             }
             if get_heap_ref(vm, rid) is .Some(.Obj(roi)) && vm.objs[roi].sealed_builtin {
                 return .Some(alloc_sealed_error_val(mut vm, "Cannot write property on sealed builtin object"))
+            }
+            if vm_view_set_needs_number(vm, recv, kstr, v) {
+                let key = alloc_str_val(mut vm, kstr.clone())
+                push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .Some(dst), view: recv, key })
+                return .None
             }
             match set_own_data_prop(mut vm, rid, kstr, v) {
                 .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
@@ -5955,6 +5977,8 @@ priv fn exec_inst(
             }
             exec_math_op(mut vm, dst, op, args)
         }
+        .TaOp { dst, op, args } => vm_exec_ta_op(mut vm, dst, op, args),
+        .HostCall { .. } => .Some(alloc_error_val(mut vm, .TypeError, "Host callbacks require a staticlib embedder")),
         .SymbolNew { dst, .. } => {
             let id = vm.next_symbol_id
             vm.next_symbol_id = id + 1
@@ -6428,7 +6452,7 @@ priv fn format_l2_val_into(
                                     out.push("{\"t\":\"env\",\"id\":$aid}")
                                 }
                             }
-                            .BytesView(_) => {
+                            .View(_) | .Buffer(_) => {
                                 let (aid, existed) = alias_lookup_or_insert(mut seen, id)
                                 if existed {
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")

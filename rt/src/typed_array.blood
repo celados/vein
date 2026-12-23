@@ -1,0 +1,613 @@
+namespace vein.rt
+
+/// Largest `ArrayBuffer` accepted by constructors; the view header packs lengths into `u32`.
+pub const TA_MAX_BYTES: u64 = 0x7fff_ffff
+
+pub const TA_OP_BUFFER_NEW: u32 = 0
+pub const TA_OP_VIEW_NEW: u32 = 1
+pub const TA_OP_SUBARRAY: u32 = 2
+pub const TA_OP_SET: u32 = 3
+pub const TA_OP_FILL: u32 = 4
+pub const TA_OP_SLICE: u32 = 5
+pub const TA_OP_TRANSFER: u32 = 6
+pub const TA_OP_DETACHED: u32 = 7
+pub const TA_OP_BUFFER_SLICE: u32 = 8
+pub const TA_OP_IS_VIEW: u32 = 9
+
+/// Resolved, non-owning description of one `KIND_TYPED_VIEW` object.
+/// `data` is the absolute address of element 0 and becomes stale after detach or any `MayGC` call that frees the buffer.
+@derive(Copy)
+pub struct TaView {
+    pub buffer_id: u32
+    pub elem_kind: u32
+    pub byte_offset: u64
+    pub byte_len: u64
+    pub len: u64
+    pub data: u64
+    pub live: bool
+}
+
+/// Resolves `v` to a typed view, reporting zero lengths when the backing buffer is detached (`NoGC`).
+@overflow(wrap)
+pub fn ta_resolve(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Option<TaView> needs { std.Unsafe } {
+    let .Some(id) = v.as_obj() else {
+        return .None
+    }
+    if id.raw == 0 {
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, id)
+    if hdr.kind() != vein.abi.KIND_TYPED_VIEW {
+        return .None
+    }
+    let addr = vein.abi.cage_addr(ctx.heap_base, id)
+    let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
+    let buffer_id = hdr.aux_len()
+    let base: u64 = if buffer_id == 0 {
+        0
+    } else {
+        raw_read_u64(vein.abi.cage_addr(ctx.heap_base, vein.abi.ObjId { raw: buffer_id }), 2)
+    }
+    if base == 0 {
+        return .Some(TaView { buffer_id, elem_kind, byte_offset: 0, byte_len: 0, len: 0, data: 0, live: false })
+    }
+    let byte_offset = raw_read_u64(addr, 2)
+    .Some(TaView {
+        buffer_id,
+        elem_kind,
+        byte_offset,
+        byte_len: hdr.meta_word,
+        len: hdr.meta_word >> vein.abi.view_elem_shift(elem_kind).to_u64(),
+        data: base + byte_offset,
+        live: true,
+    })
+}
+
+/// Reads element `idx` as an ECMAScript Number; the caller has bounds-checked `idx` (`NoGC`).
+pub fn ta_read_elem(data: u64, elem_kind: u32, idx: u64) -> f64 needs { std.Unsafe } {
+    if elem_kind == vein.abi.VIEW_ELEM_F32 {
+        std.f32.from_bits(std.ffi.Ptr.from_raw<u32>(data).read_at(idx)).to_f64()
+    } else if elem_kind == vein.abi.VIEW_ELEM_F64 {
+        std.f64.from_bits(raw_read_u64(data, idx))
+    } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
+        std.ffi.Ptr.from_raw<i32>(data).read_at(idx).to_f64()
+    } else if elem_kind == vein.abi.VIEW_ELEM_U32 {
+        std.ffi.Ptr.from_raw<u32>(data).read_at(idx).to_f64()
+    } else if elem_kind == vein.abi.VIEW_ELEM_I16 {
+        std.ffi.Ptr.from_raw<i16>(data).read_at(idx).to_f64()
+    } else if elem_kind == vein.abi.VIEW_ELEM_U16 {
+        std.ffi.Ptr.from_raw<u16>(data).read_at(idx).to_f64()
+    } else if elem_kind == vein.abi.VIEW_ELEM_I8 {
+        std.ffi.Ptr.from_raw<i8>(data).read_at(idx).to_f64()
+    } else {
+        raw_read_u8(data, idx).to_f64()
+    }
+}
+
+/// Converts and stores `x` at element `idx` with the exact width, signedness, and clamping of `elem_kind` (`NoGC`).
+@overflow(wrap)
+pub fn ta_write_elem(data: u64, elem_kind: u32, idx: u64, x: f64) needs { std.Unsafe } {
+    if elem_kind == vein.abi.VIEW_ELEM_F32 {
+        std.ffi.MutPtr.from_raw<u32>(data).write_at(idx, x.to_f32().to_bits())
+    } else if elem_kind == vein.abi.VIEW_ELEM_F64 {
+        raw_write_u64(data, idx, x.to_bits())
+    } else if elem_kind == vein.abi.VIEW_ELEM_I32 || elem_kind == vein.abi.VIEW_ELEM_U32 {
+        std.ffi.MutPtr.from_raw<u32>(data).write_at(idx, aot_to_uint32(x))
+    } else if elem_kind == vein.abi.VIEW_ELEM_I16 || elem_kind == vein.abi.VIEW_ELEM_U16 {
+        std.ffi.MutPtr.from_raw<u16>(data).write_at(idx, (aot_to_uint32(x) & 0xffff).to_u16())
+    } else if elem_kind == vein.abi.VIEW_ELEM_U8C {
+        let b: u8 = if x > 0.0 {
+            if x >= 255.0 { 255 } else { x.round_ties_even().to_u8() }
+        } else {
+            0
+        }
+        raw_write_u8(data, idx, b)
+    } else {
+        raw_write_u8(data, idx, (aot_to_uint32(x) & 0xff).to_u8())
+    }
+}
+
+/// Outcome of writing a property key onto a typed view (`NoGC`).
+@derive(Copy)
+pub enum TaSetResult {
+    Done
+    NotNumeric
+    BadValue
+}
+
+priv fn ta_set_by_key(
+    mut ctx: vein.abi.VmCtx,
+    view: vein.abi.Val,
+    key: str,
+    val: vein.abi.Val,
+) -> TaSetResult needs { std.Unsafe } {
+    let idx_opt = aot_parse_array_index(key)
+    if idx_opt is .None && !ta_is_canonical_numeric(key) {
+        return .NotNumeric
+    }
+    let .Some(num) = ta_val_to_number(mut ctx, val) else {
+        return .BadValue
+    }
+    if idx_opt is .Some(idx) && ta_resolve(ctx, view) is .Some(tv) && idx.to_u64() < tv.len {
+        ta_write_elem(tv.data, tv.elem_kind, idx.to_u64(), num)
+    }
+    .Done
+}
+
+/// True when an indexed write must first run the caller's `ToNumber` on an object value (`NoGC`).
+pub fn ta_write_needs_number(
+    ctx: vein.abi.VmCtx,
+    view: vein.abi.Val,
+    key: vein.abi.Val,
+    val: vein.abi.Val,
+) -> bool needs { std.Unsafe } {
+    if ta_val_kind(ctx, view) != vein.abi.KIND_TYPED_VIEW {
+        return false
+    }
+    let vk = ta_val_kind(ctx, val)
+    if vk == 0 || vk == vein.abi.KIND_STRING {
+        return false
+    }
+    let .Some(kid) = key.as_obj() else {
+        return false
+    }
+    let bytes = string_copy_utf8(ctx, kid)
+    let name = std.text.from_utf8_lossy(bytes.view_of())
+    aot_parse_array_index(name) is .Some(_) || ta_is_canonical_numeric(name)
+}
+
+priv fn ta_is_canonical_numeric(key: str) -> bool {
+    if key == "-0" || key == "NaN" || key == "Infinity" || key == "-Infinity" {
+        return true
+    }
+    let bytes: [u8] = key
+    if bytes.len() == 0 || !(bytes[0] == 0x2d || (bytes[0] >= 0x30 && bytes[0] <= 0x39)) {
+        return false
+    }
+    let parsed = aot_parse_float(key)
+    !parsed.is_nan() && aot_num_to_str(parsed) == key
+}
+
+priv fn ta_val_to_number(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Option<f64> needs { std.Unsafe } {
+    if v.is_f64() {
+        return v.as_f64()
+    }
+    if v.as_symbol() is .Some(_) {
+        return .None
+    }
+    if v.as_obj() is .Some(id) && id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() != vein.abi.KIND_STRING {
+        return .None
+    }
+    .Some(aot_to_number_f64(mut ctx, v))
+}
+
+priv fn ta_to_index(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Option<u64> needs { std.Unsafe } {
+    if v.bits == vein.abi.VAL_UNDEFINED_BITS {
+        return .Some(0)
+    }
+    let x = ta_val_to_number(mut ctx, v) ?? 0.0
+    if x.is_nan() {
+        return .Some(0)
+    }
+    let t = x.trunc()
+    if t < 0.0 || t > TA_MAX_BYTES.to_f64() {
+        return .None
+    }
+    .Some(t.to_u64())
+}
+
+priv fn ta_relative_index(mut ctx: vein.abi.VmCtx, v: vein.abi.Val, len: u64, dflt: u64) -> u64 needs { std.Unsafe } {
+    if v.bits == vein.abi.VAL_UNDEFINED_BITS {
+        return dflt
+    }
+    let x = ta_val_to_number(mut ctx, v) ?? 0.0
+    if x.is_nan() {
+        return 0
+    }
+    let t = x.trunc()
+    let flen = len.to_f64()
+    if t < 0.0 {
+        return if t + flen < 0.0 { 0 } else { (t + flen).to_u64() }
+    }
+    if t > flen { len } else { t.to_u64() }
+}
+
+priv fn ta_arg(ctx: vein.abi.VmCtx, r_args: vein.abi.RootIdx, idx: u32) -> vein.abi.Val needs { std.Unsafe } {
+    let .Some(aid) = root_get(ctx, r_args).as_obj() else {
+        return vein.abi.Val.undefined()
+    }
+    if idx >= array_len(ctx, aid) {
+        return vein.abi.Val.undefined()
+    }
+    array_get(ctx, aid, idx)
+}
+
+priv fn ta_val_kind(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> u8 needs { std.Unsafe } {
+    let .Some(id) = v.as_obj() else {
+        return 0
+    }
+    if id.raw == 0 {
+        return 0
+    }
+    raw_read_header(ctx.heap_base, id).kind()
+}
+
+priv fn ta_throw_type(mut ctx: vein.abi.VmCtx, msg: str) -> u64 needs { SysMem, std.Unsafe } {
+    aot_throw_err(mut ctx, AOT_ERR_TYPE, msg)
+    vein.abi.VAL_UNDEFINED_BITS
+}
+
+priv fn ta_throw_range(mut ctx: vein.abi.VmCtx, msg: str) -> u64 needs { SysMem, std.Unsafe } {
+    aot_throw_err(mut ctx, AOT_ERR_RANGE, msg)
+    vein.abi.VAL_UNDEFINED_BITS
+}
+
+priv fn ta_alloc_buffer(mut ctx: vein.abi.VmCtx, byte_len: u64) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if alloc_array_buffer(mut ctx, byte_len) is .Some(id) {
+        return .Some(id)
+    }
+    clear_error(mut ctx)
+    let _ = ta_throw_range(mut ctx, "Array buffer allocation failed")
+    .None
+}
+
+/// Allocates a fresh zeroed buffer plus a view over all of it. `r_tmp` is clobbered with the buffer.
+pub fn ta_alloc_view(
+    mut ctx: vein.abi.VmCtx,
+    elem_kind: u32,
+    len: u64,
+    r_tmp: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let shift = vein.abi.view_elem_shift(elem_kind).to_u64()
+    if len > (TA_MAX_BYTES >> shift) {
+        let _ = ta_throw_range(mut ctx, "Invalid typed array length")
+        return .None
+    }
+    let byte_len = len << shift
+    let .Some(bid) = ta_alloc_buffer(mut ctx, byte_len) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(bid))
+    ta_view_over(mut ctx, r_tmp, 0, byte_len, elem_kind)
+}
+
+priv fn ta_view_over(
+    mut ctx: vein.abi.VmCtx,
+    r_buf: vein.abi.RootIdx,
+    byte_offset: u64,
+    byte_len: u64,
+    elem_kind: u32,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if alloc_typed_view(mut ctx, r_buf, byte_offset, byte_len, elem_kind) is .Some(vid) {
+        return .Some(vid)
+    }
+    clear_error(mut ctx)
+    let _ = ta_throw_range(mut ctx, "Typed array allocation failed")
+    .None
+}
+
+@overflow(wrap)
+priv fn ta_copy_elems(dst: u64, dst_kind: u32, src: u64, src_kind: u32, n: u64) needs { SysMem, std.Unsafe } {
+    if n == 0 {
+        return
+    }
+    let dsz = vein.abi.view_elem_size(dst_kind)
+    let ssz = vein.abi.view_elem_size(src_kind)
+    let overlap = dst < src + n * ssz && src < dst + n * dsz
+    if dst_kind == src_kind && !overlap {
+        let _ = SysMem.c_memcpy(dst, src, std.ffi.CSize.from_u64(n * dsz))
+        return
+    }
+    if !overlap {
+        for i in 0u64..n {
+            ta_write_elem(dst, dst_kind, i, ta_read_elem(src, src_kind, i))
+        }
+        return
+    }
+    let tmp: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        tmp.push(ta_read_elem(src, src_kind, i))
+    }
+    for i in 0u64..n {
+        ta_write_elem(dst, dst_kind, i, tmp[i])
+    }
+}
+
+priv fn ta_store_array_elems(
+    mut ctx: vein.abi.VmCtx,
+    r_view: vein.abi.RootIdx,
+    r_src: vein.abi.RootIdx,
+    at: u64,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(tv) = ta_resolve(ctx, root_get(ctx, r_view)) else {
+        return false
+    }
+    let .Some(sid) = root_get(ctx, r_src).as_obj() else {
+        return false
+    }
+    let n = array_len(ctx, sid)
+    for i in 0u32..n {
+        let raw = array_get(ctx, sid, i)
+        let x: f64 = if raw.bits == vein.abi.VAL_ARRAY_HOLE_BITS {
+            std.f64.NAN
+        } else if ta_val_to_number(mut ctx, raw) is .Some(f) {
+            f
+        } else {
+            return false
+        }
+        ta_write_elem(tv.data, tv.elem_kind, at + i.to_u64(), x)
+    }
+    true
+}
+
+priv fn ta_view_new(mut ctx: vein.abi.VmCtx, r_args: vein.abi.RootIdx, base: u32) -> u64 needs { SysMem, std.Unsafe } {
+    let kind = (ta_arg(ctx, r_args, 0).as_f64() ?? 1.0).to_u32()
+    let r_src = vein.abi.RootIdx { raw: base }
+    let r_buf = vein.abi.RootIdx { raw: base + 1 }
+    let r_view = vein.abi.RootIdx { raw: base + 2 }
+    root_set(ctx, r_src, ta_arg(ctx, r_args, 1))
+    let src_kind = ta_val_kind(ctx, root_get(ctx, r_src))
+    if src_kind == 0 || src_kind == vein.abi.KIND_STRING {
+        if root_get(ctx, r_src).as_symbol() is .Some(_) {
+            return ta_throw_type(mut ctx, "Cannot convert a Symbol value to a number")
+        }
+        let .Some(n) = ta_to_index(mut ctx, root_get(ctx, r_src)) else {
+            return ta_throw_range(mut ctx, "Invalid typed array length")
+        }
+        let .Some(vid) = ta_alloc_view(mut ctx, kind, n, r_buf) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        return vein.abi.Val.from_obj(vid).bits
+    }
+    if src_kind == vein.abi.KIND_ARRAY_BUFFER {
+        return ta_view_on_buffer(mut ctx, r_args, r_src, kind)
+    }
+    if src_kind == vein.abi.KIND_TYPED_VIEW {
+        let .Some(sv) = ta_resolve(ctx, root_get(ctx, r_src)) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if !sv.live {
+            return ta_throw_type(mut ctx, "Cannot construct a typed array from a detached ArrayBuffer")
+        }
+        let .Some(vid) = ta_alloc_view(mut ctx, kind, sv.len, r_buf) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        let out = vein.abi.Val.from_obj(vid)
+        if ta_resolve(ctx, root_get(ctx, r_src)) is .Some(live_src) && ta_resolve(ctx, out) is .Some(dv) {
+            ta_copy_elems(dv.data, dv.elem_kind, live_src.data, live_src.elem_kind, live_src.len)
+        }
+        return out.bits
+    }
+    if src_kind == vein.abi.KIND_ARRAY {
+        let n: u64 = if root_get(ctx, r_src).as_obj() is .Some(sid) { array_len(ctx, sid).to_u64() } else { 0 }
+        let .Some(vid) = ta_alloc_view(mut ctx, kind, n, r_buf) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        root_set(ctx, r_view, vein.abi.Val.from_obj(vid))
+        if !ta_store_array_elems(mut ctx, r_view, r_src, 0) {
+            return vein.abi.VAL_NULL_BITS
+        }
+        return root_get(ctx, r_view).bits
+    }
+    vein.abi.VAL_NULL_BITS
+}
+
+priv fn ta_view_on_buffer(
+    mut ctx: vein.abi.VmCtx,
+    r_args: vein.abi.RootIdx,
+    r_buf: vein.abi.RootIdx,
+    kind: u32,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let shift = vein.abi.view_elem_shift(kind).to_u64()
+    let mask = (1u64 << shift) - 1
+    let name = vein.abi.view_elem_ctor_name(kind)
+    let .Some(off) = ta_to_index(mut ctx, ta_arg(ctx, r_args, 2)) else {
+        return ta_throw_range(mut ctx, "Start offset is outside the bounds of the buffer")
+    }
+    if (off & mask) != 0 {
+        return ta_throw_range(mut ctx, "start offset of $name should be a multiple of ${mask + 1}")
+    }
+    let len_arg = ta_arg(ctx, r_args, 3)
+    let explicit = len_arg.bits != vein.abi.VAL_UNDEFINED_BITS
+    let .Some(want) = ta_to_index(mut ctx, len_arg) else {
+        return ta_throw_range(mut ctx, "Invalid typed array length")
+    }
+    let .Some(bid) = root_get(ctx, r_buf).as_obj() else {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let .Some((_, rec)) = resolve_buffer_slab(ctx, bid) else {
+        return ta_throw_type(mut ctx, "Cannot construct a typed array on a detached ArrayBuffer")
+    }
+    if rec.detached != 0 {
+        return ta_throw_type(mut ctx, "Cannot construct a typed array on a detached ArrayBuffer")
+    }
+    let byte_len: u64 = 0
+    if explicit {
+        if want > (TA_MAX_BYTES >> shift) || off > rec.byte_len || (want << shift) > rec.byte_len - off {
+            return ta_throw_range(mut ctx, "Invalid typed array length: $want")
+        }
+        byte_len = want << shift
+    } else {
+        if (rec.byte_len & mask) != 0 {
+            return ta_throw_range(mut ctx, "byte length of $name should be a multiple of ${mask + 1}")
+        }
+        if off > rec.byte_len {
+            return ta_throw_range(mut ctx, "Start offset $off is outside the bounds of the buffer")
+        }
+        byte_len = rec.byte_len - off
+    }
+    let .Some(vid) = ta_view_over(mut ctx, r_buf, off, byte_len, kind) else {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    vein.abi.Val.from_obj(vid).bits
+}
+
+/// Dispatches `ArrayBuffer` / `%TypedArray%` constructor and prototype operations (`MayGC`).
+/// `VIEW_NEW` and `SET` answer `null` for generic array-likes so the prelude can materialize them in user-visible JS order.
+@export("vein_rt_aot_ta_op")
+pub fn rt_aot_ta_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_aot_ta_op(mut ctx, op, args_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_ta_op")`.
+@overflow(wrap)
+pub fn core_aot_ta_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+    let r_args = vein.abi.RootIdx { raw: args_root_raw }
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    defer frame_leave(mut ctx, base)
+    let r_a = vein.abi.RootIdx { raw: base }
+    let r_b = vein.abi.RootIdx { raw: base + 1 }
+
+    if op == TA_OP_BUFFER_NEW {
+        let .Some(n) = ta_to_index(mut ctx, ta_arg(ctx, r_args, 0)) else {
+            return ta_throw_range(mut ctx, "Array buffer allocation failed")
+        }
+        let .Some(bid) = ta_alloc_buffer(mut ctx, n) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        return vein.abi.Val.from_obj(bid).bits
+    }
+    if op == TA_OP_VIEW_NEW {
+        return ta_view_new(mut ctx, r_args, base)
+    }
+    if op == TA_OP_IS_VIEW {
+        return vein.abi.Val.bool_val(ta_val_kind(ctx, ta_arg(ctx, r_args, 0)) == vein.abi.KIND_TYPED_VIEW).bits
+    }
+    let self_v = ta_arg(ctx, r_args, 0)
+    root_set(ctx, r_a, self_v)
+    if op == TA_OP_TRANSFER || op == TA_OP_DETACHED || op == TA_OP_BUFFER_SLICE {
+        if ta_val_kind(ctx, self_v) != vein.abi.KIND_ARRAY_BUFFER {
+            return ta_throw_type(mut ctx, "Receiver is not an ArrayBuffer")
+        }
+        let bid = self_v.as_obj() ?? vein.abi.ObjId.null()
+        let slab = resolve_buffer_slab(ctx, bid)
+        let detached = if slab is .Some((_, rec)) { rec.detached != 0 } else { true }
+        if op == TA_OP_DETACHED {
+            return vein.abi.Val.bool_val(detached).bits
+        }
+        let cur_len: u64 = if slab is .Some((_, rec)) { rec.byte_len } else { 0 }
+        let pinned = if slab is .Some((_, rec)) { rec.active_io_reqs > 0 } else { false }
+        if detached {
+            return ta_throw_type(mut ctx, "Cannot perform the operation on a detached ArrayBuffer")
+        }
+        if op == TA_OP_BUFFER_SLICE {
+            let st = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 1), cur_len, 0)
+            let en = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 2), cur_len, cur_len)
+            let n: u64 = if en > st { en - st } else { 0 }
+            let .Some(nid) = ta_alloc_buffer(mut ctx, n) else {
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            let live = root_get(ctx, r_a).as_obj() ?? vein.abi.ObjId.null()
+            let sp = raw_read_u64(vein.abi.cage_addr(ctx.heap_base, live), 2)
+            let dp = raw_read_u64(vein.abi.cage_addr(ctx.heap_base, nid), 2)
+            if n > 0 {
+                let _ = SysMem.c_memcpy(dp, sp + st, std.ffi.CSize.from_u64(n))
+            }
+            return vein.abi.Val.from_obj(nid).bits
+        }
+        let len_v = ta_arg(ctx, r_args, 1)
+        let new_len: u64 = if len_v.bits == vein.abi.VAL_UNDEFINED_BITS {
+            cur_len
+        } else if ta_to_index(mut ctx, len_v) is .Some(n) {
+            n
+        } else {
+            return ta_throw_range(mut ctx, "Invalid array buffer length")
+        }
+        if pinned {
+            return ta_throw_type(mut ctx, "Cannot transfer an ArrayBuffer that is borrowed by the host")
+        }
+        if array_buffer_transfer(mut ctx, r_a, new_len) is .Some(nid) {
+            return vein.abi.Val.from_obj(nid).bits
+        }
+        clear_error(mut ctx)
+        return ta_throw_range(mut ctx, "Array buffer allocation failed")
+    }
+
+    let .Some(tv) = ta_resolve(ctx, self_v) else {
+        return ta_throw_type(mut ctx, "Receiver is not a typed array")
+    }
+    if op == TA_OP_SUBARRAY {
+        let st = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 1), tv.len, 0)
+        let en = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 2), tv.len, tv.len)
+        let n: u64 = if en > st { en - st } else { 0 }
+        if !tv.live {
+            return ta_throw_type(mut ctx, "Cannot create a subarray of a detached ArrayBuffer")
+        }
+        let shift = vein.abi.view_elem_shift(tv.elem_kind).to_u64()
+        root_set(ctx, r_b, vein.abi.Val.from_obj(vein.abi.ObjId { raw: tv.buffer_id }))
+        let .Some(vid) = ta_view_over(mut ctx, r_b, tv.byte_offset + (st << shift), n << shift, tv.elem_kind) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        return vein.abi.Val.from_obj(vid).bits
+    }
+    if op == TA_OP_FILL {
+        let .Some(x) = ta_val_to_number(mut ctx, ta_arg(ctx, r_args, 1)) else {
+            return ta_throw_type(mut ctx, "Cannot convert object to a typed array element")
+        }
+        if !tv.live {
+            return ta_throw_type(mut ctx, "Cannot fill a typed array on a detached ArrayBuffer")
+        }
+        let st = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 2), tv.len, 0)
+        let en = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 3), tv.len, tv.len)
+        let i = st
+        while i < en {
+            ta_write_elem(tv.data, tv.elem_kind, i, x)
+            i += 1
+        }
+        return root_get(ctx, r_a).bits
+    }
+    if !tv.live {
+        return ta_throw_type(mut ctx, "Cannot operate on a typed array over a detached ArrayBuffer")
+    }
+    if op == TA_OP_SLICE {
+        let st = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 1), tv.len, 0)
+        let en = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 2), tv.len, tv.len)
+        let n: u64 = if en > st { en - st } else { 0 }
+        let .Some(vid) = ta_alloc_view(mut ctx, tv.elem_kind, n, r_b) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        let out = vein.abi.Val.from_obj(vid)
+        if ta_resolve(ctx, out) is .Some(dv) && ta_resolve(ctx, root_get(ctx, r_a)) is .Some(sv) {
+            let shift = vein.abi.view_elem_shift(sv.elem_kind).to_u64()
+            ta_copy_elems(dv.data, dv.elem_kind, sv.data + (st << shift), sv.elem_kind, n)
+        }
+        return out.bits
+    }
+    if op == TA_OP_SET {
+        root_set(ctx, r_b, ta_arg(ctx, r_args, 1))
+        let .Some(at) = ta_to_index(mut ctx, ta_arg(ctx, r_args, 2)) else {
+            return ta_throw_range(mut ctx, "offset is out of bounds")
+        }
+        let sk = ta_val_kind(ctx, root_get(ctx, r_b))
+        if sk == vein.abi.KIND_TYPED_VIEW {
+            let .Some(sv) = ta_resolve(ctx, root_get(ctx, r_b)) else {
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            if !sv.live {
+                return ta_throw_type(mut ctx, "Cannot read a typed array over a detached ArrayBuffer")
+            }
+            if at > tv.len || sv.len > tv.len - at {
+                return ta_throw_range(mut ctx, "offset is out of bounds")
+            }
+            let shift = vein.abi.view_elem_shift(tv.elem_kind).to_u64()
+            ta_copy_elems(tv.data + (at << shift), tv.elem_kind, sv.data, sv.elem_kind, sv.len)
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if sk == vein.abi.KIND_ARRAY {
+            let n: u64 = if root_get(ctx, r_b).as_obj() is .Some(sid) { array_len(ctx, sid).to_u64() } else { 0 }
+            if at > tv.len || n > tv.len - at {
+                return ta_throw_range(mut ctx, "offset is out of bounds")
+            }
+            if !ta_store_array_elems(mut ctx, r_a, r_b, at) {
+                return vein.abi.VAL_NULL_BITS
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        return vein.abi.VAL_NULL_BITS
+    }
+    ta_throw_type(mut ctx, "Unsupported typed array operation")
+}

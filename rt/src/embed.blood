@@ -1,0 +1,227 @@
+namespace vein.rt
+
+/// `vein_rt_embed_describe` result for objects whose message needs a JS `ToPrimitive` call first.
+pub const EMBED_DESCRIBE_NEEDS_PRIMITIVE: i32 = -1
+
+/// Applies embedded-mode GC policy to a freshly initialized Realm: nursery budget and stress flag (`NoGC`).
+@export("vein_rt_embed_configure")
+pub fn rt_embed_configure(mut ctx: vein.abi.VmCtx, fixed_budget_bytes: u64, stress: i32) {
+    provide { std.Unsafe } {
+        core_embed_configure(mut ctx, fixed_budget_bytes, stress)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_configure")`.
+pub fn core_embed_configure(mut ctx: vein.abi.VmCtx, fixed_budget_bytes: u64, stress: i32) needs { std.Unsafe } {
+    if stress != 0 {
+        ctx.gc_flags = ctx.gc_flags | vein.abi.GC_FLAG_STRESS_MOVE_ALL
+    }
+    set_embed_nursery_budget(mut ctx, fixed_budget_bytes)
+}
+
+/// Reports the current young-generation allocation budget in bytes (`NoGC`).
+@export("vein_rt_embed_budget_bytes")
+pub fn rt_embed_budget_bytes(ctx: vein.abi.VmCtx) -> u64 {
+    provide { std.Unsafe } {
+        core_embed_budget_bytes(ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_budget_bytes")`.
+pub fn core_embed_budget_bytes(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    embed_nursery_budget(ctx)
+}
+
+/// Marks the start of one host call for allocation accounting (`NoGC`).
+@export("vein_rt_embed_call_begin")
+pub fn rt_embed_call_begin(ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe } {
+        core_embed_call_begin(ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_call_begin")`.
+pub fn core_embed_call_begin(ctx: vein.abi.VmCtx) needs { std.Unsafe } {
+    embed_call_begin(ctx)
+}
+
+/// Marks the completion of one host call for allocation accounting (`NoGC`).
+@export("vein_rt_embed_call_end")
+pub fn rt_embed_call_end(ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe } {
+        core_embed_call_end(ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_call_end")`.
+pub fn core_embed_call_end(ctx: vein.abi.VmCtx) needs { std.Unsafe } {
+    embed_call_end(ctx)
+}
+
+/// Copies `count` host elements into a newly owned typed array stored in `out_root` (`MayGC`).
+/// Returns `0` with a pending exception when the allocation fails.
+@export("vein_rt_embed_copy_in")
+pub fn rt_embed_copy_in(mut ctx: vein.abi.VmCtx, out_root_raw: u32, elem_kind: u32, data: u64, count: u64) -> i32 {
+    provide { std.Unsafe, SysMem } {
+        core_embed_copy_in(mut ctx, out_root_raw, elem_kind, data, count)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_copy_in")`.
+pub fn core_embed_copy_in(
+    mut ctx: vein.abi.VmCtx,
+    out_root_raw: u32,
+    elem_kind: u32,
+    data: u64,
+    count: u64,
+) -> i32 needs { std.Unsafe, SysMem } {
+    let r_out = vein.abi.RootIdx { raw: out_root_raw }
+    let .Some(vid) = ta_alloc_view(mut ctx, elem_kind, count, r_out) else { return 0 }
+    let vv = vein.abi.Val.from_obj(vid)
+    root_set(ctx, r_out, vv)
+    if count > 0 && ta_resolve(ctx, vv) is .Some(view) {
+        let _ = SysMem.c_memcpy(view.data, data, std.ffi.CSize.from_u64(view.byte_len))
+    }
+    1
+}
+
+/// Borrows the typed array in `root` for one host callback, pinning its buffer (`NoGC` on success).
+/// Writes the element address, element count and pin lease to the three out-pointers. Returns `0` with a
+/// pending `TypeError` when the value is not a live view of exactly `elem_kind`.
+@export("vein_rt_embed_borrow")
+pub fn rt_embed_borrow(
+    mut ctx: vein.abi.VmCtx,
+    root_raw: u32,
+    elem_kind: u32,
+    out_data: u64,
+    out_count: u64,
+    out_lease: u64,
+) -> i32 {
+    provide { std.Unsafe, SysMem } {
+        core_embed_borrow(mut ctx, root_raw, elem_kind, out_data, out_count, out_lease)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_borrow")`.
+pub fn core_embed_borrow(
+    mut ctx: vein.abi.VmCtx,
+    root_raw: u32,
+    elem_kind: u32,
+    out_data: u64,
+    out_count: u64,
+    out_lease: u64,
+) -> i32 needs { std.Unsafe, SysMem } {
+    let r_v = vein.abi.RootIdx { raw: root_raw }
+    raw_write_u64(out_lease, 0, 0)
+    let .Some(view) = ta_resolve(ctx, root_get(ctx, r_v)) else {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "invalid host call: argument is not a typed array")
+        return 0
+    }
+    if view.elem_kind != elem_kind {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "invalid host call: expected ${vein.abi.view_elem_ctor_name(elem_kind)}")
+        return 0
+    }
+    if !view.live {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "invalid host call: typed array buffer is detached")
+        return 0
+    }
+    let .Some(lease) = io_submit(mut ctx, r_v) else {
+        clear_error(mut ctx)
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "invalid host call: typed array buffer cannot be borrowed")
+        return 0
+    }
+    raw_write_u64(out_data, 0, view.data)
+    raw_write_u64(out_count, 0, view.len)
+    raw_write_u64(out_lease, 0, lease)
+    1
+}
+
+/// Reports queued work: `2` when microtasks are queued, `1` when only unreported rejections remain, else `0` (`NoGC`).
+@export("vein_rt_embed_jobs_pending")
+pub fn rt_embed_jobs_pending(ctx: vein.abi.VmCtx) -> i32 {
+    provide { std.Unsafe } {
+        core_embed_jobs_pending(ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_jobs_pending")`.
+pub fn core_embed_jobs_pending(ctx: vein.abi.VmCtx) -> i32 needs { std.Unsafe } {
+    if aot_realm_get(ctx, REALM_MICROTASKS).as_obj() is .Some(mt_arr) {
+        let head = (aot_realm_get(ctx, REALM_MICROTASK_HEAD).as_f64() ?? 0.0).to_u32()
+        if head < array_len(ctx, mt_arr) {
+            return 2
+        }
+    }
+    if aot_realm_get(ctx, REALM_REJECTED_PROMISES).as_obj() is .Some(rej_arr) && array_len(ctx, rej_arr) > 0 {
+        return 1
+    }
+    0
+}
+
+/// Consumes the oldest unhandled rejection into `out_root`; later calls report the remaining ones (`NoGC`).
+/// Returns `1` when a rejection was taken and `0` when none is outstanding.
+@export("vein_rt_embed_take_rejection")
+pub fn rt_embed_take_rejection(mut ctx: vein.abi.VmCtx, out_root_raw: u32) -> i32 {
+    provide { std.Unsafe } {
+        core_embed_take_rejection(mut ctx, out_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_take_rejection")`.
+pub fn core_embed_take_rejection(mut ctx: vein.abi.VmCtx, out_root_raw: u32) -> i32 needs { std.Unsafe } {
+    let .Some(arr_id) = aot_realm_get(ctx, REALM_REJECTED_PROMISES).as_obj() else { return 0 }
+    let n = array_len(ctx, arr_id)
+    if n == 0 {
+        return 0
+    }
+    let first = array_get(ctx, arr_id, 0)
+    for i in 1u32..n {
+        let moved = array_get(ctx, arr_id, i)
+        let _ = array_set(mut ctx, arr_id, i - 1, moved)
+        if moved.as_obj() is .Some(mid) && mid.raw != 0 {
+            let _ = record_set_slot(mut ctx, mid, 4, vein.abi.box_f64((i - 1).to_f64()))
+        }
+    }
+    let _ = array_set(mut ctx, arr_id, n - 1, vein.abi.Val.undefined())
+    array_set_len(ctx, arr_id, n - 1)
+    let .Some(pid) = first.as_obj() else { return 0 }
+    let _ = record_set_slot(mut ctx, pid, 4, vein.abi.box_f64(-1.0))
+    root_set(ctx, vein.abi.RootIdx { raw: out_root_raw }, record_get_slot(ctx, pid, 1))
+    1
+}
+
+/// Writes a NUL-terminated UTF-8 description of `root` into `buf`, truncated at a code point boundary (`NoGC`).
+/// Returns the byte length, or `EMBED_DESCRIBE_NEEDS_PRIMITIVE` when JS code must convert the object first.
+@export("vein_rt_embed_describe")
+pub fn rt_embed_describe(ctx: vein.abi.VmCtx, root_raw: u32, buf: u64, cap: u32) -> i32 {
+    provide { std.Unsafe } {
+        core_embed_describe(ctx, root_raw, buf, cap)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_embed_describe")`.
+pub fn core_embed_describe(ctx: vein.abi.VmCtx, root_raw: u32, buf: u64, cap: u32) -> i32 needs { std.Unsafe } {
+    if cap == 0 {
+        return 0
+    }
+    let v = root_get(ctx, vein.abi.RootIdx { raw: root_raw })
+    if v.as_obj() is .Some(id) && id.raw != 0 {
+        let hdr = raw_read_header(ctx.heap_base, id)
+        let is_error = hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_ERROR
+        if hdr.kind() != vein.abi.KIND_STRING && !is_error {
+            return EMBED_DESCRIBE_NEEDS_PRIMITIVE
+        }
+    }
+    let text = aot_val_to_str(ctx, v)
+    let bytes: [u8] = text
+    let max = cap.to_u64() - 1
+    let n = if bytes.len() < max { bytes.len() } else { max }
+    while n > 0 && n < bytes.len() && (bytes[n] & 0xC0) == 0x80 {
+        n -= 1
+    }
+    for i in 0u64..n {
+        raw_write_u8(buf, i, bytes[i])
+    }
+    raw_write_u8(buf, n, 0)
+    n.to_u32().to_i32()
+}

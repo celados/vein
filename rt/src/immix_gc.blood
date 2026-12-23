@@ -81,6 +81,8 @@ priv const SLOT_LAST_CARDS: u64 = 11
 priv const SLOT_LAST_LOS: u64 = 12
 priv const SLOT_FLAGS: u64 = 13
 priv const SLOT_LAST_CLEAN_LOS: u64 = 14
+priv const GEN_SLOT_COUNT: u64 = 15
+priv const OFF_NURSERY_LEDGER: u64 = OFF_GEN_SLOTS + GEN_SLOT_COUNT * 8
 
 priv const NONE32: u32 = std.u32.MAX
 priv const FIRST_OBJ_NONE_U8: u8 = 0xff
@@ -593,7 +595,6 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
 
     let from_start = ctx.nursery_from_id
     let from_old_top = ctx.nursery_top_id
-    let from_limit = ctx.nursery_limit_id
     let to_start = ctx.nursery_alt_start_id
     let to_limit = ctx.nursery_alt_limit_id
     let to_top = to_start
@@ -885,7 +886,8 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
     ctx.nursery_top_id = to_top
     ctx.nursery_limit_id = to_limit
     ctx.nursery_alt_start_id = from_start
-    ctx.nursery_alt_limit_id = from_limit
+    ctx.nursery_alt_limit_id = from_start + (to_limit - to_start)
+    close_alloc_cycle(mut ctx, from_old_top, is_major)
     ctx.gc_count += 1
     if use_immix {
         if is_major {
@@ -897,6 +899,187 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
             raw_write_u64(gs, SLOT_LAST_LOS, los_scanned)
             raw_write_u64(gs, SLOT_LAST_CLEAN_LOS, clean_los_scanned)
         }
+    }
+}
+
+/// Default young-generation allocation budget of an embedded Realm (`1 MiB`).
+pub const EMBED_BUDGET_DEFAULT: u64 = 1_048_576
+/// Smallest lockable budget; keeps every sub-LOS object allocatable right after a collection.
+pub const EMBED_BUDGET_MIN: u64 = 65_536
+priv const BUDGET_SHRINK_BYTES_PER_CALL: u64 = 4096
+priv const BUDGET_GROW_BYTES_PER_CALL: u64 = 8192
+
+/// Pure hysteresis step: the next budget given the bytes allocated per completed allocating host call.
+/// A cycle without any completed call is one long call and grows like heavy allocation.
+pub fn next_nursery_budget(budget: u64, allocating_calls: u64, cap: u64) -> u64 {
+    let per_call = if allocating_calls == 0 { std.u64.MAX } else { budget / allocating_calls }
+    if per_call <= BUDGET_SHRINK_BYTES_PER_CALL {
+        let half = budget / 2
+        if half > EMBED_BUDGET_DEFAULT { half } else { EMBED_BUDGET_DEFAULT }
+    } else if per_call <= BUDGET_GROW_BYTES_PER_CALL {
+        budget
+    } else if budget >= cap / 2 {
+        cap
+    } else {
+        budget * 2
+    }
+}
+
+/// Young-generation allocation accounting of one Realm (`64B` `Copy` slice after the generational slots).
+/// `budget == 0` means standalone mode: the whole semi-space is the trigger and nothing adapts.
+@repr(C) @derive(Copy)
+pub struct NurseryLedger {
+    pub budget: u64
+    pub young_ext: u64
+    pub ext_major_at: u64
+    pub call_mark: u64
+    pub cum_alloc: u64
+    pub stress_acc: u64
+    pub alloc_calls: u32
+    pub cycle_base: u32
+    pub semi_words: u32
+    pub locked: u32
+}
+
+@overflow(wrap)
+priv fn load_ledger(ctx: vein.abi.VmCtx) -> NurseryLedger needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<NurseryLedger>(ctx.runtime_handle + OFF_NURSERY_LEDGER).read()
+}
+
+@overflow(wrap)
+priv fn store_ledger(ctx: vein.abi.VmCtx, led: NurseryLedger) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<NurseryLedger>(ctx.runtime_handle + OFF_NURSERY_LEDGER).write(led)
+}
+
+@overflow(wrap)
+priv fn close_alloc_cycle(mut ctx: vein.abi.VmCtx, from_old_top: u32, is_major: bool) needs { std.Unsafe } {
+    let led = load_ledger(ctx)
+    let cyc = ((from_old_top - led.cycle_base).to_u64() << 3) + led.young_ext
+    led.cum_alloc += cyc
+    led.young_ext = 0
+    led.cycle_base = ctx.nursery_top_id
+    let semi_bytes = led.semi_words.to_u64() << 3
+    if is_major {
+        let live2 = load_realm_stats(ctx.runtime_handle).external_slab_bytes << 1
+        led.ext_major_at = if live2 > semi_bytes { live2 } else { semi_bytes }
+    }
+    if led.budget != 0 {
+        let stress = (ctx.gc_flags & vein.abi.GC_FLAG_STRESS_MOVE_ALL) != 0
+        led.stress_acc += cyc
+        if !stress || led.stress_acc >= led.budget {
+            if (stress || !is_major) && led.locked == 0 {
+                led.budget = next_nursery_budget(led.budget, led.alloc_calls.to_u64(), semi_bytes)
+            }
+            led.stress_acc = 0
+            led.alloc_calls = 0
+        }
+    }
+    commit_ledger(mut ctx, led)
+}
+
+@overflow(wrap)
+priv fn commit_ledger(mut ctx: vein.abi.VmCtx, led: NurseryLedger) needs { std.Unsafe } {
+    store_ledger(ctx, led)
+    if led.budget == 0 {
+        return
+    }
+    let room = if led.young_ext >= led.budget { 0u64 } else { (led.budget - led.young_ext) >> 3 }
+    let hard = ctx.nursery_from_id + led.semi_words
+    let soft = led.cycle_base.to_u64() + room
+    let lim = if soft < hard.to_u64() { soft.to_u32() } else { hard }
+    ctx.nursery_limit_id = if lim > ctx.nursery_top_id { lim } else { ctx.nursery_top_id }
+}
+
+@overflow(wrap)
+priv fn ledger_young_bytes(ctx: vein.abi.VmCtx, led: NurseryLedger) -> u64 {
+    led.young_ext + ((ctx.nursery_top_id - led.cycle_base).to_u64() << 3)
+}
+
+@overflow(wrap)
+priv fn init_alloc_accounting(ctx: vein.abi.VmCtx, semi_words: u32) needs { std.Unsafe } {
+    store_ledger(ctx, NurseryLedger {
+        budget: 0,
+        young_ext: 0,
+        ext_major_at: semi_words.to_u64() << 3,
+        call_mark: 0,
+        cum_alloc: 0,
+        stress_acc: 0,
+        alloc_calls: 0,
+        cycle_base: ctx.nursery_top_id,
+        semi_words,
+        locked: 0,
+    })
+}
+
+@overflow(wrap)
+priv fn charge_los_alloc(ctx: vein.abi.VmCtx, words: u64) needs { std.Unsafe } {
+    let led = load_ledger(ctx)
+    led.cum_alloc += words << 3
+    store_ledger(ctx, led)
+}
+
+@overflow(wrap)
+priv fn charge_external_alloc(mut ctx: vein.abi.VmCtx, bytes: u64) needs { std.Unsafe } {
+    let led = load_ledger(ctx)
+    led.young_ext += bytes
+    commit_ledger(mut ctx, led)
+}
+
+@overflow(wrap)
+priv fn collect_for_external_pressure(mut ctx: vein.abi.VmCtx, incoming: u64) needs { SysMem, std.Unsafe } {
+    let led = load_ledger(ctx)
+    let over = if led.budget == 0 {
+        led.young_ext > 0 && led.young_ext + incoming > (led.semi_words.to_u64() << 3)
+    } else {
+        let used = ledger_young_bytes(ctx, led)
+        used > 0 && used + incoming > led.budget
+    }
+    if !over {
+        return
+    }
+    if immix_block_count(ctx) == 0 || (ctx.gc_flags & vein.abi.GC_FLAG_STRESS_MOVE_ALL) != 0 {
+        if led.budget == 0 {
+            collect_garbage(mut ctx)
+        }
+        return
+    }
+    collect_minor_garbage(mut ctx)
+    if load_realm_stats(ctx.runtime_handle).external_slab_bytes + incoming > load_ledger(ctx).ext_major_at {
+        collect_major_garbage(mut ctx)
+    }
+}
+
+/// Switches the Realm to embedded budgeting. `fixed_bytes == 0` selects the adaptive 1 MiB default;
+/// any other value locks the budget after clamping it to `[EMBED_BUDGET_MIN, nursery capacity]` (`NoGC`).
+pub fn set_embed_nursery_budget(mut ctx: vein.abi.VmCtx, fixed_bytes: u64) needs { std.Unsafe } {
+    let led = load_ledger(ctx)
+    let cap = led.semi_words.to_u64() << 3
+    let want = if fixed_bytes == 0 { EMBED_BUDGET_DEFAULT } else if fixed_bytes < EMBED_BUDGET_MIN { EMBED_BUDGET_MIN } else { fixed_bytes }
+    led.budget = if want > cap { cap } else { want }
+    led.locked = if fixed_bytes == 0 { 0 } else { 1 }
+    commit_ledger(mut ctx, led)
+}
+
+/// Current young-generation allocation budget in bytes, or `0` outside embedded mode (`NoGC`).
+pub fn embed_nursery_budget(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    load_ledger(ctx).budget
+}
+
+/// Marks the start of a host call for allocation accounting (`NoGC`).
+@overflow(wrap)
+pub fn embed_call_begin(ctx: vein.abi.VmCtx) needs { std.Unsafe } {
+    let led = load_ledger(ctx)
+    led.call_mark = led.cum_alloc + ledger_young_bytes(ctx, led)
+    store_ledger(ctx, led)
+}
+
+/// Completes a host call, counting it only when it allocated since `embed_call_begin` (`NoGC`).
+@overflow(wrap)
+pub fn embed_call_end(ctx: vein.abi.VmCtx) needs { std.Unsafe } {
+    let led = load_ledger(ctx)
+    if led.cum_alloc + ledger_young_bytes(ctx, led) != led.call_mark {
+        led.alloc_calls += 1
+        store_ledger(ctx, led)
     }
 }
 

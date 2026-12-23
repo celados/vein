@@ -10,6 +10,9 @@ pub struct ClassSpec {
     pub vtable_fns: Vec<Option<u32>>
 }
 
+/// `FieldSpec.root_class_id` of a field name owned by several unrelated hierarchies; its slot is per class.
+pub const FIELD_ANY_ROOT: u32 = 0xffff_ffff
+
 /// Fixed-slot field access specialization proven by closed-world CHA (`R04`).
 @derive(Copy, Eq, Show)
 pub struct FieldSpec {
@@ -18,6 +21,10 @@ pub struct FieldSpec {
     pub slot_idx: u32
     pub exact_only: bool
 }
+
+/// `Vtable.root_class_id` of a method name declared by several unrelated hierarchies: any sealed instance
+/// may dispatch through its class vtable, and classes without the method carry a null slot.
+pub const VTABLE_ANY_ROOT: u32 = 0xffff_ffff
 
 /// Closed-world CHA method dispatch decision for a constant property name (`R04`).
 @derive(Copy, Eq, Show)
@@ -110,10 +117,12 @@ pub struct ProgramSpec {
     pub classes: Vec<ClassSpec>
     pub vtable_slot_count: u32
     pub field_specs: std.Map<u32, FieldSpec>
+    pub shared_fields: Vec<u32>
     pub method_specs: std.Map<u32, MethodDispatchSpec>
     pub fn_specs: Vec<FnSpec>
     pub direct_esm_fns: std.Map<u64, u32>
     pub prelude_math_slot: Option<(u32, u32)>
+    pub array_fields: std.Set<u32>
 }
 
 priv fn reg_mask_add(mut m: RegMask, r: RegId) {
@@ -183,6 +192,8 @@ priv fn inst_def_reg(inst: MirInst) -> Option<RegId> {
         .JsonStringify { dst, .. } => .Some(dst),
         .StrOp { dst, .. } => .Some(dst),
         .MathOp { dst, .. } => .Some(dst),
+        .TaOp { dst, .. } => .Some(dst),
+        .HostCall { dst, .. } => .Some(dst),
         .SymbolNew { dst, .. } => .Some(dst),
         .MakeError { dst, .. } => .Some(dst),
         .GetArgv { dst } => .Some(dst),
@@ -305,6 +316,8 @@ pub fn mir_inst_use_mask(inst: MirInst) -> RegMask {
         }
         .StrOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
         .MathOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        .TaOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        .HostCall { args, .. } => for a in args { reg_mask_add(mut m, a) },
         .SymbolNew { desc, .. } => reg_mask_add(mut m, desc),
         .MakeError { msg, .. } => reg_mask_add(mut m, msg),
         .Log { val } => reg_mask_add(mut m, val),
@@ -753,7 +766,8 @@ priv fn is_pure_num_unary(op: MirUnaryOp) -> bool {
 
 priv fn is_pure_num_math(op: MirMathOp) -> bool {
     match op {
-        .Abs | .Floor | .Ceil | .Trunc | .Sqrt | .Imul | .ToNumber => true,
+        .Abs | .Floor | .Ceil | .Trunc | .Sqrt | .Imul | .ToNumber
+        | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Exp | .Log | .Atan2 => true,
         _ => false,
     }
 }
@@ -1062,6 +1076,90 @@ priv fn class_find_own_method(prog: MirProgram, cid: u32, name_sid: StrId) -> Op
     .None
 }
 
+priv fn find_array_fields(prog: MirProgram) -> std.Set<u32> {
+    let yes = std.Set.new<u32>()
+    let no = std.Set.new<u32>()
+    for func in prog.functions {
+        for blk in func.blocks {
+            let names = std.Map.new<u32, u32>()
+            let arrays = std.Set.new<u32>()
+            for inst in blk.insts {
+                let store: Option<(RegId, RegId)> = match inst {
+                    .SetProp { key, val, .. } => .Some((key, val)),
+                    .DefineDataProp { key, val, .. } => .Some((key, val)),
+                    _ => .None,
+                }
+                if store is .Some((key, val)) && names.lookup(key.raw) is .Some(sid) {
+                    let _ = if arrays.contains(val.raw) { yes.insert(sid) } else { no.insert(sid) }
+                }
+                if inst_def_reg(inst) is .Some(d) {
+                    let sid: Option<u32> = match inst {
+                        .ConstStr { str_id, .. } => .Some(str_id.raw),
+                        .Copy { src, .. } => names.lookup(src.raw),
+                        _ => .None,
+                    }
+                    let is_arr = match inst {
+                        .NewArray { .. } => true,
+                        .Copy { src, .. } => arrays.contains(src.raw),
+                        _ => false,
+                    }
+                    if sid is .Some(v) { names.insert(d.raw, v) } else { let _ = names.remove(d.raw) }
+                    let _ = if is_arr { arrays.insert(d.raw) } else { arrays.remove(d.raw) }
+                }
+            }
+        }
+    }
+    let out = std.Set.new<u32>()
+    for sid in 0u32..prog.strings.len().to_u32() {
+        if yes.contains(sid) && !no.contains(sid) { let _ = out.insert(sid) }
+    }
+    out
+}
+
+priv fn resolve_multi_root_method(
+    prog: MirProgram,
+    classes: Vec<ClassSpec>,
+    fn_specs: Vec<FnSpec>,
+    msid: StrId,
+) -> Option<(Vec<Option<u32>>, u32)> {
+    let nc = classes.len()
+    let resolved: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(nc)
+    let by_arity: Vec<u32> = []
+    for _ in 0u32..9 { by_arity.push(0) }
+    for ci in 0u64..nc {
+        let target: Option<u32> = .None
+        if classes[ci].specializable && class_has_slot_name(prog, ci.to_u32(), msid) is .None {
+            let disp = classes[ci].display
+            let di = disp.len()
+            while di > 0 {
+                di -= 1
+                if class_find_own_method(prog, disp[di], msid) is .Some(m) {
+                    let fi = m.fn_id.raw.to_u64()
+                    if !m.is_accessor && fi < fn_specs.len() && fn_specs[fi].can_fast_args {
+                        target = .Some(m.fn_id.raw)
+                        by_arity[prog.functions[fi].param_count.to_u64()] += 1
+                    }
+                    break
+                }
+            }
+        }
+        resolved.push(target)
+    }
+    let best: u64 = 0
+    for ai in 1u64..by_arity.len() {
+        if by_arity[ai] > by_arity[best] { best = ai }
+    }
+    if by_arity[best] == 0 {
+        return .None
+    }
+    for ci in 0u64..nc {
+        if resolved[ci] is .Some(fid) && prog.functions[fid.to_u64()].param_count.to_u64() != best {
+            resolved[ci] = .None
+        }
+    }
+    .Some((resolved, best.to_u32()))
+}
+
 /// Runs closed-world Class Hierarchy Analysis (CHA), Cohen Display & static vtable construction,
 /// direct top-level function call discovery, pure-numeric function classification, and 64-bit
 /// per-block register liveness analysis (`docs/proposal.md` §3.3, `R04, R05, T6`).
@@ -1215,6 +1313,13 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
         }
     }
 
+    let shared_fields: Vec<u32> = []
+    for key in 0u32..prog.strings.len().to_u32() {
+        if !field_conflicts.contains(key) { continue }
+        shared_fields.push(key)
+        field_specs.insert(key, FieldSpec { root_class_id: FIELD_ANY_ROOT, root_depth: 0, slot_idx: 0, exact_only: false })
+    }
+
     let method_names: Vec<u32> = []
     let seen_mnames = std.Set.new<u32>()
     for ci in 0u64..nc {
@@ -1249,7 +1354,23 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
                 }
             }
         }
-        if root_cands.len() != 1 {
+        if root_cands.len() == 0 {
+            continue
+        }
+        if root_cands.len() > 1 {
+            if resolve_multi_root_method(prog, class_specs, fn_specs, msid) is .Some((resolved, pc)) {
+                let vslot = next_vslot
+                next_vslot += 1
+                for ci in 0u64..nc {
+                    class_specs[ci].vtable_fns.push(resolved[ci])
+                }
+                method_specs.insert(msid_raw, .Vtable {
+                    root_class_id: VTABLE_ANY_ROOT,
+                    root_depth: 0,
+                    vslot,
+                    param_count: pc,
+                })
+            }
             continue
         }
         let root_cid = root_cands[0]
@@ -1347,9 +1468,11 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
         classes: class_specs,
         vtable_slot_count: next_vslot,
         field_specs,
+        shared_fields,
         method_specs,
         fn_specs,
         direct_esm_fns,
         prelude_math_slot,
+        array_fields: find_array_fields(prog),
     }
 }

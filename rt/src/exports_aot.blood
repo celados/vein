@@ -13,14 +13,14 @@ pub const SHAPE_REVIVE_TASK: u16 = 0x570a
 pub const SHAPE_TASK_FRAME: u16 = 0x570b
 pub const SHAPE_CLASS_INST_BASE: u16 = 0x6000
 
-priv const REALM_ESM_TABLES: u32 = 0
+priv const REALM_ESM_TABLES: u32 = vein.abi.REALM_SLOT_ESM_TABLES
 priv const REALM_CJS_STATES: u32 = 1
 priv const REALM_CLASS_META: u32 = 2
 priv const REALM_PROTOS: u32 = 3
 priv const REALM_MICROTASKS: u32 = 4
 priv const REALM_MICROTASK_HEAD: u32 = 5
 priv const REALM_LOGS: u32 = 6
-priv const REALM_STRINGS: u32 = 7
+priv const REALM_STRINGS: u32 = vein.abi.REALM_SLOT_STRINGS
 priv const REALM_RESOLVE_GUARDS: u32 = 8
 priv const REALM_SEALED_BUILTINS: u32 = 9
 priv const REALM_SEALED_CLASSES: u32 = 10
@@ -32,7 +32,7 @@ priv const REALM_L2_MODE: u32 = 15
 priv const REALM_PATCH_PROTOS: u32 = 16
 priv const REALM_PATCH_KEYS: u32 = 17
 priv const REALM_PATCH_VALS: u32 = 18
-priv const REALM_IC_VALS: u32 = 19
+priv const REALM_IC_VALS: u32 = vein.abi.REALM_SLOT_IC_VALS
 priv const REALM_ARGV: u32 = 20
 priv const REALM_REGEX_TBL_LO: u32 = 21
 priv const REALM_REGEX_TBL_HI: u32 = 22
@@ -48,6 +48,9 @@ priv const REALM_SLOT_COUNT: u32 = 29
 pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
 priv const OBJ_FLAG_IS_PROTO: u8 = 32
 
+priv const REALM_PROTO_VIEW_BASE: u32 = 10
+priv const REALM_PROTO_ARRAY_BUFFER: u32 = 20
+priv const REALM_PROTO_COUNT: u32 = 21
 priv const AOT_ERR_ERROR: u32 = 0
 priv const AOT_ERR_TYPE: u32 = 1
 priv const AOT_ERR_RANGE: u32 = 2
@@ -638,7 +641,7 @@ pub fn core_aot_realm_init(
         let .Some(cls_id) = alloc_array(mut ctx, num_classes, vein.abi.Val.undefined()) else { return 0 }
         aot_realm_set(mut ctx, REALM_CLASS_META, vein.abi.Val.from_obj(cls_id))
 
-        let .Some(protos_id) = alloc_array(mut ctx, 11, vein.abi.Val.null()) else { return 0 }
+        let .Some(protos_id) = alloc_array(mut ctx, REALM_PROTO_COUNT, vein.abi.Val.null()) else { return 0 }
         aot_realm_set(mut ctx, REALM_PROTOS, vein.abi.Val.from_obj(protos_id))
 
         let .Some(mt_id) = js_alloc_array_cap(mut ctx, 8) else { return 0 }
@@ -867,22 +870,7 @@ priv fn aot_is_callable(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> bool needs { st
 }
 
 priv fn aot_num_to_str(x: f64) -> str {
-    if x.is_nan() {
-        return "NaN"
-    }
-    if x == std.f64.INFINITY {
-        return "Infinity"
-    }
-    if x == std.f64.NEG_INFINITY {
-        return "-Infinity"
-    }
-    if x == 0.0 {
-        return "0"
-    }
-    if x.trunc() == x && x >= -9_007_199_254_740_991.0 && x <= 9_007_199_254_740_991.0 {
-        return "${x.to_i64()}"
-    }
-    "$x"
+    vein.abi.js_number_to_str(x)
 }
 
 priv fn aot_raw_array_elem(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32) -> vein.abi.Val needs { std.Unsafe } {
@@ -1146,6 +1134,12 @@ priv fn aot_get_proto_of(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<vein
             return if aot_realm_proto(ctx, 3) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
         }
     }
+    if kind == vein.abi.KIND_TYPED_VIEW {
+        return aot_realm_proto(ctx, REALM_PROTO_VIEW_BASE + hdr.shape_id().to_u32())
+    }
+    if kind == vein.abi.KIND_ARRAY_BUFFER {
+        return aot_realm_proto(ctx, REALM_PROTO_ARRAY_BUFFER)
+    }
     .None
 }
 
@@ -1214,96 +1208,37 @@ priv fn aot_lookup_own_prop(
         return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
     }
     if kind == vein.abi.KIND_TYPED_VIEW {
-        let addr = vein.abi.cage_addr(ctx.heap_base, cur)
-        let boff = raw_read_u64(addr, 2)
-        let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
-        let elem_sz: u64 = if elem_kind == vein.abi.VIEW_ELEM_F64 {
-            8
-        } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
-            4
+        let absent = vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+        let .Some(tv) = ta_resolve(ctx, vein.abi.Val.from_obj(cur)) else {
+            return absent
+        }
+        let data_prop: Option<u64> = if string_equals_bytes(ctx, key_id, b"length") {
+            .Some(vein.abi.box_f64(tv.len.to_f64()).bits)
+        } else if string_equals_bytes(ctx, key_id, b"byteLength") {
+            .Some(vein.abi.box_f64(tv.byte_len.to_f64()).bits)
+        } else if string_equals_bytes(ctx, key_id, b"byteOffset") {
+            .Some(vein.abi.box_f64(tv.byte_offset.to_f64()).bits)
+        } else if string_equals_bytes(ctx, key_id, b"buffer") {
+            .Some(if tv.buffer_id != 0 {
+                vein.abi.Val.from_obj(vein.abi.ObjId { raw: tv.buffer_id }).bits
+            } else {
+                vein.abi.VAL_NULL_BITS
+            })
         } else {
-            1
+            .None
         }
-        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
-        let is_live = false
-        let slab_ptr: u64 = 0
-        let slab_len: u64 = 0
-        if ctx.runtime_handle != 0 && buf_id.raw != 0 {
-            let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
-            let bhdr = raw_read_header(ctx.heap_base, buf_id)
-            let sidx = bhdr.aux_len().to_u64()
-            if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
-                let rec = tbls.slabs.get_at(sidx)
-                if rec.alive != 0 && rec.detached == 0 {
-                    is_live = true
-                    slab_ptr = rec.raw_ptr
-                    slab_len = rec.byte_len
-                }
-            }
-        }
-        let eff_blen: u64 = if is_live { hdr.meta_word } else { 0 }
-        let eff_len: u64 = eff_blen / elem_sz
-        if string_equals_bytes(ctx, key_id, b"length") {
-            return vein.abi.PropDesc {
-                kind_and_flags: vein.abi.PROP_DATA,
-                payload_val: vein.abi.box_f64(eff_len.to_f64()).bits,
-            }
-        }
-        if string_equals_bytes(ctx, key_id, b"byteLength") {
-            return vein.abi.PropDesc {
-                kind_and_flags: vein.abi.PROP_DATA,
-                payload_val: vein.abi.box_f64(eff_blen.to_f64()).bits,
-            }
-        }
-        if string_equals_bytes(ctx, key_id, b"byteOffset") {
-            let out_off: u64 = if is_live { boff } else { 0 }
-            return vein.abi.PropDesc {
-                kind_and_flags: vein.abi.PROP_DATA,
-                payload_val: vein.abi.box_f64(out_off.to_f64()).bits,
-            }
-        }
-        if string_equals_bytes(ctx, key_id, b"buffer") {
-            let bval = if buf_id.raw != 0 { vein.abi.Val.from_obj(buf_id).bits } else { vein.abi.VAL_NULL_BITS }
-            return vein.abi.PropDesc {
-                kind_and_flags: vein.abi.PROP_DATA,
-                payload_val: bval,
-            }
+        if data_prop is .Some(bits) {
+            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: bits }
         }
         let kbytes = string_copy_utf8(ctx, key_id)
         let kstr = std.text.from_utf8_lossy(kbytes.view_of())
-        if aot_parse_array_index(kstr) is .Some(idx) && is_live && idx.to_u64() < eff_len {
-            let byte_pos = boff + idx.to_u64() * elem_sz
-            if byte_pos + elem_sz <= slab_len {
-                if elem_sz == 1 {
-                    let bv = raw_read_u8(slab_ptr, byte_pos)
-                    return vein.abi.PropDesc {
-                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
-                        payload_val: vein.abi.box_f64(bv.to_f64()).bits,
-                    }
-                } else if elem_sz == 4 {
-                    let b0 = raw_read_u8(slab_ptr, byte_pos).to_u32()
-                    let b1 = raw_read_u8(slab_ptr, byte_pos + 1).to_u32()
-                    let b2 = raw_read_u8(slab_ptr, byte_pos + 2).to_u32()
-                    let b3 = raw_read_u8(slab_ptr, byte_pos + 3).to_u32()
-                    let iv = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_i32()
-                    return vein.abi.PropDesc {
-                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
-                        payload_val: vein.abi.box_f64(iv.to_f64()).bits,
-                    }
-                } else {
-                    let bits: u64 = 0
-                    for bi in 0u64..8u64 {
-                        bits = bits | (raw_read_u8(slab_ptr, byte_pos + bi).to_u64() << (bi * 8))
-                    }
-                    let fv = vein.abi.box_f64(f64.from_bits(bits))
-                    return vein.abi.PropDesc {
-                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
-                        payload_val: fv.bits,
-                    }
-                }
+        if aot_parse_array_index(kstr) is .Some(idx) && idx.to_u64() < tv.len {
+            return vein.abi.PropDesc {
+                kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+                payload_val: vein.abi.box_f64(ta_read_elem(tv.data, tv.elem_kind, idx.to_u64())).bits,
             }
         }
-        return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+        return absent
     }
     if kind == vein.abi.KIND_ARRAY_BUFFER {
         if string_equals_bytes(ctx, key_id, b"byteLength") {
@@ -1576,49 +1511,11 @@ priv fn aot_set_own_data_rooted(
     if kind == vein.abi.KIND_TYPED_VIEW {
         let kbytes = string_copy_utf8(ctx, kid)
         let kstr = std.text.from_utf8_lossy(kbytes.view_of())
-        if aot_parse_array_index(kstr) is .Some(idx) {
-            let num_v = aot_to_number_f64(mut ctx, root_get(ctx, val_root))
-            let addr = vein.abi.cage_addr(ctx.heap_base, tid)
-            let boff = raw_read_u64(addr, 2)
-            let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
-            let elem_sz: u64 = if elem_kind == vein.abi.VIEW_ELEM_F64 {
-                8
-            } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
-                4
-            } else {
-                1
-            }
-            let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
-            if ctx.runtime_handle != 0 && buf_id.raw != 0 {
-                let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
-                let bhdr = raw_read_header(ctx.heap_base, buf_id)
-                let sidx = bhdr.aux_len().to_u64()
-                if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
-                    let rec = tbls.slabs.get_at(sidx)
-                    let eff_len = hdr.meta_word / elem_sz
-                    let byte_pos = boff + idx.to_u64() * elem_sz
-                    if rec.alive != 0 && rec.detached == 0 && idx.to_u64() < eff_len && byte_pos + elem_sz <= rec.byte_len {
-                        if elem_sz == 1 {
-                            let u32_v = aot_to_uint32(num_v)
-                            raw_write_u8(rec.raw_ptr, byte_pos, (u32_v & 0xff).to_u8())
-                        } else if elem_sz == 4 {
-                            let i32_v = aot_to_int32(num_v).to_u32()
-                            raw_write_u8(rec.raw_ptr, byte_pos, (i32_v & 0xff).to_u8())
-                            raw_write_u8(rec.raw_ptr, byte_pos + 1, ((i32_v >> 8) & 0xff).to_u8())
-                            raw_write_u8(rec.raw_ptr, byte_pos + 2, ((i32_v >> 16) & 0xff).to_u8())
-                            raw_write_u8(rec.raw_ptr, byte_pos + 3, ((i32_v >> 24) & 0xff).to_u8())
-                        } else {
-                            let fbits = num_v.to_bits()
-                            for bi in 0u64..8u64 {
-                                raw_write_u8(rec.raw_ptr, byte_pos + bi, ((fbits >> (bi * 8)) & 0xff).to_u8())
-                            }
-                        }
-                    }
-                }
-            }
-            return .Ok(())
+        return match ta_set_by_key(mut ctx, root_get(ctx, target_root), kstr, root_get(ctx, val_root)) {
+            .Done => .Ok(()),
+            .NotNumeric => .Err((false, "Cannot add a named property to a typed array")),
+            .BadValue => .Err((false, "Cannot convert a Symbol value to a number")),
         }
-        return .Ok(())
     }
     if kind != vein.abi.KIND_RECORD {
         return .Err((false, "Cannot set property on non-object"))
@@ -2303,7 +2200,7 @@ pub fn core_aot_prop_get_step(
         aot_lookup_chain_rooted(mut ctx, r_start, r_key, false)
     }
 
-/// Atomic property write step returning `PropDesc` (if `PROP_ACCESSOR`, caller invokes setter in LLVM IR) (`MayGC`, `R05`).
+/// Atomic property write step returning `PropDesc` (`PROP_ACCESSOR`: caller invokes the setter; `PROP_NEEDS_NUMBER`: caller runs `ToNumber` on the value and retries) (`MayGC`, `R05`).
 @export("vein_rt_aot_prop_set_step")
 pub fn rt_aot_prop_set_step(
     mut ctx: vein.abi.VmCtx,
@@ -2352,6 +2249,9 @@ pub fn core_aot_prop_set_step(
         if dk == vein.abi.PROP_DATA && (desc.kind_and_flags & PROP_FLAG_WRITABLE) == 0 {
             aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot assign to read only property")
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+        }
+        if ta_write_needs_number(ctx, root_get(ctx, r_target), root_get(ctx, r_key), root_get(ctx, r_val)) {
+            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_NEEDS_NUMBER, payload_val: vein.abi.VAL_UNDEFINED_BITS }
         }
         match aot_set_own_data_rooted(mut ctx, r_target, r_key, r_val) {
             .Ok(()) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_TRUE_BITS },
@@ -2424,6 +2324,9 @@ pub fn core_aot_prop_set_recv_step(
         if recv_val.as_obj() is .Some(rid) && aot_is_sealed_builtin(ctx, rid) {
             aot_throw_sealed_err(mut ctx, "Cannot write property on sealed builtin object")
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_FALSE_BITS }
+        }
+        if ta_write_needs_number(ctx, recv_val, root_get(ctx, r_key), root_get(ctx, r_val)) {
+            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_NEEDS_NUMBER, payload_val: vein.abi.VAL_UNDEFINED_BITS }
         }
         match aot_set_own_data_rooted(mut ctx, r_recv, r_key, r_val) {
             .Ok(()) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_TRUE_BITS },
@@ -2892,28 +2795,9 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
     }
     if kind == vein.abi.KIND_TYPED_VIEW {
         let out: Vec<str> = []
-        let addr = vein.abi.cage_addr(ctx.heap_base, oid)
-        let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
-        let elem_sz: u64 = if elem_kind == vein.abi.VIEW_ELEM_F64 {
-            8
-        } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
-            4
-        } else {
-            1
-        }
-        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
-        if ctx.runtime_handle != 0 && buf_id.raw != 0 {
-            let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
-            let bhdr = raw_read_header(ctx.heap_base, buf_id)
-            let sidx = bhdr.aux_len().to_u64()
-            if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
-                let rec = tbls.slabs.get_at(sidx)
-                if rec.alive != 0 && rec.detached == 0 {
-                    let eff_len = hdr.meta_word / elem_sz
-                    for i in 0u64..eff_len {
-                        out.push("$i")
-                    }
-                }
+        if ta_resolve(ctx, vein.abi.Val.from_obj(oid)) is .Some(tv) {
+            for i in 0u64..tv.len {
+                out.push("$i")
             }
         }
         return out
@@ -4233,6 +4117,29 @@ pub fn core_aot_enqueue_job(
         if ok { 1 } else { 0 }
     }
 
+priv const MICROTASK_COMPACT_MIN: u32 = 1024
+
+priv fn aot_microtask_advance_head(
+    mut ctx: vein.abi.VmCtx,
+    queue: vein.abi.ObjId,
+    next_head: u32,
+    len: u32,
+) needs { std.Unsafe } {
+    if next_head < len && (next_head < MICROTASK_COMPACT_MIN || next_head < len - next_head) {
+        aot_realm_set(mut ctx, REALM_MICROTASK_HEAD, vein.abi.box_f64(next_head.to_f64()))
+        return
+    }
+    let live = len - next_head
+    for i in 0u32..live {
+        let _ = array_set(mut ctx, queue, i, array_get(ctx, queue, next_head + i))
+    }
+    for i in live..len {
+        let _ = array_set(mut ctx, queue, i, vein.abi.Val.undefined())
+    }
+    array_set_len(ctx, queue, live)
+    aot_realm_set(mut ctx, REALM_MICROTASK_HEAD, vein.abi.box_f64(0.0))
+}
+
 /// Pops the next pending microtask in FIFO order (`NoGC`).
 /// Returns `0` (empty), `1` (`CallJob`: a=callee, b=this, c=args_arr),
 /// `2` (`ResolveThenable`: a=promise, b=thenable, c=then_fn), or
@@ -4266,7 +4173,7 @@ pub fn core_aot_microtask_pop(
         }
         let job_val = array_get(ctx, mt_arr, head)
         let _ = array_set(mut ctx, mt_arr, head, vein.abi.Val.undefined())
-        aot_realm_set(mut ctx, REALM_MICROTASK_HEAD, vein.abi.box_f64((head + 1).to_f64()))
+        aot_microtask_advance_head(mut ctx, mt_arr, head + 1, len)
         let .Some(jid) = job_val.as_obj() else { return 0 }
         let kind = (record_get_slot(ctx, jid, 0).as_f64() ?? 0.0).to_u32()
         let ra = vein.abi.RootIdx { raw: out_a_raw }
@@ -5794,13 +5701,37 @@ pub fn core_aot_str_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> 
 /// Evaluates all 22 `MirMathOp` numeric and `Math` primitives (`MayGC`).
 @export("vein_rt_aot_math_op")
 pub fn rt_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u64 {
-    provide { std.Unsafe, SysMem } {
+    provide { std.Unsafe, SysMem, Libm } {
         core_aot_math_op(mut ctx, op, args_root_raw)
     }
 }
 
+priv fn aot_hypot2(x: f64, y: f64) -> f64 needs { Libm } {
+    if x.is_infinite() || y.is_infinite() { std.f64.INFINITY } else { Libm.c_hypot(x, y) }
+}
+
+priv fn aot_transcendental(op: u32, x: f64) -> f64 needs { Libm } {
+    match op {
+        24 => Libm.c_sin(x),
+        25 => Libm.c_cos(x),
+        26 => Libm.c_tan(x),
+        27 => Libm.c_asin(x),
+        28 => Libm.c_acos(x),
+        29 => Libm.c_atan(x),
+        30 => Libm.c_exp(x),
+        31 => Libm.c_log(x),
+        32 => Libm.c_log2(x),
+        33 => Libm.c_log10(x),
+        34 => Libm.c_cbrt(x),
+        35 => Libm.c_sinh(x),
+        36 => Libm.c_cosh(x),
+        37 => Libm.c_tanh(x),
+        _ => x.to_f32().to_f64(),
+    }
+}
+
 /// Pure Blood implementation backing `@export("vein_rt_aot_math_op")`.
-pub fn core_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+pub fn core_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u64 needs { std.Unsafe, SysMem, Libm } {
         let r_args = vein.abi.RootIdx { raw: args_root_raw }
         let argc: u32 = if root_get(ctx, r_args).as_obj() is .Some(aid) { array_len(ctx, aid) } else { 0 }
         let a0 = if argc > 0 { if root_get(ctx, r_args).as_obj() is .Some(aid) { array_get(ctx, aid, 0) } else { vein.abi.Val.undefined() } } else { vein.abi.Val.undefined() }
@@ -5853,7 +5784,7 @@ pub fn core_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) ->
         }
         if op == 10 || op == 11 {
             let vals: Vec<vein.abi.Val> = []
-            if a0.as_obj() is .Some(aid) && raw_read_header(ctx.heap_base, aid).kind() == vein.abi.KIND_ARRAY {
+            if argc == 1 && a0.as_obj() is .Some(aid) && raw_read_header(ctx.heap_base, aid).kind() == vein.abi.KIND_ARRAY {
                 let n = array_len(ctx, aid)
                 for i in 0u32..n { vals.push(array_get(ctx, aid, i)) }
             } else if root_get(ctx, r_args).as_obj() is .Some(aa) {
@@ -5913,6 +5844,15 @@ pub fn core_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) ->
             return vein.abi.box_f64(x).bits
         }
         if op == 21 { return vein.abi.Val.bool_val(js_to_boolean(ctx, a0)).bits }
+        if op == 22 || op == 23 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(y) = aot_to_number_checked(mut ctx, a1) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(if op == 22 { Libm.c_atan2(x, y) } else { aot_hypot2(x, y) }).bits
+        }
+        if op > 23 && op <= 38 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(aot_transcendental(op, x)).bits
+        }
         vein.abi.VAL_UNDEFINED_BITS
     }
 

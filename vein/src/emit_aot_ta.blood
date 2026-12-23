@@ -1,0 +1,149 @@
+namespace vein.emit
+
+priv struct TaElemLlvm {
+    priv kind: u32
+    priv ty: str
+    priv align: u32
+}
+
+priv fn ta_elem_llvm_table() -> Vec<TaElemLlvm> {
+    let out: Vec<TaElemLlvm> = []
+    for kind in 1u32..(vein.abi.VIEW_ELEM_KIND_COUNT + 1) {
+        let align = vein.abi.view_elem_size(kind).to_u32()
+        let ty = if kind == vein.abi.VIEW_ELEM_F32 { "float" }
+        else if kind == vein.abi.VIEW_ELEM_F64 { "double" }
+        else { "i${align * 8}" }
+        out.push(TaElemLlvm { kind, ty, align })
+    }
+    out
+}
+
+priv fn ta_elem_signed(kind: u32) -> bool {
+    kind == vein.abi.VIEW_ELEM_I8 || kind == vein.abi.VIEW_ELEM_I16 || kind == vein.abi.VIEW_ELEM_I32
+}
+
+priv fn ta_shift_table() -> u64 {
+    let t: u64 = 0
+    for kind in 1u32..(vein.abi.VIEW_ELEM_KIND_COUNT + 1) {
+        t = t | (vein.abi.view_elem_shift(kind).to_u64() << (kind * 4))
+    }
+    t
+}
+
+/// Emits the unboxed element load/store and view-resolution helpers shared by the generic
+/// `inline_arr_*` fast paths and the speculative loops.
+pub fn emit_ta_preamble_helpers(hot_attr: str) -> str {
+    let f32_k = vein.abi.VIEW_ELEM_F32
+    let shifts = u64_llvm_i64(ta_shift_table())
+    let cases: str = ""
+    let loads: str = ""
+    let stores: str = ""
+    for e in ta_elem_llvm_table() {
+        let k = e.kind
+        cases.push(" i32 $k, label %k$k")
+        loads.push("k$k:\n  %p$k = getelementptr inbounds ${e.ty}, ptr %base, i64 %i\n")
+        loads.push("  %v$k = load ${e.ty}, ptr %p$k, align ${e.align}, !tbaa !13\n")
+        if k == vein.abi.VIEW_ELEM_F64 {
+            loads.push("  ret double %v$k\n")
+        } else if k == f32_k {
+            loads.push("  %d$k = fpext float %v$k to double\n  ret double %d$k\n")
+        } else {
+            let conv = if ta_elem_signed(k) { "sitofp" } else { "uitofp" }
+            loads.push("  %d$k = $conv ${e.ty} %v$k to double\n  ret double %d$k\n")
+        }
+        stores.push("k$k:\n  %p$k = getelementptr inbounds ${e.ty}, ptr %base, i64 %i\n")
+        if k == vein.abi.VIEW_ELEM_F64 {
+            stores.push("  store double %x, ptr %p$k, align 8, !tbaa !13\n")
+        } else if k == f32_k {
+            stores.push("  %c$k = fptrunc double %x to float\n  store float %c$k, ptr %p$k, align 4, !tbaa !13\n")
+        } else if k == vein.abi.VIEW_ELEM_U8C {
+            stores.push("  %gt$k = fcmp ogt double %x, 0.0\n  %lo$k = select i1 %gt$k, double %x, double 0.0\n")
+            stores.push("  %lt$k = fcmp olt double %lo$k, 255.0\n  %hi$k = select i1 %lt$k, double %lo$k, double 255.0\n")
+            stores.push("  %rd$k = call double @llvm.roundeven.f64(double %hi$k)\n  %c$k = fptoui double %rd$k to i8\n")
+            stores.push("  store i8 %c$k, ptr %p$k, align 1, !tbaa !13\n")
+        } else {
+            stores.push("  %w$k = call i32 @vein_to_int32(double %x)\n")
+            if e.align == 4 {
+                stores.push("  store i32 %w$k, ptr %p$k, align 4, !tbaa !13\n")
+            } else {
+                stores.push("  %c$k = trunc i32 %w$k to ${e.ty}\n  store ${e.ty} %c$k, ptr %p$k, align ${e.align}, !tbaa !13\n")
+            }
+        }
+        stores.push("  ret void\n")
+    }
+    let out: str = ""
+    out.push("define internal double @vein_ta_load_any(ptr %base, i32 %idx, i32 %kind) nounwind {\nentry:\n")
+    out.push("  %i = zext i32 %idx to i64\n  switch i32 %kind, label %bad [$cases ]\n$loads")
+    out.push("bad:\n  unreachable\n}\n\n")
+    out.push("define internal void @vein_ta_store_any(ptr %base, i32 %idx, i32 %kind, double %x) nounwind {\nentry:\n")
+    out.push("  %i = zext i32 %idx to i64\n  switch i32 %kind, label %bad [$cases ]\n$stores")
+    out.push("bad:\n  unreachable\n}\n\n")
+
+    out.push("define internal double @vein_ta_load(ptr %base, i32 %idx, i32 %kind) $hot_attr {\nentry:\n")
+    out.push("  %isf = icmp eq i32 %kind, $f32_k\n  br i1 %isf, label %f32, label %any, !prof !0\nf32:\n")
+    out.push("  %i = zext i32 %idx to i64\n  %p = getelementptr inbounds float, ptr %base, i64 %i\n")
+    out.push("  %v = load float, ptr %p, align 4, !tbaa !13\n  %d = fpext float %v to double\n  ret double %d\nany:\n")
+    out.push("  %a = call double @vein_ta_load_any(ptr %base, i32 %idx, i32 %kind)\n  ret double %a\n}\n\n")
+    out.push("define internal void @vein_ta_store(ptr %base, i32 %idx, i32 %kind, double %x) $hot_attr {\nentry:\n")
+    out.push("  %isf = icmp eq i32 %kind, $f32_k\n  br i1 %isf, label %f32, label %any, !prof !0\nf32:\n")
+    out.push("  %i = zext i32 %idx to i64\n  %p = getelementptr inbounds float, ptr %base, i64 %i\n")
+    out.push("  %c = fptrunc double %x to float\n  store float %c, ptr %p, align 4, !tbaa !13\n  ret void\nany:\n")
+    out.push("  call void @vein_ta_store_any(ptr %base, i32 %idx, i32 %kind, double %x)\n  ret void\n}\n\n")
+
+    out.push("%TaView = type { ptr, i32, i32 }\n")
+    out.push("define internal %TaView @vein_ta_view(ptr %ctx, ptr %op, i64 %tw) $hot_attr {\nentry:\n")
+    out.push("  %kl = and i64 %tw, 255\n  %isv = icmp eq i64 %kl, ${vein.abi.KIND_TYPED_VIEW.to_u32() * 2}\n")
+    out.push("  br i1 %isv, label %buf, label %miss, !prof !0\nbuf:\n")
+    out.push("  %bid64 = lshr i64 %tw, 32\n  %bid = trunc i64 %bid64 to i32\n")
+    out.push("  %bp = call ptr @vein_obj_ptr(ptr %ctx, i32 %bid)\n")
+    out.push("  %dp = getelementptr inbounds i8, ptr %bp, i64 16\n  %raw = load i64, ptr %dp, align 8, !tbaa !8\n")
+    out.push("  %live = icmp ne i64 %raw, 0\n  br i1 %live, label %hit, label %miss, !prof !0\nhit:\n")
+    out.push("  %mp = getelementptr inbounds i8, ptr %op, i64 8\n  %bl = load i64, ptr %mp, align 8, !tbaa !7\n")
+    out.push("  %fp = getelementptr inbounds i8, ptr %op, i64 16\n  %bo = load i64, ptr %fp, align 8, !tbaa !8\n")
+    out.push("  %k64a = lshr i64 %tw, 16\n  %k64 = and i64 %k64a, 65535\n  %k = trunc i64 %k64 to i32\n")
+    out.push("  %sp = shl nuw nsw i64 %k64, 2\n  %sr = lshr i64 $shifts, %sp\n  %sh = and i64 %sr, 15\n")
+    out.push("  %n64 = lshr i64 %bl, %sh\n  %n = trunc i64 %n64 to i32\n")
+    out.push("  %rp = inttoptr i64 %raw to ptr\n  %base = getelementptr inbounds i8, ptr %rp, i64 %bo\n")
+    out.push("  %r0 = insertvalue %TaView undef, ptr %base, 0\n  %r1 = insertvalue %TaView %r0, i32 %n, 1\n")
+    out.push("  %r2 = insertvalue %TaView %r1, i32 %k, 2\n  ret %TaView %r2\nmiss:\n")
+    out.push("  ret %TaView { ptr null, i32 0, i32 0 }\n}\n\n")
+    out
+}
+
+/// Tail blocks for `vein_inline_arr_get`: `chk_ta` serves typed views before falling to `miss`.
+pub fn emit_ta_inline_get_tail() -> str {
+    let out: str = "chk_ta:\n"
+    out.push("  %tv = call %TaView @vein_ta_view(ptr %ctx, ptr %op, i64 %tw)\n")
+    out.push("  %tn = extractvalue %TaView %tv, 1\n  %tin = icmp ult i32 %idx, %tn\n")
+    out.push("  br i1 %tin, label %ta_rd, label %miss, !prof !0\nta_rd:\n")
+    out.push("  %tb = extractvalue %TaView %tv, 0\n  %tk = extractvalue %TaView %tv, 2\n")
+    out.push("  %td = call double @vein_ta_load(ptr %tb, i32 %idx, i32 %tk)\n")
+    out.push("  %tbx = call i64 @vein_box_f64(double %td)\n")
+    out.push("  %tr = insertvalue %ArrGetRes { i1 true, i64 undef }, i64 %tbx, 1\n  ret %ArrGetRes %tr\n")
+    out
+}
+
+/// Tail blocks for `vein_inline_arr_set`: only already-numeric values take the typed-view path.
+pub fn emit_ta_inline_set_tail() -> str {
+    let out: str = "chk_ta:\n"
+    out.push("  %vf = icmp ult i64 %val, -2251799813685248\n  br i1 %vf, label %ta_chk, label %miss, !prof !0\nta_chk:\n")
+    out.push("  %tv = call %TaView @vein_ta_view(ptr %ctx, ptr %op, i64 %tw)\n")
+    out.push("  %tn = extractvalue %TaView %tv, 1\n  %tin = icmp ult i32 %idx, %tn\n")
+    out.push("  br i1 %tin, label %ta_wr, label %miss, !prof !0\nta_wr:\n")
+    out.push("  %tb = extractvalue %TaView %tv, 0\n  %tk = extractvalue %TaView %tv, 2\n")
+    out.push("  %vd = bitcast i64 %val to double\n")
+    out.push("  call void @vein_ta_store(ptr %tb, i32 %idx, i32 %tk, double %vd)\n  ret i32 1\n")
+    out
+}
+
+/// Tail blocks for `vein_inline_len_get`; detached views resolve to a null base and miss.
+pub fn emit_ta_inline_len_tail() -> str {
+    let out: str = "chk_ta:\n"
+    out.push("  %tv = call %TaView @vein_ta_view(ptr %ctx, ptr %op, i64 %tw)\n")
+    out.push("  %tb = extractvalue %TaView %tv, 0\n  %tlv = icmp ne ptr %tb, null\n")
+    out.push("  br i1 %tlv, label %ta_len, label %miss\nta_len:\n")
+    out.push("  %tn = extractvalue %TaView %tv, 1\n  %tnf = uitofp i32 %tn to double\n")
+    out.push("  %tnb = bitcast double %tnf to i64\n")
+    out.push("  %tr = insertvalue %ArrGetRes { i1 true, i64 undef }, i64 %tnb, 1\n  ret %ArrGetRes %tr\n")
+    out
+}
