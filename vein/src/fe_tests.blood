@@ -1,0 +1,518 @@
+namespace vein.verify
+
+priv fn gen_type_arg(mut t: std.Tape, depth: u32) -> str {
+    let pick = t.draw<u8>() % 6
+    if depth == 0 || pick < 3 {
+        match pick {
+            0 => "number",
+            1 => "string",
+            2 => "boolean",
+            3 => "Uint8Array",
+            4 => "Point",
+            _ => "Record<string, number>",
+        }
+    } else if pick == 3 {
+        let inner = gen_type_arg(mut t, depth - 1)
+        "Array<$inner>"
+    } else if pick == 4 {
+        let k = gen_type_arg(mut t, depth - 1)
+        let v = gen_type_arg(mut t, depth - 1)
+        "Map<$k, $v>"
+    } else {
+        let a = gen_type_arg(mut t, depth - 1)
+        let b = gen_type_arg(mut t, depth - 1)
+        "($a | $b)[]"
+    }
+}
+
+priv fn parse_map_mem(entries: Vec<(str, str)>) -> Result<std.Map<str, vein.fe.ParsedModule>, vein.fe.FeDiagnostic> {
+    let m = std.Map.new<str, vein.fe.ParsedModule>()
+    for (path, src) in entries {
+        let pm = match vein.fe.parse_module(path, src) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        let k = pm.path.clone()
+        m.insert(k, move pm)
+    }
+    .Ok(m)
+}
+
+test "FE property: unambiguous generic calls f<A, B<C>>(x) vs chained comparisons a < b > c and a < b && c > (d)" {
+    verify.property(
+        verify.TrialOptions { name: "fe_generic_vs_comparison", seed: 91021, trials: 400, shrink_replays: 64 },
+        { mut t: std.Tape =>
+            let mode = t.draw<u8>() % 4
+            if mode == 0 {
+                // Nested generic call f<T1, Map<T2, Array<T3>>>(x, y)
+                let argc = (t.draw<u8>() % 3) + 1
+                let t1 = gen_type_arg(mut t, 2)
+                let t2 = gen_type_arg(mut t, 2)
+                let call_args = if argc == 1 {
+                    "x0"
+                } else if argc == 2 {
+                    "x0, x1"
+                } else {
+                    "x0, x1, x2"
+                }
+                let src = "fn_target<$t1, $t2>($call_args);\n"
+                let .Ok(pm) = vein.fe.parse_module("prop.ts", src) else {
+                    return false
+                }
+                if pm.top_stmts.len() != 1 {
+                    return false
+                }
+                let .ExprStmt { expr } = pm.stmts[pm.top_stmts[0].idx.to_u64()] else {
+                    return false
+                }
+                match pm.exprs[expr.idx.to_u64()] {
+                    .Call { callee, args, optional } => {
+                        let callee_ok = match pm.exprs[callee.idx.to_u64()] {
+                            .Ident { name } => name == "fn_target",
+                            _ => false,
+                        }
+                        callee_ok && !optional && args.len() == argc.to_u64()
+                    }
+                    _ => false,
+                }
+            } else if mode == 1 {
+                // Chained relational comparison: a < b > c (must backtrack from `<` and never parse as generic)
+                let src = "a < b > c;\n"
+                let .Ok(pm) = vein.fe.parse_module("prop.ts", src) else {
+                    return false
+                }
+                if pm.top_stmts.len() != 1 {
+                    return false
+                }
+                let .ExprStmt { expr } = pm.stmts[pm.top_stmts[0].idx.to_u64()] else {
+                    return false
+                }
+                match pm.exprs[expr.idx.to_u64()] {
+                    .Binary { op, left, right } => {
+                        let op_ok = op == .Gt
+                        let left_ok = match pm.exprs[left.idx.to_u64()] {
+                            .Binary { op: lop, .. } => lop == .Lt,
+                            _ => false,
+                        }
+                        let right_ok = match pm.exprs[right.idx.to_u64()] {
+                            .Ident { name } => name == "c",
+                            _ => false,
+                        }
+                        op_ok && left_ok && right_ok
+                    }
+                    _ => false,
+                }
+            } else if mode == 2 {
+                // Dual comparison with grouped RHS: a < b && c > (d)
+                let k = (t.draw<u8>() % 9) + 1
+                let src = "a < b && c > (d + $k);\n"
+                let .Ok(pm) = vein.fe.parse_module("prop.ts", src) else {
+                    return false
+                }
+                if pm.top_stmts.len() != 1 {
+                    return false
+                }
+                let .ExprStmt { expr } = pm.stmts[pm.top_stmts[0].idx.to_u64()] else {
+                    return false
+                }
+                match pm.exprs[expr.idx.to_u64()] {
+                    .Binary { op, left, right } => {
+                        let is_and = op == .LogicalAnd
+                        let is_lt = match pm.exprs[left.idx.to_u64()] {
+                            .Binary { op: lop, .. } => lop == .Lt,
+                            _ => false,
+                        }
+                        let is_gt = match pm.exprs[right.idx.to_u64()] {
+                            .Binary { op: rop, .. } => rop == .Gt,
+                            _ => false,
+                        }
+                        is_and && is_lt && is_gt
+                    }
+                    _ => false,
+                }
+            } else {
+                // Chained comparison with arithmetic and grouped RHS: a < b + k > (c)
+                let k = (t.draw<u8>() % 9) + 1
+                let src = "a < b + $k > (c);\n"
+                let .Ok(pm) = vein.fe.parse_module("prop.ts", src) else {
+                    return false
+                }
+                if pm.top_stmts.len() != 1 {
+                    return false
+                }
+                let .ExprStmt { expr } = pm.stmts[pm.top_stmts[0].idx.to_u64()] else {
+                    return false
+                }
+                match pm.exprs[expr.idx.to_u64()] {
+                    .Binary { op, left, right } => {
+                        let op_ok = op == .Gt
+                        let left_ok = match pm.exprs[left.idx.to_u64()] {
+                            .Binary { op: lop, .. } => lop == .Lt,
+                            _ => false,
+                        }
+                        let right_ok = match pm.exprs[right.idx.to_u64()] {
+                            .Ident { name } => name == "c",
+                            _ => false,
+                        }
+                        op_ok && left_ok && right_ok
+                    }
+                    _ => false,
+                }
+            }
+        },
+    )
+}
+
+test "FE parallel parse_modules_parallel matches sequential parse_module bit-for-bit" {
+    let sources: Vec<(str, str)> = [
+        ("m0.ts", "export const a: number = 0x10 + 0b1010 + 0o17 + 1.5e2;\n"),
+        ("m1.ts", "export function id<T extends Foo>(x: T): T { return x; }\n"),
+        ("m2.ts", "export const f = <T extends Bar, U = number>(x: T, y: U): boolean => a < b && c > (d);\n"),
+        ("m3.ts", "export class Vec2 { x: number = 1; #priv: string = \"hi\"; constructor(x: number) { this.x = x; } static zero(): Vec2 { return new Vec2(0); } }\n"),
+        ("m4.ts", "/** @dynamic */\nexport class DynBox { v: Uint8Array = new Uint8Array(4); }\n"),
+        ("m5.ts", "export interface Shape<T> { value: T; }\nexport type Cond<T> = T extends string ? number : boolean;\n"),
+        ("m6.ts", "export const arr = [1, , 3];\nexport const obj = { a, b: 2, get x() { return 1; }, set x(v: number) {}, [k]: v };\n"),
+        ("m7.ts", "export async function load(u: string): Promise<string> { return await fetch(u) as string; }\n"),
+        ("m8.ts", r#"export const s = "\uD83D\uDE00\uD800\uDC01";
+export const t = `a${`b${1 + 2}`}c`;
+"#),
+        ("m9.ts", "export function ctrl(xs: number[]): number { outer: for (const x of xs) { if (x < 0) continue outer; switch (x) { case 1: break; default: return x; } } try { throw new Error(\"e\"); } catch (e) { return 0; } finally {} }\n"),
+        ("m10.cjs", "const dep = require(\"./dep\");\nmodule.exports = { dep };\n"),
+        ("m11.ts", "const enum Bad { A = 1 }\n"),
+        ("m12.ts", "eval(\"1+1\");\n"),
+        ("m13.ts", "with (obj) { x = 1; }\n"),
+        ("m14.ts", "const x = require(dynPath);\n"),
+        ("m15.ts", "namespace RuntimeNs { export const v = 1; }\n"),
+    ]
+
+    let seq_out: Vec<Result<vein.fe.ParsedModule, vein.fe.FeDiagnostic>> = []
+    for (p, s) in sources {
+        seq_out.push(vein.fe.parse_module(p, s))
+    }
+
+    let par_out = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        vein.fe.parse_modules_parallel(sources)
+    }
+
+    assert par_out.len() == seq_out.len()
+    let i = 0u64
+    loop {
+        if i >= seq_out.len() {
+            break
+        }
+        assert par_out[i] == seq_out[i]
+        i = i + 1
+    }
+}
+
+test "FE syntax, UTF-8 surrogate pair merge / lone surrogate normalization, shallow hints, and @dynamic" {
+    let src = r#"
+const hexNum = 0xff;
+const binNum = 0b1010;
+const octNum = 0o77;
+const sciNum = 1.25e2;
+const emoji = "\uD83D\uDE00";
+const loneHi = "\uD800";
+const loneLo = "\uDC00";
+const tpl = `a${`b${hexNum}`}c`;
+const sparse = [1, , 3];
+const obj = { a, b: 2, get x() { return 1; }, set x(v: number) {}, [k]: v };
+const arrow = <T extends Base>(x: T, n: number, s: string, ok: boolean, buf: Uint8Array, list: number[], pt: Point): Point => pt;
+const opt = obj?.a?.[0]?.(1) ?? (hexNum as number) satisfies number;
+const nonNull = obj!;
+
+function isStr(x: unknown): x is string {
+    return typeof x === "string";
+}
+
+interface Ignored<T> {
+    readonly [K in keyof T]-?: T[K];
+}
+type Cond<T> = T extends Array<infer U> ? U : never;
+declare namespace AmbientOnly {
+    export const ok: number;
+}
+
+class Sealed extends Base {
+    field: number = 1;
+    #priv = 2;
+    constructor(v: number) {
+        super();
+        this.field = v;
+    }
+    m(): string { return "ok"; }
+    static s(): boolean { return true; }
+}
+
+/** @dynamic */
+class OpenClass {
+    tag: string = "dyn";
+}
+"#
+    let .Ok(pm) = vein.fe.parse_module("syntax.ts", src) else {
+        assert false
+        return
+    }
+
+    // Verify numeric literals
+    let .VarDecl { init: .Some(hex_e), .. } = pm.stmts[pm.top_stmts[0].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[hex_e.idx.to_u64()] == .NumberLit { bits: std.f64.to_bits(255.0) }
+
+    let .VarDecl { init: .Some(bin_e), .. } = pm.stmts[pm.top_stmts[1].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[bin_e.idx.to_u64()] == .NumberLit { bits: std.f64.to_bits(10.0) }
+
+    let .VarDecl { init: .Some(oct_e), .. } = pm.stmts[pm.top_stmts[2].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[oct_e.idx.to_u64()] == .NumberLit { bits: std.f64.to_bits(63.0) }
+
+    let .VarDecl { init: .Some(sci_e), .. } = pm.stmts[pm.top_stmts[3].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[sci_e.idx.to_u64()] == .NumberLit { bits: std.f64.to_bits(125.0) }
+
+    // Verify surrogate pair merge (`\uD83D\uDE00` -> `😀`) and lone surrogate -> `U+FFFD`
+    let .VarDecl { init: .Some(emoji_e), .. } = pm.stmts[pm.top_stmts[4].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[emoji_e.idx.to_u64()] == .StringLit { value: std.text.from_scalar(0x1F600) }
+
+    let .VarDecl { init: .Some(hi_e), .. } = pm.stmts[pm.top_stmts[5].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[hi_e.idx.to_u64()] == .StringLit { value: std.text.from_scalar(0xFFFD) }
+
+    let .VarDecl { init: .Some(lo_e), .. } = pm.stmts[pm.top_stmts[6].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[lo_e.idx.to_u64()] == .StringLit { value: std.text.from_scalar(0xFFFD) }
+
+    // Verify nested template literal
+    let .VarDecl { init: .Some(tpl_e), .. } = pm.stmts[pm.top_stmts[7].idx.to_u64()] else { assert false; return }
+    assert pm.exprs[tpl_e.idx.to_u64()] is .TemplateLit { quasis, exprs } && quasis.len() == 2 && exprs.len() == 1
+
+    // Verify sparse array hole `[1, , 3]`
+    let .VarDecl { init: .Some(arr_e), .. } = pm.stmts[pm.top_stmts[8].idx.to_u64()] else { assert false; return }
+    let .ArrayLit { elems, .. } = pm.exprs[arr_e.idx.to_u64()] else { assert false; return }
+    assert elems.len() == 3 && elems[0] is .Some(_) && elems[1] is .None && elems[2] is .Some(_)
+
+    // Verify object literal with shorthand, init, getter, setter, and computed key
+    let .VarDecl { init: .Some(obj_e), .. } = pm.stmts[pm.top_stmts[9].idx.to_u64()] else { assert false; return }
+    let .ObjectLit { props } = pm.exprs[obj_e.idx.to_u64()] else { assert false; return }
+    assert props.len() == 5 && props[2].kind == .Getter && props[3].kind == .Setter && props[4].key is .Computed { .. }
+
+    // Verify generic arrow function shallow type hints
+    let .VarDecl { init: .Some(arrow_e), .. } = pm.stmts[pm.top_stmts[10].idx.to_u64()] else { assert false; return }
+    let .ArrowFn { decl: arrow_d } = pm.exprs[arrow_e.idx.to_u64()] else { assert false; return }
+    let .Func { decl: afn } = pm.decls[arrow_d.idx.to_u64()] else { assert false; return }
+    assert afn.is_arrow && afn.params.len() == 7
+    assert afn.params[1].type_hint == .Number
+    assert afn.params[2].type_hint == .String
+    assert afn.params[3].type_hint == .Boolean
+    assert afn.params[4].type_hint == .Uint8Array
+    assert afn.params[5].type_hint == .Array
+    assert afn.params[6].type_hint == .NamedClass { name: "Point" }
+    assert afn.return_hint == .NamedClass { name: "Point" }
+
+    // Verify Sealed vs @dynamic class metadata
+    let saw_sealed = false
+    let saw_dynamic = false
+    for d in pm.decls {
+        if d is .Class { decl } {
+            if decl.name == "Sealed" {
+                saw_sealed = !decl.is_dynamic && decl.super_name == .Some("Base") && decl.members.len() == 5
+            }
+            if decl.name == "OpenClass" {
+                saw_dynamic = decl.is_dynamic && decl.members.len() == 1
+            }
+        }
+    }
+    assert saw_sealed && saw_dynamic
+}
+
+test "FE T4 and T5 fail-loud diagnostics report exact error codes, line:col, and repair hints" {
+    // T4: const enum
+    let r_const_enum = vein.fe.parse_module("t4_enum.ts", "\nexport const enum Mode { Fast = 1 }\n")
+    assert r_const_enum is .Err(d) && d.code == .ConstEnumUnsupported && d.line == 2 && d.col == 8 && d.hint.len() > 0
+
+    // T4: runtime namespace value merging
+    let r_ns = vein.fe.parse_module("t4_ns.ts", "namespace Foo {\n  export const x = 1;\n}\n")
+    assert r_ns is .Err(d) && d.code == .NamespaceValueUnsupported && d.line == 1 && d.col == 1 && d.hint.len() > 0
+
+    // T4: experimental parameter decorator and class decorator
+    let r_pdec = vein.fe.parse_module("t4_pdec.ts", "function f(@inject x: number) { return x; }\n")
+    assert r_pdec is .Err(d) && d.code == .LegacyDecoratorUnsupported && d.line == 1 && d.col == 12 && d.hint.len() > 0
+
+    let r_cdec = vein.fe.parse_module("t4_cdec.ts", "@sealed\nclass C {}\n")
+    assert r_cdec is .Err(d) && d.code == .LegacyDecoratorUnsupported && d.line == 1 && d.col == 1
+
+    // T5: direct eval(...)
+    let r_eval = vein.fe.parse_module("t5_eval.ts", "const x = 1;\neval(\"x + 1\");\n")
+    assert r_eval is .Err(d) && d.code == .EvalUnsupported && d.line == 2 && d.col == 5 && d.hint.len() > 0
+
+    // T5: with (...)
+    let r_with = vein.fe.parse_module("t5_with.ts", "with (obj) { a = 1; }\n")
+    assert r_with is .Err(d) && d.code == .WithUnsupported && d.line == 1 && d.col == 1 && d.hint.len() > 0
+
+    // T5: dynamic require(expr)
+    let r_dyn_req = vein.fe.parse_module("t5_req.ts", "const p = \"./a\";\nconst m = require(p);\n")
+    assert r_dyn_req is .Err(d) && d.code == .DynamicRequireUnsupported && d.line == 2 && d.col == 18 && d.hint.len() > 0
+
+    let r_concat_req = vein.fe.parse_module("t5_req2.ts", "require(\"./\" + name);\n")
+    assert r_concat_req is .Err(d) && d.code == .DynamicRequireUnsupported && d.line == 1 && d.col == 8
+
+    // T5: legacy octal literal & string escape
+    let r_oct_num = vein.fe.parse_module("t5_oct.ts", "const n = 077;\n")
+    assert r_oct_num is .Err(d) && d.code == .LegacyOctalUnsupported && d.line == 1 && d.col == 11
+
+    let r_oct_str = vein.fe.parse_module("t5_oct2.ts", "const s = \"\\07\";\n")
+    assert r_oct_str is .Err(d) && d.code == .LegacyOctalUnsupported && d.line == 1 && d.col == 12
+
+    // T5: strict eval / arguments assignment or declaration
+    let r_eval_assign = vein.fe.parse_module("t5_strict1.ts", "eval = 1;\n")
+    assert r_eval_assign is .Err(d) && d.code == .StrictEvalArgsAssign && d.line == 1 && d.col == 6
+
+    let r_args_decl = vein.fe.parse_module("t5_strict2.ts", "let arguments = 2;\n")
+    assert r_args_decl is .Err(d) && d.code == .StrictEvalArgsAssign && d.line == 1 && d.col == 5
+}
+
+test "FE linker: TS1484 across export * chains (with cycles), import type erasure, and R09 lazy CJS" {
+    // 1. Type-only import across chained cyclic `export *` must trigger TS1484 at exact import line:col
+    let .Ok(bad_map) = parse_map_mem([
+        ("entry.ts", "\nimport { OnlyType } from \"./barrel\";\nexport const v = 1;\n"),
+        ("barrel.ts", "export * from \"./mid\";\n"),
+        ("mid.ts", "export * from \"./barrel\";\nexport * from \"./leaf\";\n"),
+        ("leaf.ts", "export interface OnlyType { id: number; }\nexport const realVal = 42;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    let bad_link = vein.fe.link_modules_in_memory("entry.ts", bad_map)
+    assert bad_link is .Err(d) && d.code == .Ts1484TypeOnlyImport && d.file == "entry.ts" && d.line == 2 && d.col == 10
+
+    // 2. Valid value re-export through the same cyclic `export *` chain + `import type` erasure passes
+    let .Ok(good_map) = parse_map_mem([
+        ("entry.ts", "import { realVal, type OnlyType } from \"./barrel\";\nimport type { OnlyType as T2 } from \"./leaf\";\nexport function use(x: OnlyType, y: T2): number { return realVal; }\n"),
+        ("barrel.ts", "export * from \"./mid\";\n"),
+        ("mid.ts", "export * from \"./barrel\";\nexport * from \"./leaf\";\n"),
+        ("leaf.ts", "export interface OnlyType { id: number; }\nexport const realVal = 42;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    let .Ok(good_prog) = vein.fe.link_modules_in_memory("entry.ts", good_map) else {
+        assert false
+        return
+    }
+    assert good_prog.modules.len() == 4
+    assert good_prog.cjs_factories.len() == 0
+
+    // 3. `export type { X } from "./src"` blocks non-type `import { X }` with TS1484
+    let .Ok(reexp_type_map) = parse_map_mem([
+        ("entry.ts", "import { Foo } from \"./re\";\n"),
+        ("re.ts", "export type { Foo } from \"./src\";\n"),
+        ("src.ts", "export const Foo = 123;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", reexp_type_map) is .Err(d) && d.code == .Ts1484TypeOnlyImport && d.line == 1
+
+    // 4. Forward local type export `export { LocalT }; interface LocalT {}` triggers TS1484
+    let .Ok(fwd_map) = parse_map_mem([
+        ("entry.ts", "import { LocalT } from \"./fwd\";\n"),
+        ("fwd.ts", "export { LocalT };\ninterface LocalT { a: string; }\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", fwd_map) is .Err(d) && d.code == .Ts1484TypeOnlyImport
+
+    // 5. R09: conditional `if (false) require("./broken")` stays inside IfStmt and is NEVER hoisted into ESM static deps
+    let .Ok(cjs_map) = parse_map_mem([
+        ("entry.ts", r#"
+import { helper } from "./helper";
+export function run(): number {
+    if (false) {
+        const b = require("./broken");
+        return b.v;
+    }
+    const a = require("./cyc_a");
+    return helper(a.n);
+}
+"#),
+        ("helper.ts", "export function helper(x: number): number { return x + 1; }\n"),
+        ("broken.cjs", "throw new Error(\"must not evaluate eagerly\");\nmodule.exports = { v: 1 };\n"),
+        ("cyc_a.cjs", "exports.n = 1;\nconst b = require(\"./cyc_b\");\nexports.b = b;\n"),
+        ("cyc_b.cjs", "const a = require(\"./cyc_a\");\nmodule.exports = { seen: a.n };\n"),
+    ]) else {
+        assert false
+        return
+    }
+    let .Ok(cjs_prog) = vein.fe.link_modules_in_memory("entry.ts", cjs_map) else {
+        assert false
+        return
+    }
+    // Only entry.ts + helper.ts are in static ESM eval order; none of the 3 CJS modules may be hoisted!
+    assert cjs_prog.esm_eval_order.len() == 2
+    assert cjs_prog.cjs_factories.len() == 3
+
+    let entry_mod = cjs_prog.modules[0]
+    assert entry_mod.esm_deps.len() == 1
+    // Verify `broken.cjs` RequireCall remains nested inside the IfStmt inside `run`
+    let found_if_require = false
+    for d in entry_mod.module.decls {
+        if d is .Func { decl } && decl.name == "run" {
+            let first_stmt = entry_mod.module.stmts[decl.body[0].idx.to_u64()]
+            if first_stmt is .IfStmt { then_branch, .. } {
+                let blk = entry_mod.module.stmts[then_branch.idx.to_u64()]
+                if blk is .Block { stmts } && stmts.len() >= 1 {
+                    if entry_mod.module.stmts[stmts[0].idx.to_u64()] is .VarDecl { init: .Some(init_id), .. } {
+                        if entry_mod.module.exprs[init_id.idx.to_u64()] is .RequireCall { target_mod_id, specifier } {
+                            found_if_require = specifier == "./broken" && cjs_prog.modules[target_mod_id.to_u64()].kind == .Cjs
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert found_if_require
+}
+
+test "FE disk check_entry_file resolves relative ESM, node_modules CJS, and catches TS1484" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = try {
+            std.r#test.TempDir.with_prefix("vein_fe_disk_")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let nm_dir = std.path.join(dir, "node_modules")
+        let pkg_dir = std.path.join(nm_dir, "tiny_pkg")
+        let created = try {
+            std.sys.Fs.create_dir(nm_dir)?
+            std.sys.Fs.create_dir(pkg_dir)?
+            std.sys.write_text(
+                std.path.join(dir, "main.ts"),
+                "import { doubleVal } from \"./util\";\nimport type { Cfg } from \"./util\";\nexport function run(c: Cfg): number {\n  if (false) { const p = require(\"tiny_pkg\"); return p.k; }\n  return doubleVal(c.n);\n}\n",
+            )?
+            std.sys.write_text(
+                std.path.join(dir, "util.ts"),
+                "export interface Cfg { n: number; }\nexport function doubleVal(x: number): number { return x * 2; }\n",
+            )?
+            std.sys.write_text(
+                std.path.join(pkg_dir, "index.js"),
+                "module.exports = { k: 7 };\n",
+            )?
+            std.sys.write_text(
+                std.path.join(dir, "bad.ts"),
+                "import { Cfg } from \"./util\";\n",
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert created
+
+        let ok_res = vein.fe.check_entry_file(std.path.join(dir, "main.ts"))
+        assert ok_res is .Ok(prog) && prog.modules.len() == 3 && prog.cjs_factories.len() == 1 && prog.esm_eval_order.len() == 2
+
+        let bad_res = vein.fe.check_entry_file(std.path.join(dir, "bad.ts"))
+        assert bad_res is .Err(d) && d.code == .Ts1484TypeOnlyImport && d.line == 1
+    }
+}
