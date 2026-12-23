@@ -8,14 +8,45 @@ pub struct NativeRunResult {
     pub stderr: str
 }
 
-/// Builds `libvein_rt.a` and its C header `vein_rt.h` inside `out_dir` from the workspace root.
-pub fn build_runtime_staticlib(
+/// Three-tier single-archive runtime linking ladder preventing duplicate `std.rt` symbols
+/// while preserving minimal ~68 KB Tier 0 binaries (`doctor` / `hello`).
+@derive(Copy, Eq, Show)
+pub enum RtTier {
+    Core
+    Regex
+    Io
+}
+
+/// Selects the minimal self-contained single-archive runtime tier required by `prog`.
+pub fn rt_tier_of_program(prog: vein.ir.MirProgram) -> RtTier {
+    if prog.uses_io_ext {
+        .Io
+    } else if prog.uses_regexp {
+        .Regex
+    } else {
+        .Core
+    }
+}
+
+/// Returns the Blood package name and archive stem for `tier`.
+pub fn rt_tier_pkg_name(tier: RtTier) -> str {
+    match tier {
+        .Core => "vein_rt",
+        .Regex => "vein_regex",
+        .Io => "vein_io",
+    }
+}
+
+/// Builds the self-contained single static library for `tier` (`libvein_{rt,regex,io}.a`) inside `out_dir`.
+pub fn build_runtime_staticlib_for_tier(
     workspace_dir: str,
     out_dir: str,
+    tier: RtTier,
 ) -> Result<(str, str), str> needs { std.sys.Process } {
-    let lib_path = std.path.join(out_dir, "libvein_rt.a")
-    let hdr_path = std.path.join(out_dir, "vein_rt.h")
-    let last_err: str = "blood build vein_rt failed"
+    let pkg_name = rt_tier_pkg_name(tier)
+    let lib_path = std.path.join(out_dir, "lib$pkg_name.a")
+    let hdr_path = std.path.join(out_dir, "$pkg_name.h")
+    let last_err: str = "blood build $pkg_name failed"
     for attempt in 0u64..16u64 {
         let frozen_cmd = std.sys.Command {
             program: "blood",
@@ -23,7 +54,7 @@ pub fn build_runtime_staticlib(
                 "build",
                 "--release",
                 "--frozen",
-                "vein_rt",
+                pkg_name.clone(),
                 "--emit",
                 "staticlib",
                 "--emit-header",
@@ -50,7 +81,7 @@ pub fn build_runtime_staticlib(
             args: [
                 "build",
                 "--release",
-                "vein_rt",
+                pkg_name.clone(),
                 "--emit",
                 "staticlib",
                 "--emit-header",
@@ -66,12 +97,12 @@ pub fn build_runtime_staticlib(
         let res = try {
             std.sys.Process.run_status(cmd)?
         } catch {
-            std.sys.IoError { .. } => return .Err("failed to spawn blood build vein_rt")
+            std.sys.IoError { .. } => return .Err("failed to spawn blood build $pkg_name")
         }
         match res.status {
             .Code { code } if code == 0 => return .Ok((lib_path, hdr_path)),
             _ => {
-                last_err = "blood build vein_rt failed: ${res.stderr}"
+                last_err = "blood build $pkg_name failed: ${res.stderr}"
                 if attempt + 1 < 16 && (res.stderr.contains("superseded") || res.stderr.contains("owner")) {
                     continue
                 }
@@ -80,6 +111,14 @@ pub fn build_runtime_staticlib(
         }
     }
     .Err(last_err)
+}
+
+/// Builds `libvein_rt.a` and its C header `vein_rt.h` inside `out_dir` from the workspace root.
+pub fn build_runtime_staticlib(
+    workspace_dir: str,
+    out_dir: str,
+) -> Result<(str, str), str> needs { std.sys.Process } {
+    build_runtime_staticlib_for_tier(workspace_dir, out_dir, .Core)
 }
 
 /// Compiles one or more `.ll` / `.c` inputs against `libvein_rt.a` using `clang -O2` + dead stripping.

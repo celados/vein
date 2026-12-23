@@ -27,6 +27,17 @@ priv linear struct ManagedHttpServer {
 }
 
 priv fn io_ext_set_js_error(mut ctx: vein.abi.VmCtx, msg: str) needs { SysMem, std.Unsafe } {
+    if aot_has_realm(ctx) {
+        let kind: u32 = if msg.starts_with("RangeError:") || msg.contains("out of range") {
+            2
+        } else if msg.starts_with("TypeError:") {
+            1
+        } else {
+            0
+        }
+        aot_raise_js_error(mut ctx, kind, msg)
+        return
+    }
     if ctx.heap_base != 0 {
         let raw = std.bytes.of_str(msg)
         if alloc_usv_string(mut ctx, raw.view_of()) is .Some(sid) {
@@ -567,6 +578,17 @@ pub fn gzip_decompress_rooted(
     io_ext_alloc_u8_view(mut ctx, out.view_of())
 }
 
+/// Encodes a rooted `KIND_STRING` (or copies bytes) into a `Uint8Array` view (`MayGC`).
+pub fn utf8_encode_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    io_ext_alloc_u8_view(mut ctx, raw.view_of())
+}
+
 /// Copies a rooted `ArrayBuffer` or `TypedView` into a UTF-8 `KIND_STRING` (`MayGC`).
 pub fn bytes_to_utf8_string_rooted(
     mut ctx: vein.abi.VmCtx,
@@ -917,7 +939,11 @@ priv fn read_http_request_from_fd(
         if !head_done {
             match http.next_head(rx.view_of(), mut last_scan, http.ConnLimits { max_body: DEFAULT_HTTP_MAX_BODY }) {
                 .More => (),
-                .Refused { .. } => return .None,
+                .Refused { .. } => {
+                    let bad_reply: [u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    let _ = try { std.sys.Net.send(fd, bad_reply)?; true } catch { std.sys.IoError { .. } => false }
+                    return .None
+                }
                 .Whole { head, end } => {
                     head_done = true
                     parsed_head = .Some(head)

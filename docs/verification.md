@@ -2,44 +2,52 @@
 type: Runbook
 title: Vein Verification Harness Runbook
 description: >
-  冷启动 Agent 驱动 Vein CLI、微内核运行时静态库与四层 Oracle 验证套件的标准启动、体检、驱动、取证与清理流程。
+  冷启动 Agent 驱动 Vein CLI、三层单静态库运行时与 L0–L3 四层 Oracle 验证套件的标准启动、体检、驱动、取证与清理流程。
 when: >
-  修改 abi/、rt/、vein/ 任何源码后验证真实产物，或在合并 PR 前做独立端到端验收时。
+  修改 abi/、rt/、regex_rt/、io_rt/、vein/ 任何源码后验证真实产物，或在合并 PR 前做独立端到端验收时。
 ---
 
 # Vein Verification Harness
 
 ## Launch
 
-- 构建 `vein` CLI 与 `libvein_rt.a` 静态库（无后台常驻守护进程，所有运行彼此目录隔离）：
+- 构建 `vein` CLI 与三层单静态库运行时（Tier 0 `vein_rt`、Tier 1 `vein_regex`、Tier 2 `vein_io` 按需单归档链接，杜绝双 `staticlib` 重复 `std.rt` 符号）：
   - `mkdir -p target`
   - `blood build vein -o target/vein`
-  - `blood build vein_rt --emit staticlib --emit-header target/vein_rt.h -o target/libvein_rt.a`
-- 就绪判定：`./target/vein` 退出码为 `0` 且输出 `vein 0.1.0 (m0 foundation, canon_nan=9221120237041090560)`。
+- 运行真实端到端 TS 应用（CLI 自动按 `MirProgram` 特性选择 Tier 0/1/2 并两级 BLAKE3 缓存 `.vein-cache/`）：
+  - `./target/vein build examples/cli_log_analyzer.ts -o target/cli_log_analyzer && ./target/cli_log_analyzer --tz-offset 28800 --filter 'INFO|ERROR'`
+  - `./target/vein build examples/http_sqlite_service.ts -o target/http_sqlite_service`
 
 ## Doctor
 
-- 只读端到端工具链与原生产物自检（在独立临时目录编译、剥离符号、检查无 C++ `libunwind` 并运行最小 PIE）：
+- 只读端到端工具链与 Tier 0 纯核原生产物自检（编译、剥离符号、检查无 C++ `libunwind` 并运行最小 PIE）：
   - `./target/vein doctor`
-- 合格标准：退出码为 `0`，输出 `vein doctor: ok (stripped PIE = <bytes> bytes, ...)` 且 `<bytes> < 81920`（`< 80 KB`）。
+- 合格标准：退出码为 `0`，输出 `vein doctor: ok (stripped PIE = <bytes> bytes, ...)` 且 `<bytes> < 81920`（`< 80 KB`，实测 `68,208 bytes`，证明 `regex_rt` / `io_rt` 未污染 Tier 0 纯核体积）。
 
 ## Drive
 
-- 全量四层门禁与类型/所有权/Lint 检查：
-  - `blood check abi/ rt/ vein/`
-  - `blood test --all-reaching`
-  - `blood lint abi/ rt/ vein/`
+- 全量 5-crate 类型/所有权/Lint 与 L0–L3 四层门禁：
+  - `blood check abi/ rt/ regex_rt/ io_rt/ vein/`
+  - `blood lint abi/ rt/ regex_rt/ io_rt/ vein/`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --show-output --timeout 900`
+- 定向运行 M3 端到端与四路差分测试：
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600`
 - 扩大随机探索种子扫掠（L1 双种子 `AbstractGraphModel` 精化对拍）：
   - `blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32`
 
 ## Evidence
 
-- 必留四项真实产物证据（禁止仅凭编译通过宣布完成）：
-  - `blood test --all-reaching` 全部套件 `failed=0 refused=0`（覆盖 L0 262,144 + 10,000 `BoxF64` 样本、23 字段三方 `offsetof` 对齐、`101` Trap 立即熔断、同帧 `catch` 移动 GC 与 64 KiB 栈余量 `RangeError`、L1 12,800 步精化 + 8 站点 `ReachTracker` + 6 变异 `verify.assert_all_break` + 10,000 步原生 `clang -O2` 帧压测）。
-  - `blood lint abi/ rt/ vein/` 输出 `ok: 0 lint findings`。
-  - `./target/vein doctor` 实测 `stripped PIE` 字节数 `< 81920`。
-  - `metrics/blood-agent-friction.jsonl` 记录本次迭代真实遇到的 Blood 诊断与解决耗时。
+- 必留五项真实产物证据（禁止仅凭编译通过宣布完成）：
+  - `blood test --all-reaching` 全部套件 `failed=0 skipped=0 refused=0`：
+    - L0：`BoxF64` 262,144 + 10,000 样本、23 字段三方 `offsetof` 对齐、101 Trap 熔断、同帧 `catch` 移动 GC 与 64 KiB 栈余量 `RangeError`；
+    - L1：Semispace + GenImmix（Nursery/Immix/512B Card Table/`los_dirty_set`）精化对拍、`ReachTracker`、变异注入 `verify.assert_all_break` 与 10,000 步原生 `clang -O2` 帧压测；
+    - L2：隔离 Realm 四路差分（`Node == MIR VM == AOT Normal == AOT StressMoveAll`），覆盖 `R04–R10`、两级 BLAKE3 缓存失效测试与 M3 JS `/u` RegExp + `String.prototype.*` + `setTimeout`/`clearTimeout`/`Promise` 微任务时序；
+    - M3 E2E：`examples/cli_log_analyzer.ts`（`< 1.5 MB` 剥离 PIE 且与 Node JSON 100% 一致）与 `examples/http_sqlite_service.ts`（真实 TCP HTTP/1.1 + WAL SQLite `RETURNING` + `/u` 正则过滤 + gzip 解压校验 + 持久化重开验真）。
+  - `blood lint abi/ rt/ regex_rt/ io_rt/ vein/` 输出 `ok: 0 lint findings`。
+  - `./target/vein doctor` 实测 Tier 0 `stripped PIE < 81,920 bytes`。
+  - `docs/report-blood-vein-evaluation.md` 留存 28 库真实兼容性审计、L3 同机多引擎配对基准与 Blood 语言工程评估。
+  - `metrics/blood-agent-friction.jsonl` 记录 M0–M3 真实 Blood 诊断与解决耗时。
 
 ## Cleanup
 
-- 每个原生编译测试与 `vein doctor` 均使用 `std.r#test.TempDir` 自动回收临时文件；工作目录构建产物保留在 gitignore 的 `target/` 下，无需按进程名清理任何后台进程。
+- 每个原生编译测试与 `vein doctor` 均使用 `std.r#test.TempDir` 自动回收临时文件；提交前清理 `target/` 与 `.vein-cache/`，保持工作区 `git status` 干净。

@@ -46,6 +46,7 @@ priv struct VmObject {
 priv struct VmArray {
     pub proto: Option<vein.abi.ObjId>
     pub elems: Vec<vein.abi.Val>
+    pub extra_props: Vec<VmPropEntry>
 }
 
 priv struct VmEnv {
@@ -91,6 +92,7 @@ priv struct VmPromiseReaction {
 priv struct VmPromise {
     pub state: VmPromiseState
     pub reactions: Vec<VmPromiseReaction>
+    pub handled: bool
 }
 
 @derive(Copy, Eq)
@@ -103,6 +105,7 @@ priv enum HeapRef {
     BuiltinFn(u64)
     Err(u64)
     Promise(u64)
+    BytesView(u64)
 }
 
 @derive(Copy, Eq)
@@ -316,11 +319,19 @@ pub struct MirVm {
     priv esm_bindings: Vec<Vec<vein.abi.Val>>
     priv cjs_states: Vec<CjsModState>
     priv logs: Vec<vein.abi.Val>
+    priv log_lines: Vec<str>
     priv realm_protos: Vec<Option<vein.abi.ObjId>>
     priv next_symbol_id: u32
     priv step_count: u64
     priv max_call_depth: u64
     priv max_steps: u64
+    priv argv: Vec<str>
+    priv bytes_views: Vec<Vec<u8>>
+    priv regexps: Vec<vein.rt.CompiledRegExp>
+    priv io_loop: u64
+    priv sqlite_reg: u64
+    priv tz_handles: Vec<u64>
+    priv http_servers: Vec<u64>
 }
 
 /// Initializes a fresh isolated `MirVm` Realm for `prog`.
@@ -336,7 +347,7 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         esm.push(move slots)
         cjs.push(.Unloaded)
     }
-    let protos: Vec<Option<vein.abi.ObjId>> = [.None, .None, .None, .None, .None, .None]
+    let protos: Vec<Option<vein.abi.ObjId>> = [.None, .None, .None, .None, .None, .None, .None, .None, .None, .None, .None]
     MirVm {
         heap_refs: [],
         strs: [],
@@ -361,12 +372,44 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         esm_bindings: esm,
         cjs_states: cjs,
         logs: [],
+        log_lines: [],
         realm_protos: protos,
         next_symbol_id: 16,
         step_count: 0,
         max_call_depth: DEFAULT_MAX_CALL_DEPTH,
         max_steps: DEFAULT_MAX_STEPS,
+        argv: [],
+        bytes_views: [],
+        regexps: [],
+        io_loop: 0,
+        sqlite_reg: 0,
+        tz_handles: [],
+        http_servers: [],
     }
+}
+
+/// Returns the formatted console output lines collected during VM execution.
+pub fn MirVm.console_lines(vm: MirVm) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..vm.log_lines.len() {
+        out.push(vm.log_lines[i].clone())
+    }
+    out
+}
+
+/// Returns the first unhandled Promise rejection message, if any.
+pub fn MirVm.first_unhandled_rejection(vm: MirVm) -> Option<str> {
+    for i in 0u64..vm.promises.len() {
+        if vm.promises[i].state is .Rejected(rv) && !vm.promises[i].handled {
+            return .Some(val_to_str(vm, rv))
+        }
+    }
+    .None
+}
+
+/// Formats any VM value to its CLI display string.
+pub fn MirVm.format_val_str(vm: MirVm, v: vein.abi.Val) -> str {
+    val_to_str(vm, v)
 }
 
 /// Returns the number of captured `Log` entries recorded during VM execution.
@@ -477,7 +520,7 @@ priv fn alloc_class_obj(
 
 priv fn alloc_arr(mut vm: MirVm, proto: Option<vein.abi.ObjId>, move elems: Vec<vein.abi.Val>) -> vein.abi.ObjId {
     let idx = vm.arrs.len()
-    vm.arrs.push(VmArray { proto, elems: move elems })
+    vm.arrs.push(VmArray { proto, elems: move elems, extra_props: [] })
     push_heap_ref(mut vm, .Arr(idx))
 }
 
@@ -511,6 +554,7 @@ priv fn alloc_promise(mut vm: MirVm, state: VmPromiseState) -> vein.abi.ObjId {
     vm.promises.push(VmPromise {
         state,
         reactions: [],
+        handled: false,
     })
     push_heap_ref(mut vm, .Promise(idx))
 }
@@ -943,7 +987,26 @@ priv fn realm_proto_idx(kind: RealmProtoKind) -> u64 {
         .Function => 3,
         .Promise => 4,
         .Error => 5,
+        .RegExp => 6,
+        .TypeError => 7,
+        .RangeError => 8,
+        .SyntaxError => 9,
+        .ReferenceError => 10,
     }
+}
+
+priv fn vm_error_proto_of(vm: MirVm, kind: MirErrorKind) -> Option<vein.abi.ObjId> {
+    let idx: u64 = match kind {
+        .TypeError => 7,
+        .RangeError => 8,
+        .SyntaxError => 9,
+        .ReferenceError => 10,
+        .Error => 5,
+    }
+    if idx < vm.realm_protos.len() && vm.realm_protos[idx] is .Some(sp) {
+        return .Some(sp)
+    }
+    if vm.realm_protos[5] is .Some(p5) { .Some(p5) } else { vm.realm_protos[0] }
 }
 
 priv fn prop_key_from_val(vm: MirVm, v: vein.abi.Val) -> str {
@@ -1206,7 +1269,7 @@ priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
         .Closure(ci) => if vm.closures[ci].proto is .Some(p) { .Some(p) } else if vm.realm_protos[3] is .Some(p3) { .Some(p3) } else { vm.realm_protos[0] },
         .Str(_) => if vm.realm_protos[2] is .Some(p2) { .Some(p2) } else { vm.realm_protos[0] },
         .Promise(_) => if vm.realm_protos[4] is .Some(p4) { .Some(p4) } else { vm.realm_protos[0] },
-        .Err(_) => if vm.realm_protos[5] is .Some(p5) { .Some(p5) } else { vm.realm_protos[0] },
+        .Err(ei) => vm_error_proto_of(vm, vm.errs[ei].kind),
         _ => .None,
     }
 }
@@ -1269,7 +1332,39 @@ priv fn lookup_prop_chain(
                         return .FoundData { holder: cur, val: el, writable: true }
                     }
                 }
+                for pi in 0u64..vm.arrs[ai].extra_props.len() {
+                    if vm.arrs[ai].extra_props[pi].key == key {
+                        return match vm.arrs[ai].extra_props[pi].prop {
+                            .Data { val, writable } => .FoundData { holder: cur, val, writable },
+                            .Accessor { getter, setter } => .FoundAccessor { holder: cur, getter, setter },
+                        }
+                    }
+                }
                 next_proto = if vm.arrs[ai].proto is .Some(p) { .Some(p) } else if vm.realm_protos[1] is .Some(p1) { .Some(p1) } else { vm.realm_protos[0] }
+            }
+            .BytesView(bi) => {
+                if key == "length" || key == "byteLength" {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(vm.bytes_views[bi].len().to_f64()),
+                        writable: false,
+                    }
+                }
+                if key == "byteOffset" {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(0.0),
+                        writable: false,
+                    }
+                }
+                if parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len() {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(vm.bytes_views[bi][idx].to_f64()),
+                        writable: true,
+                    }
+                }
+                next_proto = vm.realm_protos[0]
             }
             .Closure(ci) => {
                 let p_len = vm.closures[ci].props.len()
@@ -1315,7 +1410,7 @@ priv fn lookup_prop_chain(
                     let sv = alloc_str_val(mut vm, move s)
                     return .FoundData { holder: cur, val: sv, writable: true }
                 }
-                next_proto = if vm.realm_protos[5] is .Some(p5) { .Some(p5) } else { vm.realm_protos[0] }
+                next_proto = vm_error_proto_of(vm, vm.errs[ei].kind)
             }
             _ => {}
         }
@@ -1361,6 +1456,12 @@ priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
                 return vm.arrs[ai].elems[idx].bits != vein.abi.VAL_ARRAY_HOLE_BITS
             }
             false
+        }
+        .BytesView(bi) => {
+            if key == "length" || key == "byteLength" || key == "byteOffset" {
+                return true
+            }
+            parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len()
         }
         .Closure(ci) => {
             for pi in 0u64..vm.closures[ci].props.len() {
@@ -1522,6 +1623,13 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
                 if vm.arrs[ai].elems[i].bits != vein.abi.VAL_ARRAY_HOLE_BITS {
                     keys.push("$i")
                 }
+            }
+            keys
+        }
+        .BytesView(bi) => {
+            let keys: Vec<str> = []
+            for i in 0u64..vm.bytes_views[bi].len() {
+                keys.push("$i")
             }
             keys
         }
@@ -1689,7 +1797,15 @@ priv fn define_own_prop_desc_inner(
                     _ => return .Err("Cannot define accessor on array index"),
                 }
             }
-            .Err("Cannot define named property on array")
+            for pi in 0u64..vm.arrs[ai].extra_props.len() {
+                if vm.arrs[ai].extra_props[pi].key == key {
+                    vm.arrs[ai].extra_props[pi].prop = prop
+                    return .Ok(())
+                }
+            }
+            let ord = vm.arrs[ai].extra_props.len() + 1
+            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
+            .Ok(())
         }
         _ => .Err("Target is not an object"),
     }
@@ -1781,6 +1897,23 @@ priv fn set_own_data_prop(
                     vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
                 }
                 vm.arrs[ai].elems[idx] = val
+                return .Ok(())
+            }
+            for pi in 0u64..vm.arrs[ai].extra_props.len() {
+                if vm.arrs[ai].extra_props[pi].key == key {
+                    vm.arrs[ai].extra_props[pi].prop = .Data { val, writable: true }
+                    return .Ok(())
+                }
+            }
+            let ord = vm.arrs[ai].extra_props.len() + 1
+            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
+            .Ok(())
+        }
+        .BytesView(bi) => {
+            if parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len() {
+                let n = val_to_number(vm, val)
+                let u32_v = to_uint32_js(n)
+                vm.bytes_views[bi][idx] = (u32_v & 0xff).to_u8()
             }
             .Ok(())
         }
@@ -2048,6 +2181,9 @@ priv fn settle_promise_reject(mut vm: MirVm, promise_id: vein.abi.ObjId, reason:
     }
     vm.promises[pi].state = .Rejected(reason)
     let count = vm.promises[pi].reactions.len()
+    if count > 0 {
+        vm.promises[pi].handled = true
+    }
     for i in 0u64..count {
         let r = vm.promises[pi].reactions[i]
         vm.microtasks.push(.PromiseReaction { reaction: r, is_fulfill: false, arg: reason })
@@ -2086,6 +2222,7 @@ priv fn resolve_promise_with_val(
             on_rejected: .None,
             derived_promise: promise_id,
         }
+        vm.promises[src_pi].handled = true
         match vm.promises[src_pi].state {
             .Pending => vm.promises[src_pi].reactions.push(reaction),
             .Fulfilled(fv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: fv }),
@@ -5673,6 +5810,7 @@ priv fn exec_inst(
             let .Some(.Promise(pi)) = get_heap_ref(vm, pid) else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "PromiseThen requires a Promise"))
             }
+            vm.promises[pi].handled = true
             let derived = alloc_promise(mut vm, .Pending)
             let reaction = VmPromiseReaction {
                 on_fulfilled: of_val,
@@ -5831,16 +5969,43 @@ priv fn exec_inst(
             .None
         }
         .Log { val } => {
-            vm.logs.push(frame_read_reg(vm, val))
+            let v = frame_read_reg(vm, val)
+            vm.logs.push(v)
+            vm.log_lines.push(val_to_str(vm, v))
             .None
         }
         .LogArgs { args_arr } => {
             if frame_read_reg(vm, args_arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
-                for el in vm.arrs[ai].elems {
-                    vm.logs.push(if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el })
+                let line: str = ""
+                for idx in 0u64..vm.arrs[ai].elems.len() {
+                    let el = vm.arrs[ai].elems[idx]
+                    let v = if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el }
+                    vm.logs.push(v)
+                    if idx > 0 { line.push(" ") }
+                    line.push(val_to_str(vm, v))
                 }
+                vm.log_lines.push(move line)
             }
             .None
+        }
+        .GetArgv { dst } => {
+            vm_exec_get_argv(mut vm, dst)
+            .None
+        }
+        .RegexNew { dst, pattern, flags } => vm_exec_regex_new(mut vm, dst, pattern, flags),
+        .RegexExec { dst, re, str_val, last_index, builtin_mode } => {
+            vm_exec_regex_exec(mut vm, dst, re, str_val, last_index, builtin_mode)
+        }
+        .RegexAdvance { dst, str_val, index, unicode } => {
+            vm_exec_regex_advance(mut vm, dst, str_val, index, unicode)
+            .None
+        }
+        .IoOp { dst, op, args } => {
+            if vm_exec_io_pure(mut vm, dst, op, args) is .Some(res) {
+                res
+            } else {
+                .Some(alloc_error_val(mut vm, .Error, "Host I/O op requires run_mir_program_host"))
+            }
         }
         .PushLabel { label, break_block, continue_block } => {
             let fi = vm.frames.len() - 1
@@ -6261,6 +6426,14 @@ priv fn format_l2_val_into(
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")
                                 } else {
                                     out.push("{\"t\":\"env\",\"id\":$aid}")
+                                }
+                            }
+                            .BytesView(_) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[]}")
                                 }
                             }
                         }

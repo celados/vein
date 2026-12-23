@@ -477,7 +477,7 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     out.push("  %is_ab = icmp ne i64 %arr_b, 0\n")
     out.push("  br i1 %is_ab, label %m_ep_arr, label %m_ep_rec\n")
     out.push("m_ep_arr:\n")
-    out.push("  %akl = and i64 %tw, 255\n")
+    out.push("  %akl = and i64 %tw, 16639\n")
     out.push("  %a_ok = icmp eq i64 %akl, 4\n")
     out.push("  %ep_ok1 = icmp eq i64 %cur_ep, %exp_ep\n")
     out.push("  %all_a = and i1 %a_ok, %ep_ok1\n")
@@ -1283,6 +1283,11 @@ priv fn inst_def_reg_emit(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
         .MathOp { dst, .. } => .Some(dst),
         .SymbolNew { dst, .. } => .Some(dst),
         .MakeError { dst, .. } => .Some(dst),
+        .GetArgv { dst } => .Some(dst),
+        .RegexNew { dst, .. } => .Some(dst),
+        .RegexExec { dst, .. } => .Some(dst),
+        .RegexAdvance { dst, .. } => .Some(dst),
+        .IoOp { dst, .. } => .Some(dst),
         _ => .None,
     }
 }
@@ -2818,7 +2823,7 @@ pub fn emit_mir_fn_m2(
                 }
                 .BinOp { dst, op, lhs, rhs } => {
                     let op_n = binop_ordinal(op)
-                    if binop_has_inline_num_fast(op) {
+                    if inline_hot && binop_has_inline_num_fast(op) {
                         let ld_opt = known_dbl.lookup(lhs.raw)
                         let rd_opt = known_dbl.lookup(rhs.raw)
                         if ld_opt is .Some(ld_s) && rd_opt is .Some(rd_s) {
@@ -3196,7 +3201,7 @@ pub fn emit_mir_fn_m2(
                         fb.push_line("  br label %gp_done_$iid")
                         fb.push_line("gp_done_$iid:")
                         handled = true
-                    } else if key_sid_opt is .Some(ksid) {
+                    } else if inline_hot && key_sid_opt is .Some(ksid) {
                         let kstr = if (ksid.to_u64()) < prog.strings.len() { prog.strings[ksid.to_u64()] } else { "" }
                         if kstr == "length" {
                             emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
@@ -3276,7 +3281,7 @@ pub fn emit_mir_fn_m2(
                                 handled = true
                             }
                         }
-                    } else {
+                    } else if inline_hot {
                         emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
                         emit_m2_load_reg(mut fb, rctx, key, "%kv_$iid")
                             fb.push_line("  %ag_$iid = call %ArrGetRes @vein_inline_arr_get(ptr %ctx, i64 %ov_$iid, i64 %kv_$iid)")
@@ -3363,7 +3368,7 @@ pub fn emit_mir_fn_m2(
                         fb.push_line("  br label %sp_done_$iid")
                         fb.push_line("sp_done_$iid:")
                         handled = true
-                    } else if key_sid_opt is .Some(ksid) {
+                    } else if inline_hot && key_sid_opt is .Some(ksid) {
                         if nc > 0 && spec.field_specs.lookup(ksid) is .Some(fs) {
                             let ex_b = if fs.exact_only { "true" } else { "false" }
                             let w_off = 2u32 + fs.slot_idx
@@ -3399,7 +3404,7 @@ pub fn emit_mir_fn_m2(
                             fb.push_line("sp_done_$iid:")
                             handled = true
                         }
-                    } else {
+                    } else if inline_hot {
                         emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
                         emit_m2_load_reg(mut fb, rctx, key, "%kv_$iid")
                         emit_m2_load_reg(mut fb, rctx, val, "%vv_$iid")
@@ -4548,6 +4553,83 @@ pub fn emit_mir_fn_m2(
                     fb.emit_rt_call(.Some("%ls_$iid"), "call i64 @vein_rt_aot_log_args(ptr %ctx, i32 %ar_$iid)", .None)
                     fb.push_line("  call void @${pfx}write_str(ptr %ctx, i64 %ls_$iid)")
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                }
+                .GetArgv { dst } => {
+                    fb.emit_rt_call(.Some("%av_$iid"), "call i64 @vein_rt_aot_get_argv(ptr %ctx)", .None)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%av_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .RegexNew { dst, pattern, flags } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    fb.push_line("  %rpr_$iid = add i32 %frame_base, ${pattern.raw}")
+                    fb.push_line("  %rfr_$iid = add i32 %frame_base, ${flags.raw}")
+                    fb.emit_rt_call(.Some("%rev_$iid"), "call i64 @vein_rt_regex_aot_new(ptr %ctx, i32 %rpr_$iid, i32 %rfr_$iid)", .None)
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%rev_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .RegexExec { dst, re, str_val, last_index, builtin_mode } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    let bmode_i32 = if builtin_mode { 1i32 } else { 0i32 }
+                    fb.push_line("  %rer_$iid = add i32 %frame_base, ${re.raw}")
+                    fb.push_line("  %rsr_$iid = add i32 %frame_base, ${str_val.raw}")
+                    fb.push_line("  %rlr_$iid = add i32 %frame_base, ${last_index.raw}")
+                    fb.push_line("  %rlv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %rlr_$iid)")
+                    fb.emit_rt_call(.Some("%rxv_$iid"), "call i64 @vein_rt_regex_aot_exec(ptr %ctx, i32 %rer_$iid, i32 %rsr_$iid, i64 %rlv_$iid, i32 $bmode_i32)", .None)
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%rxv_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .RegexAdvance { dst, str_val, index, unicode } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    fb.push_line("  %rasr_$iid = add i32 %frame_base, ${str_val.raw}")
+                    fb.push_line("  %rair_$iid = add i32 %frame_base, ${index.raw}")
+                    fb.push_line("  %raur_$iid = add i32 %frame_base, ${unicode.raw}")
+                    fb.push_line("  %raiv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %rair_$iid)")
+                    fb.push_line("  %rauv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %raur_$iid)")
+                    fb.emit_rt_call(.Some("%rav_$iid"), "call i64 @vein_rt_regex_aot_advance(ptr %ctx, i32 %rasr_$iid, i64 %raiv_$iid, i64 %rauv_$iid)", .None)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%rav_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .IoOp { dst, op, args } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    let op_n = ioop_ordinal(op)
+                    let sym = if op_n <= 2 {
+                        "vein_rt_io_ext_aot_timer_op"
+                    } else if op_n <= 6 {
+                        "vein_rt_io_ext_aot_sqlite_op"
+                    } else if op_n <= 10 || op_n == 12 || op_n == 13 {
+                        "vein_rt_io_ext_aot_time_basic_op"
+                    } else if op_n == 11 || op_n == 14 {
+                        "vein_rt_io_ext_aot_time_zone_op"
+                    } else if op_n <= 16 {
+                        "vein_rt_io_ext_aot_gzip_op"
+                    } else if op_n <= 20 {
+                        "vein_rt_io_ext_aot_deflate_op"
+                    } else if op_n <= 22 {
+                        "vein_rt_io_ext_aot_utf8_op"
+                    } else {
+                        "vein_rt_io_ext_aot_http_op"
+                    }
+                    let aslot = emit_build_args_array(mut fb, args, sc0_off, pfx, has_ctrl, sc_unwind_off)
+                    fb.emit_rt_call(.Some("%iov_$iid"), "call i64 @$sym(ptr %ctx, i32 $op_n, i32 $aslot)", .None)
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%iov_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
                 }
                 .PushLabel { .. } => {
                     if has_ctrl {

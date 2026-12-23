@@ -1,0 +1,778 @@
+namespace vein.ir
+
+/// Sets the CLI `process.argv` list observed by `MirVm`.
+pub fn MirVm.set_argv(mut vm: MirVm, move args: Vec<str>) {
+    vm.argv = move args
+}
+
+priv fn alloc_bytes_view(mut vm: MirVm, move bytes: Vec<u8>) -> vein.abi.ObjId {
+    let idx = vm.bytes_views.len()
+    vm.bytes_views.push(move bytes)
+    push_heap_ref(mut vm, .BytesView(idx))
+}
+
+priv fn vm_extract_bytes(vm: MirVm, v: vein.abi.Val) -> Option<Vec<u8>> {
+    let .Some(oid) = v.as_obj() else { return .None }
+    match get_heap_ref(vm, oid) {
+        .Some(.BytesView(bi)) => .Some(vm.bytes_views[bi].clone()),
+        .Some(.Str(si)) => .Some(std.bytes.of_str(vm.strs[si])),
+        _ => .None,
+    }
+}
+
+priv fn vm_hidden_key(suffix: str) -> str {
+    let k = std.text.from_utf8_lossy([2u8])
+    k.push(suffix)
+    k
+}
+
+priv fn vm_obj_get_hidden_u64(vm: MirVm, v: vein.abi.Val, suffix: str) -> Option<u64> {
+    let .Some(oid) = v.as_obj() else { return .None }
+    let .Some(.Obj(oi)) = get_heap_ref(vm, oid) else { return .None }
+    let kh = vm_hidden_key(suffix)
+    for pi in 0u64..vm.objs[oi].props.len() {
+        if vm.objs[oi].props[pi].key == kh {
+            if vm.objs[oi].props[pi].prop is .Data { val, .. } {
+                if val.as_f64() is .Some(f) && f >= 0.0 {
+                    return .Some(f.trunc().to_u64())
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn vm_obj_get_hidden_handle(vm: MirVm, v: vein.abi.Val, prefix: str) -> u64 {
+    let lo = vm_obj_get_hidden_u64(vm, v, "${prefix}_lo") ?? 0
+    let hi = vm_obj_get_hidden_u64(vm, v, "${prefix}_hi") ?? 0
+    (hi << 32) | (lo & 0xffff_ffffu64)
+}
+
+priv fn vm_wrap_handle(mut vm: MirVm, prefix: str, handle: u64) -> vein.abi.ObjId {
+    let oid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+    let lo = (handle & 0xffff_ffffu64).to_f64()
+    let hi = ((handle >> 32) & 0xffff_ffffu64).to_f64()
+    let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("${prefix}_lo"), .Data { val: vein.abi.box_f64(lo), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("${prefix}_hi"), .Data { val: vein.abi.box_f64(hi), writable: true }, true)
+    oid
+}
+
+priv fn vm_obj_get_str_prop(vm: MirVm, v: vein.abi.Val, key: str) -> Option<vein.abi.Val> {
+    let .Some(oid) = v.as_obj() else { return .None }
+    let .Some(.Obj(oi)) = get_heap_ref(vm, oid) else { return .None }
+    for pi in 0u64..vm.objs[oi].props.len() {
+        if vm.objs[oi].props[pi].key == key {
+            if vm.objs[oi].props[pi].prop is .Data { val, .. } {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn vm_exec_get_argv(mut vm: MirVm, dst: RegId) {
+    let elems: Vec<vein.abi.Val> = []
+    for i in 0u64..vm.argv.len() {
+        let s = vm.argv[i].clone()
+        elems.push(alloc_str_val(mut vm, move s))
+    }
+    let aid = alloc_arr(mut vm, .None, move elems)
+    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+}
+
+priv fn vm_exec_regex_new(
+    mut vm: MirVm,
+    dst: RegId,
+    pat_reg: RegId,
+    flags_reg: RegId,
+) -> Option<vein.abi.Val> {
+    let pval = frame_read_reg(vm, pat_reg)
+    let fval = frame_read_reg(vm, flags_reg)
+    let pat_str: str = ""
+    let flg_str: str = ""
+    let is_clone = false
+    if vm_obj_get_hidden_u64(vm, pval, "re_idx") is .Some(_) {
+        is_clone = true
+        if vm_obj_get_str_prop(vm, pval, "source") is .Some(sv) {
+            pat_str = val_to_str(vm, sv)
+        }
+        if fval.bits == vein.abi.VAL_UNDEFINED_BITS {
+            if vm_obj_get_str_prop(vm, pval, "flags") is .Some(fv) {
+                flg_str = val_to_str(vm, fv)
+            }
+        } else {
+            flg_str = val_to_str(vm, fval)
+        }
+    } else {
+        if pval.bits != vein.abi.VAL_UNDEFINED_BITS {
+            pat_str = val_to_str(vm, pval)
+        }
+        if fval.bits != vein.abi.VAL_UNDEFINED_BITS {
+            flg_str = val_to_str(vm, fval)
+        }
+    }
+
+    let compiled = match vein.rt.compile_js_regexp(pat_str, flg_str) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            return .Some(alloc_error_val(mut vm, .SyntaxError, "Invalid regular expression: /$pat_str/$flg_str"))
+        }
+    }
+    let mask = compiled.flags
+    let gn_elems: Vec<vein.abi.Val> = []
+    for gi in 0u64..compiled.named_groups.len() {
+        let nm = compiled.named_groups[gi].name.clone()
+        gn_elems.push(alloc_str_val(mut vm, move nm))
+        gn_elems.push(vein.abi.box_f64(compiled.named_groups[gi].group_idx.to_f64()))
+    }
+    let re_idx = vm.regexps.len()
+    vm.regexps.push(move compiled)
+
+    let canon_flags = vein.rt.js_regex_canonical_flags(mask)
+    let src_escaped = if is_clone && pat_str.len() > 0 { pat_str } else { vein.rt.js_regex_escape_source(pat_str) }
+
+    let proto: Option<vein.abi.ObjId> = if vm.realm_protos.len() > 6 && vm.realm_protos[6] is .Some(rp) {
+        Option<vein.abi.ObjId>.Some(rp)
+    } else {
+        vm.realm_protos[0]
+    }
+    let oid = alloc_plain_obj(mut vm, proto, false)
+    let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_idx"), .Data { val: vein.abi.box_f64(re_idx.to_f64()), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "lastIndex", .Data { val: vein.abi.box_f64(0.0), writable: true }, true)
+    let sv = alloc_str_val(mut vm, move src_escaped)
+    let fv = alloc_str_val(mut vm, move canon_flags)
+    let _ = define_own_prop_inner(mut vm, oid, "source", .Data { val: sv, writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "flags", .Data { val: fv, writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "global", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_G) != 0), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "ignoreCase", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_I) != 0), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "multiline", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_M) != 0), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "dotAll", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_S) != 0), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "unicode", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_U) != 0), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "sticky", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_Y) != 0), writable: true }, true)
+    let _ = define_own_prop_inner(mut vm, oid, "hasIndices", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_D) != 0), writable: true }, true)
+    if gn_elems.len() == 0 {
+        let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_gn"), .Data { val: vein.abi.Val.null(), writable: true }, true)
+    } else {
+        let gaid = alloc_arr(mut vm, .None, move gn_elems)
+        let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_gn"), .Data { val: vein.abi.Val.from_obj(gaid), writable: true }, true)
+    }
+    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+    .None
+}
+
+priv fn vm_exec_regex_exec(
+    mut vm: MirVm,
+    dst: RegId,
+    re_reg: RegId,
+    str_reg: RegId,
+    li_reg: RegId,
+    builtin_mode: bool,
+) -> Option<vein.abi.Val> {
+    let re_val = frame_read_reg(vm, re_reg)
+    let .Some(re_idx) = vm_obj_get_hidden_u64(vm, re_val, "re_idx") else {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Method RegExp.prototype.exec called on incompatible receiver"))
+    }
+    if re_idx >= vm.regexps.len() {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Invalid RegExp handle"))
+    }
+    let hay_str = val_to_str(vm, frame_read_reg(vm, str_reg))
+    let hay_bytes: [u8] = hay_str
+    let li_f = val_to_number(vm, frame_read_reg(vm, li_reg))
+    let li_u32: u32 = if !li_f.is_finite() || li_f <= 0.0 {
+        0u32
+    } else if li_f >= 4_294_967_295.0 {
+        std.u32.MAX
+    } else {
+        li_f.trunc().to_u32()
+    }
+    let res = if builtin_mode {
+        vein.rt.exec_js_regexp_builtin(mut vm.regexps[re_idx], hay_bytes, li_u32)
+    } else {
+        vein.rt.exec_js_regexp_at(mut vm.regexps[re_idx], hay_bytes, li_u32)
+    }
+    match res {
+        .NoMatch => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.null())
+            .None
+        }
+        .BudgetExceeded => .Some(alloc_error_val(mut vm, .RangeError, "RegExp execution budget exceeded")),
+        .Match { groups } => {
+            let elems: Vec<vein.abi.Val> = []
+            for g in 0u64..groups.len() {
+                let sp = groups[g]
+                if sp.matched {
+                    elems.push(vein.abi.box_f64(sp.start_u16.to_f64()))
+                    elems.push(vein.abi.box_f64(sp.end_u16.to_f64()))
+                } else {
+                    elems.push(vein.abi.box_f64(-1.0))
+                    elems.push(vein.abi.box_f64(-1.0))
+                }
+            }
+            let aid = alloc_arr(mut vm, .None, move elems)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+    }
+}
+
+priv fn vm_exec_regex_advance(
+    mut vm: MirVm,
+    dst: RegId,
+    str_reg: RegId,
+    idx_reg: RegId,
+    uni_reg: RegId,
+) {
+    let s = val_to_str(vm, frame_read_reg(vm, str_reg))
+    let sb: [u8] = s
+    let u16_len = vein.rt.utf8_bytes_utf16_len(sb)
+    let idx_f = val_to_number(vm, frame_read_reg(vm, idx_reg))
+    let idx_u32: u32 = if !idx_f.is_finite() || idx_f <= 0.0 { 0u32 } else { idx_f.trunc().to_u32() }
+    let uni = frame_read_reg(vm, uni_reg).bits == vein.abi.VAL_TRUE_BITS
+    let next_u32 = vein.rt.advance_string_index_utf8(sb, u16_len, idx_u32, uni)
+    frame_write_reg(mut vm, dst, vein.abi.box_f64(next_u32.to_f64()))
+}
+
+priv fn vm_exec_io_pure(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirIoOp,
+    args: Vec<RegId>,
+) -> Option<Option<vein.abi.Val>> {
+    let a0 = if args.len() > 0 { frame_read_reg(vm, args[0]) } else { vein.abi.Val.undefined() }
+    let a1 = if args.len() > 1 { frame_read_reg(vm, args[1]) } else { vein.abi.Val.undefined() }
+    match op {
+        .TzUtc => {
+            let tzh = vein.rt.tz_utc()
+            vm.tz_handles.push(tzh)
+            let oid = vm_wrap_handle(mut vm, "tz", tzh)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+            .Some(.None)
+        }
+        .TzFixed => {
+            let off_i32 = val_to_number(vm, a0).trunc().to_i32()
+            let abbr = if a1.bits == vein.abi.VAL_UNDEFINED_BITS { "FIXED" } else { val_to_str(vm, a1) }
+            let tzh = vein.rt.tz_fixed(off_i32, abbr)
+            vm.tz_handles.push(tzh)
+            let oid = vm_wrap_handle(mut vm, "tz", tzh)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+            .Some(.None)
+        }
+        .TzFormatIso => {
+            let tzh = vm_obj_get_hidden_handle(vm, a0, "tz")
+            let ms = val_to_number(vm, a1).trunc().to_i64()
+            match vein.rt.vm_tz_format_iso(tzh, ms) {
+                .Ok(s) => {
+                    let sv = alloc_str_val(mut vm, move s)
+                    frame_write_reg(mut vm, dst, sv)
+                    .Some(.None)
+                }
+                .Err(msg) => .Some(.Some(alloc_error_val(mut vm, .RangeError, move msg))),
+            }
+        }
+        .TzOffsetAt => {
+            let tzh = vm_obj_get_hidden_handle(vm, a0, "tz")
+            let secs = val_to_number(vm, a1).trunc().to_i64()
+            let off = vein.rt.tz_offset_at(tzh, secs)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(off.to_f64()))
+            .Some(.None)
+        }
+        .TzResolveLocal => {
+            let tzh = vm_obj_get_hidden_handle(vm, a0, "tz")
+            let secs = val_to_number(vm, a1).trunc().to_i64()
+            match vein.rt.vm_tz_resolve_local(tzh, secs) {
+                .Ok(r) => {
+                    let oid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+                    let ks = alloc_str_val(mut vm, r.kind)
+                    let ab = alloc_str_val(mut vm, r.abbrev)
+                    let _ = define_own_prop_inner(mut vm, oid, "kind", .Data { val: ks, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "offsetSecs", .Data { val: vein.abi.box_f64(r.offset_secs.to_f64()), writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "isDst", .Data { val: vein.abi.Val.bool_val(r.is_dst), writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "abbrev", .Data { val: ab, writable: true }, true)
+                    if r.has_later {
+                        let _ = define_own_prop_inner(mut vm, oid, "laterOffsetSecs", .Data { val: vein.abi.box_f64(r.later_offset_secs.to_f64()), writable: true }, true)
+                    }
+                    if r.has_gap {
+                        let _ = define_own_prop_inner(mut vm, oid, "afterOffsetSecs", .Data { val: vein.abi.box_f64(r.after_offset_secs.to_f64()), writable: true }, true)
+                        let _ = define_own_prop_inner(mut vm, oid, "gapSecs", .Data { val: vein.abi.box_f64(r.gap_secs.to_f64()), writable: true }, true)
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+                    .Some(.None)
+                }
+                .Err(msg) => .Some(.Some(alloc_error_val(mut vm, .Error, move msg))),
+            }
+        }
+        .ZlibGzip | .ZlibGunzip | .ZlibDeflate | .ZlibInflate | .ZlibDeflateRaw | .ZlibInflateRaw => {
+            let .Some(bs) = vm_extract_bytes(vm, a0) else {
+                return .Some(.Some(alloc_error_val(mut vm, .TypeError, "Zlib expects string or Uint8Array")))
+            }
+            let code: u32 = match op {
+                .ZlibGzip => 0,
+                .ZlibGunzip => 1,
+                .ZlibDeflate => 2,
+                .ZlibInflate => 3,
+                .ZlibDeflateRaw => 4,
+                _ => 5,
+            }
+            match vein.rt.vm_zlib_op(code, bs.view_of()) {
+                .Ok(out) => {
+                    let bid = alloc_bytes_view(mut vm, move out)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(bid))
+                    .Some(.None)
+                }
+                .Err(msg) => .Some(.Some(alloc_error_val(mut vm, .Error, move msg))),
+            }
+        }
+        .Utf8Encode => {
+            let .Some(bs) = vm_extract_bytes(vm, a0) else {
+                return .Some(.Some(alloc_error_val(mut vm, .TypeError, "utf8Encode expects string or Uint8Array")))
+            }
+            let bid = alloc_bytes_view(mut vm, move bs)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(bid))
+            .Some(.None)
+        }
+        .Utf8Decode => {
+            let .Some(bs) = vm_extract_bytes(vm, a0) else {
+                return .Some(.Some(alloc_error_val(mut vm, .TypeError, "utf8Decode expects Uint8Array")))
+            }
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            let sv = alloc_str_val(mut vm, move s)
+            frame_write_reg(mut vm, dst, sv)
+            .Some(.None)
+        }
+        _ => .None,
+    }
+}
+
+priv fn vm_exec_io_host(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirIoOp,
+    args: Vec<RegId>,
+) -> Option<vein.abi.Val> needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns
+} {
+    if vm_exec_io_pure(mut vm, dst, op, args) is .Some(res) {
+        return res
+    }
+    let a0 = if args.len() > 0 { frame_read_reg(vm, args[0]) } else { vein.abi.Val.undefined() }
+    let a1 = if args.len() > 1 { frame_read_reg(vm, args[1]) } else { vein.abi.Val.undefined() }
+    let a2 = if args.len() > 2 { frame_read_reg(vm, args[2]) } else { vein.abi.Val.undefined() }
+    let a3 = if args.len() > 3 { frame_read_reg(vm, args[3]) } else { vein.abi.Val.undefined() }
+    let a4 = if args.len() > 4 { frame_read_reg(vm, args[4]) } else { vein.abi.Val.undefined() }
+
+    match op {
+        .TimerArm => {
+            if vm.io_loop == 0 {
+                vm.io_loop = vein.rt.io_loop_new_live()
+            }
+            let delay_f = val_to_number(vm, a0)
+            let delay_ms: u64 = if !delay_f.is_finite() || delay_f <= 0.0 {
+                0u64
+            } else if delay_f > 2_147_483_647.0 {
+                1u64
+            } else {
+                delay_f.trunc().to_u64()
+            }
+            let deadline = vein.rt.clock_monotonic_ns() + delay_ms * 1_000_000u64
+            let tid = vein.rt.io_loop_set_timeout(vm.io_loop, deadline)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(tid.to_f64()))
+            .None
+        }
+        .TimerClear => {
+            let tid_f = val_to_number(vm, a0)
+            let ok = if vm.io_loop != 0 && tid_f.is_finite() && tid_f > 0.0 {
+                vein.rt.io_loop_clear_timeout(vm.io_loop, tid_f.trunc().to_u64())
+            } else {
+                false
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        .TimerPollDue => {
+            let elems: Vec<vein.abi.Val> = []
+            if vm.io_loop != 0 {
+                let due = vein.rt.vm_io_poll_due_timers(vm.io_loop)
+                for i in 0u64..due.len() {
+                    elems.push(vein.abi.box_f64(due[i].to_f64()))
+                }
+            }
+            let aid = alloc_arr(mut vm, .None, move elems)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+        .SqliteOpen => {
+            if vm.sqlite_reg == 0 {
+                vm.sqlite_reg = vein.rt.sqlite_registry_new()
+            }
+            let path = val_to_str(vm, a0)
+            let ro = a1.bits == vein.abi.VAL_TRUE_BITS
+            match vein.rt.vm_sqlite_open(vm.sqlite_reg, path, ro) {
+                .Ok(dbh) => {
+                    let oid = vm_wrap_handle(mut vm, "db", dbh)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+                    .None
+                }
+                .Err(msg) => .Some(alloc_error_val(mut vm, .Error, move msg)),
+            }
+        }
+        .SqliteClose => {
+            let dbh = vm_obj_get_hidden_handle(vm, a0, "db")
+            let ok = vein.rt.sqlite_close(dbh)
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        .SqliteExec => {
+            let dbh = vm_obj_get_hidden_handle(vm, a0, "db")
+            let sql = val_to_str(vm, a1)
+            match vein.rt.vm_sqlite_exec(dbh, sql) {
+                .Ok(_) => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                    .None
+                }
+                .Err(msg) => .Some(alloc_error_val(mut vm, .Error, move msg)),
+            }
+        }
+        .SqliteQuery => {
+            let dbh = vm_obj_get_hidden_handle(vm, a0, "db")
+            let sql = val_to_str(vm, a1)
+            let params: Vec<vein.rt.VmSqlCell> = []
+            if a2.as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for i in 0u64..vm.arrs[ai].elems.len() {
+                    let ev = vm.arrs[ai].elems[i]
+                    match ev.classify() {
+                        .Null | .Undefined | .ArrayHole | .TdzUninit => params.push(.Null),
+                        .Bool(bv) => params.push(.Int(if bv { 1 } else { 0 })),
+                        .F64 { bits } => {
+                            let f = std.f64.from_bits(bits)
+                            if !f.is_finite() {
+                                params.push(.Null)
+                            } else if f.trunc() == f && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 && bits != NEG_ZERO_BITS {
+                                params.push(.Int(f.to_i64()))
+                            } else {
+                                params.push(.Real(f))
+                            }
+                        }
+                        .Obj(oid) => match get_heap_ref(vm, oid) {
+                            .Some(.Str(si)) => params.push(.Text(vm.strs[si].clone())),
+                            .Some(.BytesView(bi)) => params.push(.Blob(vm.bytes_views[bi].clone())),
+                            _ => params.push(.Null),
+                        },
+                        _ => params.push(.Null),
+                    }
+                }
+            }
+            match vein.rt.vm_sqlite_query(dbh, sql, params) {
+                .Ok(rs) => {
+                    let row_vals: Vec<vein.abi.Val> = []
+                    for ri in 0u64..rs.rows.len() {
+                        let roid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+                        let r = rs.rows[ri]
+                        for ci in 0u64..r.len() {
+                            if ci < rs.columns.len() {
+                                let cell_val: vein.abi.Val = match r[ci] {
+                                    .Null => vein.abi.Val.null(),
+                                    .Int(n) => vein.abi.box_f64(n.to_f64()),
+                                    .Real(f) => vein.abi.box_f64(f),
+                                    .Text(s) => alloc_str_val(mut vm, s.clone()),
+                                    .Blob(bs) => vein.abi.Val.from_obj(alloc_bytes_view(mut vm, bs.clone())),
+                                }
+                                let _ = define_own_prop_inner(mut vm, roid, rs.columns[ci].clone(), .Data { val: cell_val, writable: true }, true)
+                            }
+                        }
+                        row_vals.push(vein.abi.Val.from_obj(roid))
+                    }
+                    let aid = alloc_arr(mut vm, .None, move row_vals)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+                    .None
+                }
+                .Err(msg) => .Some(alloc_error_val(mut vm, .Error, move msg)),
+            }
+        }
+        .ClockNowMs => {
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(vein.rt.clock_now_ms().to_f64()))
+            .None
+        }
+        .ClockMonotonicNs => {
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(vein.rt.clock_monotonic_ns().to_f64()))
+            .None
+        }
+        .TzLoadZone => {
+            let name = val_to_str(vm, a0)
+            let tzh = vein.rt.tz_load_system(name)
+            if tzh == 0 {
+                return .Some(alloc_error_val(mut vm, .Error, "TimeError: failed to load system timezone"))
+            }
+            vm.tz_handles.push(tzh)
+            let oid = vm_wrap_handle(mut vm, "tz", tzh)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+            .None
+        }
+        .HttpFetch => {
+            let url = val_to_str(vm, a0)
+            let method: str = "GET"
+            let ct: Option<str> = .None
+            let body: Option<Vec<u8>> = .None
+            let allow_http = true
+            let allow_private = true
+            let timeout_ms: u64 = 10_000
+            if vm_obj_get_str_prop(vm, a1, "method") is .Some(mv) && mv.bits != vein.abi.VAL_UNDEFINED_BITS {
+                method = val_to_str(vm, mv)
+            }
+            if vm_obj_get_str_prop(vm, a1, "contentType") is .Some(cv) && cv.bits != vein.abi.VAL_UNDEFINED_BITS && cv.bits != vein.abi.VAL_NULL_BITS {
+                ct = .Some(val_to_str(vm, cv))
+            }
+            if vm_obj_get_str_prop(vm, a1, "body") is .Some(bv) && bv.bits != vein.abi.VAL_UNDEFINED_BITS && bv.bits != vein.abi.VAL_NULL_BITS {
+                body = vm_extract_bytes(vm, bv)
+            }
+            if vm_obj_get_str_prop(vm, a1, "allowHttp") is .Some(ah) {
+                allow_http = ah.bits == vein.abi.VAL_TRUE_BITS
+            }
+            if vm_obj_get_str_prop(vm, a1, "allowPrivateIps") is .Some(ap) {
+                allow_private = ap.bits == vein.abi.VAL_TRUE_BITS
+            }
+            if vm_obj_get_str_prop(vm, a1, "timeoutMs") is .Some(tv) && tv.bits != vein.abi.VAL_UNDEFINED_BITS {
+                let tf = val_to_number(vm, tv)
+                if tf.is_finite() && tf > 0.0 { timeout_ms = tf.trunc().to_u64() }
+            }
+            let policy = vein.rt.HttpFetchPolicy {
+                allow_http,
+                allow_private_ips: allow_private,
+                timeout_ms,
+            }
+            match vein.rt.vm_http_fetch(method, url, ct, body, policy) {
+                .Ok(resp) => {
+                    let oid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+                    let hid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+                    for (hk, hv) in resp.headers {
+                        let hvv = alloc_str_val(mut vm, hv.clone())
+                        let _ = define_own_prop_inner(mut vm, hid, hk, .Data { val: hvv, writable: true }, true)
+                    }
+                    let _ = define_own_prop_inner(mut vm, oid, "status", .Data { val: vein.abi.box_f64(resp.status.to_f64()), writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "ok", .Data { val: vein.abi.Val.bool_val(resp.ok), writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "headers", .Data { val: vein.abi.Val.from_obj(hid), writable: true }, true)
+                    let bstr = std.text.from_utf8_lossy(resp.body.view_of())
+                    let bsv = alloc_str_val(mut vm, move bstr)
+                    let bvid = alloc_bytes_view(mut vm, move resp.body)
+                    let _ = define_own_prop_inner(mut vm, oid, "body", .Data { val: bsv, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "bodyBytes", .Data { val: vein.abi.Val.from_obj(bvid), writable: true }, true)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+                    .None
+                }
+                .Err(msg) => .Some(alloc_error_val(mut vm, .Error, move msg)),
+            }
+        }
+        .HttpListen => {
+            let pf = val_to_number(vm, a0)
+            let port_u16: u16 = if !pf.is_finite() || pf <= 0.0 { 0u16 } else { pf.trunc().to_u16() }
+            let host = if a1.bits == vein.abi.VAL_UNDEFINED_BITS { "127.0.0.1" } else { val_to_str(vm, a1) }
+            let ip = vein.rt.parse_ipv4_host(host)
+            let srv_h = vein.rt.http_server_bind(ip, port_u16)
+            if srv_h == 0 {
+                return .Some(alloc_error_val(mut vm, .Error, "HttpError: failed to bind HTTP server"))
+            }
+            vm.http_servers.push(srv_h)
+            let actual_port = vein.rt.http_server_port(srv_h)
+            let oid = vm_wrap_handle(mut vm, "srv", srv_h)
+            let _ = define_own_prop_inner(mut vm, oid, "port", .Data { val: vein.abi.box_f64(actual_port.to_f64()), writable: true }, true)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+            .None
+        }
+        .HttpAccept => {
+            let srv_h = vm_obj_get_hidden_handle(vm, a0, "srv")
+            let t_ms: u64 = if a1.bits == vein.abi.VAL_UNDEFINED_BITS {
+                5_000u64
+            } else {
+                let tf = val_to_number(vm, a1)
+                if !tf.is_finite() || tf < 0.0 { 0u64 } else { tf.trunc().to_u64() }
+            }
+            match vein.rt.vm_http_server_accept(srv_h, t_ms) {
+                .None => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.null())
+                    .None
+                }
+                .Some(req) => {
+                    let oid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+                    let hid = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+                    for (hk, hv) in req.headers {
+                        let hvv = alloc_str_val(mut vm, hv.clone())
+                        let _ = define_own_prop_inner(mut vm, hid, hk, .Data { val: hvv, writable: true }, true)
+                    }
+                    let ms = alloc_str_val(mut vm, req.method)
+                    let ps = alloc_str_val(mut vm, req.path)
+                    let qs = alloc_str_val(mut vm, req.query)
+                    let ts = alloc_str_val(mut vm, req.target)
+                    let bs = alloc_str_val(mut vm, std.text.from_utf8_lossy(req.body.view_of()))
+                    let bvid = alloc_bytes_view(mut vm, move req.body)
+                    let _ = define_own_prop_inner(mut vm, oid, "reqId", .Data { val: vein.abi.box_f64(req.req_id.to_f64()), writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "method", .Data { val: ms, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "path", .Data { val: ps, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "query", .Data { val: qs, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "target", .Data { val: ts, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "headers", .Data { val: vein.abi.Val.from_obj(hid), writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "body", .Data { val: bs, writable: true }, true)
+                    let _ = define_own_prop_inner(mut vm, oid, "bodyBytes", .Data { val: vein.abi.Val.from_obj(bvid), writable: true }, true)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+                    .None
+                }
+            }
+        }
+        .HttpRespond => {
+            let srv_h = vm_obj_get_hidden_handle(vm, a0, "srv")
+            let req_id = val_to_number(vm, a1).trunc().to_u64()
+            let status = val_to_number(vm, a2).trunc().to_u16()
+            let ct = val_to_str(vm, a3)
+            let body_bs = if a4.bits == vein.abi.VAL_UNDEFINED_BITS || a4.bits == vein.abi.VAL_NULL_BITS {
+                []
+            } else {
+                vm_extract_bytes(vm, a4) ?? []
+            }
+            let ok = vein.rt.vm_http_server_respond(srv_h, req_id, status, ct, body_bs.view_of())
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        .HttpClose => {
+            let srv_h = vm_obj_get_hidden_handle(vm, a0, "srv")
+            let ok = vein.rt.http_server_close(srv_h)
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        _ => .Some(alloc_error_val(mut vm, .Error, "Unsupported I/O op")),
+    }
+}
+
+priv fn vm_cleanup_io_host(mut vm: MirVm) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    if vm.io_loop != 0 {
+        vein.rt.vm_io_loop_free(vm.io_loop)
+        vm.io_loop = 0
+    }
+    if vm.sqlite_reg != 0 {
+        vein.rt.sqlite_registry_free(vm.sqlite_reg)
+        vm.sqlite_reg = 0
+    }
+    for i in 0u64..vm.tz_handles.len() {
+        let _ = vein.rt.tz_free(vm.tz_handles[i])
+    }
+    vm.tz_handles.clear()
+    for i in 0u64..vm.http_servers.len() {
+        let _ = vein.rt.http_server_close(vm.http_servers[i])
+    }
+    vm.http_servers.clear()
+}
+
+/// Runs `prog.entry_module`'s `init_fn` inside `vm` with full OS Host capabilities (`Timers`, `SQLite`, `HTTP`, `Time`, `Zlib`)
+/// and releases all Realm-owned I/O handles before returning.
+pub fn run_mir_program_host(mut vm: MirVm, prog: MirProgram) -> VmRunOutcome needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns
+} {
+    defer vm_cleanup_io_host(mut vm)
+    let em = prog.entry_module.raw.to_u64()
+    if em >= prog.modules.len() {
+        return .UncaughtThrow(alloc_error_val(mut vm, .Error, "Missing entry module"))
+    }
+    let entry_fn = prog.modules[em].init_fn
+    let entry_frame = make_call_frame(prog, entry_fn, vein.abi.Val.undefined(), .None, move [], .TopLevel)
+    vm.frames.push(move entry_frame)
+
+    loop {
+        if vm.step_count >= vm.max_steps {
+            let err = alloc_error_val(mut vm, .RangeError, "Execution step budget exceeded")
+            return .UncaughtThrow(err)
+        }
+        vm.step_count += 1
+
+        if vm.tasks.len() > 0 && top_task_target_depth(vm) == vm.frames.len() {
+            if step_top_protocol_task(mut vm, prog) is .Some(err_val) {
+                if vm.frames.len() > 0 {
+                    if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
+                        return out
+                    }
+                }
+            }
+            continue
+        }
+
+        if vm.frames.len() == 0 {
+            if drain_one_microtask(mut vm, prog) {
+                continue
+            }
+            return .Ok(vein.abi.Val.undefined())
+        }
+
+        let fi = vm.frames.len() - 1
+        let fn_idx = vm.frames[fi].fn_id.raw.to_u64()
+        let blk_idx = vm.frames[fi].block_id.raw.to_u64()
+        let ip = vm.frames[fi].ip
+        let inst_len = prog.functions[fn_idx].blocks[blk_idx].insts.len()
+
+        if ip < inst_len {
+            vm.frames[fi].ip = ip + 1
+            let inst = prog.functions[fn_idx].blocks[blk_idx].insts[ip]
+            let err_opt = match inst {
+                .IoOp { dst, op, args } => vm_exec_io_host(mut vm, dst, op, args),
+                _ => exec_inst(mut vm, prog, inst),
+            }
+            if err_opt is .Some(err_val) {
+                if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
+                    return out
+                }
+            }
+        } else {
+            let term = prog.functions[fn_idx].blocks[blk_idx].term
+            if exec_term(mut vm, prog, term) is .Some(out) {
+                if out is .Ok(_) && (has_pending_microtasks(vm) || vm.tasks.len() > 0) {
+                    let saved_ok = out
+                    while has_pending_microtasks(vm) || vm.frames.len() > 0 || vm.tasks.len() > 0 {
+                        if vm.step_count >= vm.max_steps {
+                            let err = alloc_error_val(mut vm, .RangeError, "Execution step budget exceeded")
+                            return .UncaughtThrow(err)
+                        }
+                        vm.step_count += 1
+                        if vm.tasks.len() > 0 && top_task_target_depth(vm) == vm.frames.len() {
+                            if step_top_protocol_task(mut vm, prog) is .Some(ev) {
+                                if vm.frames.len() > 0 {
+                                    let _ = unwind_completion(mut vm, prog, .Throw, ev)
+                                }
+                            }
+                            continue
+                        }
+                        if vm.frames.len() == 0 {
+                            if !drain_one_microtask(mut vm, prog) {
+                                break
+                            }
+                            continue
+                        }
+                        let cfi = vm.frames.len() - 1
+                        let cfn = vm.frames[cfi].fn_id.raw.to_u64()
+                        let cblk = vm.frames[cfi].block_id.raw.to_u64()
+                        let cip = vm.frames[cfi].ip
+                        let clen = prog.functions[cfn].blocks[cblk].insts.len()
+                        if cip < clen {
+                            vm.frames[cfi].ip = cip + 1
+                            let cinst = prog.functions[cfn].blocks[cblk].insts[cip]
+                            let err_opt = match cinst {
+                                .IoOp { dst, op, args } => vm_exec_io_host(mut vm, dst, op, args),
+                                _ => exec_inst(mut vm, prog, cinst),
+                            }
+                            if err_opt is .Some(ev) {
+                                if unwind_completion(mut vm, prog, .Throw, ev) is .Some(uout) {
+                                    if uout is .UncaughtThrow(_) {
+                                        return uout
+                                    }
+                                }
+                            }
+                        } else {
+                            let cterm = prog.functions[cfn].blocks[cblk].term
+                            if exec_term(mut vm, prog, cterm) is .Some(uout) {
+                                if uout is .UncaughtThrow(_) {
+                                    return uout
+                                }
+                            }
+                        }
+                    }
+                    return saved_ok
+                }
+                return out
+            }
+        }
+    }
+}
