@@ -457,6 +457,45 @@ pub fn check_native_stack(mut ctx: vein.abi.VmCtx, frame_addr: u64) -> bool {
     true
 }
 
+/// Grows the flat root stack via `mmap` doubling when `needed_end > ctx.roots_cap` (`R01`),
+/// while preserving strict compact-stress `ERR_OOM_ROOTS` bounds (`roots_cap <= 4096`).
+pub fn grow_roots(mut ctx: vein.abi.VmCtx, needed_end: u32) -> bool needs { SysMem, std.Unsafe } {
+    let max_roots_cap: u32 = 16_777_216
+    if ctx.roots_base == 0 || needed_end > max_roots_cap {
+        return false
+    }
+    if ctx.roots_cap <= 4096 {
+        return false
+    }
+    let old_cap = ctx.roots_cap
+    let new_cap = if old_cap == 0 { 4096u32 } else { old_cap }
+    while new_cap < needed_end {
+        if new_cap >= max_roots_cap {
+            new_cap = max_roots_cap
+            break
+        }
+        let doubled = new_cap * 2
+        new_cap = if doubled > max_roots_cap { max_roots_cap } else { doubled }
+    }
+    if new_cap < needed_end {
+        return false
+    }
+    let new_bytes = align_up((new_cap.to_u64()) * 8, PAGE_BYTES)
+    let .Some(new_base) = mmap_anon(new_bytes, PROT_RW) else {
+        return false
+    }
+    let old_base = ctx.roots_base
+    let copy_n = ctx.roots_top.to_u64()
+    for i in 0u64..copy_n {
+        raw_write_u64(new_base, i, raw_read_u64(old_base, i))
+    }
+    let old_bytes = align_up((old_cap.to_u64()) * 8, PAGE_BYTES)
+    let _ = munmap_region(old_base, old_bytes)
+    ctx.roots_base = new_base
+    ctx.roots_cap = new_cap
+    true
+}
+
 /// Reserves `[frame_base .. frame_end)` on the flat root stack using overflow-free subtraction (`R01`).
 pub fn frame_enter(mut ctx: vein.abi.VmCtx, k: u32) -> Option<(u32, u32)> needs { std.Unsafe } {
     let avail = ctx.roots_cap - ctx.roots_top

@@ -6,10 +6,12 @@ priv struct DiffCase {
     pub entry_file: str
     pub compare_node: bool
     pub expect_throw_kind: Option<str>
+    pub ignore_node_err_msg: bool
 }
 
 priv fn node_l2_runner_script() -> str {
     r#"import { pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
 
 const origLog = console.log;
 let capturedLogs = [];
@@ -36,19 +38,34 @@ function snapshotTarget(t) {
 const baselineSnaps = snapTargets.map((t) => [t, snapshotTarget(t)]);
 
 function restoreAllTargets() {
+  let dirty = false;
   for (const [t, snap] of baselineSnaps) {
     for (const k of Reflect.ownKeys(t)) {
       if (!snap.has(k)) {
-        try { delete t[k]; } catch {}
+        try {
+          if (!Reflect.deleteProperty(t, k)) dirty = true;
+        } catch {
+          dirty = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(t, k)) dirty = true;
       }
     }
     for (const [k, d] of snap.entries()) {
       const cur = Object.getOwnPropertyDescriptor(t, k);
       if (!cur || cur.value !== d.value || cur.get !== d.get || cur.set !== d.set || cur.writable !== d.writable || cur.enumerable !== d.enumerable || cur.configurable !== d.configurable) {
-        try { Object.defineProperty(t, k, d); } catch {}
+        try {
+          Object.defineProperty(t, k, d);
+        } catch {
+          dirty = true;
+        }
+        const after = Object.getOwnPropertyDescriptor(t, k);
+        if (!after || after.value !== d.value || after.get !== d.get || after.set !== d.set || after.writable !== d.writable || after.enumerable !== d.enumerable || after.configurable !== d.configurable) {
+          dirty = true;
+        }
       }
     }
   }
+  return dirty;
 }
 
 function errKindOf(v) {
@@ -120,6 +137,7 @@ async function runOne(entryPath) {
   capturedLogs = [];
   let statusOk = true;
   let thrown = undefined;
+  let dirty = false;
   const onUncaught = (e) => {
     if (statusOk) {
       statusOk = false;
@@ -146,7 +164,7 @@ async function runOne(entryPath) {
     process.removeListener("uncaughtException", onUncaught);
     process.removeListener("unhandledRejection", onUncaught);
     console.log = origLog;
-    restoreAllTargets();
+    dirty = restoreAllTargets();
   }
   const seen = new Map();
   let out = "{";
@@ -162,39 +180,39 @@ async function runOne(entryPath) {
     out += formatVal(capturedLogs[i], seen);
   }
   out += "]}";
-  return out;
+  return { line: out, dirty };
 }
 
+if (process.argv[2] === "--single") {
+  const res = await runOne(process.argv[3]);
+  process.stdout.write(res.line + "\n");
+  process.exit(0);
+}
+
+const scriptPath = process.argv[1];
 const entries = process.argv.slice(2);
+let realmPoisoned = false;
 for (const ep of entries) {
-  const line = await runOne(ep);
-  process.stdout.write(line + "\n");
+  if (realmPoisoned) {
+    const sub = spawnSync(process.execPath, [scriptPath, "--single", ep], { encoding: "utf8" });
+    if (sub.status !== 0) {
+      process.stderr.write(sub.stderr || "isolated node child failed\n");
+      process.exit(1);
+    }
+    process.stdout.write(sub.stdout.trim() + "\n");
+  } else {
+    const res = await runOne(ep);
+    process.stdout.write(res.line + "\n");
+    if (res.dirty) realmPoisoned = true;
+  }
 }
 "#
 }
 
-priv fn is_builtin_engine_diag_msg(msg: str) -> bool {
-    msg.starts_with("Cannot read properties of")
-        || msg.starts_with("Cannot set properties of")
-        || msg.starts_with("Cannot assign to read only")
-        || msg.starts_with("Cannot convert object to primitive")
-        || msg.starts_with("Cannot convert a Symbol")
-        || msg.starts_with("Cannot access")
-        || msg.starts_with("Super constructor may only be called once")
-        || msg.starts_with("Must call super constructor")
-        || msg.starts_with("Invalid JSON")
-        || msg.starts_with("Unexpected")
-        || msg.starts_with("Maximum call stack size exceeded")
-        || msg.starts_with("Converting circular structure")
-        || msg.starts_with("Cyclic")
-        || msg.starts_with("Symbol.toPrimitive is not a function")
-        || msg.contains("is not a function")
-        || msg.contains("is not iterable")
-        || msg.contains("not an object")
-        || msg.contains("is not callable")
-}
-
-priv fn normalize_obs_for_node(obs: str) -> str {
+priv fn normalize_obs_for_node(obs: str, ignore_msg: bool) -> str {
+    if !ignore_msg {
+        return obs.clone()
+    }
     let bytes: [u8] = obs
     let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
     let pat: [u8] = "\"msg\":\""
@@ -217,7 +235,6 @@ priv fn normalize_obs_for_node(obs: str) -> str {
                 out.push(pat[j])
             }
             i += pat.len()
-            let msg_start = i
             while i < bytes.len() {
                 if bytes[i] == 92u8 && i + 1 < bytes.len() {
                     i += 2
@@ -227,13 +244,7 @@ priv fn normalize_obs_for_node(obs: str) -> str {
                     i += 1
                 }
             }
-            let raw_msg = std.text.from_utf8_lossy(bytes[msg_start..i])
-            if is_builtin_engine_diag_msg(raw_msg) {
-                let tag: [u8] = "<engine-diag>"
-                for tb in tag { out.push(tb) }
-            } else {
-                for mi in msg_start..i { out.push(bytes[mi]) }
-            }
+            out.push(42u8)
             if i < bytes.len() && bytes[i] == 34u8 {
                 out.push(34u8)
                 i += 1
@@ -424,8 +435,8 @@ priv fn run_diff_batch(
         if c.compare_node {
             let no_o = node_lines[node_cursor]
             node_cursor += 1
-            let n_vm = normalize_obs_for_node(vm_o)
-            let n_no = normalize_obs_for_node(no_o)
+            let n_vm = normalize_obs_for_node(vm_o, c.ignore_node_err_msg)
+            let n_no = normalize_obs_for_node(no_o, c.ignore_node_err_msg)
             if n_vm != n_no {
                 let repro_dir = std.path.join(batch_dir, "repro_fail_$ci")
                 let _ = vein.emit.write_repro_bundle(entry_paths[ci], repro_dir, rt_lib)
@@ -444,6 +455,7 @@ priv fn single_ts(name: str, src: str) -> DiffCase {
         entry_file: "entry.ts",
         compare_node: true,
         expect_throw_kind: .None,
+        ignore_node_err_msg: false,
     }
 }
 
@@ -454,6 +466,7 @@ priv fn single_ts_vein_throw(name: str, src: str, kind: str) -> DiffCase {
         entry_file: "entry.ts",
         compare_node: false,
         expect_throw_kind: .Some(kind.clone()),
+        ignore_node_err_msg: false,
     }
 }
 
@@ -547,6 +560,7 @@ console.log(count, aliasCount, ns.count);
         entry_file: "entry.ts",
         compare_node: true,
         expect_throw_kind: .None,
+        ignore_node_err_msg: false,
     })
 
     cases.push(DiffCase {
@@ -592,6 +606,7 @@ console.log(reportA, reportB);
         entry_file: "entry.ts",
         compare_node: true,
         expect_throw_kind: .None,
+        ignore_node_err_msg: false,
     })
 
     cases.push(DiffCase {
@@ -626,6 +641,7 @@ console.log(log, failed, r1.attempt, r1.tag, r1 === r2);
         entry_file: "entry.cjs",
         compare_node: true,
         expect_throw_kind: .None,
+        ignore_node_err_msg: false,
     })
 
     cases.push(DiffCase {
@@ -664,6 +680,7 @@ console.log(Boolean(globalThis.__sideRan), ca.step, ca.fromB);
         entry_file: "entry.cjs",
         compare_node: true,
         expect_throw_kind: .None,
+        ignore_node_err_msg: false,
     })
 
     cases.push(single_ts(
@@ -1141,10 +1158,11 @@ console.log(label, total);
         entry_file: "entry.ts",
         compare_node: true,
         expect_throw_kind: .None,
+        ignore_node_err_msg: false,
     })
 
     cases.push(DiffCase {
-        name: "b4_esm_top_level_await_rejection",
+        name: "b4_esm_tla_rejection",
         files: [
             (
                 "entry.ts",
@@ -1156,6 +1174,7 @@ console.log(bad);
         entry_file: "entry.ts",
         compare_node: true,
         expect_throw_kind: .Some("Error"),
+        ignore_node_err_msg: false,
     })
 
     cases.push(single_ts(
@@ -1311,6 +1330,224 @@ console.log((globalThis as any).reviewFlag);
 "#,
     ))
 
+    cases.push(single_ts(
+        "b2_recheck_async_finally_await_throw",
+        r#"async function f(): Promise<void> {
+  try {
+    throw 7;
+  } finally {
+    await 0;
+  }
+}
+f().then(
+  (x: any) => console.log("resolved", x),
+  (e: any) => console.log("rejected", e)
+);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b2_recheck_async_nested_catch_and_finally_await",
+        r#"async function f(n: number): Promise<number> {
+  const value = { x: n };
+  try {
+    const a = await Promise.resolve(3);
+    try {
+      await Promise.reject({ x: 5 });
+    } catch (e: any) {
+      const b = await Promise.resolve(7);
+      return a + b + e.x + value.x;
+    } finally {
+      await Promise.resolve(1);
+      console.log("inner", value.x);
+    }
+  } finally {
+    console.log("outer", value.x);
+  }
+}
+f(2).then((x: number) => console.log("result", x));
+"#,
+    ))
+
+    cases.push(DiffCase {
+        name: "b4_recheck_esm_tla_sibling_concurrent_order",
+        files: [
+            (
+                "a.ts",
+                r#"console.log("a1");
+await 0;
+console.log("a2");
+export const av: number = 1;
+"#,
+            ),
+            (
+                "b.ts",
+                r#"console.log("b");
+export const bv: number = 2;
+"#,
+            ),
+            (
+                "entry.ts",
+                r#"import { av } from "./a.ts";
+import { bv } from "./b.ts";
+console.log(av + bv);
+"#,
+            ),
+        ],
+        entry_file: "entry.ts",
+        compare_node: true,
+        expect_throw_kind: .None,
+        ignore_node_err_msg: false,
+    })
+
+    cases.push(DiffCase {
+        name: "b4_recheck_esm_tla_unsettled_blocks_entry",
+        files: [
+            (
+                "a.ts",
+                r#"console.log("start");
+await new Promise(() => {});
+console.log("stop");
+export const n: number = 1;
+"#,
+            ),
+            (
+                "entry.ts",
+                r#"import "./a.ts";
+console.log("ran");
+"#,
+            ),
+        ],
+        entry_file: "entry.ts",
+        compare_node: false,
+        expect_throw_kind: .None,
+        ignore_node_err_msg: false,
+    })
+
+    cases.push(single_ts(
+        "b6_recheck_math_tonumber_and_throw",
+        r#"const v = {
+  valueOf() {
+    console.log("value");
+    return -5;
+  }
+};
+console.log(Math.abs(v), Math.pow({ valueOf() { return 2; } } as any, { valueOf() { return 4; } } as any));
+const order: string[] = [];
+const m1: any = { valueOf() { order.push("m1"); return 10; } };
+const m2: any = { valueOf() { order.push("m2"); return 3; } };
+console.log(Math.min(m1, m2), Math.max(m1, m2), order);
+const bad = {
+  valueOf() {
+    throw 7;
+  }
+};
+try {
+  console.log(Math.abs(bad as any));
+} catch (e: any) {
+  console.log("caught", e);
+}
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b6_recheck_symbol_tostring_vs_string_ctor",
+        r#"const s = Symbol("a");
+const obj: any = {
+  [Symbol.toPrimitive]() {
+    return s;
+  }
+};
+try {
+  console.log(String(obj));
+} catch (e: any) {
+  console.log(e instanceof TypeError);
+}
+try {
+  console.log(`${obj}`);
+} catch (e: any) {
+  console.log(e instanceof TypeError);
+}
+try {
+  console.log("" + (s as any));
+} catch (e: any) {
+  console.log(e instanceof TypeError);
+}
+try {
+  console.log(Number(s as any));
+} catch (e: any) {
+  console.log(e instanceof TypeError);
+}
+console.log(typeof String(s), String(s).startsWith("Symbol("));
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b6_recheck_in_operator_rhs_before_lhs",
+        r#"const k: any = {
+  toString() {
+    throw 7;
+  }
+};
+try {
+  console.log(k in (1 as any));
+} catch (e: any) {
+  console.log(e instanceof TypeError);
+}
+"#,
+    ))
+
+    cases.push(single_ts(
+        "major_r01_recheck_wide_branching_recursion_range_error",
+        r#"function f(x: number): number {
+  if (x < 0) return x;
+  return f(x + 1) + f(x + 2) + f(x + 3) + f(x + 4) + f(x + 5)
+    + f(x + 6) + f(x + 7) + f(x + 8) + f(x + 9) + f(x + 10)
+    + f(x + 11) + f(x + 12) + f(x + 13) + f(x + 14) + f(x + 15)
+    + f(x + 16) + f(x + 17) + f(x + 18) + f(x + 19) + f(x + 20);
+}
+try {
+  f(0);
+} catch (e: any) {
+  console.log(e instanceof RangeError, e.message);
+}
+"#,
+    ))
+
+    cases.push(single_ts(
+        "major_r08_recheck_reviver_array_truncate_and_nonconfigurable",
+        r#"const x = JSON.parse("[1,2,3]", function(this: any, k: string, v: any) {
+  if (k === "0") this.length = 1;
+  if (k === "2") return 9;
+  return v;
+});
+console.log(x.length, x[2]);
+const o = JSON.parse('{"a":1,"b":2,"c":3}', function(this: any, k: string, v: any) {
+  if (k === "a") {
+    Object.defineProperty(this, "b", { value: 7, writable: false, configurable: false });
+    Object.defineProperty(this, "c", { value: 8, writable: false, configurable: false });
+  }
+  if (k === "b") return 9;
+  if (k === "c") return undefined;
+  return v;
+});
+console.log(o.b, o.c);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "major_l2_recheck_node_nonconf_global_step1",
+        r#"Object.defineProperty(globalThis, "reviewFlagNonConf", { value: 42 });
+console.log((globalThis as any).reviewFlagNonConf);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "major_l2_recheck_node_nonconf_global_step2",
+        r#"console.log((globalThis as any).reviewFlagNonConf);
+"#,
+    ))
+
     cases
 }
 
@@ -1428,9 +1665,57 @@ test "l2_diff_suite_a_discriminating_semantics" {
         let err_a = "{\"status\":\"throw\",\"error\":{\"kind\":\"Error\",\"value\":{\"t\":\"err\",\"id\":0,\"kind\":\"Error\",\"msg\":\"user-A\"}},\"logs\":[]}"
         let err_b = "{\"status\":\"throw\",\"error\":{\"kind\":\"Error\",\"value\":{\"t\":\"err\",\"id\":0,\"kind\":\"Error\",\"msg\":\"user-B\"}},\"logs\":[]}"
         check_ok(
-            normalize_obs_for_node(err_a) != normalize_obs_for_node(err_b),
+            normalize_obs_for_node(err_a, false) != normalize_obs_for_node(err_b, false),
             "calibration: Error(\"user-A\") vs Error(\"user-B\") must be caught as a mismatch",
         )
+        let err_u1 = "{\"status\":\"throw\",\"error\":{\"kind\":\"Error\",\"value\":{\"t\":\"err\",\"id\":0,\"kind\":\"Error\",\"msg\":\"Unexpected user-A\"}},\"logs\":[]}"
+        let err_u2 = "{\"status\":\"throw\",\"error\":{\"kind\":\"Error\",\"value\":{\"t\":\"err\",\"id\":0,\"kind\":\"Error\",\"msg\":\"Unexpected user-B\"}},\"logs\":[]}"
+        check_ok(
+            normalize_obs_for_node(err_u1, false) != normalize_obs_for_node(err_u2, false),
+            "calibration: Error(\"Unexpected user-A\") vs Error(\"Unexpected user-B\") must be caught as a mismatch",
+        )
+
+        let pend_dir = std.path.join(dir, "pending_tla_exit13")
+        std.sys.Fs.make_dir_all(pend_dir)?
+        let pend_a = std.path.join(pend_dir, "a.ts")
+        let pend_entry = std.path.join(pend_dir, "entry.ts")
+        let pend_bin = std.path.join(pend_dir, "pending_bin")
+        std.sys.write_text(pend_a, "console.log(\"start\");\nawait new Promise(() => {});\nconsole.log(\"stop\");\nexport const n: number = 1;\n")?
+        std.sys.write_text(pend_entry, "import \"./a.ts\";\nconsole.log(\"ran\");\n")?
+        let plp = match vein.fe.check_entry_file(pend_entry) {
+            .Ok(lp) => lp,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let pprog = match vein.ir.lower_linked_program(move plp) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let pvm = vein.ir.MirVm.new(pprog)
+        let pout = vein.ir.run_mir_program(mut pvm, pprog)
+        match pout {
+            .Ok(pv) => check_ok(pv.bits == vein.abi.VAL_TDZ_UNINIT_BITS, "MirVm unsettled TLA must signal exit 13 via VAL_TDZ_UNINIT"),
+            .UncaughtThrow(_) => check_ok(false, "MirVm unsettled TLA must not throw"),
+        }
+        let pobs = vein.ir.format_l2_observation(pvm, pout)
+        check_ok(pobs.contains("\"start\"") && !pobs.contains("\"ran\""), "MirVm unsettled TLA must print start and block entry: $pobs")
+        match vein.emit.build_aot_cached(pprog, vein.emit.AotBuildConfig {
+            cache_dir: std.path.join(dir, "pend_cache"),
+            out_path: pend_bin.clone(),
+            rt_staticlib_path: rt_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) {
+            .Ok(_) => {}
+            .Err(e) => check_ok(false, "build pending_bin failed: $e"),
+        }
+        match vein.emit.run_native_binary(pend_bin, []) {
+            .Ok(pr) => {
+                check_ok(pr.exit_code == 13, "standalone AOT unsettled TLA must exit 13, got ${pr.exit_code}")
+                check_ok(pr.stdout == "start\n", "standalone AOT unsettled TLA must only log start, got: ${pr.stdout}")
+            }
+            .Err(e) => check_ok(false, "run pending_bin failed: $e"),
+        }
 
         let sealed_ts = std.path.join(dir, "sealed_exit70.ts")
         let sealed_bin = std.path.join(dir, "sealed_exit70_bin")

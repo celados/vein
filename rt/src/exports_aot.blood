@@ -38,6 +38,7 @@ priv const AOT_ERR_SYNTAX: u32 = 3
 priv const AOT_ERR_REFERENCE: u32 = 4
 
 priv const AOT_NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000
+priv const PROP_FLAG_NON_CONFIGURABLE: u64 = 0x400
 
 priv fn aot_realm_obj(ctx: vein.abi.VmCtx) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
     if ctx.roots_top == 0 {
@@ -217,7 +218,7 @@ priv fn aot_throw_sealed_err(mut ctx: vein.abi.VmCtx, msg: str) needs { SysMem, 
     }
 }
 
-priv fn aot_mark_dyn_prop_sealed(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_id: vein.abi.ObjId) needs { std.Unsafe } {
+priv fn aot_mark_dyn_prop_sealed(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_id: vein.abi.ObjId) needs { std.Unsafe } {
     let hdr = raw_read_header(ctx.heap_base, obj_id)
     if hdr.kind() != vein.abi.KIND_RECORD {
         return
@@ -237,13 +238,12 @@ priv fn aot_mark_dyn_prop_sealed(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, ke
     for i in 0u32..n {
         if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
             let kf = (array_get(ctx, kinds_id, i).as_f64() ?? 0.0).to_u64() | PROP_FLAG_SEALED
-            let taddr = vein.abi.cage_addr(ctx.heap_base, kinds_id)
-            raw_write_u64(taddr, 2 + i.to_u64(), vein.abi.box_f64(kf.to_f64()).bits)
+            let _ = array_set(mut ctx, kinds_id, i, vein.abi.box_f64(kf.to_f64()))
         }
     }
 }
 
-priv fn aot_seal_all_dyn_props(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) needs { std.Unsafe } {
+priv fn aot_seal_all_dyn_props(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) needs { std.Unsafe } {
     let hdr = raw_read_header(ctx.heap_base, obj_id)
     if hdr.kind() != vein.abi.KIND_RECORD {
         return
@@ -260,10 +260,100 @@ priv fn aot_seal_all_dyn_props(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) need
     let .Some(keys_id) = record_get_slot(ctx, tbl_id, 0).as_obj() else { return }
     let .Some(kinds_id) = record_get_slot(ctx, tbl_id, 2).as_obj() else { return }
     let n = array_len(ctx, keys_id)
-    let taddr = vein.abi.cage_addr(ctx.heap_base, kinds_id)
     for i in 0u32..n {
         let kf = (array_get(ctx, kinds_id, i).as_f64() ?? 0.0).to_u64() | PROP_FLAG_SEALED
-        raw_write_u64(taddr, 2 + i.to_u64(), vein.abi.box_f64(kf.to_f64()).bits)
+        let _ = array_set(mut ctx, kinds_id, i, vein.abi.box_f64(kf.to_f64()))
+    }
+}
+
+priv fn aot_clear_json_obj_key(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_id: vein.abi.ObjId) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_JSON_OBJECT && hdr.aux_len() == 2 {
+        if record_get_slot(ctx, obj_id, 0).as_obj() is .Some(jk)
+            && record_get_slot(ctx, obj_id, 1).as_obj() is .Some(jv)
+        {
+            let n = array_len(ctx, jk)
+            for j in 0u32..n {
+                if array_get(ctx, jk, j).as_obj() is .Some(ek) && string_equals(ctx, ek, key_id) {
+                    let _ = array_set(mut ctx, jv, j, vein.abi.Val.tdz_uninit())
+                }
+            }
+        }
+    }
+}
+
+priv fn aot_set_dyn_prop_attrs(
+    mut ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    key_id: vein.abi.ObjId,
+    set_writable: i32,
+    set_non_conf: i32,
+) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 {
+        return
+    }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 5 {
+        return
+    }
+    let .Some(keys_id) = record_get_slot(ctx, tbl_id, 0).as_obj() else { return }
+    let .Some(kinds_id) = record_get_slot(ctx, tbl_id, 2).as_obj() else { return }
+    let n = array_len(ctx, keys_id)
+    for i in 0u32..n {
+        if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
+            let kf = (array_get(ctx, kinds_id, i).as_f64() ?? 0.0).to_u64()
+            if set_writable == 1 {
+                kf = kf | PROP_FLAG_WRITABLE
+            } else if set_writable == 0 {
+                kf = kf & (0xffff_ffff_ffff_ffffu64 ^ PROP_FLAG_WRITABLE)
+            }
+            if set_non_conf == 1 {
+                kf = kf | PROP_FLAG_NON_CONFIGURABLE
+            } else if set_non_conf == 0 {
+                kf = kf & (0xffff_ffff_ffff_ffffu64 ^ PROP_FLAG_NON_CONFIGURABLE)
+            }
+            let _ = array_set(mut ctx, kinds_id, i, vein.abi.box_f64(kf.to_f64()))
+        }
+    }
+}
+
+priv fn aot_delete_dyn_prop_only(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_id: vein.abi.ObjId) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 {
+        return
+    }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 5 {
+        return
+    }
+    let .Some(keys_id) = record_get_slot(ctx, tbl_id, 0).as_obj() else { return }
+    let .Some(vals_id) = record_get_slot(ctx, tbl_id, 1).as_obj() else { return }
+    let .Some(kinds_id) = record_get_slot(ctx, tbl_id, 2).as_obj() else { return }
+    let n = array_len(ctx, keys_id)
+    for i in 0u32..n {
+        if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
+            let _ = array_set(mut ctx, vals_id, i, vein.abi.Val.tdz_uninit())
+            let _ = array_set(mut ctx, kinds_id, i, vein.abi.box_f64((vein.abi.PROP_ABSENT).to_f64()))
+        }
+    }
+}
+
+/// Grows the flat root stack via `mmap` doubling when `needed_end > ctx.roots_cap` (`R01`).
+@export("vein_rt_grow_roots")
+pub fn rt_grow_roots(mut ctx: vein.abi.VmCtx, needed_end: u32) -> i32 {
+    provide { std.Unsafe, SysMem } {
+        if grow_roots(mut ctx, needed_end) { 1 } else { 0 }
     }
 }
 
@@ -637,6 +727,22 @@ priv fn aot_to_uint32(x: f64) -> u32 {
 
 priv fn aot_to_int32(x: f64) -> i32 {
     aot_to_uint32(x).to_i32()
+}
+
+priv fn aot_to_number_checked(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Option<f64> needs { SysMem, std.Unsafe } {
+    if v.as_symbol() is .Some(_) {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot convert a Symbol value to a number")
+        return .None
+    }
+    .Some(aot_to_number_f64(mut ctx, v))
+}
+
+priv fn aot_to_str_checked(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Option<str> needs { SysMem, std.Unsafe } {
+    if v.as_symbol() is .Some(_) {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot convert a Symbol value to a string")
+        return .None
+    }
+    .Some(aot_val_to_str(ctx, v))
 }
 
 priv fn aot_to_number_f64(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> f64 needs { std.Unsafe } {
@@ -1497,7 +1603,7 @@ pub fn rt_aot_seal_object(
             if root_get(ctx, r_obj).as_obj() is .Some(oid) && oid.raw != 0 {
                 let hdr = raw_read_header(ctx.heap_base, oid)
                 raw_write_header(ctx.heap_base, oid, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_SEALED_CLASS))
-                aot_seal_all_dyn_props(ctx, oid)
+                aot_seal_all_dyn_props(mut ctx, oid)
             }
         }
     }
@@ -1658,6 +1764,7 @@ pub fn rt_aot_define_data_prop(
     key_root_raw: u32,
     val_root_raw: u32,
     writable: i32,
+    configurable: i32,
     allow_sealed_setup: i32,
 ) -> i32 {
     provide { std.Unsafe, SysMem } {
@@ -1713,25 +1820,51 @@ pub fn rt_aot_define_data_prop(
             }
         }
         let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
-        if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+        let own_kind = own_chk.kind_and_flags & 0xff
+        let existed = own_kind != vein.abi.PROP_ABSENT
+        if existed && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
             aot_throw_sealed_err(mut ctx, "Cannot redefine sealed class property")
             return 0
         }
-        if !js_prop_set_data_rooted(mut ctx, r_obj, allow_sealed_setup != 0, r_key, r_val) {
+        if existed && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) != 0 {
+            if configurable == 1 || own_kind != vein.abi.PROP_DATA {
+                aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot redefine non-configurable property")
+                return 0
+            }
+            let was_writable = (own_chk.kind_and_flags & PROP_FLAG_WRITABLE) != 0
+            if !was_writable {
+                if writable == 1 || root_get(ctx, r_val).bits != own_chk.payload_val {
+                    aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot redefine non-configurable property")
+                    return 0
+                }
+                return 1
+            }
+        }
+        let next_non_conf: i32 = if configurable == 0 {
+            1
+        } else if configurable == 1 {
+            0
+        } else if existed {
+            if (own_chk.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) != 0 { 1 } else { 0 }
+        } else {
+            1
+        }
+        let next_writable: i32 = if writable == 0 { 0 } else if writable == 1 { 1 } else if existed && own_kind == vein.abi.PROP_DATA {
+            if (own_chk.kind_and_flags & PROP_FLAG_WRITABLE) != 0 { 1 } else { 0 }
+        } else {
+            0
+        }
+        aot_clear_json_obj_key(mut ctx, live_oid, live_kid)
+        if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_key, r_val) {
             clear_error(mut ctx)
             aot_throw_sealed_err(mut ctx, "Cannot define property on sealed object")
             return 0
         }
-        if allow_sealed_setup != 0 {
-            if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
-                if aot_is_sealed_class(ctx, o2) {
-                    aot_mark_dyn_prop_sealed(ctx, o2, k2)
-                }
+        if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
+            aot_set_dyn_prop_attrs(mut ctx, o2, k2, next_writable, next_non_conf)
+            if allow_sealed_setup != 0 && aot_is_sealed_class(ctx, o2) {
+                aot_mark_dyn_prop_sealed(mut ctx, o2, k2)
             }
-        }
-        if writable == 0 {
-            let _ = aot_realm_push_arr(mut ctx, REALM_READONLY_OBJS, r_obj)
-            let _ = aot_realm_push_arr(mut ctx, REALM_READONLY_KEYS, r_key)
         }
         1
     }
@@ -1747,6 +1880,7 @@ pub fn rt_aot_define_accessor(
     get_root_raw: u32,
     has_set: i32,
     set_root_raw: u32,
+    configurable: i32,
     allow_sealed_setup: i32,
 ) -> i32 {
     provide { std.Unsafe, SysMem } {
@@ -1768,6 +1902,8 @@ pub fn rt_aot_define_accessor(
         root_set(ctx, r_key, vein.abi.Val.from_obj(kid))
         root_set(ctx, r_get, if has_get != 0 { root_get(ctx, vein.abi.RootIdx { raw: get_root_raw }) } else { vein.abi.Val.undefined() })
         root_set(ctx, r_set, if has_set != 0 { root_get(ctx, vein.abi.RootIdx { raw: set_root_raw }) } else { vein.abi.Val.undefined() })
+        let existed = false
+        let was_non_conf = false
         if root_get(ctx, r_obj).as_obj() is .Some(live_oid) && root_get(ctx, r_key).as_obj() is .Some(live_kid) {
             let hdr = raw_read_header(ctx.heap_base, live_oid)
             if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() >= SHAPE_CLASS_INST_BASE {
@@ -1781,21 +1917,39 @@ pub fn rt_aot_define_accessor(
                 }
             }
             let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
-            if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+            let own_kind = own_chk.kind_and_flags & 0xff
+            existed = own_kind != vein.abi.PROP_ABSENT
+            was_non_conf = existed && (own_chk.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) != 0
+            if existed && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
                 aot_throw_sealed_err(mut ctx, "Cannot redefine sealed class property")
                 return 0
             }
+            if was_non_conf && allow_sealed_setup == 0 {
+                if configurable == 1 || own_kind != vein.abi.PROP_ACCESSOR {
+                    aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot redefine non-configurable property")
+                    return 0
+                }
+            }
+            aot_clear_json_obj_key(mut ctx, live_oid, live_kid)
         }
-        if !js_prop_define_accessor_rooted(mut ctx, r_obj, r_key, r_get, r_set, allow_sealed_setup != 0) {
+        let next_non_conf: i32 = if configurable == 0 {
+            1
+        } else if configurable == 1 {
+            0
+        } else if existed {
+            if was_non_conf { 1 } else { 0 }
+        } else {
+            1
+        }
+        if !js_prop_define_accessor_rooted(mut ctx, r_obj, r_key, r_get, r_set, true) {
             clear_error(mut ctx)
             aot_throw_sealed_err(mut ctx, "Cannot define accessor on sealed target")
             return 0
         }
-        if allow_sealed_setup != 0 {
-            if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
-                if aot_is_sealed_class(ctx, o2) {
-                    aot_mark_dyn_prop_sealed(ctx, o2, k2)
-                }
+        if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
+            aot_set_dyn_prop_attrs(mut ctx, o2, k2, -1, next_non_conf)
+            if allow_sealed_setup != 0 && aot_is_sealed_class(ctx, o2) {
+                aot_mark_dyn_prop_sealed(mut ctx, o2, k2)
             }
         }
         1
@@ -1844,10 +1998,17 @@ pub fn rt_aot_delete_prop(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root_r
                 }
             }
             let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
-            if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
-                aot_throw_sealed_err(mut ctx, "Cannot delete sealed class property")
-                return 0
+            if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT {
+                if (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+                    aot_throw_sealed_err(mut ctx, "Cannot delete sealed class property")
+                    return 0
+                }
+                if (own_chk.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) != 0 {
+                    return 0
+                }
             }
+            aot_clear_json_obj_key(mut ctx, live_oid, live_kid)
+            aot_delete_dyn_prop_only(mut ctx, live_oid, live_kid)
             if !js_prop_delete(mut ctx, live_oid, live_kid) {
                 clear_error(mut ctx)
                 aot_throw_sealed_err(mut ctx, "Cannot delete sealed property")
@@ -2366,29 +2527,38 @@ pub fn rt_aot_binop(
                     }
                     return vein.abi.VAL_UNDEFINED_BITS
                 }
-                let out = aot_val_to_str(ctx, lv)
-                out.push(aot_val_to_str(ctx, rv))
+                let .Some(ls) = aot_to_str_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+                let .Some(rs) = aot_to_str_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+                let out = ls
+                out.push(rs)
                 let ob: [u8] = out
                 if alloc_usv_string(mut ctx, ob) is .Some(sid) {
                     return vein.abi.Val.from_obj(sid).bits
                 }
                 return vein.abi.VAL_UNDEFINED_BITS
             }
-            let res = aot_to_number_f64(mut ctx, lv) + aot_to_number_f64(mut ctx, rv)
-            return vein.abi.box_f64(res).bits
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(ln + rn).bits
         }
         if op == 1 {
-            return vein.abi.box_f64(aot_to_number_f64(mut ctx, lv) - aot_to_number_f64(mut ctx, rv)).bits
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(ln - rn).bits
         }
         if op == 2 {
-            return vein.abi.box_f64(aot_to_number_f64(mut ctx, lv) * aot_to_number_f64(mut ctx, rv)).bits
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(ln * rn).bits
         }
         if op == 3 {
-            return vein.abi.box_f64(aot_to_number_f64(mut ctx, lv) / aot_to_number_f64(mut ctx, rv)).bits
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(ln / rn).bits
         }
         if op == 4 {
-            let a = aot_to_number_f64(mut ctx, lv)
-            let b = aot_to_number_f64(mut ctx, rv)
+            let .Some(a) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(b) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
             let res = if a.is_nan() || b.is_nan() || a.is_infinite() || b == 0.0 {
                 std.f64.NAN
             } else if b.is_infinite() {
@@ -2399,33 +2569,47 @@ pub fn rt_aot_binop(
             return vein.abi.box_f64(res).bits
         }
         if op == 5 {
-            return vein.abi.box_f64(aot_pow(aot_to_number_f64(mut ctx, lv), aot_to_number_f64(mut ctx, rv))).bits
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(aot_pow(ln, rn)).bits
         }
         if op == 6 {
-            let a = aot_to_int32(aot_to_number_f64(mut ctx, lv))
-            let sh = aot_to_uint32(aot_to_number_f64(mut ctx, rv)) & 31
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let a = aot_to_int32(ln)
+            let sh = aot_to_uint32(rn) & 31
             return vein.abi.box_f64(aot_shl_i32(a, sh).to_f64()).bits
         }
         if op == 7 {
-            let a = aot_to_int32(aot_to_number_f64(mut ctx, lv))
-            let sh = aot_to_uint32(aot_to_number_f64(mut ctx, rv)) & 31
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let a = aot_to_int32(ln)
+            let sh = aot_to_uint32(rn) & 31
             return vein.abi.box_f64(aot_shr_i32(a, sh).to_f64()).bits
         }
         if op == 8 {
-            let a = aot_to_uint32(aot_to_number_f64(mut ctx, lv))
-            let sh = aot_to_uint32(aot_to_number_f64(mut ctx, rv)) & 31
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let a = aot_to_uint32(ln)
+            let sh = aot_to_uint32(rn) & 31
             return vein.abi.box_f64(aot_ushr_u32(a, sh).to_f64()).bits
         }
         if op == 9 {
-            let r = aot_to_int32(aot_to_number_f64(mut ctx, lv)) & aot_to_int32(aot_to_number_f64(mut ctx, rv))
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let r = aot_to_int32(ln) & aot_to_int32(rn)
             return vein.abi.box_f64(r.to_f64()).bits
         }
         if op == 10 {
-            let r = aot_to_int32(aot_to_number_f64(mut ctx, lv)) | aot_to_int32(aot_to_number_f64(mut ctx, rv))
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let r = aot_to_int32(ln) | aot_to_int32(rn)
             return vein.abi.box_f64(r.to_f64()).bits
         }
         if op == 11 {
-            let r = aot_to_int32(aot_to_number_f64(mut ctx, lv)) ^ aot_to_int32(aot_to_number_f64(mut ctx, rv))
+            let .Some(ln) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(rn) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let r = aot_to_int32(ln) ^ aot_to_int32(rn)
             return vein.abi.box_f64(r.to_f64()).bits
         }
         if op >= 12 && op <= 15 {
@@ -2444,8 +2628,8 @@ pub fn rt_aot_binop(
                 else if op == 14 { ord is .Greater }
                 else { !(ord is .Less) }
             } else {
-                let fa = aot_to_number_f64(mut ctx, lv)
-                let fb = aot_to_number_f64(mut ctx, rv)
+                let .Some(fa) = aot_to_number_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
+                let .Some(fb) = aot_to_number_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
                 if op == 12 { fa < fb }
                 else if op == 13 { fa <= fb }
                 else if op == 14 { fa > fb }
@@ -2498,15 +2682,17 @@ pub fn rt_aot_unaryop(mut ctx: vein.abi.VmCtx, op: u32, src_root_raw: u32) -> u6
         let r_s = vein.abi.RootIdx { raw: src_root_raw }
         let v = root_get(ctx, r_s)
         if op == 0 {
-            let n = aot_to_number_f64(mut ctx, v)
+            let .Some(n) = aot_to_number_checked(mut ctx, v) else { return vein.abi.VAL_UNDEFINED_BITS }
             let neg = if n.is_nan() { n } else { std.f64.from_bits(n.to_bits() ^ AOT_NEG_ZERO_BITS) }
             return vein.abi.box_f64(neg).bits
         }
         if op == 1 {
-            return vein.abi.box_f64(aot_to_number_f64(mut ctx, v)).bits
+            let .Some(n) = aot_to_number_checked(mut ctx, v) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(n).bits
         }
         if op == 2 {
-            let n = aot_to_int32(aot_to_number_f64(mut ctx, v))
+            let .Some(nf) = aot_to_number_checked(mut ctx, v) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let n = aot_to_int32(nf)
             return vein.abi.box_f64((n ^ -1i32).to_f64()).bits
         }
         if op == 3 {
@@ -3306,41 +3492,56 @@ pub fn rt_aot_json_revive_step(
                 } else {
                     if new_val.bits == vein.abi.VAL_UNDEFINED_BITS {
                         if root_get(ctx, r_h).as_obj() is .Some(hid) && root_get(ctx, r_k).as_obj() is .Some(kid) {
-                            let hhdr = raw_read_header(ctx.heap_base, hid)
-                            if hhdr.kind() == vein.abi.KIND_RECORD && hhdr.shape_id() == SHAPE_JSON_OBJECT && hhdr.aux_len() == 2 {
-                                if record_get_slot(ctx, hid, 0).as_obj() is .Some(jk)
-                                    && record_get_slot(ctx, hid, 1).as_obj() is .Some(jv)
-                                {
-                                    let n = array_len(ctx, jk)
-                                    for j in 0u32..n {
-                                        if array_get(ctx, jk, j).as_obj() is .Some(ek) && string_equals(ctx, ek, kid) {
-                                            let _ = array_set(mut ctx, jv, j, vein.abi.Val.tdz_uninit())
-                                        }
-                                    }
+                            let own = aot_lookup_record_own_dyn(ctx, hid, kid, false)
+                            let own_k = own.kind_and_flags & 0xff
+                            if own_k == vein.abi.PROP_ABSENT || ((own.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) == 0 && (own.kind_and_flags & PROP_FLAG_SEALED) == 0) {
+                                aot_clear_json_obj_key(mut ctx, hid, kid)
+                                aot_delete_dyn_prop_only(mut ctx, hid, kid)
+                                let hhdr = raw_read_header(ctx.heap_base, hid)
+                                if !(hhdr.kind() == vein.abi.KIND_RECORD && hhdr.shape_id() == SHAPE_JSON_OBJECT && hhdr.aux_len() == 2) {
+                                    let _ = js_prop_delete(mut ctx, hid, kid)
                                 }
-                            } else {
-                                let _ = js_prop_delete(mut ctx, hid, kid)
                             }
                         }
                     } else {
                         if root_get(ctx, r_h).as_obj() is .Some(hid) && root_get(ctx, r_k).as_obj() is .Some(kid) {
-                            let hhdr = raw_read_header(ctx.heap_base, hid)
-                            let updated = false
-                            if hhdr.kind() == vein.abi.KIND_RECORD && hhdr.shape_id() == SHAPE_JSON_OBJECT && hhdr.aux_len() == 2 {
-                                if record_get_slot(ctx, hid, 0).as_obj() is .Some(jk)
-                                    && record_get_slot(ctx, hid, 1).as_obj() is .Some(jv)
-                                {
-                                    let n = array_len(ctx, jk)
-                                    for j in 0u32..n {
-                                        if array_get(ctx, jk, j).as_obj() is .Some(ek) && string_equals(ctx, ek, kid) {
-                                            let _ = array_set(mut ctx, jv, j, root_get(ctx, r_cv))
-                                            updated = true
+                            let own = aot_lookup_record_own_dyn(ctx, hid, kid, false)
+                            let own_k = own.kind_and_flags & 0xff
+                            let can_write = true
+                            let preserve_non_conf = false
+                            if own_k != vein.abi.PROP_ABSENT && (own.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+                                can_write = false
+                            } else if own_k != vein.abi.PROP_ABSENT && (own.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) != 0 {
+                                preserve_non_conf = true
+                                if own_k != vein.abi.PROP_DATA || (own.kind_and_flags & PROP_FLAG_WRITABLE) == 0 || aot_is_prop_readonly(ctx, hid, kid) {
+                                    can_write = false
+                                }
+                            }
+                            if can_write {
+                                let hhdr = raw_read_header(ctx.heap_base, hid)
+                                let updated = false
+                                if hhdr.kind() == vein.abi.KIND_RECORD && hhdr.shape_id() == SHAPE_JSON_OBJECT && hhdr.aux_len() == 2 {
+                                    if record_get_slot(ctx, hid, 0).as_obj() is .Some(jk)
+                                        && record_get_slot(ctx, hid, 1).as_obj() is .Some(jv)
+                                    {
+                                        let n = array_len(ctx, jk)
+                                        for j in 0u32..n {
+                                            if array_get(ctx, jk, j).as_obj() is .Some(ek)
+                                                && string_equals(ctx, ek, kid)
+                                                && array_get(ctx, jv, j).bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                                            {
+                                                let _ = array_set(mut ctx, jv, j, root_get(ctx, r_cv))
+                                                updated = true
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            if !updated {
-                                let _ = js_prop_set_data_rooted(mut ctx, r_h, false, r_k, r_cv)
+                                if !updated {
+                                    let _ = js_prop_set_data_rooted(mut ctx, r_h, false, r_k, r_cv)
+                                    if root_get(ctx, r_h).as_obj() is .Some(lh) && root_get(ctx, r_k).as_obj() is .Some(lk) {
+                                        aot_set_dyn_prop_attrs(mut ctx, lh, lk, 1, if preserve_non_conf { 1 } else { 0 })
+                                    }
+                                }
                             }
                         }
                     }
@@ -4402,6 +4603,12 @@ pub fn rt_aot_str_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u6
             return vein.abi.VAL_UNDEFINED_BITS
         }
         if op == 17 {
+            let .Some(out) = aot_to_str_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let ob: [u8] = out
+            if alloc_usv_string(mut ctx, ob) is .Some(sid) { return vein.abi.Val.from_obj(sid).bits }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 19 {
             let out = aot_val_to_str(ctx, a0)
             let ob: [u8] = out
             if alloc_usv_string(mut ctx, ob) is .Some(sid) { return vein.abi.Val.from_obj(sid).bits }
@@ -4432,46 +4639,60 @@ pub fn rt_aot_str_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u6
     }
 }
 
-/// Evaluates all 22 `MirMathOp` numeric and `Math` primitives (`NoGC`).
+/// Evaluates all 22 `MirMathOp` numeric and `Math` primitives (`MayGC`).
 @export("vein_rt_aot_math_op")
 pub fn rt_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u64 {
-    provide { std.Unsafe } {
+    provide { std.Unsafe, SysMem } {
         let r_args = vein.abi.RootIdx { raw: args_root_raw }
         let argc: u32 = if root_get(ctx, r_args).as_obj() is .Some(aid) { array_len(ctx, aid) } else { 0 }
         let a0 = if argc > 0 { if root_get(ctx, r_args).as_obj() is .Some(aid) { array_get(ctx, aid, 0) } else { vein.abi.Val.undefined() } } else { vein.abi.Val.undefined() }
         let a1 = if argc > 1 { if root_get(ctx, r_args).as_obj() is .Some(aid) { array_get(ctx, aid, 1) } else { vein.abi.Val.undefined() } } else { vein.abi.Val.undefined() }
 
         if op == 0 {
-            let x = aot_to_number_f64(mut ctx, a0)
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             return vein.abi.box_f64(if x == 0.0 { 0.0 } else { x.abs() }).bits
         }
         if op == 1 {
-            let x = aot_to_number_f64(mut ctx, a0)
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             return vein.abi.box_f64(if x.to_bits() == AOT_NEG_ZERO_BITS { std.f64.from_bits(AOT_NEG_ZERO_BITS) } else { x.floor() }).bits
         }
         if op == 2 {
-            let x = aot_to_number_f64(mut ctx, a0)
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             return vein.abi.box_f64(if x < 0.0 && x > -1.0 { std.f64.from_bits(AOT_NEG_ZERO_BITS) } else { x.ceil() }).bits
         }
         if op == 3 {
-            let x = aot_to_number_f64(mut ctx, a0)
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             let r = if x.is_nan() || x.is_infinite() || x == 0.0 { x }
             else if x < 0.0 && x >= -0.5 { std.f64.from_bits(AOT_NEG_ZERO_BITS) }
             else { (x + 0.5).floor() }
             return vein.abi.box_f64(r).bits
         }
         if op == 4 {
-            let x = aot_to_number_f64(mut ctx, a0)
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             return vein.abi.box_f64(if x < 0.0 && x > -1.0 { std.f64.from_bits(AOT_NEG_ZERO_BITS) } else { x.trunc() }).bits
         }
-        if op == 5 { return vein.abi.box_f64(aot_to_number_f64(mut ctx, a0).sqrt()).bits }
+        if op == 5 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(x.sqrt()).bits
+        }
         if op == 6 {
-            let x = aot_to_number_f64(mut ctx, a0)
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             return vein.abi.box_f64(if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 }).bits
         }
-        if op == 7 { return vein.abi.box_f64(aot_clz32(aot_to_uint32(aot_to_number_f64(mut ctx, a0))).to_f64()).bits }
-        if op == 8 { return vein.abi.box_f64(aot_pow(aot_to_number_f64(mut ctx, a0), aot_to_number_f64(mut ctx, a1))).bits }
-        if op == 9 { return vein.abi.box_f64(aot_imul(aot_to_uint32(aot_to_number_f64(mut ctx, a0)), aot_to_uint32(aot_to_number_f64(mut ctx, a1))).to_f64()).bits }
+        if op == 7 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(aot_clz32(aot_to_uint32(x)).to_f64()).bits
+        }
+        if op == 8 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(y) = aot_to_number_checked(mut ctx, a1) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(aot_pow(x, y)).bits
+        }
+        if op == 9 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(y) = aot_to_number_checked(mut ctx, a1) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(aot_imul(aot_to_uint32(x), aot_to_uint32(y)).to_f64()).bits
+        }
         if op == 10 || op == 11 {
             let vals: Vec<vein.abi.Val> = []
             if a0.as_obj() is .Some(aid) && raw_read_header(ctx.heap_base, aid).kind() == vein.abi.KIND_ARRAY {
@@ -4483,7 +4704,7 @@ pub fn rt_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
             if op == 10 {
                 let acc: f64 = std.f64.INFINITY
                 for v in vals {
-                    let x = aot_to_number_f64(mut ctx, v)
+                    let .Some(x) = aot_to_number_checked(mut ctx, v) else { return vein.abi.VAL_UNDEFINED_BITS }
                     if x.is_nan() { acc = std.f64.NAN }
                     else if !acc.is_nan() && (x < acc || (x == 0.0 && acc == 0.0 && x.to_bits() == AOT_NEG_ZERO_BITS)) { acc = x }
                 }
@@ -4491,23 +4712,34 @@ pub fn rt_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
             }
             let acc: f64 = std.f64.NEG_INFINITY
             for v in vals {
-                let x = aot_to_number_f64(mut ctx, v)
+                let .Some(x) = aot_to_number_checked(mut ctx, v) else { return vein.abi.VAL_UNDEFINED_BITS }
                 if x.is_nan() { acc = std.f64.NAN }
                 else if !acc.is_nan() && (x > acc || (x == 0.0 && acc == 0.0 && acc.to_bits() == AOT_NEG_ZERO_BITS && x.to_bits() == 0)) { acc = x }
             }
             return vein.abi.box_f64(acc).bits
         }
         if op == 12 {
+            let .Some(s0) = aot_to_str_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
             let rad_opt: Option<f64> = if argc > 1 && a1.bits != vein.abi.VAL_UNDEFINED_BITS {
-                .Some(aot_to_number_f64(mut ctx, a1))
+                let .Some(r1) = aot_to_number_checked(mut ctx, a1) else { return vein.abi.VAL_UNDEFINED_BITS }
+                .Some(r1)
             } else {
                 .None
             }
-            return vein.abi.box_f64(aot_parse_int(aot_val_to_str(ctx, a0), rad_opt)).bits
+            return vein.abi.box_f64(aot_parse_int(s0, rad_opt)).bits
         }
-        if op == 13 { return vein.abi.box_f64(aot_parse_float(aot_val_to_str(ctx, a0))).bits }
-        if op == 14 { return vein.abi.Val.bool_val(aot_to_number_f64(mut ctx, a0).is_nan()).bits }
-        if op == 15 { return vein.abi.Val.bool_val(aot_to_number_f64(mut ctx, a0).is_finite()).bits }
+        if op == 13 {
+            let .Some(s0) = aot_to_str_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(aot_parse_float(s0)).bits
+        }
+        if op == 14 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.Val.bool_val(x.is_nan()).bits
+        }
+        if op == 15 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.Val.bool_val(x.is_finite()).bits
+        }
         if op == 16 { return vein.abi.Val.bool_val(a0.is_f64() && (a0.as_f64() ?? 0.0).is_nan()).bits }
         if op == 17 { return vein.abi.Val.bool_val(a0.is_f64() && (a0.as_f64() ?? 0.0).is_finite()).bits }
         if op == 18 {
@@ -4518,7 +4750,10 @@ pub fn rt_aot_math_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
             let b = if a0.as_f64() is .Some(f) { f.is_finite() && f.trunc() == f && f.abs() <= 9_007_199_254_740_991.0 } else { false }
             return vein.abi.Val.bool_val(b).bits
         }
-        if op == 20 { return vein.abi.box_f64(aot_to_number_f64(mut ctx, a0)).bits }
+        if op == 20 {
+            let .Some(x) = aot_to_number_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.box_f64(x).bits
+        }
         if op == 21 { return vein.abi.Val.bool_val(js_to_boolean(ctx, a0)).bits }
         vein.abi.VAL_UNDEFINED_BITS
     }
@@ -4787,8 +5022,9 @@ pub fn rt_aot_format_l2_obs(mut ctx: vein.abi.VmCtx, status_ok: i32, val_root_ra
         let seen: Vec<vein.abi.ObjId> = []
         let out = "{"
         if status_ok != 0 {
+            let out_v = if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { vein.abi.Val.undefined() } else { v }
             out.push("\"status\":\"ok\",\"value\":")
-            aot_format_l2_val_into(ctx, v, mut seen, mut out)
+            aot_format_l2_val_into(ctx, out_v, mut seen, mut out)
         } else {
             let err_kind = "UserThrow"
             if v.as_obj() is .Some(eid) && eid.raw != 0 {

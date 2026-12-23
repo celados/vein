@@ -213,6 +213,11 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                     }
                     .DefineDataProp { .. } => f.uses_define_data = true,
                     .DefineAccessor { .. } => f.uses_define_acc = true,
+                    .DefinePropDesc { .. } => {
+                        f.uses_define_data = true
+                        f.uses_define_acc = true
+                        f.uses_to_prim = true
+                    }
                     .DeleteProp { .. } => f.uses_delete_prop = true,
                     .SetPrototypeOf { .. } => f.uses_proto_ops = true,
                     .GetPrototypeOf { .. } => f.uses_proto_ops = true,
@@ -449,6 +454,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
     out.push("declare void @vein_rt_set_stack_limit(ptr, i64)\n")
     out.push("declare void @vein_rt_throw_stack_overflow(ptr)\n")
     out.push("declare void @vein_rt_throw_root_oom(ptr)\n")
+    out.push("declare i32 @vein_rt_grow_roots(ptr, i32)\n")
     if f.uses_realm {
         out.push("declare i32 @vein_rt_aot_realm_init(ptr, i32, i32, i32, i32)\n")
         out.push("declare i32 @vein_rt_aot_realm_init_esm_mod(ptr, i32, i32)\n")
@@ -527,10 +533,10 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
         out.push("declare %PropDesc @vein_rt_aot_prop_set_recv_step(ptr, i32, i32, i32, i32)\n")
     }
     if f.uses_define_data {
-        out.push("declare i32 @vein_rt_aot_define_data_prop(ptr, i32, i32, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_define_data_prop(ptr, i32, i32, i32, i32, i32, i32)\n")
     }
     if f.uses_define_acc {
-        out.push("declare i32 @vein_rt_aot_define_accessor(ptr, i32, i32, i32, i32, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_define_accessor(ptr, i32, i32, i32, i32, i32, i32, i32, i32)\n")
     }
     if f.uses_delete_prop {
         out.push("declare i32 @vein_rt_aot_delete_prop(ptr, i32, i32)\n")
@@ -666,6 +672,16 @@ priv fn emit_helper_prologue(mut fb: IrFnBuilder, k: u32) {
     fb.push_line("  %roots_ovf = icmp ugt i32 $k, %avail")
     fb.push_line("  br i1 %roots_ovf, label %on_roots_ovf, label %init_roots")
     fb.push_line("on_roots_ovf:")
+    fb.push_line("  %fb64 = zext i32 %frame_base to i64")
+    fb.push_line("  %need64 = add i64 %fb64, $k")
+    fb.push_line("  %need_hi = icmp ugt i64 %need64, 16777216")
+    fb.push_line("  br i1 %need_hi, label %on_roots_oom, label %try_grow_roots")
+    fb.push_line("try_grow_roots:")
+    fb.push_line("  %need32 = trunc i64 %need64 to i32")
+    fb.emit_rt_call(.Some("%grew_r"), "call i32 @vein_rt_grow_roots(ptr %ctx, i32 %need32)", .None)
+    fb.push_line("  %grew_ok = icmp ne i32 %grew_r, 0")
+    fb.push_line("  br i1 %grew_ok, label %init_roots, label %on_roots_oom")
+    fb.push_line("on_roots_oom:")
     fb.emit_rt_call(.None, "call void @vein_rt_throw_root_oom(ptr %ctx)", .None)
     fb.emit_rt_call(.Some("%ovf_e"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx)", .None)
     fb.push_line("  %ovf_ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
@@ -1205,8 +1221,11 @@ priv fn emit_aot_helpers(
         b_bo.push_line("  br i1 %is_le, label %do_loose, label %chk_in")
         b_bo.push_line("chk_in:")
         b_bo.push_line("  %is_in = icmp eq i32 %op, 20")
-        b_bo.push_line("  %in_conv = and i1 %is_in, %l_is_o")
-        b_bo.push_line("  br i1 %in_conv, label %conv_in_l, label %do_fast")
+        b_bo.push_line("  br i1 %is_in, label %chk_in_rhs, label %do_fast")
+        b_bo.push_line("chk_in_rhs:")
+        b_bo.push_line("  br i1 %r_is_o, label %chk_in_lhs, label %do_fast")
+        b_bo.push_line("chk_in_lhs:")
+        b_bo.push_line("  br i1 %l_is_o, label %conv_in_l, label %do_fast")
         b_bo.push_line("conv_both_def:")
         b_bo.push_line("  br label %conv_both")
         b_bo.push_line("conv_both_num:")
@@ -1757,6 +1776,7 @@ priv fn strop_ordinal(op: vein.ir.MirStrOp) -> u32 {
         .ToUpper => 16
         .ToStr => 17
         .IterStep => 18
+        .SymToStr => 19
     }
 }
 
@@ -2010,6 +2030,16 @@ priv fn emit_mir_fn(
     fb.push_line("  br i1 %roots_ovf, label %on_roots_ovf, label %init_roots")
 
     fb.push_line("on_roots_ovf:")
+    fb.push_line("  %fb64 = zext i32 %frame_base to i64")
+    fb.push_line("  %need64 = add i64 %fb64, $total_roots")
+    fb.push_line("  %need_hi = icmp ugt i64 %need64, 16777216")
+    fb.push_line("  br i1 %need_hi, label %on_roots_oom, label %try_grow_roots")
+    fb.push_line("try_grow_roots:")
+    fb.push_line("  %need32 = trunc i64 %need64 to i32")
+    fb.emit_rt_call(.Some("%grew_r"), "call i32 @vein_rt_grow_roots(ptr %ctx, i32 %need32)", .None)
+    fb.push_line("  %grew_ok = icmp ne i32 %grew_r, 0")
+    fb.push_line("  br i1 %grew_ok, label %init_roots, label %on_roots_oom")
+    fb.push_line("on_roots_oom:")
     fb.emit_rt_call(.None, "call void @vein_rt_throw_root_oom(ptr %ctx)", .None)
     if f_feat.uses_realm {
         fb.push_line("  %ro_e = call i64 @${pfx}take_exc(ptr %ctx)")
@@ -2318,7 +2348,7 @@ priv fn emit_mir_fn(
                     fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
                     fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
                     fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.emit_rt_call(.Some("%dd_$iid"), "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $wr, i32 $asu)", .None)
+                    fb.emit_rt_call(.Some("%dd_$iid"), "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $wr, i32 1, i32 $asu)", .None)
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                 }
                 .DefineAccessor { obj, key, getter, setter, allow_sealed_setup } => {
@@ -2343,9 +2373,44 @@ priv fn emit_mir_fn(
                     fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
                     fb.emit_rt_call(
                         .Some("%da_$iid"),
-                        "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 $asu)",
+                        "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 1, i32 $asu)",
                         .None,
                     )
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                }
+                .DefinePropDesc { obj, key, val, getter, setter, is_accessor, writable, configurable } => {
+                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
+                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
+                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
+                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
+                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
+                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+                    if is_accessor {
+                        let (hg, gr_s) = if getter is .Some(gr) {
+                            fb.push_line("  %gr_$iid = add i32 %frame_base, ${gr.raw}")
+                            (1i32, "%gr_$iid")
+                        } else {
+                            (0i32, "0")
+                        }
+                        let (hs, sr_s) = if setter is .Some(sr) {
+                            fb.push_line("  %sr_$iid = add i32 %frame_base, ${sr.raw}")
+                            (1i32, "%sr_$iid")
+                        } else {
+                            (0i32, "0")
+                        }
+                        fb.emit_rt_call(
+                            .Some("%dad_$iid"),
+                            "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 $configurable, i32 0)",
+                            .None,
+                        )
+                    } else {
+                        fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
+                        fb.emit_rt_call(
+                            .Some("%ddd_$iid"),
+                            "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $writable, i32 $configurable, i32 0)",
+                            .None,
+                        )
+                    }
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                 }
                 .DeleteProp { dst, obj, key } => {
@@ -3299,9 +3364,16 @@ priv fn emit_run_program_fn(
     if l2_mode {
         b.emit_rt_call(.Some("%obs_ok"), "call i64 @vein_rt_aot_format_l2_obs(ptr %ctx, i32 1, i32 %r_res)", .None)
         b.push_line("  call void @${pfx}write_str(ptr %ctx, i64 %obs_ok)")
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 0")
+    } else {
+        let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
+        b.push_line("  %ok_v = call i64 @vein_root_load(ptr %ctx, i32 %r_res)")
+        b.push_line("  %is_unsettled = icmp eq i64 %ok_v, $tdz_s")
+        b.push_line("  %ok_rc = select i1 %is_unsettled, i32 13, i32 0")
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 %ok_rc")
     }
-    b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
-    b.push_line("  ret i32 0")
 
     b.push_line("on_throw:")
     if l2_mode {
