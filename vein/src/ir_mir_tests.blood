@@ -1,0 +1,982 @@
+namespace vein.verify
+
+priv fn r(i: u32) -> vein.ir.RegId {
+    vein.ir.RegId { raw: i }
+}
+
+priv fn b(i: u32) -> vein.ir.BlockId {
+    vein.ir.BlockId { raw: i }
+}
+
+priv fn fbits(x: f64) -> u64 {
+    x.to_bits()
+}
+
+priv fn run_single_fn(prog: vein.ir.MirProgram, fn_id: vein.ir.FnId) -> (vein.ir.MirVm, vein.ir.VmRunOutcome, str) {
+    let vm = vein.ir.MirVm.new(prog)
+    let out = vein.ir.run_mir_fn(mut vm, prog, fn_id)
+    let obs = vein.ir.format_l2_observation(vm, out)
+    (vm, out, obs)
+}
+
+test "F05 Five-state Completion: try/catch/finally return, throw override, labeled break/continue, and nesting" {
+    // Case 1: try { return 1 } finally { log("f") } -> returns 1, logs ["f"]
+    {
+        let p = vein.ir.MirProgram.new()
+        let f = p.add_fn("t1", 0, 4)
+        let b_try = p.add_block(f)
+        let b_fin = p.add_block(f)
+        let b_after = p.add_block(f)
+        let s_f = p.intern_str("f")
+
+        p.push_inst(f, b(0), move vein.ir.MirInst.PushTry {
+            catch_block: .None,
+            catch_reg: r(0),
+            finally_block: .Some(b_fin),
+            after_block: b_after,
+        })
+        p.set_term(f, b(0), .Jump { target: b_try })
+
+        p.push_inst(f, b_try, move vein.ir.MirInst.ConstF64 { dst: r(1), bits: fbits(1.0) })
+        p.set_term(f, b_try, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(1) } })
+
+        p.push_inst(f, b_fin, move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_f })
+        p.push_inst(f, b_fin, move vein.ir.MirInst.Log { val: r(2) })
+        p.set_term(f, b_fin, .FinallyEnd)
+
+        p.set_term(f, b_after, .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"1\"},\"logs\":[{\"t\":\"str\",\"v\":\"f\"}]}"
+    }
+
+    // Case 2: try { throw "a" } finally { return 2 } -> finally return overrides outer throw
+    {
+        let p = vein.ir.MirProgram.new()
+        let f = p.add_fn("t2", 0, 4)
+        let b_try = p.add_block(f)
+        let b_fin = p.add_block(f)
+        let b_after = p.add_block(f)
+        let s_a = p.intern_str("a")
+
+        p.push_inst(f, b(0), move vein.ir.MirInst.PushTry {
+            catch_block: .None,
+            catch_reg: r(0),
+            finally_block: .Some(b_fin),
+            after_block: b_after,
+        })
+        p.set_term(f, b(0), .Jump { target: b_try })
+
+        p.push_inst(f, b_try, move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_a })
+        p.set_term(f, b_try, .Complete { comp: vein.ir.CompletionVal { kind: .Throw, val_reg: r(1) } })
+
+        p.push_inst(f, b_fin, move vein.ir.MirInst.ConstF64 { dst: r(2), bits: fbits(2.0) })
+        p.set_term(f, b_fin, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(2) } })
+
+        p.set_term(f, b_after, .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"2\"},\"logs\":[]}"
+    }
+
+    // Case 3: outer: while (true) { try { break outer; } finally { log("fin"); } } return 7;
+    {
+        let p = vein.ir.MirProgram.new()
+        let f = p.add_fn("t3", 0, 6)
+        let b_loop = p.add_block(f)
+        let b_try = p.add_block(f)
+        let b_fin = p.add_block(f)
+        let b_try_after = p.add_block(f)
+        let b_break = p.add_block(f)
+        let s_fin = p.intern_str("fin")
+        let s_done = p.intern_str("done")
+
+        p.push_inst(f, b(0), move vein.ir.MirInst.PushLabel {
+            label: 10,
+            break_block: b_break,
+            continue_block: .Some(b_loop),
+        })
+        p.set_term(f, b(0), .Jump { target: b_loop })
+
+        p.push_inst(f, b_loop, move vein.ir.MirInst.PushTry {
+            catch_block: .None,
+            catch_reg: r(0),
+            finally_block: .Some(b_fin),
+            after_block: b_try_after,
+        })
+        p.set_term(f, b_loop, .Jump { target: b_try })
+
+        p.set_term(f, b_try, .Complete {
+            comp: vein.ir.CompletionVal { kind: .Break { label: 10 }, val_reg: r(0) },
+        })
+
+        p.push_inst(f, b_fin, move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_fin })
+        p.push_inst(f, b_fin, move vein.ir.MirInst.Log { val: r(1) })
+        p.set_term(f, b_fin, .FinallyEnd)
+
+        p.set_term(f, b_try_after, .Jump { target: b_loop })
+
+        p.push_inst(f, b_break, move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_done })
+        p.push_inst(f, b_break, move vein.ir.MirInst.Log { val: r(2) })
+        p.push_inst(f, b_break, move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(7.0) })
+        p.set_term(f, b_break, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(3) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"7\"},\"logs\":[{\"t\":\"str\",\"v\":\"fin\"},{\"t\":\"str\",\"v\":\"done\"}]}"
+    }
+
+    // Case 4: labeled continue through finally + nested try/catch/finally
+    {
+        let p = vein.ir.MirProgram.new()
+        let f = p.add_fn("t4", 0, 12)
+        let b_cond = p.add_block(f)
+        let b_body = p.add_block(f)
+        let b_try = p.add_block(f)
+        let b_cont = p.add_block(f)
+        let b_log_i = p.add_block(f)
+        let b_fin = p.add_block(f)
+        let b_after_try = p.add_block(f)
+        let b_exit = p.add_block(f)
+        let s_f = p.intern_str("f")
+
+        // i = 0; outer: while (i < 3) { i += 1; try { if (i === 2) continue outer; log(i); } finally { log("f"); } }
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(1), bits: fbits(0.0) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(2), bits: fbits(1.0) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(2.0) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(4), bits: fbits(3.0) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.PushLabel {
+            label: 20,
+            break_block: b_exit,
+            continue_block: .Some(b_cond),
+        })
+        p.set_term(f, b(0), .Jump { target: b_cond })
+
+        p.push_inst(f, b_cond, move vein.ir.MirInst.BinOp { dst: r(5), op: .Lt, lhs: r(1), rhs: r(4) })
+        p.set_term(f, b_cond, .Branch { cond: r(5), then_block: b_body, else_block: b_exit })
+
+        p.push_inst(f, b_body, move vein.ir.MirInst.BinOp { dst: r(1), op: .Add, lhs: r(1), rhs: r(2) })
+        p.push_inst(f, b_body, move vein.ir.MirInst.PushTry {
+            catch_block: .None,
+            catch_reg: r(0),
+            finally_block: .Some(b_fin),
+            after_block: b_after_try,
+        })
+        p.set_term(f, b_body, .Jump { target: b_try })
+
+        p.push_inst(f, b_try, move vein.ir.MirInst.BinOp { dst: r(6), op: .StrictEq, lhs: r(1), rhs: r(3) })
+        p.set_term(f, b_try, .Branch { cond: r(6), then_block: b_cont, else_block: b_log_i })
+
+        p.set_term(f, b_cont, .Complete {
+            comp: vein.ir.CompletionVal { kind: .Continue { label: 20 }, val_reg: r(0) },
+        })
+
+        p.push_inst(f, b_log_i, move vein.ir.MirInst.Log { val: r(1) })
+        p.set_term(f, b_log_i, .LeaveTry)
+
+        p.push_inst(f, b_fin, move vein.ir.MirInst.ConstStr { dst: r(7), str_id: s_f })
+        p.push_inst(f, b_fin, move vein.ir.MirInst.Log { val: r(7) })
+        p.set_term(f, b_fin, .FinallyEnd)
+
+        p.set_term(f, b_after_try, .Jump { target: b_cond })
+
+        p.push_inst(f, b_exit, move vein.ir.MirInst.PopLabel { label: 20 })
+        p.set_term(f, b_exit, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(1) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        // Logs: 1, "f", "f" (i=2 skipped log(2) via continue!), 3, "f"
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"3\"},\"logs\":[{\"t\":\"num\",\"v\":\"1\"},{\"t\":\"str\",\"v\":\"f\"},{\"t\":\"str\",\"v\":\"f\"},{\"t\":\"num\",\"v\":\"3\"},{\"t\":\"str\",\"v\":\"f\"}]}"
+    }
+
+    // Case 5: Nested try { try { throw "inner" } finally { log("f1") } } catch (e) { log(e); return 99 } finally { log("f2") }
+    {
+        let p = vein.ir.MirProgram.new()
+        let f = p.add_fn("t5", 0, 8)
+        let b_outer_try = p.add_block(f)
+        let b_inner_try = p.add_block(f)
+        let b_inner_fin = p.add_block(f)
+        let b_inner_after = p.add_block(f)
+        let b_outer_catch = p.add_block(f)
+        let b_outer_fin = p.add_block(f)
+        let b_outer_after = p.add_block(f)
+        let s_inner = p.intern_str("inner")
+        let s_f1 = p.intern_str("f1")
+        let s_f2 = p.intern_str("f2")
+
+        p.push_inst(f, b(0), move vein.ir.MirInst.PushTry {
+            catch_block: .Some(b_outer_catch),
+            catch_reg: r(3),
+            finally_block: .Some(b_outer_fin),
+            after_block: b_outer_after,
+        })
+        p.set_term(f, b(0), .Jump { target: b_outer_try })
+
+        p.push_inst(f, b_outer_try, move vein.ir.MirInst.PushTry {
+            catch_block: .None,
+            catch_reg: r(0),
+            finally_block: .Some(b_inner_fin),
+            after_block: b_inner_after,
+        })
+        p.set_term(f, b_outer_try, .Jump { target: b_inner_try })
+
+        p.push_inst(f, b_inner_try, move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_inner })
+        p.set_term(f, b_inner_try, .Complete { comp: vein.ir.CompletionVal { kind: .Throw, val_reg: r(1) } })
+
+        p.push_inst(f, b_inner_fin, move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_f1 })
+        p.push_inst(f, b_inner_fin, move vein.ir.MirInst.Log { val: r(2) })
+        p.set_term(f, b_inner_fin, .FinallyEnd)
+
+        p.set_term(f, b_inner_after, .LeaveTry)
+
+        p.push_inst(f, b_outer_catch, move vein.ir.MirInst.Log { val: r(3) })
+        p.push_inst(f, b_outer_catch, move vein.ir.MirInst.ConstF64 { dst: r(4), bits: fbits(99.0) })
+        p.set_term(f, b_outer_catch, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(4) } })
+
+        p.push_inst(f, b_outer_fin, move vein.ir.MirInst.ConstStr { dst: r(5), str_id: s_f2 })
+        p.push_inst(f, b_outer_fin, move vein.ir.MirInst.Log { val: r(5) })
+        p.set_term(f, b_outer_fin, .FinallyEnd)
+
+        p.set_term(f, b_outer_after, .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"99\"},\"logs\":[{\"t\":\"str\",\"v\":\"f1\"},{\"t\":\"str\",\"v\":\"inner\"},{\"t\":\"str\",\"v\":\"f2\"}]}"
+    }
+}
+
+test "R04 Base constructor early this escape reads prototype through TDZ_UNINIT + replacement object" {
+    let p = vein.ir.MirProgram.new()
+    let cid_d = p.add_class("D", .None, true, ["baseField", "subField"])
+    let s_sub = p.intern_str("subField")
+    let s_proto_val = p.intern_str("from_proto")
+    let s_sub_val = p.intern_str("from_sub")
+    let s_rep = p.intern_str("replaced")
+
+    // Base ctor A: observes `this.subField` (must penetrate TDZ_UNINIT to prototype!) and `hasOwn(this, "subField") === false`
+    let f_base = p.add_fn("base_ctor", 0, 6)
+    p.push_inst(f_base, b(0), move vein.ir.MirInst.LoadThis { dst: r(1) })
+    p.push_inst(f_base, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_sub })
+    p.push_inst(f_base, b(0), move vein.ir.MirInst.GetProp { dst: r(3), obj: r(1), key: r(2) })
+    p.push_inst(f_base, b(0), move vein.ir.MirInst.Log { val: r(3) })
+    p.push_inst(f_base, b(0), move vein.ir.MirInst.HasOwn { dst: r(4), obj: r(1), key: r(2) })
+    p.push_inst(f_base, b(0), move vein.ir.MirInst.Log { val: r(4) })
+    p.set_term(f_base, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+    // Replacement base ctor: returns `{ replaced: 777 }` instead of `this`
+    let f_rep_ctor = p.add_fn("rep_ctor", 0, 5)
+    p.push_inst(f_rep_ctor, b(0), move vein.ir.MirInst.NewObject { dst: r(1), proto: .None, sealed_builtin: false })
+    p.push_inst(f_rep_ctor, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_rep })
+    p.push_inst(f_rep_ctor, b(0), move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(777.0) })
+    p.push_inst(f_rep_ctor, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(2), val: r(3) })
+    p.set_term(f_rep_ctor, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(1) } })
+
+    let f_main = p.add_fn("main", 0, 14)
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.NewObject { dst: r(1), proto: .None, sealed_builtin: false })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_sub })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(3), str_id: s_proto_val })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(2), val: r(3) })
+
+    // Allocate D instance with proto = r(1), slots = [TDZ_UNINIT, TDZ_UNINIT], init_done = false
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.NewClassInstance {
+        dst: r(4),
+        class_id: cid_d,
+        sealed: true,
+        slot_count: 2,
+        proto: .Some(r(1)),
+    })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.MakeClosure { dst: r(5), fn_id: f_base, env: .None })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstructWithThis { dst: r(6), ctor: r(5), this_obj: r(4), args: [] })
+
+    // After super(), D initializes subField = "from_sub" and marks init_done
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(7), str_id: s_sub_val })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.SetProp { obj: r(6), key: r(2), val: r(7) })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.MarkInitDone { obj: r(6) })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.GetProp { dst: r(8), obj: r(6), key: r(2) })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.Log { val: r(8) })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.HasOwn { dst: r(9), obj: r(6), key: r(2) })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.Log { val: r(9) })
+
+    // Construct with replacement-returning base ctor
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.MakeClosure { dst: r(10), fn_id: f_rep_ctor, env: .None })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.Construct {
+        dst: r(11),
+        ctor: r(10),
+        class_id: .Some(cid_d),
+        proto: .Some(r(1)),
+        args: [],
+    })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(12), str_id: s_rep })
+    p.push_inst(f_main, b(0), move vein.ir.MirInst.GetProp { dst: r(13), obj: r(11), key: r(12) })
+    p.set_term(f_main, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(13) } })
+
+    let (_, _, obs) = run_single_fn(p, f_main)
+    assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"777\"},\"logs\":[{\"t\":\"str\",\"v\":\"from_proto\"},{\"t\":\"bool\",\"v\":false},{\"t\":\"str\",\"v\":\"from_sub\"},{\"t\":\"bool\",\"v\":true}]}"
+}
+
+test "R05 Receiver shadowing write on sealed prototype succeeds while direct sealed mutation throws TypeError" {
+    let p = vein.ir.MirProgram.new()
+    let cid_s = p.add_class("SealedC", .None, true, ["f"])
+    let s_tostr = p.intern_str("toString")
+    let s_orig = p.intern_str("proto_fn")
+    let s_f = p.intern_str("f")
+    let s_dyn = p.intern_str("dynTail")
+    let s_name = p.intern_str("name")
+
+    let f = p.add_fn("r05", 0, 16)
+    let b_try1 = p.add_block(f)
+    let b_catch1 = p.add_block(f)
+    let b_after1 = p.add_block(f)
+    let b_try2 = p.add_block(f)
+    let b_catch2 = p.add_block(f)
+    let b_after2 = p.add_block(f)
+
+    // Build SealedProto with writable `toString = "proto_fn"`, then seal as SEALED_BUILTIN
+    p.push_inst(f, b(0), move vein.ir.MirInst.NewObject { dst: r(1), proto: .None, sealed_builtin: false })
+    p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_tostr })
+    p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(3), str_id: s_orig })
+    p.push_inst(f, b(0), move vein.ir.MirInst.DefineDataProp {
+        obj: r(1),
+        key: r(2),
+        val: r(3),
+        writable: true,
+        allow_sealed_setup: true,
+    })
+    p.push_inst(f, b(0), move vein.ir.MirInst.SealObject { obj: r(1), sealed_builtin: true, sealed_class: false })
+
+    // Ordinary receiver o = Object.create(SealedProto); o.toString = 42 -> legal own shadow
+    p.push_inst(f, b(0), move vein.ir.MirInst.NewObject { dst: r(4), proto: .Some(r(1)), sealed_builtin: false })
+    p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(5), bits: fbits(42.0) })
+    p.push_inst(f, b(0), move vein.ir.MirInst.SetProp { obj: r(4), key: r(2), val: r(5) })
+    p.push_inst(f, b(0), move vein.ir.MirInst.GetProp { dst: r(6), obj: r(4), key: r(2) })
+    p.push_inst(f, b(0), move vein.ir.MirInst.Log { val: r(6) })
+    p.push_inst(f, b(0), move vein.ir.MirInst.GetProp { dst: r(7), obj: r(1), key: r(2) })
+    p.push_inst(f, b(0), move vein.ir.MirInst.Log { val: r(7) })
+
+    // Try 1: delete SealedProto.toString -> must throw TypeError
+    p.push_inst(f, b(0), move vein.ir.MirInst.PushTry {
+        catch_block: .Some(b_catch1),
+        catch_reg: r(8),
+        finally_block: .None,
+        after_block: b_after1,
+    })
+    p.set_term(f, b(0), .Jump { target: b_try1 })
+
+    p.push_inst(f, b_try1, move vein.ir.MirInst.DeleteProp { dst: r(0), obj: r(1), key: r(2) })
+    p.set_term(f, b_try1, .LeaveTry)
+
+    p.push_inst(f, b_catch1, move vein.ir.MirInst.ConstStr { dst: r(9), str_id: s_name })
+    p.push_inst(f, b_catch1, move vein.ir.MirInst.GetProp { dst: r(10), obj: r(8), key: r(9) })
+    p.push_inst(f, b_catch1, move vein.ir.MirInst.Log { val: r(10) })
+    p.set_term(f, b_catch1, .LeaveCatch)
+
+    // Sealed class instance: dynamic tail delete succeeds, declared field delete throws TypeError
+    p.push_inst(f, b_after1, move vein.ir.MirInst.NewClassInstance {
+        dst: r(11),
+        class_id: cid_s,
+        sealed: true,
+        slot_count: 1,
+        proto: .None,
+    })
+    p.push_inst(f, b_after1, move vein.ir.MirInst.ConstStr { dst: r(12), str_id: s_f })
+    p.push_inst(f, b_after1, move vein.ir.MirInst.SetProp { obj: r(11), key: r(12), val: r(5) })
+    p.push_inst(f, b_after1, move vein.ir.MirInst.ConstStr { dst: r(13), str_id: s_dyn })
+    p.push_inst(f, b_after1, move vein.ir.MirInst.SetProp { obj: r(11), key: r(13), val: r(5) })
+    p.push_inst(f, b_after1, move vein.ir.MirInst.DeleteProp { dst: r(14), obj: r(11), key: r(13) })
+    p.push_inst(f, b_after1, move vein.ir.MirInst.Log { val: r(14) })
+
+    p.push_inst(f, b_after1, move vein.ir.MirInst.PushTry {
+        catch_block: .Some(b_catch2),
+        catch_reg: r(8),
+        finally_block: .None,
+        after_block: b_after2,
+    })
+    p.set_term(f, b_after1, .Jump { target: b_try2 })
+
+    p.push_inst(f, b_try2, move vein.ir.MirInst.DeleteProp { dst: r(0), obj: r(11), key: r(12) })
+    p.set_term(f, b_try2, .LeaveTry)
+
+    p.push_inst(f, b_catch2, move vein.ir.MirInst.ConstStr { dst: r(9), str_id: s_name })
+    p.push_inst(f, b_catch2, move vein.ir.MirInst.GetProp { dst: r(15), obj: r(8), key: r(9) })
+    p.push_inst(f, b_catch2, move vein.ir.MirInst.Log { val: r(15) })
+    p.set_term(f, b_catch2, .LeaveCatch)
+
+    p.set_term(f, b_after2, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(6) } })
+
+    let (_, _, obs) = run_single_fn(p, f)
+    assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"42\"},\"logs\":[{\"t\":\"num\",\"v\":\"42\"},{\"t\":\"str\",\"v\":\"proto_fn\"},{\"t\":\"str\",\"v\":\"TypeError\"},{\"t\":\"bool\",\"v\":true},{\"t\":\"str\",\"v\":\"TypeError\"}]}"
+}
+
+test "R09 Lazy CJS: unexecuted branch skipped, circular partial exports, throw rollback + retry, and ESM TDZ" {
+    let p = vein.ir.MirProgram.new()
+    let s_never = p.intern_str("never_ran")
+    let s_a1 = p.intern_str("a1")
+    let s_a2 = p.intern_str("a2")
+    let s_seen = p.intern_str("seenA1")
+    let s_b = p.intern_str("b")
+    let s_exports = p.intern_str("exports")
+    let s_ok = p.intern_str("ok")
+    let s_boom = p.intern_str("boom")
+    let s_flaky_run = p.intern_str("flaky_run")
+
+    let f_never = p.add_fn("mod_never", 2, 3)
+    let f_a = p.add_fn("mod_a", 2, 10)
+    let f_b = p.add_fn("mod_b", 2, 10)
+    let f_flaky = p.add_fn("mod_flaky", 2, 10)
+    let f_entry = p.add_fn("entry", 0, 18)
+
+    let m_never = p.add_module("never", .Cjs, f_never, [])
+    let m_a = p.add_module("a", .Cjs, f_a, [])
+    let m_b = p.add_module("b", .Cjs, f_b, [])
+    let m_flaky = p.add_module("flaky", .Cjs, f_flaky, [])
+    let m_entry = p.add_module("entry", .Esm, f_entry, ["flaky_attempt", "tdz_slot"])
+    p.entry_module = m_entry
+
+    // mod_never logs "never_ran" if ever invoked
+    p.push_inst(f_never, b(0), move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_never })
+    p.push_inst(f_never, b(0), move vein.ir.MirInst.Log { val: r(1) })
+    p.set_term(f_never, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+    // mod_a: exports.a1 = 1; const b = require(m_b); exports.a2 = 3; exports.bVal = b.b;
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.LoadParam { dst: r(1), index: 1 })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_a1 })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(1.0) })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(2), val: r(3) })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.CjsRequire { dst: r(4), mod_id: m_b })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.ConstStr { dst: r(5), str_id: s_a2 })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.ConstF64 { dst: r(6), bits: fbits(3.0) })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(5), val: r(6) })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.ConstStr { dst: r(7), str_id: s_seen })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.GetProp { dst: r(8), obj: r(4), key: r(7) })
+    p.push_inst(f_a, b(0), move vein.ir.MirInst.Log { val: r(8) })
+    p.set_term(f_a, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+    // mod_b: const a = require(m_a); exports.seenA1 = a.a1; exports.b = 2;
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.LoadParam { dst: r(1), index: 1 })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.CjsRequire { dst: r(2), mod_id: m_a })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.ConstStr { dst: r(3), str_id: s_a1 })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.GetProp { dst: r(4), obj: r(2), key: r(3) })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.ConstStr { dst: r(5), str_id: s_seen })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(5), val: r(4) })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.ConstStr { dst: r(6), str_id: s_b })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.ConstF64 { dst: r(7), bits: fbits(2.0) })
+    p.push_inst(f_b, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(6), val: r(7) })
+    p.set_term(f_b, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+    // mod_flaky: first run throws "boom", second run replaces module.exports = { ok: 123 }
+    let bf_fail = p.add_block(f_flaky)
+    let bf_pass = p.add_block(f_flaky)
+    p.push_inst(f_flaky, b(0), move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_flaky_run })
+    p.push_inst(f_flaky, b(0), move vein.ir.MirInst.Log { val: r(1) })
+    p.push_inst(f_flaky, b(0), move vein.ir.MirInst.EsmGetBinding { dst: r(2), mod_id: m_entry, slot: 0 })
+    p.push_inst(f_flaky, b(0), move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(0.0) })
+    p.push_inst(f_flaky, b(0), move vein.ir.MirInst.BinOp { dst: r(4), op: .StrictEq, lhs: r(2), rhs: r(3) })
+    p.set_term(f_flaky, b(0), .Branch { cond: r(4), then_block: bf_fail, else_block: bf_pass })
+
+    p.push_inst(f_flaky, bf_fail, move vein.ir.MirInst.ConstF64 { dst: r(5), bits: fbits(1.0) })
+    p.push_inst(f_flaky, bf_fail, move vein.ir.MirInst.EsmSetBinding { mod_id: m_entry, slot: 0, val: r(5) })
+    p.push_inst(f_flaky, bf_fail, move vein.ir.MirInst.ConstStr { dst: r(6), str_id: s_boom })
+    p.set_term(f_flaky, bf_fail, .Complete { comp: vein.ir.CompletionVal { kind: .Throw, val_reg: r(6) } })
+
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.LoadParam { dst: r(5), index: 0 })
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.NewObject { dst: r(6), proto: .None, sealed_builtin: false })
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.ConstStr { dst: r(7), str_id: s_ok })
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.ConstF64 { dst: r(8), bits: fbits(123.0) })
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.SetProp { obj: r(6), key: r(7), val: r(8) })
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.ConstStr { dst: r(9), str_id: s_exports })
+    p.push_inst(f_flaky, bf_pass, move vein.ir.MirInst.SetProp { obj: r(5), key: r(9), val: r(6) })
+    p.set_term(f_flaky, bf_pass, .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+    // Entry:
+    // 1. if (false) require(m_never)
+    // 2. try { EsmGetBinding(tdz_slot) } catch (e) { log(e.name) }
+    // 3. require(m_a) (circular A<->B)
+    // 4. try { require(m_flaky) } catch (e) { log(e) }; require(m_flaky); require(m_flaky) (cached!)
+    let be_never = p.add_block(f_entry)
+    let be_after_if = p.add_block(f_entry)
+    let be_tdz_try = p.add_block(f_entry)
+    let be_tdz_catch = p.add_block(f_entry)
+    let be_after_tdz = p.add_block(f_entry)
+    let be_flaky_try = p.add_block(f_entry)
+    let be_flaky_catch = p.add_block(f_entry)
+    let be_after_flaky = p.add_block(f_entry)
+    let s_name = p.intern_str("name")
+
+    p.push_inst(f_entry, b(0), move vein.ir.MirInst.ConstF64 { dst: r(1), bits: fbits(0.0) })
+    p.push_inst(f_entry, b(0), move vein.ir.MirInst.EsmSetBinding { mod_id: m_entry, slot: 0, val: r(1) })
+    p.push_inst(f_entry, b(0), move vein.ir.MirInst.ConstBool { dst: r(2), val: false })
+    p.set_term(f_entry, b(0), .Branch { cond: r(2), then_block: be_never, else_block: be_after_if })
+
+    p.push_inst(f_entry, be_never, move vein.ir.MirInst.CjsRequire { dst: r(0), mod_id: m_never })
+    p.set_term(f_entry, be_never, .Jump { target: be_after_if })
+
+    p.push_inst(f_entry, be_after_if, move vein.ir.MirInst.PushTry {
+        catch_block: .Some(be_tdz_catch),
+        catch_reg: r(3),
+        finally_block: .None,
+        after_block: be_after_tdz,
+    })
+    p.set_term(f_entry, be_after_if, .Jump { target: be_tdz_try })
+
+    p.push_inst(f_entry, be_tdz_try, move vein.ir.MirInst.EsmGetBinding { dst: r(0), mod_id: m_entry, slot: 1 })
+    p.set_term(f_entry, be_tdz_try, .LeaveTry)
+
+    p.push_inst(f_entry, be_tdz_catch, move vein.ir.MirInst.ConstStr { dst: r(4), str_id: s_name })
+    p.push_inst(f_entry, be_tdz_catch, move vein.ir.MirInst.GetProp { dst: r(5), obj: r(3), key: r(4) })
+    p.push_inst(f_entry, be_tdz_catch, move vein.ir.MirInst.Log { val: r(5) })
+    p.set_term(f_entry, be_tdz_catch, .LeaveCatch)
+
+    p.push_inst(f_entry, be_after_tdz, move vein.ir.MirInst.CjsRequire { dst: r(6), mod_id: m_a })
+    p.push_inst(f_entry, be_after_tdz, move vein.ir.MirInst.ConstStr { dst: r(7), str_id: s_a2 })
+    p.push_inst(f_entry, be_after_tdz, move vein.ir.MirInst.GetProp { dst: r(8), obj: r(6), key: r(7) })
+    p.push_inst(f_entry, be_after_tdz, move vein.ir.MirInst.Log { val: r(8) })
+
+    p.push_inst(f_entry, be_after_tdz, move vein.ir.MirInst.PushTry {
+        catch_block: .Some(be_flaky_catch),
+        catch_reg: r(9),
+        finally_block: .None,
+        after_block: be_after_flaky,
+    })
+    p.set_term(f_entry, be_after_tdz, .Jump { target: be_flaky_try })
+
+    p.push_inst(f_entry, be_flaky_try, move vein.ir.MirInst.CjsRequire { dst: r(0), mod_id: m_flaky })
+    p.set_term(f_entry, be_flaky_try, .LeaveTry)
+
+    p.push_inst(f_entry, be_flaky_catch, move vein.ir.MirInst.Log { val: r(9) })
+    p.set_term(f_entry, be_flaky_catch, .LeaveCatch)
+
+    // Retry require(m_flaky) twice: runs factory once (log "flaky_run"), third call hits Loaded cache!
+    p.push_inst(f_entry, be_after_flaky, move vein.ir.MirInst.CjsRequire { dst: r(10), mod_id: m_flaky })
+    p.push_inst(f_entry, be_after_flaky, move vein.ir.MirInst.CjsRequire { dst: r(11), mod_id: m_flaky })
+    p.push_inst(f_entry, be_after_flaky, move vein.ir.MirInst.BinOp { dst: r(12), op: .StrictEq, lhs: r(10), rhs: r(11) })
+    p.push_inst(f_entry, be_after_flaky, move vein.ir.MirInst.Log { val: r(12) })
+    p.push_inst(f_entry, be_after_flaky, move vein.ir.MirInst.ConstStr { dst: r(13), str_id: s_ok })
+    p.push_inst(f_entry, be_after_flaky, move vein.ir.MirInst.GetProp { dst: r(14), obj: r(11), key: r(13) })
+    p.set_term(f_entry, be_after_flaky, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(14) } })
+
+    let vm = vein.ir.MirVm.new(p)
+    let out = vein.ir.run_mir_program(mut vm, p)
+    let obs = vein.ir.format_l2_observation(vm, out)
+    // Logs: ReferenceError (TDZ), 1 (B saw partial A.a1), 3 (A.a2), "flaky_run", "boom", "flaky_run", true (cached)
+    assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"123\"},\"logs\":[{\"t\":\"str\",\"v\":\"ReferenceError\"},{\"t\":\"num\",\"v\":\"1\"},{\"t\":\"num\",\"v\":\"3\"},{\"t\":\"str\",\"v\":\"flaky_run\"},{\"t\":\"str\",\"v\":\"boom\"},{\"t\":\"str\",\"v\":\"flaky_run\"},{\"t\":\"bool\",\"v\":true}]}"
+}
+
+test "R08 & R10: JSON.stringify toJSON getter + cycle TypeError, JSON.parse reviver, IteratorClose, Promise thenable order" {
+    // 1. JSON.stringify prototype toJSON getter + cycle TypeError + JSON.parse reviver
+    {
+        let p = vein.ir.MirProgram.new()
+        let s_tojson = p.intern_str("toJSON")
+        let s_v = p.intern_str("v")
+        let s_self = p.intern_str("self")
+        let s_name = p.intern_str("name")
+        let s_json_in = p.intern_str("{\"a\":10,\"drop\":20,\"b\":30}")
+        let s_drop = p.intern_str("drop")
+
+        // toJSON method: returns this.v * 2
+        let f_tojson_method = p.add_fn("tojson_m", 1, 5)
+        p.push_inst(f_tojson_method, b(0), move vein.ir.MirInst.LoadThis { dst: r(1) })
+        p.push_inst(f_tojson_method, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_v })
+        p.push_inst(f_tojson_method, b(0), move vein.ir.MirInst.GetProp { dst: r(3), obj: r(1), key: r(2) })
+        p.push_inst(f_tojson_method, b(0), move vein.ir.MirInst.ConstF64 { dst: r(4), bits: fbits(2.0) })
+        p.push_inst(f_tojson_method, b(0), move vein.ir.MirInst.BinOp { dst: r(0), op: .Mul, lhs: r(3), rhs: r(4) })
+        p.set_term(f_tojson_method, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(0) } })
+
+        // toJSON getter on prototype: returns closure(f_tojson_method)
+        let f_tojson_getter = p.add_fn("tojson_g", 0, 2)
+        p.push_inst(f_tojson_getter, b(0), move vein.ir.MirInst.MakeClosure { dst: r(1), fn_id: f_tojson_method, env: .None })
+        p.set_term(f_tojson_getter, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(1) } })
+
+        // reviver(k, v): if (k === "drop") return undefined; return v;
+        let f_reviver = p.add_fn("reviver", 2, 5)
+        let br_drop = p.add_block(f_reviver)
+        let br_keep = p.add_block(f_reviver)
+        p.push_inst(f_reviver, b(0), move vein.ir.MirInst.LoadParam { dst: r(1), index: 0 })
+        p.push_inst(f_reviver, b(0), move vein.ir.MirInst.LoadParam { dst: r(2), index: 1 })
+        p.push_inst(f_reviver, b(0), move vein.ir.MirInst.ConstStr { dst: r(3), str_id: s_drop })
+        p.push_inst(f_reviver, b(0), move vein.ir.MirInst.BinOp { dst: r(4), op: .StrictEq, lhs: r(1), rhs: r(3) })
+        p.set_term(f_reviver, b(0), .Branch { cond: r(4), then_block: br_drop, else_block: br_keep })
+        p.push_inst(f_reviver, br_drop, move vein.ir.MirInst.ConstUndefined { dst: r(0) })
+        p.set_term(f_reviver, br_drop, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(0) } })
+        p.set_term(f_reviver, br_keep, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(2) } })
+
+        let f_main = p.add_fn("json_main", 0, 16)
+        let b_cyc_try = p.add_block(f_main)
+        let b_cyc_catch = p.add_block(f_main)
+        let b_after_cyc = p.add_block(f_main)
+
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.NewObject { dst: r(1), proto: .None, sealed_builtin: false })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_tojson })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.MakeClosure { dst: r(3), fn_id: f_tojson_getter, env: .None })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.DefineAccessor {
+            obj: r(1),
+            key: r(2),
+            getter: .Some(r(3)),
+            setter: .None,
+            allow_sealed_setup: false,
+        })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.NewObject { dst: r(4), proto: .Some(r(1)), sealed_builtin: false })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(5), str_id: s_v })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstF64 { dst: r(6), bits: fbits(21.0) })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.SetProp { obj: r(4), key: r(5), val: r(6) })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.JsonStringify { dst: r(7), val: r(4), replacer: .None, space: .None })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.Log { val: r(7) })
+
+        // Cyclic stringify throws TypeError
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.NewObject { dst: r(8), proto: .None, sealed_builtin: false })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(9), str_id: s_self })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.SetProp { obj: r(8), key: r(9), val: r(8) })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.PushTry {
+            catch_block: .Some(b_cyc_catch),
+            catch_reg: r(10),
+            finally_block: .None,
+            after_block: b_after_cyc,
+        })
+        p.set_term(f_main, b(0), .Jump { target: b_cyc_try })
+
+        p.push_inst(f_main, b_cyc_try, move vein.ir.MirInst.JsonStringify { dst: r(0), val: r(8), replacer: .None, space: .None })
+        p.set_term(f_main, b_cyc_try, .LeaveTry)
+
+        p.push_inst(f_main, b_cyc_catch, move vein.ir.MirInst.ConstStr { dst: r(11), str_id: s_name })
+        p.push_inst(f_main, b_cyc_catch, move vein.ir.MirInst.GetProp { dst: r(12), obj: r(10), key: r(11) })
+        p.push_inst(f_main, b_cyc_catch, move vein.ir.MirInst.Log { val: r(12) })
+        p.set_term(f_main, b_cyc_catch, .LeaveCatch)
+
+        // JSON.parse with reviver removing "drop", then stringify result
+        p.push_inst(f_main, b_after_cyc, move vein.ir.MirInst.ConstStr { dst: r(13), str_id: s_json_in })
+        p.push_inst(f_main, b_after_cyc, move vein.ir.MirInst.MakeClosure { dst: r(14), fn_id: f_reviver, env: .None })
+        p.push_inst(f_main, b_after_cyc, move vein.ir.MirInst.JsonParse { dst: r(15), text: r(13), reviver: .Some(r(14)) })
+        p.push_inst(f_main, b_after_cyc, move vein.ir.MirInst.JsonStringify { dst: r(0), val: r(15), replacer: .None, space: .None })
+        p.set_term(f_main, b_after_cyc, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f_main)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"str\",\"v\":\"{\\\"a\\\":10,\\\"b\\\":30}\"},\"logs\":[{\"t\":\"str\",\"v\":\"42\"},{\"t\":\"str\",\"v\":\"TypeError\"}]}"
+    }
+
+    // 2. IteratorClose: outer Throw swallows return() error; outer Break propagates return() error & non-obj TypeError
+    {
+        let p = vein.ir.MirProgram.new()
+        let s_ret = p.intern_str("return")
+        let s_outer = p.intern_str("outer_err")
+        let s_inner = p.intern_str("inner_err")
+        let s_name = p.intern_str("name")
+
+        let f_throw_ret = p.add_fn("ret_throw", 0, 2)
+        p.push_inst(f_throw_ret, b(0), move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_inner })
+        p.set_term(f_throw_ret, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Throw, val_reg: r(1) } })
+
+        let f_prim_ret = p.add_fn("ret_prim", 0, 2)
+        p.push_inst(f_prim_ret, b(0), move vein.ir.MirInst.ConstF64 { dst: r(1), bits: fbits(42.0) })
+        p.set_term(f_prim_ret, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(1) } })
+
+        let f = p.add_fn("iter_close_test", 0, 12)
+        let b_t1 = p.add_block(f)
+        let b_c1 = p.add_block(f)
+        let b_a1 = p.add_block(f)
+        let b_t2 = p.add_block(f)
+        let b_c2 = p.add_block(f)
+        let b_a2 = p.add_block(f)
+        let b_t3 = p.add_block(f)
+        let b_c3 = p.add_block(f)
+        let b_a3 = p.add_block(f)
+
+        p.push_inst(f, b(0), move vein.ir.MirInst.NewObject { dst: r(1), proto: .None, sealed_builtin: false })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_ret })
+        p.push_inst(f, b(0), move vein.ir.MirInst.MakeClosure { dst: r(3), fn_id: f_throw_ret, env: .None })
+        p.push_inst(f, b(0), move vein.ir.MirInst.SetProp { obj: r(1), key: r(2), val: r(3) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(4), str_id: s_outer })
+
+        // Case A: active_comp is .Throw(outer_err) -> must swallow inner_err and rethrow outer_err
+        p.push_inst(f, b(0), move vein.ir.MirInst.PushTry {
+            catch_block: .Some(b_c1),
+            catch_reg: r(5),
+            finally_block: .None,
+            after_block: b_a1,
+        })
+        p.set_term(f, b(0), .Jump { target: b_t1 })
+        p.push_inst(f, b_t1, move vein.ir.MirInst.IteratorClose {
+            iter: r(1),
+            active_comp: vein.ir.CompletionVal { kind: .Throw, val_reg: r(4) },
+        })
+        p.set_term(f, b_t1, .LeaveTry)
+        p.push_inst(f, b_c1, move vein.ir.MirInst.Log { val: r(5) })
+        p.set_term(f, b_c1, .LeaveCatch)
+
+        // Case B: active_comp is .Break -> must propagate inner_err
+        p.push_inst(f, b_a1, move vein.ir.MirInst.PushTry {
+            catch_block: .Some(b_c2),
+            catch_reg: r(6),
+            finally_block: .None,
+            after_block: b_a2,
+        })
+        p.set_term(f, b_a1, .Jump { target: b_t2 })
+        p.push_inst(f, b_t2, move vein.ir.MirInst.IteratorClose {
+            iter: r(1),
+            active_comp: vein.ir.CompletionVal { kind: .Break { label: 1 }, val_reg: r(0) },
+        })
+        p.set_term(f, b_t2, .LeaveTry)
+        p.push_inst(f, b_c2, move vein.ir.MirInst.Log { val: r(6) })
+        p.set_term(f, b_c2, .LeaveCatch)
+
+        // Case C: active_comp is .Break and return() returns primitive 42 -> must throw TypeError
+        p.push_inst(f, b_a2, move vein.ir.MirInst.MakeClosure { dst: r(7), fn_id: f_prim_ret, env: .None })
+        p.push_inst(f, b_a2, move vein.ir.MirInst.SetProp { obj: r(1), key: r(2), val: r(7) })
+        p.push_inst(f, b_a2, move vein.ir.MirInst.PushTry {
+            catch_block: .Some(b_c3),
+            catch_reg: r(8),
+            finally_block: .None,
+            after_block: b_a3,
+        })
+        p.set_term(f, b_a2, .Jump { target: b_t3 })
+        p.push_inst(f, b_t3, move vein.ir.MirInst.IteratorClose {
+            iter: r(1),
+            active_comp: vein.ir.CompletionVal { kind: .Break { label: 1 }, val_reg: r(0) },
+        })
+        p.set_term(f, b_t3, .LeaveTry)
+        p.push_inst(f, b_c3, move vein.ir.MirInst.ConstStr { dst: r(9), str_id: s_name })
+        p.push_inst(f, b_c3, move vein.ir.MirInst.GetProp { dst: r(10), obj: r(8), key: r(9) })
+        p.push_inst(f, b_c3, move vein.ir.MirInst.Log { val: r(10) })
+        p.set_term(f, b_c3, .LeaveCatch)
+
+        p.set_term(f, b_a3, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"undef\"},\"logs\":[{\"t\":\"str\",\"v\":\"outer_err\"},{\"t\":\"str\",\"v\":\"inner_err\"},{\"t\":\"str\",\"v\":\"TypeError\"}]}"
+    }
+
+    // 3. Promise thenable: synchronous .then getter + enqueued async call + reaction order
+    {
+        let p = vein.ir.MirProgram.new()
+        let s_then = p.intern_str("then")
+        let s_get_then = p.intern_str("get_then")
+        let s_after_sync = p.intern_str("after_sync")
+        let s_call_then = p.intern_str("call_then")
+        let s_cb = p.intern_str("cb:")
+
+        // then(resolve, reject) { log("call_then"); resolve(77); }
+        let f_then_fn = p.add_fn("then_fn", 2, 5)
+        p.push_inst(f_then_fn, b(0), move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_call_then })
+        p.push_inst(f_then_fn, b(0), move vein.ir.MirInst.Log { val: r(1) })
+        p.push_inst(f_then_fn, b(0), move vein.ir.MirInst.LoadParam { dst: r(2), index: 0 })
+        p.push_inst(f_then_fn, b(0), move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(77.0) })
+        p.push_inst(f_then_fn, b(0), move vein.ir.MirInst.Call { dst: r(4), callee: r(2), this_arg: r(0), args: [r(3)] })
+        p.set_term(f_then_fn, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+        // getter then() { log("get_then"); return then_fn; }
+        let f_then_getter = p.add_fn("then_getter", 0, 3)
+        p.push_inst(f_then_getter, b(0), move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_get_then })
+        p.push_inst(f_then_getter, b(0), move vein.ir.MirInst.Log { val: r(1) })
+        p.push_inst(f_then_getter, b(0), move vein.ir.MirInst.MakeClosure { dst: r(2), fn_id: f_then_fn, env: .None })
+        p.set_term(f_then_getter, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(2) } })
+
+        // onFulfilled(v) { log("cb:" + v); }
+        let f_on_ful = p.add_fn("on_ful", 1, 4)
+        p.push_inst(f_on_ful, b(0), move vein.ir.MirInst.LoadParam { dst: r(1), index: 0 })
+        p.push_inst(f_on_ful, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_cb })
+        p.push_inst(f_on_ful, b(0), move vein.ir.MirInst.BinOp { dst: r(3), op: .Add, lhs: r(2), rhs: r(1) })
+        p.push_inst(f_on_ful, b(0), move vein.ir.MirInst.Log { val: r(3) })
+        p.set_term(f_on_ful, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+        let f_main = p.add_fn("promise_main", 0, 10)
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.NewObject { dst: r(1), proto: .None, sealed_builtin: false })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_then })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.MakeClosure { dst: r(3), fn_id: f_then_getter, env: .None })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.DefineAccessor {
+            obj: r(1),
+            key: r(2),
+            getter: .Some(r(3)),
+            setter: .None,
+            allow_sealed_setup: false,
+        })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.PromiseResolve { dst: r(4), val: r(1) })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.MakeClosure { dst: r(5), fn_id: f_on_ful, env: .None })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.PromiseThen {
+            dst: r(6),
+            promise: r(4),
+            on_fulfilled: .Some(r(5)),
+            on_rejected: .None,
+        })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.ConstStr { dst: r(7), str_id: s_after_sync })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.Log { val: r(7) })
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.DrainMicrotasks)
+        p.set_term(f_main, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f_main)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"undef\"},\"logs\":[{\"t\":\"str\",\"v\":\"get_then\"},{\"t\":\"str\",\"v\":\"after_sync\"},{\"t\":\"str\",\"v\":\"call_then\"},{\"t\":\"str\",\"v\":\"cb:77\"}]}"
+    }
+}
+
+test "MIR VM call depth overflow throws catchable RangeError and L2 observation preserves special values and aliases" {
+    // 1. Infinite recursion throws catchable RangeError without host stack overflow
+    {
+        let p = vein.ir.MirProgram.new()
+        let s_name = p.intern_str("name")
+
+        let f_rec = p.add_fn("rec", 0, 3)
+        p.push_inst(f_rec, b(0), move vein.ir.MirInst.MakeClosure { dst: r(1), fn_id: f_rec, env: .None })
+        p.push_inst(f_rec, b(0), move vein.ir.MirInst.Call { dst: r(2), callee: r(1), this_arg: r(0), args: [] })
+        p.set_term(f_rec, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(2) } })
+
+        let f_main = p.add_fn("main", 0, 6)
+        let b_try = p.add_block(f_main)
+        let b_catch = p.add_block(f_main)
+        let b_after = p.add_block(f_main)
+
+        p.push_inst(f_main, b(0), move vein.ir.MirInst.PushTry {
+            catch_block: .Some(b_catch),
+            catch_reg: r(2),
+            finally_block: .None,
+            after_block: b_after,
+        })
+        p.set_term(f_main, b(0), .Jump { target: b_try })
+
+        p.push_inst(f_main, b_try, move vein.ir.MirInst.MakeClosure { dst: r(1), fn_id: f_rec, env: .None })
+        p.push_inst(f_main, b_try, move vein.ir.MirInst.Call { dst: r(0), callee: r(1), this_arg: r(0), args: [] })
+        p.set_term(f_main, b_try, .LeaveTry)
+
+        p.push_inst(f_main, b_catch, move vein.ir.MirInst.ConstStr { dst: r(3), str_id: s_name })
+        p.push_inst(f_main, b_catch, move vein.ir.MirInst.GetProp { dst: r(4), obj: r(2), key: r(3) })
+        p.set_term(f_main, b_catch, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(4) } })
+
+        p.set_term(f_main, b_after, .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+        let (_, _, obs) = run_single_fn(p, f_main)
+        assert obs == "{\"status\":\"ok\",\"value\":{\"t\":\"str\",\"v\":\"RangeError\"},\"logs\":[]}"
+    }
+
+    // 2. L2 observation: +0 vs -0, NaN, +Inf, -Inf, ARRAY_HOLE, cyclic object alias #0
+    {
+        let p = vein.ir.MirProgram.new()
+        let s_self = p.intern_str("self")
+        let f = p.add_fn("l2_obs", 0, 10)
+
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(1), bits: 0x0000_0000_0000_0000 })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(2), bits: 0x8000_0000_0000_0000 })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(3), bits: vein.abi.CANON_NAN_BITS })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(4), bits: std.f64.INFINITY.to_bits() })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstF64 { dst: r(5), bits: std.f64.NEG_INFINITY.to_bits() })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstArrayHole { dst: r(6) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.NewObject { dst: r(7), proto: .None, sealed_builtin: false })
+        p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(8), str_id: s_self })
+        p.push_inst(f, b(0), move vein.ir.MirInst.SetProp { obj: r(7), key: r(8), val: r(7) })
+        p.push_inst(f, b(0), move vein.ir.MirInst.NewArray { dst: r(9), elems: [r(1), r(2), r(3), r(4), r(5), r(6), r(7), r(7)] })
+        p.set_term(f, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(9) } })
+
+        let (_, _, obs) = run_single_fn(p, f)
+        let want = "{\"status\":\"ok\",\"value\":{\"t\":\"arr\",\"id\":0,\"elems\":[{\"t\":\"num\",\"v\":\"0\"},{\"t\":\"num\",\"v\":\"-0\"},{\"t\":\"num\",\"v\":\"NaN\"},{\"t\":\"num\",\"v\":\"+Infinity\"},{\"t\":\"num\",\"v\":\"-Infinity\"},{\"t\":\"hole\"},{\"t\":\"obj\",\"id\":1,\"props\":[[\"self\",{\"t\":\"ref\",\"id\":1}]]},{\"t\":\"ref\",\"id\":1}]},\"logs\":[]}"
+        assert obs == want
+    }
+}
+
+test "MIR UTF-16 string ordering matches R07 (supplementary scalar < U+E000)" {
+    let p = vein.ir.MirProgram.new()
+    let s_emoji = p.intern_str("😀")
+    let s_pua = p.intern_str("\u{E000}")
+    let f = p.add_fn("cmp_u16", 0, 4)
+
+    p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(1), str_id: s_emoji })
+    p.push_inst(f, b(0), move vein.ir.MirInst.ConstStr { dst: r(2), str_id: s_pua })
+    p.push_inst(f, b(0), move vein.ir.MirInst.BinOp { dst: r(3), op: .Lt, lhs: r(1), rhs: r(2) })
+    p.set_term(f, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(3) } })
+
+    let (_, out, _) = run_single_fn(p, f)
+    assert out == .Ok(vein.abi.Val.bool_val(true))
+}
+
+test "Property Oracle: 300 random MIR arithmetic, closure, object, and try/finally programs" {
+    verify.property(
+        verify.TrialOptions {
+            name: "mir_random_programs_300",
+            trials: 300,
+            seed: 0x5645_494e_0001_000c,
+        },
+        |mut t| {
+            let p = vein.ir.MirProgram.new()
+            let s_k = p.intern_str("k")
+            let s_f = p.intern_str("fin")
+
+            // Helper closure fn: adds env[0] + param0
+            let f_add = p.add_fn("cl_add", 1, 5)
+            p.push_inst(f_add, b(0), move vein.ir.MirInst.LoadCalleeEnv { dst: r(1) })
+            p.push_inst(f_add, b(0), move vein.ir.MirInst.EnvLoad { dst: r(2), env: r(1), depth: 0, slot: 0 })
+            p.push_inst(f_add, b(0), move vein.ir.MirInst.LoadParam { dst: r(3), index: 0 })
+            p.push_inst(f_add, b(0), move vein.ir.MirInst.BinOp { dst: r(4), op: .Add, lhs: r(2), rhs: r(3) })
+            p.set_term(f_add, b(0), .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(4) } })
+
+            let f = p.add_fn("rand_main", 0, 14)
+            let b_try = p.add_block(f)
+            let b_fin = p.add_block(f)
+            let b_after = p.add_block(f)
+
+            let a = (t.uint_span(0, 1000).to_i64() - 500).to_f64()
+            let b_val = (t.uint_span(1, 500).to_i64() - 250).to_f64()
+            let c_val = (t.uint_span(0, 200).to_i64() - 100).to_f64()
+            let op_sel = t.pick(5)
+            let override_in_fin = t.pick(2) == 0
+
+            let ref_mid: f64 = if op_sel == 0 {
+                a + b_val
+            } else if op_sel == 1 {
+                a - b_val
+            } else if op_sel == 2 {
+                a * b_val
+            } else if op_sel == 3 {
+                ((a.to_i32()) ^ (b_val.to_i32())).to_f64()
+            } else {
+                ((a.to_i32()) & (b_val.to_i32())).to_f64()
+            }
+            let mir_op: vein.ir.MirBinOp = if op_sel == 0 {
+                .Add
+            } else if op_sel == 1 {
+                .Sub
+            } else if op_sel == 2 {
+                .Mul
+            } else if op_sel == 3 {
+                .BitXor
+            } else {
+                .BitAnd
+            }
+            let ref_final = if override_in_fin { c_val } else { ref_mid + c_val }
+
+            p.push_inst(f, b(0), move vein.ir.MirInst.PushTry {
+                catch_block: .None,
+                catch_reg: r(0),
+                finally_block: .Some(b_fin),
+                after_block: b_after,
+            })
+            p.set_term(f, b(0), .Jump { target: b_try })
+
+            p.push_inst(f, b_try, move vein.ir.MirInst.ConstF64 { dst: r(1), bits: fbits(a) })
+            p.push_inst(f, b_try, move vein.ir.MirInst.ConstF64 { dst: r(2), bits: fbits(b_val) })
+            p.push_inst(f, b_try, move vein.ir.MirInst.ConstF64 { dst: r(3), bits: fbits(c_val) })
+            p.push_inst(f, b_try, move vein.ir.MirInst.BinOp { dst: r(4), op: mir_op, lhs: r(1), rhs: r(2) })
+
+            p.push_inst(f, b_try, move vein.ir.MirInst.MakeEnv { dst: r(5), parent: .None, slot_count: 1 })
+            p.push_inst(f, b_try, move vein.ir.MirInst.EnvStore { env: r(5), depth: 0, slot: 0, val: r(4) })
+            p.push_inst(f, b_try, move vein.ir.MirInst.MakeClosure { dst: r(6), fn_id: f_add, env: .Some(r(5)) })
+            p.push_inst(f, b_try, move vein.ir.MirInst.Call { dst: r(7), callee: r(6), this_arg: r(0), args: [r(3)] })
+
+            p.push_inst(f, b_try, move vein.ir.MirInst.NewObject { dst: r(8), proto: .None, sealed_builtin: false })
+            p.push_inst(f, b_try, move vein.ir.MirInst.ConstStr { dst: r(9), str_id: s_k })
+            p.push_inst(f, b_try, move vein.ir.MirInst.SetProp { obj: r(8), key: r(9), val: r(7) })
+            p.push_inst(f, b_try, move vein.ir.MirInst.GetProp { dst: r(10), obj: r(8), key: r(9) })
+            p.set_term(f, b_try, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(10) } })
+
+            p.push_inst(f, b_fin, move vein.ir.MirInst.ConstStr { dst: r(11), str_id: s_f })
+            p.push_inst(f, b_fin, move vein.ir.MirInst.Log { val: r(11) })
+            if override_in_fin {
+                p.set_term(f, b_fin, .Complete { comp: vein.ir.CompletionVal { kind: .Return, val_reg: r(3) } })
+            } else {
+                p.set_term(f, b_fin, .FinallyEnd)
+            }
+
+            p.set_term(f, b_after, .Complete { comp: vein.ir.CompletionVal { kind: .Normal, val_reg: r(0) } })
+
+            let (vm1, out1, obs1) = run_single_fn(p, f)
+            let (_, out2, obs2) = run_single_fn(p, f)
+            if obs1 != obs2 || out1 != out2 {
+                return false
+            }
+            if vm1.log_count() != 1 {
+                return false
+            }
+            out1 == .Ok(vein.abi.box_f64(ref_final))
+        },
+    )
+}

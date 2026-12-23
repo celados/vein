@@ -1,0 +1,3971 @@
+namespace vein.ir
+
+/// Default maximum JS call-frame depth before raising a catchable `RangeError`.
+pub const DEFAULT_MAX_CALL_DEPTH: u64 = 128
+
+/// Default execution step budget per VM run before raising a catchable `RangeError`.
+pub const DEFAULT_MAX_STEPS: u64 = 500_000
+
+priv const MAX_JSON_PARSE_DEPTH: u64 = 512
+priv const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000
+
+/// Outcome of executing a `MirProgram` inside `MirVm`.
+@derive(Copy, Eq, Show)
+pub enum VmRunOutcome {
+    Ok(vein.abi.Val)
+    UncaughtThrow(vein.abi.Val)
+}
+
+@derive(Copy, Eq)
+priv enum VmProp {
+    Data { val: vein.abi.Val, writable: bool }
+    Accessor { getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val> }
+}
+
+priv struct VmPropEntry {
+    pub key: str
+    pub prop: VmProp
+}
+
+priv struct VmObject {
+    pub proto: Option<vein.abi.ObjId>
+    pub sealed_builtin: bool
+    pub sealed_class: bool
+    pub init_done: bool
+    pub class_id: Option<ClassId>
+    pub class_slots: Vec<vein.abi.Val>
+    pub class_slot_names: Vec<str>
+    pub props: Vec<VmPropEntry>
+}
+
+priv struct VmArray {
+    pub proto: Option<vein.abi.ObjId>
+    pub elems: Vec<vein.abi.Val>
+}
+
+priv struct VmEnv {
+    pub parent: Option<vein.abi.ObjId>
+    pub slots: Vec<vein.abi.Val>
+}
+
+priv struct VmClosure {
+    pub fn_id: FnId
+    pub env: Option<vein.abi.ObjId>
+    pub proto: Option<vein.abi.ObjId>
+    pub class_id: Option<ClassId>
+    pub props: Vec<VmPropEntry>
+}
+
+@derive(Copy, Eq)
+priv enum VmBuiltinFn {
+    PromiseResolveCb { promise_id: vein.abi.ObjId }
+    PromiseRejectCb { promise_id: vein.abi.ObjId }
+}
+
+priv struct VmErrorObj {
+    pub kind: MirErrorKind
+    pub message: str
+}
+
+@derive(Copy, Eq)
+priv enum VmPromiseState {
+    Pending
+    Fulfilled(vein.abi.Val)
+    Rejected(vein.abi.Val)
+}
+
+@derive(Copy, Eq)
+priv struct VmPromiseReaction {
+    pub on_fulfilled: Option<vein.abi.Val>
+    pub on_rejected: Option<vein.abi.Val>
+    pub derived_promise: vein.abi.ObjId
+}
+
+priv struct VmPromise {
+    pub state: VmPromiseState
+    pub reactions: Vec<VmPromiseReaction>
+    pub already_resolved: bool
+}
+
+@derive(Copy, Eq)
+priv enum HeapRef {
+    Str(u64)
+    Obj(u64)
+    Arr(u64)
+    Env(u64)
+    Closure(u64)
+    BuiltinFn(u64)
+    Err(u64)
+    Promise(u64)
+}
+
+@derive(Copy, Eq)
+priv enum TryPhase {
+    InTry
+    InCatch
+    InFinally
+}
+
+@derive(Copy, Eq)
+priv enum ControlEntry {
+    Label { label: u32, break_block: BlockId, continue_block: Option<BlockId> }
+    Try {
+        catch_block: Option<BlockId>
+        catch_reg: RegId
+        finally_block: Option<BlockId>
+        after_block: BlockId
+        phase: TryPhase
+        saved_kind: CompletionKind
+        saved_val: vein.abi.Val
+    }
+}
+
+@derive(Copy, Eq)
+priv enum FrameReturnAction {
+    TopLevel
+    WriteReg { dst: RegId }
+    Discard
+    ConstructFinish { dst: RegId, allocated_this: vein.abi.ObjId, mark_init_done: bool }
+    CjsFinish { dst: RegId, mod_id: ModId, module_obj: vein.abi.ObjId }
+    IterCloseFinish { from_throw: bool, outer_err: vein.abi.Val }
+    ResumeTask
+    ReactionFinish { derived_promise: vein.abi.ObjId }
+}
+
+priv struct VmCallFrame {
+    pub fn_id: FnId
+    pub block_id: BlockId
+    pub ip: u64
+    pub regs: Vec<vein.abi.Val>
+    pub params: Vec<vein.abi.Val>
+    pub this_val: vein.abi.Val
+    pub callee_env: Option<vein.abi.ObjId>
+    pub control_stack: Vec<ControlEntry>
+    pub on_return: FrameReturnAction
+}
+
+@derive(Copy, Eq)
+priv enum CjsModState {
+    Unloaded
+    InProgress { exports_val: vein.abi.Val }
+    Loaded { exports_val: vein.abi.Val }
+}
+
+priv struct CallJobData {
+    pub callee: vein.abi.Val
+    pub this_val: vein.abi.Val
+    pub args: Vec<vein.abi.Val>
+}
+
+@derive(Copy, Eq)
+priv enum MicrotaskRef {
+    CallJob(u64)
+    ResolveThenable { promise_id: vein.abi.ObjId, thenable: vein.abi.Val, then_fn: vein.abi.Val }
+    PromiseReaction { reaction: VmPromiseReaction, is_fulfill: bool, arg: vein.abi.Val }
+}
+
+priv enum StringifyPhase {
+    SerializeVal { holder: vein.abi.Val, key: str, val: vein.abi.Val, in_array: bool, is_root: bool }
+    AfterToJsonLookup { holder: vein.abi.Val, key: str, val: vein.abi.Val, in_array: bool, is_root: bool }
+    AfterToJsonCall { holder: vein.abi.Val, key: str, in_array: bool, is_root: bool }
+    AfterReplacerCall { key: str, in_array: bool, is_root: bool }
+    EmitObjectNext {
+        obj_id: vein.abi.ObjId
+        keys: Vec<str>
+        idx: u64
+        emitted_any: bool
+    }
+    AfterObjectPropRead {
+        obj_id: vein.abi.ObjId
+        keys: Vec<str>
+        idx: u64
+        emitted_any: bool
+        prop_key: str
+    }
+    EmitArrayNext {
+        arr_id: vein.abi.ObjId
+        idx: u64
+        len: u64
+    }
+}
+
+priv struct StringifyTask {
+    pub dst: RegId
+    pub replacer: Option<vein.abi.Val>
+    pub ancestors: Vec<vein.abi.ObjId>
+    pub stack: Vec<StringifyPhase>
+    pub out: str
+    pub has_value: bool
+    pub last_result: Option<vein.abi.Val>
+}
+
+priv enum ReviveStep {
+    Enter { holder: vein.abi.ObjId, key: str, val: vein.abi.Val, is_arr: bool, arr_idx: u64 }
+    CallReviver { holder: vein.abi.ObjId, key: str, val: vein.abi.Val, is_arr: bool, arr_idx: u64 }
+    ApplyResult { holder: vein.abi.ObjId, key: str, is_arr: bool, arr_idx: u64 }
+}
+
+priv struct ReviveTask {
+    pub dst: RegId
+    pub reviver: vein.abi.Val
+    pub root_holder: vein.abi.ObjId
+    pub stack: Vec<ReviveStep>
+    pub last_result: Option<vein.abi.Val>
+}
+
+@derive(Copy, Eq)
+priv struct PromiseThenLookupTask {
+    pub promise_id: vein.abi.ObjId
+    pub thenable: vein.abi.Val
+    pub dst: Option<RegId>
+    pub last_result: Option<vein.abi.Val>
+}
+
+@derive(Copy, Eq)
+priv struct IterCloseTask {
+    pub iter_val: vein.abi.Val
+    pub from_throw: bool
+    pub outer_err: vein.abi.Val
+    pub last_result: Option<vein.abi.Val>
+}
+
+@derive(Copy, Eq)
+priv enum TaskRef {
+    Stringify(u64)
+    Revive(u64)
+    PromiseThen(u64)
+    IterClose(u64)
+}
+
+/// Pure Blood zero-`Unsafe` register VM executing `MirProgram` with managed typed heap tables.
+pub struct MirVm {
+    priv heap_refs: Vec<HeapRef>
+    priv strs: Vec<str>
+    priv objs: Vec<VmObject>
+    priv arrs: Vec<VmArray>
+    priv envs: Vec<VmEnv>
+    priv closures: Vec<VmClosure>
+    priv builtins: Vec<VmBuiltinFn>
+    priv errs: Vec<VmErrorObj>
+    priv promises: Vec<VmPromise>
+    priv frames: Vec<VmCallFrame>
+    priv tasks: Vec<TaskRef>
+    priv stringify_tasks: Vec<StringifyTask>
+    priv revive_tasks: Vec<ReviveTask>
+    priv promise_tasks: Vec<PromiseThenLookupTask>
+    priv iter_tasks: Vec<IterCloseTask>
+    priv microtasks: Vec<MicrotaskRef>
+    priv call_jobs: Vec<CallJobData>
+    priv microtask_head: u64
+    priv esm_bindings: Vec<Vec<vein.abi.Val>>
+    priv cjs_states: Vec<CjsModState>
+    priv logs: Vec<vein.abi.Val>
+    priv step_count: u64
+    priv max_call_depth: u64
+    priv max_steps: u64
+}
+
+/// Initializes a fresh isolated `MirVm` Realm for `prog`.
+pub fn MirVm.new(prog: MirProgram) -> MirVm {
+    let esm: Vec<Vec<vein.abi.Val>> = Vec.with_capacity<Vec<vein.abi.Val>>(prog.modules.len())
+    let cjs: Vec<CjsModState> = Vec.with_capacity<CjsModState>(prog.modules.len())
+    for i in 0u64..prog.modules.len() {
+        let bcount = prog.modules[i].esm_bindings.len()
+        let slots: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(bcount)
+        for _ in 0u64..bcount {
+            slots.push(vein.abi.Val.tdz_uninit())
+        }
+        esm.push(move slots)
+        cjs.push(.Unloaded)
+    }
+    MirVm {
+        heap_refs: [],
+        strs: [],
+        objs: [],
+        arrs: [],
+        envs: [],
+        closures: [],
+        builtins: [],
+        errs: [],
+        promises: [],
+        frames: [],
+        tasks: [],
+        stringify_tasks: [],
+        revive_tasks: [],
+        promise_tasks: [],
+        iter_tasks: [],
+        microtasks: [],
+        call_jobs: [],
+        microtask_head: 0,
+        esm_bindings: esm,
+        cjs_states: cjs,
+        logs: [],
+        step_count: 0,
+        max_call_depth: DEFAULT_MAX_CALL_DEPTH,
+        max_steps: DEFAULT_MAX_STEPS,
+    }
+}
+
+/// Returns the number of captured `Log` entries recorded during VM execution.
+pub fn MirVm.log_count(vm: MirVm) -> u64 {
+    vm.logs.len()
+}
+
+/// Returns the number of VM execution steps consumed so far.
+pub fn MirVm.steps(vm: MirVm) -> u64 {
+    vm.step_count
+}
+
+priv fn push_heap_ref(mut vm: MirVm, href: HeapRef) -> vein.abi.ObjId {
+    let id = vein.abi.ObjId { raw: (vm.heap_refs.len() + 1).to_u32() }
+    vm.heap_refs.push(href)
+    id
+}
+
+priv fn get_heap_ref(vm: MirVm, id: vein.abi.ObjId) -> Option<HeapRef> {
+    if id.raw == 0 {
+        return .None
+    }
+    let idx = (id.raw - 1).to_u64()
+    if idx >= vm.heap_refs.len() {
+        return .None
+    }
+    .Some(vm.heap_refs[idx])
+}
+
+priv fn alloc_str_val(mut vm: MirVm, move s: str) -> vein.abi.Val {
+    let idx = vm.strs.len()
+    vm.strs.push(move s)
+    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Str(idx)))
+}
+
+priv fn alloc_error_val(mut vm: MirVm, kind: MirErrorKind, move msg: str) -> vein.abi.Val {
+    let idx = vm.errs.len()
+    vm.errs.push(VmErrorObj { kind, message: move msg })
+    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+}
+
+priv fn alloc_plain_obj(mut vm: MirVm, proto: Option<vein.abi.ObjId>, sealed_builtin: bool) -> vein.abi.ObjId {
+    let idx = vm.objs.len()
+    vm.objs.push(VmObject {
+        proto,
+        sealed_builtin,
+        sealed_class: false,
+        init_done: true,
+        class_id: .None,
+        class_slots: [],
+        class_slot_names: [],
+        props: [],
+    })
+    push_heap_ref(mut vm, .Obj(idx))
+}
+
+priv fn alloc_class_obj(
+    mut vm: MirVm,
+    proto: Option<vein.abi.ObjId>,
+    class_id: ClassId,
+    sealed: bool,
+    move names: Vec<str>,
+    move slots: Vec<vein.abi.Val>,
+) -> vein.abi.ObjId {
+    let idx = vm.objs.len()
+    vm.objs.push(VmObject {
+        proto,
+        sealed_builtin: false,
+        sealed_class: sealed,
+        init_done: false,
+        class_id: .Some(class_id),
+        class_slots: move slots,
+        class_slot_names: move names,
+        props: [],
+    })
+    push_heap_ref(mut vm, .Obj(idx))
+}
+
+priv fn alloc_arr(mut vm: MirVm, proto: Option<vein.abi.ObjId>, move elems: Vec<vein.abi.Val>) -> vein.abi.ObjId {
+    let idx = vm.arrs.len()
+    vm.arrs.push(VmArray { proto, elems: move elems })
+    push_heap_ref(mut vm, .Arr(idx))
+}
+
+priv fn alloc_env(mut vm: MirVm, parent: Option<vein.abi.ObjId>, move slots: Vec<vein.abi.Val>) -> vein.abi.ObjId {
+    let idx = vm.envs.len()
+    vm.envs.push(VmEnv { parent, slots: move slots })
+    push_heap_ref(mut vm, .Env(idx))
+}
+
+priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -> vein.abi.ObjId {
+    let idx = vm.closures.len()
+    vm.closures.push(VmClosure {
+        fn_id,
+        env,
+        proto: .None,
+        class_id: .None,
+        props: [],
+    })
+    push_heap_ref(mut vm, .Closure(idx))
+}
+
+priv fn alloc_builtin_fn(mut vm: MirVm, bf: VmBuiltinFn) -> vein.abi.ObjId {
+    let idx = vm.builtins.len()
+    vm.builtins.push(bf)
+    push_heap_ref(mut vm, .BuiltinFn(idx))
+}
+
+priv fn alloc_promise(mut vm: MirVm, state: VmPromiseState, already_resolved: bool) -> vein.abi.ObjId {
+    let idx = vm.promises.len()
+    vm.promises.push(VmPromise {
+        state,
+        reactions: [],
+        already_resolved,
+    })
+    push_heap_ref(mut vm, .Promise(idx))
+}
+
+priv fn is_object_val(vm: MirVm, v: vein.abi.Val) -> bool {
+    let .Some(id) = v.as_obj() else {
+        return false
+    }
+    let .Some(href) = get_heap_ref(vm, id) else {
+        return false
+    }
+    !(href is .Str(_))
+}
+
+priv fn is_callable_val(vm: MirVm, v: vein.abi.Val) -> bool {
+    let .Some(id) = v.as_obj() else {
+        return false
+    }
+    let .Some(href) = get_heap_ref(vm, id) else {
+        return false
+    }
+    match href {
+        .Closure(_) => true,
+        .BuiltinFn(_) => true,
+        _ => false,
+    }
+}
+
+priv fn get_str_value(vm: MirVm, v: vein.abi.Val) -> Option<str> {
+    let .Some(id) = v.as_obj() else {
+        return .None
+    }
+    if get_heap_ref(vm, id) is .Some(.Str(si)) {
+        .Some(vm.strs[si].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn error_kind_name(kind: MirErrorKind) -> str {
+    match kind {
+        .Error => "Error",
+        .TypeError => "TypeError",
+        .RangeError => "RangeError",
+        .SyntaxError => "SyntaxError",
+        .ReferenceError => "ReferenceError",
+    }
+}
+
+priv fn js_num_to_str(x: f64) -> str {
+    if x.is_nan() {
+        return "NaN"
+    }
+    if x == std.f64.INFINITY {
+        return "Infinity"
+    }
+    if x == std.f64.NEG_INFINITY {
+        return "-Infinity"
+    }
+    if x == 0.0 {
+        return "0"
+    }
+    if x.trunc() == x && x >= -9_007_199_254_740_991.0 && x <= 9_007_199_254_740_991.0 {
+        let iv = x.to_i64()
+        return "$iv"
+    }
+    "$x"
+}
+
+priv fn val_to_str(vm: MirVm, v: vein.abi.Val) -> str {
+    match v.classify() {
+        .F64 { bits } => js_num_to_str(std.f64.from_bits(bits)),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Null => "null",
+        .Undefined => "undefined",
+        .ArrayHole => "",
+        .TdzUninit => "undefined",
+        .Symbol(sym) => "Symbol(#${sym.raw})",
+        .Invalid(_) => "undefined",
+        .Obj(id) => {
+            let .Some(href) = get_heap_ref(vm, id) else {
+                return "null"
+            }
+            match href {
+                .Str(si) => vm.strs[si].clone(),
+                .Err(ei) => {
+                    let kname = error_kind_name(vm.errs[ei].kind)
+                    if vm.errs[ei].message.len() == 0 {
+                        kname
+                    } else {
+                        "$kname: ${vm.errs[ei].message}"
+                    }
+                }
+                .Closure(_) => "function () { [native code] }",
+                .BuiltinFn(_) => "function () { [native code] }",
+                .Arr(ai) => {
+                    let out = ""
+                    let n = vm.arrs[ai].elems.len()
+                    for i in 0u64..n {
+                        if i > 0 {
+                            out.push(",")
+                        }
+                        let el = vm.arrs[ai].elems[i]
+                        if el.bits != vein.abi.VAL_NULL_BITS
+                            && el.bits != vein.abi.VAL_UNDEFINED_BITS
+                            && el.bits != vein.abi.VAL_ARRAY_HOLE_BITS
+                        {
+                            out.push(val_to_str(vm, el))
+                        }
+                    }
+                    out
+                }
+                _ => "[object Object]",
+            }
+        }
+    }
+}
+
+priv fn val_to_boolean(vm: MirVm, v: vein.abi.Val) -> bool {
+    match v.classify() {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .ArrayHole => false,
+        .TdzUninit => false,
+        .Invalid(_) => false,
+        .Symbol(_) => true,
+        .F64 { bits } => {
+            let f = std.f64.from_bits(bits)
+            !f.is_nan() && f != 0.0
+        }
+        .Obj(id) => {
+            let .Some(href) = get_heap_ref(vm, id) else {
+                return false
+            }
+            match href {
+                .Str(si) => vm.strs[si].len() > 0,
+                _ => true,
+            }
+        }
+    }
+}
+
+priv fn is_js_ws_byte(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0b || b == 0x0c
+}
+
+priv fn parse_js_number_str(s: str) -> f64 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let lo: u64 = 0
+    while lo < n && is_js_ws_byte(bytes[lo]) {
+        lo += 1
+    }
+    let hi = n
+    while hi > lo && is_js_ws_byte(bytes[hi - 1]) {
+        hi -= 1
+    }
+    if lo == hi {
+        return 0.0
+    }
+    let trimmed = std.text.from_utf8_lossy(bytes[lo..hi])
+    if trimmed == "Infinity" || trimmed == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if trimmed == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    try {
+        std.num.parse_f64_bytes(bytes[lo..hi])?
+    } catch {
+        std.Malformed { .. } => std.f64.NAN,
+    }
+}
+
+priv fn val_to_number(vm: MirVm, v: vein.abi.Val) -> f64 {
+    match v.classify() {
+        .F64 { bits } => std.f64.from_bits(bits),
+        .Bool(b) => if b { 1.0 } else { 0.0 },
+        .Null => 0.0,
+        .Undefined => std.f64.NAN,
+        .ArrayHole => std.f64.NAN,
+        .TdzUninit => std.f64.NAN,
+        .Symbol(_) => std.f64.NAN,
+        .Invalid(_) => std.f64.NAN,
+        .Obj(id) => {
+            if get_heap_ref(vm, id) is .Some(.Str(si)) {
+                parse_js_number_str(vm.strs[si])
+            } else {
+                std.f64.NAN
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn to_uint32_js(x: f64) -> u32 {
+    if !x.is_finite() || x == 0.0 {
+        return 0
+    }
+    let t = x.trunc()
+    let rem = t - ((t / 4294967296.0).floor() * 4294967296.0)
+    rem.to_u64().to_u32()
+}
+
+priv fn to_int32_js(x: f64) -> i32 {
+    to_uint32_js(x).to_i32()
+}
+
+@overflow(wrap)
+priv fn shl_i32(a: i32, sh: u32) -> i32 {
+    a << sh.to_i32()
+}
+
+@overflow(wrap)
+priv fn shr_i32(a: i32, sh: u32) -> i32 {
+    a >> sh.to_i32()
+}
+
+@overflow(wrap)
+priv fn ushr_u32(a: u32, sh: u32) -> u32 {
+    a >> sh
+}
+
+priv fn js_pow(a: f64, b: f64) -> f64 {
+    if b.is_nan() {
+        return std.f64.NAN
+    }
+    if b == 0.0 {
+        return 1.0
+    }
+    if a.is_nan() {
+        return std.f64.NAN
+    }
+    if b.is_infinite() && (a == 1.0 || a == -1.0) {
+        return std.f64.NAN
+    }
+    a.pow(b)
+}
+
+priv fn decode_utf8_scalar(bytes: [u8], pos: u64) -> (u32, u64) {
+    let n = bytes.len()
+    if pos >= n {
+        return (0xfffd, 0)
+    }
+    let b0 = bytes[pos]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 < 0xe0 && pos + 1 < n {
+        let cp = ((b0.to_u32() & 0x1f) << 6) | (bytes[pos + 1].to_u32() & 0x3f)
+        return (cp, 2)
+    }
+    if b0 < 0xf0 && pos + 2 < n {
+        let cp = ((b0.to_u32() & 0x0f) << 12)
+            | ((bytes[pos + 1].to_u32() & 0x3f) << 6)
+            | (bytes[pos + 2].to_u32() & 0x3f)
+        return (cp, 3)
+    }
+    if pos + 3 < n {
+        let cp = ((b0.to_u32() & 0x07) << 18)
+            | ((bytes[pos + 1].to_u32() & 0x3f) << 12)
+            | ((bytes[pos + 2].to_u32() & 0x3f) << 6)
+            | (bytes[pos + 3].to_u32() & 0x3f)
+        return (cp, 4)
+    }
+    (0xfffd, 1)
+}
+
+priv fn str_utf16_len(s: str) -> u32 {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let pos: u64 = 0
+    let units: u32 = 0
+    while pos < n {
+        let (cp, step) = decode_utf8_scalar(bytes, pos)
+        if step == 0 {
+            break
+        }
+        units += if cp >= 0x10000 { 2 } else { 1 }
+        pos += step
+    }
+    units
+}
+
+priv fn cmp_str_utf16(a: str, b: str) -> Ordering {
+    let ba: [u8] = a
+    let bb: [u8] = b
+    let na = ba.len()
+    let nb = bb.len()
+    let pa: u64 = 0
+    let pb: u64 = 0
+    while pa < na && pb < nb {
+        let (cpa, sa) = decode_utf8_scalar(ba, pa)
+        let (cpb, sb) = decode_utf8_scalar(bb, pb)
+        if cpa != cpb {
+            let ua0 = if cpa < 0x10000 { cpa } else { 0xd800 + ((cpa - 0x10000) >> 10) }
+            let ub0 = if cpb < 0x10000 { cpb } else { 0xd800 + ((cpb - 0x10000) >> 10) }
+            if ua0 < ub0 {
+                return .Less
+            }
+            if ua0 > ub0 {
+                return .Greater
+            }
+            let ua1 = 0xdc00 + ((cpa - 0x10000) & 0x3ff)
+            let ub1 = 0xdc00 + ((cpb - 0x10000) & 0x3ff)
+            if ua1 < ub1 {
+                return .Less
+            }
+            if ua1 > ub1 {
+                return .Greater
+            }
+        }
+        pa += sa
+        pb += sb
+    }
+    if pa < na {
+        .Greater
+    } else if pb < nb {
+        .Less
+    } else {
+        .Equal
+    }
+}
+
+priv fn js_strict_eq(vm: MirVm, a: vein.abi.Val, b: vein.abi.Val) -> bool {
+    if a.is_f64() && b.is_f64() {
+        let fa = a.as_f64() ?? std.f64.NAN
+        let fb = b.as_f64() ?? std.f64.NAN
+        return fa == fb
+    }
+    if a.as_obj() is .Some(ia) && b.as_obj() is .Some(ib) {
+        if ia == ib {
+            return true
+        }
+        if get_str_value(vm, a) is .Some(sa) && get_str_value(vm, b) is .Some(sb) {
+            return sa == sb
+        }
+        return false
+    }
+    a.bits == b.bits
+}
+
+priv fn js_loose_eq(vm: MirVm, a: vein.abi.Val, b: vein.abi.Val) -> bool {
+    if a.bits == b.bits {
+        if a.is_f64() {
+            return (a.as_f64() ?? std.f64.NAN) == (b.as_f64() ?? std.f64.NAN)
+        }
+        return true
+    }
+    let ka = a.classify()
+    let kb = b.classify()
+    if (ka is .Null && kb is .Undefined) || (ka is .Undefined && kb is .Null) {
+        return true
+    }
+    if ka is .Bool(_) {
+        return js_loose_eq(vm, vein.abi.box_f64(val_to_number(vm, a)), b)
+    }
+    if kb is .Bool(_) {
+        return js_loose_eq(vm, a, vein.abi.box_f64(val_to_number(vm, b)))
+    }
+    if ka is .F64 { .. } && get_str_value(vm, b) is .Some(_) {
+        return (a.as_f64() ?? std.f64.NAN) == val_to_number(vm, b)
+    }
+    if kb is .F64 { .. } && get_str_value(vm, a) is .Some(_) {
+        return val_to_number(vm, a) == (b.as_f64() ?? std.f64.NAN)
+    }
+    js_strict_eq(vm, a, b)
+}
+
+priv fn js_typeof(vm: MirVm, v: vein.abi.Val) -> str {
+    match v.classify() {
+        .Undefined => "undefined",
+        .ArrayHole => "undefined",
+        .TdzUninit => "undefined",
+        .Invalid(_) => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .F64 { .. } => "number",
+        .Symbol(_) => "symbol",
+        .Obj(id) => {
+            let .Some(href) = get_heap_ref(vm, id) else {
+                return "object"
+            }
+            match href {
+                .Str(_) => "string",
+                .Closure(_) => "function",
+                .BuiltinFn(_) => "function",
+                _ => "object",
+            }
+        }
+    }
+}
+
+priv fn parse_array_index(key: str) -> Option<u64> {
+    let bytes: [u8] = key
+    let n = bytes.len()
+    if n == 0 || n > 10 {
+        return .None
+    }
+    if n > 1 && bytes[0] == 0x30 {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0u64..n {
+        let b = bytes[i]
+        if b < 0x30 || b > 0x39 {
+            return .None
+        }
+        acc = (acc * 10) + (b - 0x30).to_u64()
+    }
+    if acc >= (std.u32.MAX.to_u64()) {
+        return .None
+    }
+    .Some(acc)
+}
+
+@derive(Copy, Eq)
+priv enum PropLookupResult {
+    NotFound
+    FoundData { holder: vein.abi.ObjId, val: vein.abi.Val, writable: bool }
+    FoundAccessor { holder: vein.abi.ObjId, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val> }
+}
+
+priv fn lookup_prop_chain(
+    mut vm: MirVm,
+    start_id: vein.abi.ObjId,
+    key: str,
+) -> PropLookupResult {
+    let cur_opt: Option<vein.abi.ObjId> = .Some(start_id)
+    let hops: u32 = 0
+    while cur_opt is .Some(cur) && hops < 256 {
+        let .Some(href) = get_heap_ref(vm, cur) else {
+            return .NotFound
+        }
+        let next_proto: Option<vein.abi.ObjId> = .None
+        match href {
+            .Obj(oi) => {
+                let s_len = vm.objs[oi].class_slot_names.len()
+                for si in 0u64..s_len {
+                    if vm.objs[oi].class_slot_names[si] == key {
+                        if si < vm.objs[oi].class_slots.len()
+                            && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                        {
+                            return .FoundData { holder: cur, val: vm.objs[oi].class_slots[si], writable: true }
+                        }
+                        break
+                    }
+                }
+                let p_len = vm.objs[oi].props.len()
+                for pi in 0u64..p_len {
+                    if vm.objs[oi].props[pi].key == key {
+                        match vm.objs[oi].props[pi].prop {
+                            .Data { val, writable } => {
+                                if val.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                                    return .FoundData { holder: cur, val, writable }
+                                }
+                            }
+                            .Accessor { getter, setter } => {
+                                return .FoundAccessor { holder: cur, getter, setter }
+                            }
+                        }
+                        break
+                    }
+                }
+                next_proto = vm.objs[oi].proto
+            }
+            .Arr(ai) => {
+                if key == "length" {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(vm.arrs[ai].elems.len().to_f64()),
+                        writable: true,
+                    }
+                }
+                if parse_array_index(key) is .Some(idx) && idx < vm.arrs[ai].elems.len() {
+                    let el = vm.arrs[ai].elems[idx]
+                    if el.bits != vein.abi.VAL_ARRAY_HOLE_BITS {
+                        return .FoundData { holder: cur, val: el, writable: true }
+                    }
+                }
+                next_proto = vm.arrs[ai].proto
+            }
+            .Closure(ci) => {
+                let p_len = vm.closures[ci].props.len()
+                for pi in 0u64..p_len {
+                    if vm.closures[ci].props[pi].key == key {
+                        return match vm.closures[ci].props[pi].prop {
+                            .Data { val, writable } => .FoundData { holder: cur, val, writable },
+                            .Accessor { getter, setter } => .FoundAccessor { holder: cur, getter, setter },
+                        }
+                    }
+                }
+                next_proto = vm.closures[ci].proto
+            }
+            .Str(si) => {
+                if key == "length" {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(str_utf16_len(vm.strs[si]).to_f64()),
+                        writable: false,
+                    }
+                }
+            }
+            .Err(ei) => {
+                if key == "name" {
+                    let s = error_kind_name(vm.errs[ei].kind)
+                    let sv = alloc_str_val(mut vm, move s)
+                    return .FoundData { holder: cur, val: sv, writable: true }
+                }
+                if key == "message" {
+                    let s = vm.errs[ei].message.clone()
+                    let sv = alloc_str_val(mut vm, move s)
+                    return .FoundData { holder: cur, val: sv, writable: true }
+                }
+            }
+            _ => {}
+        }
+        cur_opt = next_proto
+        hops += 1
+    }
+    .NotFound
+}
+
+priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
+    let .Some(href) = get_heap_ref(vm, obj_id) else {
+        return false
+    }
+    match href {
+        .Obj(oi) => {
+            for si in 0u64..vm.objs[oi].class_slot_names.len() {
+                if vm.objs[oi].class_slot_names[si] == key {
+                    return si < vm.objs[oi].class_slots.len()
+                        && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                }
+            }
+            for pi in 0u64..vm.objs[oi].props.len() {
+                if vm.objs[oi].props[pi].key == key {
+                    return match vm.objs[oi].props[pi].prop {
+                        .Data { val, .. } => val.bits != vein.abi.VAL_TDZ_UNINIT_BITS,
+                        .Accessor { .. } => true,
+                    }
+                }
+            }
+            false
+        }
+        .Arr(ai) => {
+            if key == "length" {
+                return true
+            }
+            if parse_array_index(key) is .Some(idx) && idx < vm.arrs[ai].elems.len() {
+                return vm.arrs[ai].elems[idx].bits != vein.abi.VAL_ARRAY_HOLE_BITS
+            }
+            false
+        }
+        .Closure(ci) => {
+            for pi in 0u64..vm.closures[ci].props.len() {
+                if vm.closures[ci].props[pi].key == key {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(href) = get_heap_ref(vm, obj_id) else {
+        return out
+    }
+    match href {
+        .Obj(oi) => {
+            for si in 0u64..vm.objs[oi].class_slot_names.len() {
+                if si < vm.objs[oi].class_slots.len()
+                    && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                {
+                    out.push(vm.objs[oi].class_slot_names[si].clone())
+                }
+            }
+            for pi in 0u64..vm.objs[oi].props.len() {
+                let include = match vm.objs[oi].props[pi].prop {
+                    .Data { val, .. } => val.bits != vein.abi.VAL_TDZ_UNINIT_BITS,
+                    .Accessor { .. } => true,
+                }
+                if include {
+                    out.push(vm.objs[oi].props[pi].key.clone())
+                }
+            }
+        }
+        .Closure(ci) => {
+            for pi in 0u64..vm.closures[ci].props.len() {
+                out.push(vm.closures[ci].props[pi].key.clone())
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn define_own_prop_inner(
+    mut vm: MirVm,
+    target_id: vein.abi.ObjId,
+    key: str,
+    prop: VmProp,
+    allow_sealed_setup: bool,
+) -> Result<(), str> {
+    let .Some(href) = get_heap_ref(vm, target_id) else {
+        return .Err("Cannot define property on null")
+    }
+    match href {
+        .Obj(oi) => {
+            if !allow_sealed_setup && vm.objs[oi].sealed_builtin {
+                return .Err("Cannot define property on sealed builtin object")
+            }
+            for si in 0u64..vm.objs[oi].class_slot_names.len() {
+                if vm.objs[oi].class_slot_names[si] == key {
+                    if !allow_sealed_setup && vm.objs[oi].sealed_class {
+                        return .Err("Cannot redefine declared field on sealed class instance")
+                    }
+                    match prop {
+                        .Data { val, .. } => {
+                            vm.objs[oi].class_slots[si] = val
+                            return .Ok(())
+                        }
+                        .Accessor { .. } => {
+                            vm.objs[oi].class_slots[si] = vein.abi.Val.tdz_uninit()
+                        }
+                    }
+                }
+            }
+            for pi in 0u64..vm.objs[oi].props.len() {
+                if vm.objs[oi].props[pi].key == key {
+                    vm.objs[oi].props[pi].prop = prop
+                    return .Ok(())
+                }
+            }
+            vm.objs[oi].props.push(VmPropEntry { key: key.clone(), prop })
+            .Ok(())
+        }
+        .Closure(ci) => {
+            for pi in 0u64..vm.closures[ci].props.len() {
+                if vm.closures[ci].props[pi].key == key {
+                    vm.closures[ci].props[pi].prop = prop
+                    return .Ok(())
+                }
+            }
+            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop })
+            .Ok(())
+        }
+        .Arr(ai) => {
+            if parse_array_index(key) is .Some(idx) {
+                match prop {
+                    .Data { val, .. } => {
+                        while vm.arrs[ai].elems.len() <= idx {
+                            vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
+                        }
+                        vm.arrs[ai].elems[idx] = val
+                        return .Ok(())
+                    }
+                    _ => return .Err("Cannot define accessor on array index"),
+                }
+            }
+            .Err("Cannot define named property on array")
+        }
+        _ => .Err("Target is not an object"),
+    }
+}
+
+priv fn set_own_data_prop(
+    mut vm: MirVm,
+    target_id: vein.abi.ObjId,
+    key: str,
+    val: vein.abi.Val,
+) -> Result<(), str> {
+    let .Some(href) = get_heap_ref(vm, target_id) else {
+        return .Err("Cannot set property on null")
+    }
+    match href {
+        .Obj(oi) => {
+            if vm.objs[oi].sealed_builtin {
+                return .Err("Cannot write property on sealed builtin object")
+            }
+            for si in 0u64..vm.objs[oi].class_slot_names.len() {
+                if vm.objs[oi].class_slot_names[si] == key {
+                    vm.objs[oi].class_slots[si] = val
+                    return .Ok(())
+                }
+            }
+            for pi in 0u64..vm.objs[oi].props.len() {
+                if vm.objs[oi].props[pi].key == key {
+                    match vm.objs[oi].props[pi].prop {
+                        .Data { writable, .. } => {
+                            if !writable {
+                                return .Err("Cannot assign to read only property")
+                            }
+                            vm.objs[oi].props[pi].prop = .Data { val, writable: true }
+                            return .Ok(())
+                        }
+                        .Accessor { .. } => {
+                            return .Err("Cannot overwrite accessor without setter")
+                        }
+                    }
+                }
+            }
+            vm.objs[oi].props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true } })
+            .Ok(())
+        }
+        .Arr(ai) => {
+            if key == "length" {
+                let new_len = to_uint32_js(val_to_number(vm, val)).to_u64()
+                if new_len < vm.arrs[ai].elems.len() {
+                    vm.arrs[ai].elems.truncate(new_len)
+                } else {
+                    while vm.arrs[ai].elems.len() < new_len {
+                        vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
+                    }
+                }
+                return .Ok(())
+            }
+            if parse_array_index(key) is .Some(idx) {
+                while vm.arrs[ai].elems.len() <= idx {
+                    vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
+                }
+                vm.arrs[ai].elems[idx] = val
+            }
+            .Ok(())
+        }
+        .Closure(ci) => {
+            for pi in 0u64..vm.closures[ci].props.len() {
+                if vm.closures[ci].props[pi].key == key {
+                    vm.closures[ci].props[pi].prop = .Data { val, writable: true }
+                    return .Ok(())
+                }
+            }
+            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true } })
+            .Ok(())
+        }
+        _ => .Err("Cannot set property on non-object"),
+    }
+}
+
+priv fn delete_own_prop(
+    mut vm: MirVm,
+    target_id: vein.abi.ObjId,
+    key: str,
+) -> Result<bool, str> {
+    let .Some(href) = get_heap_ref(vm, target_id) else {
+        return .Err("Cannot delete property on null")
+    }
+    match href {
+        .Obj(oi) => {
+            if vm.objs[oi].sealed_builtin {
+                return .Err("Cannot delete property on sealed builtin object")
+            }
+            for si in 0u64..vm.objs[oi].class_slot_names.len() {
+                if vm.objs[oi].class_slot_names[si] == key {
+                    if vm.objs[oi].sealed_class {
+                        return .Err("Cannot delete declared field on sealed class instance")
+                    }
+                    vm.objs[oi].class_slots[si] = vein.abi.Val.tdz_uninit()
+                    return .Ok(true)
+                }
+            }
+            let found_idx: Option<u64> = .None
+            for pi in 0u64..vm.objs[oi].props.len() {
+                if vm.objs[oi].props[pi].key == key {
+                    found_idx = .Some(pi)
+                    break
+                }
+            }
+            if found_idx is .Some(fi) {
+                let n = vm.objs[oi].props.len()
+                let next_props: Vec<VmPropEntry> = Vec.with_capacity<VmPropEntry>(n - 1)
+                for i in 0u64..n {
+                    if i != fi {
+                        next_props.push(VmPropEntry {
+                            key: vm.objs[oi].props[i].key.clone(),
+                            prop: vm.objs[oi].props[i].prop,
+                        })
+                    }
+                }
+                vm.objs[oi].props = move next_props
+            }
+            .Ok(true)
+        }
+        .Arr(ai) => {
+            if parse_array_index(key) is .Some(idx) && idx < vm.arrs[ai].elems.len() {
+                vm.arrs[ai].elems[idx] = vein.abi.Val.array_hole()
+            }
+            .Ok(true)
+        }
+        _ => .Ok(true),
+    }
+}
+
+priv fn set_object_proto(
+    mut vm: MirVm,
+    target_id: vein.abi.ObjId,
+    new_proto: Option<vein.abi.ObjId>,
+) -> Result<(), str> {
+    let .Some(href) = get_heap_ref(vm, target_id) else {
+        return .Err("Cannot set prototype on null")
+    }
+    match href {
+        .Obj(oi) => {
+            if vm.objs[oi].sealed_builtin || vm.objs[oi].sealed_class {
+                return .Err("Cannot setPrototypeOf on sealed target")
+            }
+            vm.objs[oi].proto = new_proto
+            .Ok(())
+        }
+        _ => .Err("Target is not an object"),
+    }
+}
+
+priv fn check_instanceof(vm: MirVm, lhs: vein.abi.Val, rhs: vein.abi.Val) -> Result<bool, str> {
+    if !is_callable_val(vm, rhs) {
+        return .Err("Right-hand side of instanceof is not callable")
+    }
+    let .Some(lhs_id) = lhs.as_obj() else {
+        return .Ok(false)
+    }
+    let .Some(rhs_id) = rhs.as_obj() else {
+        return .Ok(false)
+    }
+    let target_proto: Option<vein.abi.ObjId> = .None
+    if get_heap_ref(vm, rhs_id) is .Some(.Closure(ci)) {
+        for pi in 0u64..vm.closures[ci].props.len() {
+            if vm.closures[ci].props[pi].key == "prototype" {
+                if vm.closures[ci].props[pi].prop is .Data { val, .. } {
+                    target_proto = val.as_obj()
+                }
+                break
+            }
+        }
+    }
+    let .Some(want_proto) = target_proto else {
+        return .Ok(false)
+    }
+    let cur_opt: Option<vein.abi.ObjId> = .Some(lhs_id)
+    let hops: u32 = 0
+    while cur_opt is .Some(cur) && hops < 256 {
+        let .Some(href) = get_heap_ref(vm, cur) else {
+            return .Ok(false)
+        }
+        let next_p: Option<vein.abi.ObjId> = match href {
+            .Obj(oi) => vm.objs[oi].proto,
+            .Arr(ai) => vm.arrs[ai].proto,
+            .Closure(ci) => vm.closures[ci].proto,
+            _ => .None,
+        }
+        if next_p is .Some(p) {
+            if p == want_proto {
+                return .Ok(true)
+            }
+        }
+        cur_opt = next_p
+        hops += 1
+    }
+    .Ok(false)
+}
+
+priv fn make_call_frame(
+    prog: MirProgram,
+    fn_id: FnId,
+    this_val: vein.abi.Val,
+    callee_env: Option<vein.abi.ObjId>,
+    move args: Vec<vein.abi.Val>,
+    on_return: FrameReturnAction,
+) -> VmCallFrame {
+    let fi = fn_id.raw.to_u64()
+    let rcount = prog.functions[fi].reg_count.to_u64()
+    let regs: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(rcount)
+    for _ in 0u64..rcount {
+        regs.push(vein.abi.Val.undefined())
+    }
+    VmCallFrame {
+        fn_id,
+        block_id: prog.functions[fi].entry_block,
+        ip: 0,
+        regs,
+        params: move args,
+        this_val,
+        callee_env,
+        control_stack: [],
+        on_return,
+    }
+}
+
+priv fn frame_read_reg(vm: MirVm, r: RegId) -> vein.abi.Val {
+    let fi = vm.frames.len() - 1
+    let ri = r.raw.to_u64()
+    if ri < vm.frames[fi].regs.len() {
+        vm.frames[fi].regs[ri]
+    } else {
+        vein.abi.Val.undefined()
+    }
+}
+
+priv fn frame_write_reg(mut vm: MirVm, r: RegId, v: vein.abi.Val) {
+    let fi = vm.frames.len() - 1
+    let ri = r.raw.to_u64()
+    if ri < vm.frames[fi].regs.len() {
+        vm.frames[fi].regs[ri] = v
+    }
+}
+
+priv fn frame_jump(mut vm: MirVm, target: BlockId) {
+    let fi = vm.frames.len() - 1
+    vm.frames[fi].block_id = target
+    vm.frames[fi].ip = 0
+}
+
+priv fn settle_promise_fulfill(mut vm: MirVm, promise_id: vein.abi.ObjId, val: vein.abi.Val) {
+    let .Some(.Promise(pi)) = get_heap_ref(vm, promise_id) else {
+        return
+    }
+    if !(vm.promises[pi].state is .Pending) {
+        return
+    }
+    vm.promises[pi].state = .Fulfilled(val)
+    vm.promises[pi].already_resolved = true
+    let count = vm.promises[pi].reactions.len()
+    for i in 0u64..count {
+        let r = vm.promises[pi].reactions[i]
+        vm.microtasks.push(.PromiseReaction { reaction: r, is_fulfill: true, arg: val })
+    }
+    vm.promises[pi].reactions = []
+}
+
+priv fn settle_promise_reject(mut vm: MirVm, promise_id: vein.abi.ObjId, reason: vein.abi.Val) {
+    let .Some(.Promise(pi)) = get_heap_ref(vm, promise_id) else {
+        return
+    }
+    if !(vm.promises[pi].state is .Pending) {
+        return
+    }
+    vm.promises[pi].state = .Rejected(reason)
+    vm.promises[pi].already_resolved = true
+    let count = vm.promises[pi].reactions.len()
+    for i in 0u64..count {
+        let r = vm.promises[pi].reactions[i]
+        vm.microtasks.push(.PromiseReaction { reaction: r, is_fulfill: false, arg: reason })
+    }
+    vm.promises[pi].reactions = []
+}
+
+priv fn resolve_promise_with_val(
+    mut vm: MirVm,
+    prog: MirProgram,
+    promise_id: vein.abi.ObjId,
+    val: vein.abi.Val,
+    dst: Option<RegId>,
+) -> Option<vein.abi.Val> {
+    if val.as_obj() is .Some(vid) && vid == promise_id {
+        let err = alloc_error_val(mut vm, .TypeError, "Chaining cycle detected for promise")
+        settle_promise_reject(mut vm, promise_id, err)
+        if dst is .Some(d) {
+            frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+        }
+        return .None
+    }
+    if !is_object_val(vm, val) {
+        settle_promise_fulfill(mut vm, promise_id, val)
+        if dst is .Some(d) {
+            frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+        }
+        return .None
+    }
+    let .Some(vid) = val.as_obj() else {
+        return .None
+    }
+    match lookup_prop_chain(mut vm, vid, "then") {
+        .NotFound => {
+            settle_promise_fulfill(mut vm, promise_id, val)
+            if dst is .Some(d) {
+                frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+            }
+            .None
+        }
+        .FoundData { val: then_val, .. } => {
+            if is_callable_val(vm, then_val) {
+                vm.microtasks.push(.ResolveThenable { promise_id, thenable: val, then_fn: then_val })
+            } else {
+                settle_promise_fulfill(mut vm, promise_id, val)
+            }
+            if dst is .Some(d) {
+                frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+            }
+            .None
+        }
+        .FoundAccessor { getter, .. } => {
+            if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                let pti = vm.promise_tasks.len()
+                vm.promise_tasks.push(PromiseThenLookupTask {
+                    promise_id,
+                    thenable: val,
+                    dst,
+                    last_result: .None,
+                })
+                vm.tasks.push(.PromiseThen(pti))
+                if push_call_val(mut vm, prog, gfn, val, move [], .ResumeTask) is .Some(err) {
+                    vm.tasks.truncate(vm.tasks.len() - 1)
+                    settle_promise_reject(mut vm, promise_id, err)
+                    if dst is .Some(d) {
+                        frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+                    }
+                }
+                .None
+            } else {
+                settle_promise_fulfill(mut vm, promise_id, val)
+                if dst is .Some(d) {
+                    frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+                }
+                .None
+            }
+        }
+    }
+}
+
+priv fn push_call_val(
+    mut vm: MirVm,
+    prog: MirProgram,
+    callee: vein.abi.Val,
+    this_val: vein.abi.Val,
+    move args: Vec<vein.abi.Val>,
+    on_return: FrameReturnAction,
+) -> Option<vein.abi.Val> {
+    if vm.frames.len() >= vm.max_call_depth {
+        return .Some(alloc_error_val(mut vm, .RangeError, "Maximum call stack size exceeded"))
+    }
+    let .Some(cid) = callee.as_obj() else {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Value is not a function"))
+    }
+    let .Some(href) = get_heap_ref(vm, cid) else {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Value is not a function"))
+    }
+    match href {
+        .Closure(ci) => {
+            let fn_id = vm.closures[ci].fn_id
+            let env = vm.closures[ci].env
+            let frame = make_call_frame(prog, fn_id, this_val, env, move args, on_return)
+            vm.frames.push(move frame)
+            .None
+        }
+        .BuiltinFn(bi) => {
+            let bf = vm.builtins[bi]
+            let arg0 = if args.len() > 0 { args[0] } else { vein.abi.Val.undefined() }
+            match bf {
+                .PromiseResolveCb { promise_id } => {
+                    if get_heap_ref(vm, promise_id) is .Some(.Promise(pi)) {
+                        if !vm.promises[pi].already_resolved {
+                            vm.promises[pi].already_resolved = true
+                            let _ = resolve_promise_with_val(mut vm, prog, promise_id, arg0, .None)
+                        }
+                    }
+                }
+                .PromiseRejectCb { promise_id } => {
+                    if get_heap_ref(vm, promise_id) is .Some(.Promise(pi)) {
+                        if !vm.promises[pi].already_resolved {
+                            vm.promises[pi].already_resolved = true
+                            settle_promise_reject(mut vm, promise_id, arg0)
+                        }
+                    }
+                }
+            }
+            match on_return {
+                .WriteReg { dst } => frame_write_reg(mut vm, dst, vein.abi.Val.undefined()),
+                .ResumeTask => deliver_task_result(mut vm, vein.abi.Val.undefined()),
+                .ReactionFinish { derived_promise } => {
+                    let _ = resolve_promise_with_val(mut vm, prog, derived_promise, vein.abi.Val.undefined(), .None)
+                }
+                _ => {}
+            }
+            .None
+        }
+        _ => .Some(alloc_error_val(mut vm, .TypeError, "Value is not a function")),
+    }
+}
+
+priv fn deliver_task_result(mut vm: MirVm, val: vein.abi.Val) {
+    if vm.tasks.len() == 0 {
+        return
+    }
+    let tref = vm.tasks[vm.tasks.len() - 1]
+    match tref {
+        .Stringify(si) => {
+            vm.stringify_tasks[si].last_result = .Some(val)
+        }
+        .Revive(ri) => {
+            vm.revive_tasks[ri].last_result = .Some(val)
+        }
+        .PromiseThen(pi) => {
+            vm.promise_tasks[pi].last_result = .Some(val)
+        }
+        .IterClose(ii) => {
+            vm.iter_tasks[ii].last_result = .Some(val)
+        }
+    }
+}
+
+priv fn escape_json_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out = "\""
+    let hex: [u8] = "0123456789abcdef"
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b == 0x22 {
+            out.push("\\\"")
+            i += 1
+        } else if b == 0x5c {
+            out.push("\\\\")
+            i += 1
+        } else if b == 0x08 {
+            out.push("\\b")
+            i += 1
+        } else if b == 0x0c {
+            out.push("\\f")
+            i += 1
+        } else if b == 0x0a {
+            out.push("\\n")
+            i += 1
+        } else if b == 0x0d {
+            out.push("\\r")
+            i += 1
+        } else if b == 0x09 {
+            out.push("\\t")
+            i += 1
+        } else if b < 0x20 {
+            out.push("\\u00")
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 0x0f).to_u64()
+            out.push(std.text.from_utf8_lossy([hex[hi], hex[lo]]))
+            i += 1
+        } else {
+            let start = i
+            while i < n && bytes[i] >= 0x20 && bytes[i] != 0x22 && bytes[i] != 0x5c {
+                i += 1
+            }
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn stringify_primitive_or_omit(vm: MirVm, val: vein.abi.Val, in_array: bool) -> Option<str> {
+    match val.classify() {
+        .Null => .Some("null"),
+        .Bool(b) => .Some(if b { "true" } else { "false" }),
+        .F64 { bits } => {
+            let f = std.f64.from_bits(bits)
+            if f.is_finite() {
+                .Some(js_num_to_str(f))
+            } else {
+                .Some("null")
+            }
+        }
+        .Undefined => if in_array { .Some("null") } else { .None },
+        .ArrayHole => if in_array { .Some("null") } else { .None },
+        .TdzUninit => if in_array { .Some("null") } else { .None },
+        .Symbol(_) => if in_array { .Some("null") } else { .None },
+        .Invalid(_) => if in_array { .Some("null") } else { .None },
+        .Obj(id) => {
+            let .Some(href) = get_heap_ref(vm, id) else {
+                return .Some("null")
+            }
+            match href {
+                .Str(si) => .Some(escape_json_str(vm.strs[si])),
+                .Closure(_) => if in_array { .Some("null") } else { .None },
+                .BuiltinFn(_) => if in_array { .Some("null") } else { .None },
+                _ => .None,
+            }
+        }
+    }
+}
+
+priv fn mark_parent_obj_emitted(mut vm: MirVm, task_idx: u64, key: str) {
+    if vm.stringify_tasks[task_idx].stack.len() == 0 {
+        return
+    }
+    let step = try {
+        vm.stringify_tasks[task_idx].stack.pop()?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    match step {
+        .EmitObjectNext { obj_id, keys, idx, emitted_any } => {
+            if emitted_any {
+                vm.stringify_tasks[task_idx].out.push(",")
+            }
+            vm.stringify_tasks[task_idx].out.push(escape_json_str(key))
+            vm.stringify_tasks[task_idx].out.push(":")
+            vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
+                obj_id,
+                keys: move keys,
+                idx,
+                emitted_any: true,
+            })
+        }
+        other => {
+            vm.stringify_tasks[task_idx].stack.push(move other)
+        }
+    }
+}
+
+priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Option<vein.abi.Val> {
+    loop {
+        if vm.stringify_tasks[task_idx].stack.len() == 0 {
+            let dst = vm.stringify_tasks[task_idx].dst
+            let has_v = vm.stringify_tasks[task_idx].has_value
+            let final_str = vm.stringify_tasks[task_idx].out.clone()
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            if has_v {
+                let sv = alloc_str_val(mut vm, move final_str)
+                frame_write_reg(mut vm, dst, sv)
+            } else {
+                frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+            }
+            return .None
+        }
+
+        let last_res = vm.stringify_tasks[task_idx].last_result
+        vm.stringify_tasks[task_idx].last_result = .None
+        let replacer_opt = vm.stringify_tasks[task_idx].replacer
+        let step = try {
+            vm.stringify_tasks[task_idx].stack.pop()?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+
+        match step {
+            .SerializeVal { holder, key, val, in_array, is_root } => {
+                if is_object_val(vm, val) && !is_callable_val(vm, val) {
+                    if val.as_obj() is .Some(vid) {
+                        match lookup_prop_chain(mut vm, vid, "toJSON") {
+                            .FoundData { val: tj_fn, .. } => {
+                                if is_callable_val(vm, tj_fn) {
+                                    let kcopy = key.clone()
+                                    vm.stringify_tasks[task_idx].stack.push(.AfterToJsonCall {
+                                        holder,
+                                        key: move key,
+                                        in_array,
+                                        is_root,
+                                    })
+                                    let kval = alloc_str_val(mut vm, move kcopy)
+                                    return push_call_val(mut vm, prog, tj_fn, val, move [kval], .ResumeTask)
+                                }
+                            }
+                            .FoundAccessor { getter, .. } => {
+                                if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                                    vm.stringify_tasks[task_idx].stack.push(.AfterToJsonLookup {
+                                        holder,
+                                        key: move key,
+                                        val,
+                                        in_array,
+                                        is_root,
+                                    })
+                                    return push_call_val(mut vm, prog, gfn, val, move [], .ResumeTask)
+                                }
+                            }
+                            .NotFound => {}
+                        }
+                    }
+                }
+                vm.stringify_tasks[task_idx].stack.push(.AfterToJsonCall {
+                    holder,
+                    key: move key,
+                    in_array,
+                    is_root,
+                })
+                vm.stringify_tasks[task_idx].last_result = .Some(val)
+            }
+            .AfterToJsonLookup { holder, key, val, in_array, is_root } => {
+                let tj_fn = last_res ?? vein.abi.Val.undefined()
+                if is_callable_val(vm, tj_fn) {
+                    let kcopy = key.clone()
+                    vm.stringify_tasks[task_idx].stack.push(.AfterToJsonCall {
+                        holder,
+                        key: move key,
+                        in_array,
+                        is_root,
+                    })
+                    let kval = alloc_str_val(mut vm, move kcopy)
+                    return push_call_val(mut vm, prog, tj_fn, val, move [kval], .ResumeTask)
+                }
+                vm.stringify_tasks[task_idx].stack.push(.AfterToJsonCall {
+                    holder,
+                    key: move key,
+                    in_array,
+                    is_root,
+                })
+                vm.stringify_tasks[task_idx].last_result = .Some(val)
+            }
+            .AfterToJsonCall { holder, key, in_array, is_root } => {
+                let cur_val = last_res ?? vein.abi.Val.undefined()
+                if replacer_opt is .Some(rep) && is_callable_val(vm, rep) {
+                    let kcopy = key.clone()
+                    vm.stringify_tasks[task_idx].stack.push(.AfterReplacerCall {
+                        key: move key,
+                        in_array,
+                        is_root,
+                    })
+                    let kval = alloc_str_val(mut vm, move kcopy)
+                    return push_call_val(mut vm, prog, rep, holder, move [kval, cur_val], .ResumeTask)
+                }
+                vm.stringify_tasks[task_idx].stack.push(.AfterReplacerCall {
+                    key: move key,
+                    in_array,
+                    is_root,
+                })
+                vm.stringify_tasks[task_idx].last_result = .Some(cur_val)
+            }
+            .AfterReplacerCall { key, in_array, is_root } => {
+                let cur_val = last_res ?? vein.abi.Val.undefined()
+                let is_container = is_object_val(vm, cur_val) && !is_callable_val(vm, cur_val)
+                if !is_container {
+                    if stringify_primitive_or_omit(vm, cur_val, in_array) is .Some(txt) {
+                        if !is_root && !in_array {
+                            mark_parent_obj_emitted(mut vm, task_idx, key)
+                        }
+                        vm.stringify_tasks[task_idx].out.push(txt)
+                        vm.stringify_tasks[task_idx].has_value = true
+                    }
+                    continue
+                }
+                let .Some(cid) = cur_val.as_obj() else {
+                    continue
+                }
+                for ai in 0u64..vm.stringify_tasks[task_idx].ancestors.len() {
+                    if vm.stringify_tasks[task_idx].ancestors[ai] == cid {
+                        vm.tasks.truncate(vm.tasks.len() - 1)
+                        return .Some(alloc_error_val(mut vm, .TypeError, "Converting circular structure to JSON"))
+                    }
+                }
+                if !is_root && !in_array {
+                    mark_parent_obj_emitted(mut vm, task_idx, key)
+                }
+                vm.stringify_tasks[task_idx].ancestors.push(cid)
+                vm.stringify_tasks[task_idx].has_value = true
+                if get_heap_ref(vm, cid) is .Some(.Arr(arr_i)) {
+                    let alen = vm.arrs[arr_i].elems.len()
+                    vm.stringify_tasks[task_idx].out.push("[")
+                    vm.stringify_tasks[task_idx].stack.push(.EmitArrayNext { arr_id: cid, idx: 0, len: alen })
+                } else {
+                    let obj_keys = obj_own_enumerable_keys(vm, cid)
+                    vm.stringify_tasks[task_idx].out.push("{")
+                    vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
+                        obj_id: cid,
+                        keys: move obj_keys,
+                        idx: 0,
+                        emitted_any: false,
+                    })
+                }
+            }
+            .EmitArrayNext { arr_id, idx, len } => {
+                if idx >= len {
+                    vm.stringify_tasks[task_idx].out.push("]")
+                    if vm.stringify_tasks[task_idx].ancestors.len() > 0 {
+                        let al = vm.stringify_tasks[task_idx].ancestors.len() - 1
+                        vm.stringify_tasks[task_idx].ancestors.truncate(al)
+                    }
+                    continue
+                }
+                let el = if get_heap_ref(vm, arr_id) is .Some(.Arr(arr_i)) && idx < vm.arrs[arr_i].elems.len() {
+                    vm.arrs[arr_i].elems[idx]
+                } else {
+                    vein.abi.Val.undefined()
+                }
+                if idx > 0 {
+                    vm.stringify_tasks[task_idx].out.push(",")
+                }
+                vm.stringify_tasks[task_idx].stack.push(.EmitArrayNext { arr_id, idx: idx + 1, len })
+                vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
+                    holder: vein.abi.Val.from_obj(arr_id),
+                    key: "$idx",
+                    val: el,
+                    in_array: true,
+                    is_root: false,
+                })
+            }
+            .EmitObjectNext { obj_id, keys, idx, emitted_any } => {
+                if idx >= keys.len() {
+                    vm.stringify_tasks[task_idx].out.push("}")
+                    if vm.stringify_tasks[task_idx].ancestors.len() > 0 {
+                        let al = vm.stringify_tasks[task_idx].ancestors.len() - 1
+                        vm.stringify_tasks[task_idx].ancestors.truncate(al)
+                    }
+                    continue
+                }
+                let pkey = keys[idx].clone()
+                match lookup_prop_chain(mut vm, obj_id, pkey.clone()) {
+                    .FoundAccessor { getter, .. } => {
+                        if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                            vm.stringify_tasks[task_idx].stack.push(.AfterObjectPropRead {
+                                obj_id,
+                                keys: move keys,
+                                idx,
+                                emitted_any,
+                                prop_key: move pkey,
+                            })
+                            return push_call_val(mut vm, prog, gfn, vein.abi.Val.from_obj(obj_id), move [], .ResumeTask)
+                        }
+                        vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
+                            obj_id,
+                            keys: move keys,
+                            idx: idx + 1,
+                            emitted_any,
+                        })
+                    }
+                    .FoundData { val, .. } => {
+                        vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
+                            obj_id,
+                            keys: move keys,
+                            idx: idx + 1,
+                            emitted_any,
+                        })
+                        vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
+                            holder: vein.abi.Val.from_obj(obj_id),
+                            key: move pkey,
+                            val,
+                            in_array: false,
+                            is_root: false,
+                        })
+                    }
+                    .NotFound => {
+                        vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
+                            obj_id,
+                            keys: move keys,
+                            idx: idx + 1,
+                            emitted_any,
+                        })
+                    }
+                }
+            }
+            .AfterObjectPropRead { obj_id, keys, idx, emitted_any, prop_key } => {
+                let pval = last_res ?? vein.abi.Val.undefined()
+                vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
+                    obj_id,
+                    keys: move keys,
+                    idx: idx + 1,
+                    emitted_any,
+                })
+                vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
+                    holder: vein.abi.Val.from_obj(obj_id),
+                    key: move prop_key,
+                    val: pval,
+                    in_array: false,
+                    is_root: false,
+                })
+            }
+        }
+    }
+}
+
+priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Option<vein.abi.Val> {
+    loop {
+        if vm.revive_tasks[task_idx].stack.len() == 0 {
+            let dst = vm.revive_tasks[task_idx].dst
+            let root_holder = vm.revive_tasks[task_idx].root_holder
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let final_val = match lookup_prop_chain(mut vm, root_holder, "") {
+                .FoundData { val, .. } => val,
+                _ => vein.abi.Val.undefined(),
+            }
+            frame_write_reg(mut vm, dst, final_val)
+            return .None
+        }
+
+        let last_res = vm.revive_tasks[task_idx].last_result
+        vm.revive_tasks[task_idx].last_result = .None
+        let reviver_fn = vm.revive_tasks[task_idx].reviver
+        let step = try {
+            vm.revive_tasks[task_idx].stack.pop()?
+        } catch {
+            std.NotFound { .. } => return .None,
+        }
+
+        match step {
+            .Enter { holder, key, val, is_arr, arr_idx } => {
+                vm.revive_tasks[task_idx].stack.push(.CallReviver {
+                    holder,
+                    key: move key,
+                    val,
+                    is_arr,
+                    arr_idx,
+                })
+                if val.as_obj() is .Some(vid) && get_heap_ref(vm, vid) is .Some(href) {
+                    match href {
+                        .Arr(ai) => {
+                            let ci = vm.arrs[ai].elems.len()
+                            while ci > 0 {
+                                ci -= 1
+                                let el = vm.arrs[ai].elems[ci]
+                                vm.revive_tasks[task_idx].stack.push(.Enter {
+                                    holder: vid,
+                                    key: "$ci",
+                                    val: el,
+                                    is_arr: true,
+                                    arr_idx: ci,
+                                })
+                            }
+                        }
+                        .Obj(_) => {
+                            let ks = obj_own_enumerable_keys(vm, vid)
+                            let vals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(ks.len())
+                            for i in 0u64..ks.len() {
+                                let pv = match lookup_prop_chain(mut vm, vid, ks[i].clone()) {
+                                    .FoundData { val: v, .. } => v,
+                                    _ => vein.abi.Val.undefined(),
+                                }
+                                vals.push(pv)
+                            }
+                            let ci = ks.len()
+                            while ci > 0 {
+                                ci -= 1
+                                vm.revive_tasks[task_idx].stack.push(.Enter {
+                                    holder: vid,
+                                    key: ks[ci].clone(),
+                                    val: vals[ci],
+                                    is_arr: false,
+                                    arr_idx: 0,
+                                })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .CallReviver { holder, key, val, is_arr, arr_idx } => {
+                let kcopy = key.clone()
+                vm.revive_tasks[task_idx].stack.push(.ApplyResult {
+                    holder,
+                    key: move key,
+                    is_arr,
+                    arr_idx,
+                })
+                let kval = alloc_str_val(mut vm, move kcopy)
+                return push_call_val(
+                    mut vm,
+                    prog,
+                    reviver_fn,
+                    vein.abi.Val.from_obj(holder),
+                    move [kval, val],
+                    .ResumeTask,
+                )
+            }
+            .ApplyResult { holder, key, is_arr, arr_idx } => {
+                let new_val = last_res ?? vein.abi.Val.undefined()
+                if new_val.bits == vein.abi.VAL_UNDEFINED_BITS {
+                    if is_arr {
+                        if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
+                            vm.arrs[ai].elems[arr_idx] = vein.abi.Val.undefined()
+                        }
+                    } else {
+                        let _ = delete_own_prop(mut vm, holder, key)
+                    }
+                } else if is_arr {
+                    if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
+                        vm.arrs[ai].elems[arr_idx] = new_val
+                    }
+                } else {
+                    let _ = define_own_prop_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, false)
+                }
+            }
+        }
+    }
+}
+
+priv fn step_top_protocol_task(mut vm: MirVm, prog: MirProgram) -> Option<vein.abi.Val> {
+    if vm.tasks.len() == 0 {
+        return .None
+    }
+    let tref = vm.tasks[vm.tasks.len() - 1]
+    match tref {
+        .Stringify(si) => step_stringify_task(mut vm, prog, si),
+        .Revive(ri) => step_revive_task(mut vm, prog, ri),
+        .PromiseThen(pi) => {
+            let pt = vm.promise_tasks[pi]
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let got = pt.last_result ?? vein.abi.Val.undefined()
+            if is_callable_val(vm, got) {
+                vm.microtasks.push(.ResolveThenable {
+                    promise_id: pt.promise_id,
+                    thenable: pt.thenable,
+                    then_fn: got,
+                })
+            } else {
+                settle_promise_fulfill(mut vm, pt.promise_id, pt.thenable)
+            }
+            if pt.dst is .Some(d) {
+                frame_write_reg(mut vm, d, vein.abi.Val.from_obj(pt.promise_id))
+            }
+            .None
+        }
+        .IterClose(ii) => {
+            let it = vm.iter_tasks[ii]
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let got = it.last_result ?? vein.abi.Val.undefined()
+            if got.bits == vein.abi.VAL_UNDEFINED_BITS || got.bits == vein.abi.VAL_NULL_BITS {
+                if it.from_throw {
+                    return .Some(it.outer_err)
+                }
+                return .None
+            }
+            if !is_callable_val(vm, got) {
+                if it.from_throw {
+                    return .Some(it.outer_err)
+                }
+                return .Some(alloc_error_val(mut vm, .TypeError, "Iterator return property is not callable"))
+            }
+            push_call_val(
+                mut vm,
+                prog,
+                got,
+                it.iter_val,
+                move [],
+                .IterCloseFinish { from_throw: it.from_throw, outer_err: it.outer_err },
+            )
+        }
+    }
+}
+
+priv fn is_json_depth_err(e: std.json.Bad) -> bool {
+    let exp: [u8] = e.expected
+    let pref = b"at most "
+    if exp.len() < pref.len() {
+        return false
+    }
+    for i in 0u64..pref.len() {
+        if exp[i] != pref[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv struct JsonBuildFrame {
+    pub is_obj: bool
+    pub container_id: vein.abi.ObjId
+    pub pending_key: str
+}
+
+priv fn parse_json_into_vm(
+    mut vm: MirVm,
+    src_str: str,
+) -> Result<vein.abi.Val, (MirErrorKind, str)> {
+    let src: [u8] = src_str
+    let cursor = std.json.Cursor.new(src)
+    let has_doc = try { cursor.next_doc()? is .Some(_) } catch {
+        e => {
+            if !is_json_depth_err(e) {
+                return .Err((.SyntaxError, "Invalid JSON syntax"))
+            }
+            return parse_json_deep_into_vm(mut vm, src)
+        },
+    }
+    if !has_doc || !cursor.at_end() {
+        return .Err((.SyntaxError, "Unexpected trailing JSON token"))
+    }
+    parse_json_deep_into_vm(mut vm, src)
+}
+
+priv fn parse_json_deep_into_vm(
+    mut vm: MirVm,
+    src: [u8],
+) -> Result<vein.abi.Val, (MirErrorKind, str)> {
+    let doc = try {
+        std.json.Doc.parse_bytes_with(
+            src,
+            std.json.ParseOptions { max_depth: MAX_JSON_PARSE_DEPTH, surrogates: .Replace },
+        )?
+    } catch {
+        e => {
+            if is_json_depth_err(e) {
+                return .Err((.RangeError, "JSON nesting depth exceeded"))
+            }
+            return .Err((.SyntaxError, "Invalid JSON syntax"))
+        },
+    }
+
+    let frames: Vec<JsonBuildFrame> = []
+    let elem_iters: Vec<std.json.DocElems> = []
+    let field_iters: Vec<std.json.DocFields> = []
+    let node_stack: Vec<std.json.DocNode> = []
+    let cur_node = doc.root()
+    let cur_val = vein.abi.Val.undefined()
+    let expect_value = true
+
+    loop {
+        if expect_value {
+            match cur_node.kind() {
+                .Null => {
+                    cur_val = vein.abi.Val.null()
+                    expect_value = false
+                }
+                .Bool => {
+                    cur_val = vein.abi.Val.bool_val(cur_node.as_bool() ?? false)
+                    expect_value = false
+                }
+                .Number => {
+                    let num = try {
+                        std.num.parse_f64_bytes(cur_node.raw_bytes())?
+                    } catch {
+                        std.Malformed { .. } => return .Err((.SyntaxError, "Invalid JSON number")),
+                    }
+                    cur_val = vein.abi.box_f64(num)
+                    expect_value = false
+                }
+                .Str => {
+                    let s = std.text.from_utf8_lossy(cur_node.as_str_bytes() ?? b"")
+                    cur_val = alloc_str_val(mut vm, move s)
+                    expect_value = false
+                }
+                .Array => {
+                    let arr_id = alloc_arr(mut vm, .None, move [])
+                    let it = cur_node.elems()
+                    if it.next(cur_node) is .Some(first_el) {
+                        frames.push(JsonBuildFrame { is_obj: false, container_id: arr_id, pending_key: "" })
+                        node_stack.push(cur_node)
+                        elem_iters.push(it)
+                        cur_node = first_el
+                        expect_value = true
+                    } else {
+                        cur_val = vein.abi.Val.from_obj(arr_id)
+                        expect_value = false
+                    }
+                }
+                .Object => {
+                    let obj_id = alloc_plain_obj(mut vm, .None, false)
+                    let it = cur_node.fields()
+                    if it.next(cur_node) is .Some(first_f) {
+                        let k = std.text.from_utf8_lossy(first_f.key())
+                        frames.push(JsonBuildFrame { is_obj: true, container_id: obj_id, pending_key: move k })
+                        node_stack.push(cur_node)
+                        field_iters.push(it)
+                        cur_node = first_f.value
+                        expect_value = true
+                    } else {
+                        cur_val = vein.abi.Val.from_obj(obj_id)
+                        expect_value = false
+                    }
+                }
+            }
+            continue
+        }
+
+        if frames.len() == 0 {
+            return .Ok(cur_val)
+        }
+        let fi = frames.len() - 1
+        let cid = frames[fi].container_id
+        if !frames[fi].is_obj {
+            if get_heap_ref(vm, cid) is .Some(.Arr(ai)) {
+                vm.arrs[ai].elems.push(cur_val)
+            }
+            let owner = node_stack[node_stack.len() - 1]
+            let ei = elem_iters.len() - 1
+            let it = elem_iters[ei]
+            if it.next(owner) is .Some(next_el) {
+                elem_iters[ei] = it
+                cur_node = next_el
+                expect_value = true
+            } else {
+                elem_iters.truncate(ei)
+                node_stack.truncate(node_stack.len() - 1)
+                frames.truncate(fi)
+                cur_val = vein.abi.Val.from_obj(cid)
+                expect_value = false
+            }
+        } else {
+            let pkey = frames[fi].pending_key.clone()
+            let _ = define_own_prop_inner(mut vm, cid, pkey, .Data { val: cur_val, writable: true }, false)
+            let owner = node_stack[node_stack.len() - 1]
+            let it_idx = field_iters.len() - 1
+            let it = field_iters[it_idx]
+            if it.next(owner) is .Some(next_f) {
+                field_iters[it_idx] = it
+                frames[fi].pending_key = std.text.from_utf8_lossy(next_f.key())
+                cur_node = next_f.value
+                expect_value = true
+            } else {
+                field_iters.truncate(it_idx)
+                node_stack.truncate(node_stack.len() - 1)
+                frames.truncate(fi)
+                cur_val = vein.abi.Val.from_obj(cid)
+                expect_value = false
+            }
+        }
+    }
+}
+
+priv fn has_pending_microtasks(vm: MirVm) -> bool {
+    vm.microtask_head < vm.microtasks.len()
+}
+
+priv fn drain_one_microtask(mut vm: MirVm, prog: MirProgram) -> bool {
+    if vm.microtask_head >= vm.microtasks.len() {
+        return false
+    }
+    let job = vm.microtasks[vm.microtask_head]
+    vm.microtask_head += 1
+
+    match job {
+        .CallJob(ji) => {
+            let callee = vm.call_jobs[ji].callee
+            let this_val = vm.call_jobs[ji].this_val
+            let args: Vec<vein.abi.Val> = []
+            for a in vm.call_jobs[ji].args {
+                args.push(a)
+            }
+            let _ = push_call_val(mut vm, prog, callee, this_val, move args, .Discard)
+        }
+        .ResolveThenable { promise_id, thenable, then_fn } => {
+            let res_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseResolveCb { promise_id }))
+            let rej_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseRejectCb { promise_id }))
+            if push_call_val(mut vm, prog, then_fn, thenable, move [res_fn, rej_fn], .Discard) is .Some(err) {
+                settle_promise_reject(mut vm, promise_id, err)
+            }
+        }
+        .PromiseReaction { reaction, is_fulfill, arg } => {
+            let handler_opt = if is_fulfill { reaction.on_fulfilled } else { reaction.on_rejected }
+            if handler_opt is .Some(hfn) && is_callable_val(vm, hfn) {
+                if push_call_val(
+                    mut vm,
+                    prog,
+                    hfn,
+                    vein.abi.Val.undefined(),
+                    move [arg],
+                    .ReactionFinish { derived_promise: reaction.derived_promise },
+                ) is .Some(err) {
+                    settle_promise_reject(mut vm, reaction.derived_promise, err)
+                }
+            } else if is_fulfill {
+                let _ = resolve_promise_with_val(mut vm, prog, reaction.derived_promise, arg, .None)
+            } else {
+                settle_promise_reject(mut vm, reaction.derived_promise, arg)
+            }
+        }
+    }
+    true
+}
+
+priv fn unwind_completion(
+    mut vm: MirVm,
+    prog: MirProgram,
+    init_kind: CompletionKind,
+    init_val: vein.abi.Val,
+) -> Option<VmRunOutcome> {
+    let comp_kind = init_kind
+    let comp_val = init_val
+
+    loop {
+        if vm.frames.len() == 0 {
+            return match comp_kind {
+                .Throw => .Some(.UncaughtThrow(comp_val)),
+                _ => .Some(.Ok(comp_val)),
+            }
+        }
+        let fi = vm.frames.len() - 1
+        let handled = false
+        let pop_frame = false
+
+        match comp_kind {
+            .Normal => {
+                pop_frame = true
+            }
+            .Break { label } => {
+                while vm.frames[fi].control_stack.len() > 0 {
+                    let ci = vm.frames[fi].control_stack.len() - 1
+                    let entry = vm.frames[fi].control_stack[ci]
+                    match entry {
+                        .Label { label: l, break_block, .. } => {
+                            vm.frames[fi].control_stack.truncate(ci)
+                            if l == label {
+                                frame_jump(mut vm, break_block)
+                                handled = true
+                                break
+                            }
+                        }
+                        .Try { catch_block, catch_reg, finally_block, after_block, phase, .. } => {
+                            if !(phase is .InFinally) && finally_block is .Some(fb) {
+                                vm.frames[fi].control_stack[ci] = .Try {
+                                    catch_block,
+                                    catch_reg,
+                                    finally_block,
+                                    after_block,
+                                    phase: .InFinally,
+                                    saved_kind: comp_kind,
+                                    saved_val: comp_val,
+                                }
+                                frame_jump(mut vm, fb)
+                                handled = true
+                                break
+                            }
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                    }
+                }
+                if !handled {
+                    comp_kind = .Throw
+                    comp_val = alloc_error_val(mut vm, .SyntaxError, "Unmatched break label")
+                    continue
+                }
+            }
+            .Continue { label } => {
+                while vm.frames[fi].control_stack.len() > 0 {
+                    let ci = vm.frames[fi].control_stack.len() - 1
+                    let entry = vm.frames[fi].control_stack[ci]
+                    match entry {
+                        .Label { label: l, break_block, continue_block } => {
+                            if l == label {
+                                let tgt = continue_block ?? break_block
+                                frame_jump(mut vm, tgt)
+                                handled = true
+                                break
+                            }
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                        .Try { catch_block, catch_reg, finally_block, after_block, phase, .. } => {
+                            if !(phase is .InFinally) && finally_block is .Some(fb) {
+                                vm.frames[fi].control_stack[ci] = .Try {
+                                    catch_block,
+                                    catch_reg,
+                                    finally_block,
+                                    after_block,
+                                    phase: .InFinally,
+                                    saved_kind: comp_kind,
+                                    saved_val: comp_val,
+                                }
+                                frame_jump(mut vm, fb)
+                                handled = true
+                                break
+                            }
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                    }
+                }
+                if !handled {
+                    comp_kind = .Throw
+                    comp_val = alloc_error_val(mut vm, .SyntaxError, "Unmatched continue label")
+                    continue
+                }
+            }
+            .Return => {
+                while vm.frames[fi].control_stack.len() > 0 {
+                    let ci = vm.frames[fi].control_stack.len() - 1
+                    let entry = vm.frames[fi].control_stack[ci]
+                    match entry {
+                        .Try { catch_block, catch_reg, finally_block, after_block, phase, .. } => {
+                            if !(phase is .InFinally) && finally_block is .Some(fb) {
+                                vm.frames[fi].control_stack[ci] = .Try {
+                                    catch_block,
+                                    catch_reg,
+                                    finally_block,
+                                    after_block,
+                                    phase: .InFinally,
+                                    saved_kind: .Return,
+                                    saved_val: comp_val,
+                                }
+                                frame_jump(mut vm, fb)
+                                handled = true
+                                break
+                            }
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                        .Label { .. } => {
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                    }
+                }
+                if !handled {
+                    pop_frame = true
+                }
+            }
+            .Throw => {
+                while vm.frames[fi].control_stack.len() > 0 {
+                    let ci = vm.frames[fi].control_stack.len() - 1
+                    let entry = vm.frames[fi].control_stack[ci]
+                    match entry {
+                        .Try { catch_block, catch_reg, finally_block, after_block, phase, saved_kind, saved_val } => {
+                            if phase is .InTry && catch_block is .Some(cb) {
+                                vm.frames[fi].control_stack[ci] = .Try {
+                                    catch_block,
+                                    catch_reg,
+                                    finally_block,
+                                    after_block,
+                                    phase: .InCatch,
+                                    saved_kind,
+                                    saved_val,
+                                }
+                                frame_write_reg(mut vm, catch_reg, comp_val)
+                                frame_jump(mut vm, cb)
+                                handled = true
+                                break
+                            }
+                            if !(phase is .InFinally) && finally_block is .Some(fb) {
+                                vm.frames[fi].control_stack[ci] = .Try {
+                                    catch_block,
+                                    catch_reg,
+                                    finally_block,
+                                    after_block,
+                                    phase: .InFinally,
+                                    saved_kind: .Throw,
+                                    saved_val: comp_val,
+                                }
+                                frame_jump(mut vm, fb)
+                                handled = true
+                                break
+                            }
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                        .Label { .. } => {
+                            vm.frames[fi].control_stack.truncate(ci)
+                        }
+                    }
+                }
+                if !handled {
+                    pop_frame = true
+                }
+            }
+        }
+
+        if handled {
+            return .None
+        }
+
+        if pop_frame {
+            let action = vm.frames[fi].on_return
+            vm.frames.truncate(fi)
+            let is_throw = comp_kind is .Throw
+            match action {
+                .TopLevel => {
+                    return if is_throw {
+                        .Some(.UncaughtThrow(comp_val))
+                    } else {
+                        .Some(.Ok(comp_val))
+                    }
+                }
+                .WriteReg { dst } => {
+                    if is_throw {
+                        continue
+                    }
+                    frame_write_reg(mut vm, dst, comp_val)
+                    return .None
+                }
+                .Discard => {
+                    if is_throw {
+                        continue
+                    }
+                    return .None
+                }
+                .ConstructFinish { dst, allocated_this, mark_init_done } => {
+                    if is_throw {
+                        continue
+                    }
+                    if is_object_val(vm, comp_val) {
+                        frame_write_reg(mut vm, dst, comp_val)
+                        return .None
+                    }
+                    if mark_init_done {
+                        if get_heap_ref(vm, allocated_this) is .Some(.Obj(oi)) {
+                            vm.objs[oi].init_done = true
+                        }
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(allocated_this))
+                    return .None
+                }
+                .CjsFinish { dst, mod_id, module_obj } => {
+                    let mi = mod_id.raw.to_u64()
+                    if is_throw {
+                        vm.cjs_states[mi] = .Unloaded
+                        continue
+                    }
+                    let final_exports = match lookup_prop_chain(mut vm, module_obj, "exports") {
+                        .FoundData { val, .. } => val,
+                        _ => vein.abi.Val.undefined(),
+                    }
+                    vm.cjs_states[mi] = .Loaded { exports_val: final_exports }
+                    frame_write_reg(mut vm, dst, final_exports)
+                    return .None
+                }
+                .IterCloseFinish { from_throw, outer_err } => {
+                    if from_throw {
+                        comp_kind = .Throw
+                        comp_val = outer_err
+                        continue
+                    }
+                    if is_throw {
+                        continue
+                    }
+                    if !is_object_val(vm, comp_val) {
+                        comp_kind = .Throw
+                        comp_val = alloc_error_val(mut vm, .TypeError, "Iterator result is not an object")
+                        continue
+                    }
+                    return .None
+                }
+                .ResumeTask => {
+                    if is_throw {
+                        if vm.tasks.len() > 0 {
+                            let tref = vm.tasks[vm.tasks.len() - 1]
+                            vm.tasks.truncate(vm.tasks.len() - 1)
+                            match tref {
+                                .PromiseThen(pi) => {
+                                    let pt = vm.promise_tasks[pi]
+                                    settle_promise_reject(mut vm, pt.promise_id, comp_val)
+                                    if pt.dst is .Some(d) {
+                                        frame_write_reg(mut vm, d, vein.abi.Val.from_obj(pt.promise_id))
+                                    }
+                                    return .None
+                                }
+                                .IterClose(ii) => {
+                                    let it = vm.iter_tasks[ii]
+                                    if it.from_throw {
+                                        comp_val = it.outer_err
+                                    }
+                                    continue
+                                }
+                                _ => {}
+                            }
+                        }
+                        continue
+                    }
+                    deliver_task_result(mut vm, comp_val)
+                    return .None
+                }
+                .ReactionFinish { derived_promise } => {
+                    if is_throw {
+                        settle_promise_reject(mut vm, derived_promise, comp_val)
+                        return .None
+                    }
+                    let _ = resolve_promise_with_val(mut vm, prog, derived_promise, comp_val, .None)
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+priv fn exec_inst(
+    mut vm: MirVm,
+    prog: MirProgram,
+    inst: MirInst,
+) -> Option<vein.abi.Val> {
+    match inst {
+        .ConstF64 { dst, bits } => {
+            frame_write_reg(mut vm, dst, vein.abi.box_f64_bits(bits))
+            .None
+        }
+        .ConstBool { dst, val } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(val))
+            .None
+        }
+        .ConstNull { dst } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.null())
+            .None
+        }
+        .ConstUndefined { dst } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+            .None
+        }
+        .ConstStr { dst, str_id } => {
+            let s = prog.strings[str_id.raw.to_u64()].clone()
+            let sv = alloc_str_val(mut vm, move s)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .ConstArrayHole { dst } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.array_hole())
+            .None
+        }
+        .ConstTdzUninit { dst } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.tdz_uninit())
+            .None
+        }
+        .Copy { dst, src } => {
+            let v = frame_read_reg(vm, src)
+            frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .LoadParam { dst, index } => {
+            let fi = vm.frames.len() - 1
+            let i = index.to_u64()
+            let v = if i < vm.frames[fi].params.len() {
+                vm.frames[fi].params[i]
+            } else {
+                vein.abi.Val.undefined()
+            }
+            frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .LoadThis { dst } => {
+            let fi = vm.frames.len() - 1
+            let v = vm.frames[fi].this_val
+            frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .LoadCalleeEnv { dst } => {
+            let fi = vm.frames.len() - 1
+            let v = if vm.frames[fi].callee_env is .Some(eid) {
+                vein.abi.Val.from_obj(eid)
+            } else {
+                vein.abi.Val.null()
+            }
+            frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .BinOp { dst, op, lhs, rhs } => {
+            let lv = frame_read_reg(vm, lhs)
+            let rv = frame_read_reg(vm, rhs)
+            match op {
+                .Add => {
+                    if get_str_value(vm, lv) is .Some(_) || get_str_value(vm, rv) is .Some(_) {
+                        let out = val_to_str(vm, lv)
+                        out.push(val_to_str(vm, rv))
+                        let sv = alloc_str_val(mut vm, move out)
+                        frame_write_reg(mut vm, dst, sv)
+                    } else {
+                        let res = val_to_number(vm, lv) + val_to_number(vm, rv)
+                        frame_write_reg(mut vm, dst, vein.abi.box_f64(res))
+                    }
+                    .None
+                }
+                .Sub => {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, lv) - val_to_number(vm, rv)))
+                    .None
+                }
+                .Mul => {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, lv) * val_to_number(vm, rv)))
+                    .None
+                }
+                .Div => {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, lv) / val_to_number(vm, rv)))
+                    .None
+                }
+                .Mod => {
+                    let a = val_to_number(vm, lv)
+                    let b = val_to_number(vm, rv)
+                    let res = if a.is_nan() || b.is_nan() || a.is_infinite() || b == 0.0 {
+                        std.f64.NAN
+                    } else if b.is_infinite() {
+                        a
+                    } else {
+                        a % b
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(res))
+                    .None
+                }
+                .Pow => {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(js_pow(val_to_number(vm, lv), val_to_number(vm, rv))))
+                    .None
+                }
+                .Shl => {
+                    let a = to_int32_js(val_to_number(vm, lv))
+                    let sh = to_uint32_js(val_to_number(vm, rv)) & 31
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(shl_i32(a, sh).to_f64()))
+                    .None
+                }
+                .Shr => {
+                    let a = to_int32_js(val_to_number(vm, lv))
+                    let sh = to_uint32_js(val_to_number(vm, rv)) & 31
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(shr_i32(a, sh).to_f64()))
+                    .None
+                }
+                .UShr => {
+                    let a = to_uint32_js(val_to_number(vm, lv))
+                    let sh = to_uint32_js(val_to_number(vm, rv)) & 31
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(ushr_u32(a, sh).to_f64()))
+                    .None
+                }
+                .BitAnd => {
+                    let r = to_int32_js(val_to_number(vm, lv)) & to_int32_js(val_to_number(vm, rv))
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
+                    .None
+                }
+                .BitOr => {
+                    let r = to_int32_js(val_to_number(vm, lv)) | to_int32_js(val_to_number(vm, rv))
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
+                    .None
+                }
+                .BitXor => {
+                    let r = to_int32_js(val_to_number(vm, lv)) ^ to_int32_js(val_to_number(vm, rv))
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
+                    .None
+                }
+                .Lt => {
+                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                        cmp_str_utf16(sa, sb) is .Less
+                    } else {
+                        val_to_number(vm, lv) < val_to_number(vm, rv)
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                    .None
+                }
+                .Le => {
+                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                        !(cmp_str_utf16(sa, sb) is .Greater)
+                    } else {
+                        val_to_number(vm, lv) <= val_to_number(vm, rv)
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                    .None
+                }
+                .Gt => {
+                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                        cmp_str_utf16(sa, sb) is .Greater
+                    } else {
+                        val_to_number(vm, lv) > val_to_number(vm, rv)
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                    .None
+                }
+                .Ge => {
+                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                        !(cmp_str_utf16(sa, sb) is .Less)
+                    } else {
+                        val_to_number(vm, lv) >= val_to_number(vm, rv)
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                    .None
+                }
+                .StrictEq => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(js_strict_eq(vm, lv, rv)))
+                    .None
+                }
+                .StrictNe => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!js_strict_eq(vm, lv, rv)))
+                    .None
+                }
+                .LooseEq => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(js_loose_eq(vm, lv, rv)))
+                    .None
+                }
+                .LooseNe => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!js_loose_eq(vm, lv, rv)))
+                    .None
+                }
+                .In => {
+                    if !is_object_val(vm, rv) {
+                        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot use 'in' operator on non-object"))
+                    }
+                    let key = val_to_str(vm, lv)
+                    let .Some(oid) = rv.as_obj() else {
+                        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot use 'in' operator on non-object"))
+                    }
+                    let has = !(lookup_prop_chain(mut vm, oid, key) is .NotFound)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(has))
+                    .None
+                }
+                .InstanceOf => {
+                    match check_instanceof(vm, lv, rv) {
+                        .Ok(b) => {
+                            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                            .None
+                        }
+                        .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                    }
+                }
+            }
+        }
+        .UnaryOp { dst, op, src } => {
+            let v = frame_read_reg(vm, src)
+            match op {
+                .Neg => frame_write_reg(mut vm, dst, vein.abi.box_f64(0.0 - val_to_number(vm, v))),
+                .Pos => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, v))),
+                .BitNot => {
+                    let i = to_int32_js(val_to_number(vm, v))
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64((i ^ -1i32).to_f64()))
+                }
+                .LogNot => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!val_to_boolean(vm, v))),
+                .TypeOf => {
+                    let ts = js_typeof(vm, v)
+                    let sv = alloc_str_val(mut vm, move ts)
+                    frame_write_reg(mut vm, dst, sv)
+                }
+                .Void => frame_write_reg(mut vm, dst, vein.abi.Val.undefined()),
+            }
+            .None
+        }
+        .MakeEnv { dst, parent, slot_count } => {
+            let p_id: Option<vein.abi.ObjId> = if parent is .Some(pr) {
+                frame_read_reg(vm, pr).as_obj()
+            } else {
+                .None
+            }
+            let slots: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(slot_count.to_u64())
+            for _ in 0u32..slot_count {
+                slots.push(vein.abi.Val.undefined())
+            }
+            let eid = alloc_env(mut vm, p_id, move slots)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(eid))
+            .None
+        }
+        .EnvLoad { dst, env, depth, slot } => {
+            let cur_opt: Option<vein.abi.ObjId> = frame_read_reg(vm, env).as_obj()
+            let rem = depth
+            while rem > 0 && cur_opt is .Some(cid) {
+                cur_opt = if get_heap_ref(vm, cid) is .Some(.Env(ei)) {
+                    vm.envs[ei].parent
+                } else {
+                    .None
+                }
+                rem -= 1
+            }
+            let out = vein.abi.Val.undefined()
+            if cur_opt is .Some(cid) && get_heap_ref(vm, cid) is .Some(.Env(ei)) {
+                let si = slot.to_u64()
+                if si < vm.envs[ei].slots.len() {
+                    out = vm.envs[ei].slots[si]
+                }
+            }
+            frame_write_reg(mut vm, dst, out)
+            .None
+        }
+        .EnvStore { env, depth, slot, val } => {
+            let v = frame_read_reg(vm, val)
+            let cur_opt: Option<vein.abi.ObjId> = frame_read_reg(vm, env).as_obj()
+            let rem = depth
+            while rem > 0 && cur_opt is .Some(cid) {
+                cur_opt = if get_heap_ref(vm, cid) is .Some(.Env(ei)) {
+                    vm.envs[ei].parent
+                } else {
+                    .None
+                }
+                rem -= 1
+            }
+            if cur_opt is .Some(cid) && get_heap_ref(vm, cid) is .Some(.Env(ei)) {
+                let si = slot.to_u64()
+                if si < vm.envs[ei].slots.len() {
+                    vm.envs[ei].slots[si] = v
+                }
+            }
+            .None
+        }
+        .MakeClosure { dst, fn_id, env } => {
+            let env_id: Option<vein.abi.ObjId> = if env is .Some(er) {
+                frame_read_reg(vm, er).as_obj()
+            } else {
+                .None
+            }
+            let cid = alloc_closure(mut vm, fn_id, env_id)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(cid))
+            .None
+        }
+        .NewObject { dst, proto, sealed_builtin } => {
+            let proto_id: Option<vein.abi.ObjId> = if proto is .Some(pr) {
+                frame_read_reg(vm, pr).as_obj()
+            } else {
+                .None
+            }
+            let oid = alloc_plain_obj(mut vm, proto_id, sealed_builtin)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+            .None
+        }
+        .NewClassInstance { dst, class_id, sealed, slot_count, proto } => {
+            let proto_id: Option<vein.abi.ObjId> = if proto is .Some(pr) {
+                frame_read_reg(vm, pr).as_obj()
+            } else {
+                .None
+            }
+            let ci = class_id.raw.to_u64()
+            let names: Vec<str> = []
+            if ci < prog.classes.len() {
+                for sid in prog.classes[ci].slot_names {
+                    names.push(prog.strings[sid.raw.to_u64()].clone())
+                }
+            }
+            let count = if slot_count.to_u64() > names.len() { slot_count.to_u64() } else { names.len() }
+            let slots: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(count)
+            for _ in 0u64..count {
+                slots.push(vein.abi.Val.tdz_uninit())
+            }
+            let oid = alloc_class_obj(mut vm, proto_id, class_id, sealed, move names, move slots)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
+            .None
+        }
+        .MarkInitDone { obj } => {
+            if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
+                vm.objs[oi].init_done = true
+            }
+            .None
+        }
+        .SealObject { obj, sealed_builtin, sealed_class } => {
+            if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
+                vm.objs[oi].sealed_builtin = sealed_builtin
+                vm.objs[oi].sealed_class = sealed_class
+            }
+            .None
+        }
+        .GetSlot { dst, obj, slot } => {
+            let out = vein.abi.Val.undefined()
+            if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
+                let si = slot.to_u64()
+                if si < vm.objs[oi].class_slots.len() {
+                    out = vm.objs[oi].class_slots[si]
+                }
+            }
+            frame_write_reg(mut vm, dst, out)
+            .None
+        }
+        .SetSlot { obj, slot, val } => {
+            let v = frame_read_reg(vm, val)
+            if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
+                if vm.objs[oi].sealed_builtin {
+                    return .Some(alloc_error_val(mut vm, .TypeError, "Cannot write slot on sealed builtin"))
+                }
+                let si = slot.to_u64()
+                if si < vm.objs[oi].class_slots.len() {
+                    vm.objs[oi].class_slots[si] = v
+                }
+            }
+            .None
+        }
+        .GetProp { dst, obj, key } => {
+            let receiver = frame_read_reg(vm, obj)
+            let kval = frame_read_reg(vm, key)
+            let kstr = val_to_str(vm, kval)
+            if receiver.bits == vein.abi.VAL_NULL_BITS || receiver.bits == vein.abi.VAL_UNDEFINED_BITS {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot read properties of null or undefined"))
+            }
+            let .Some(oid) = receiver.as_obj() else {
+                frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                return .None
+            }
+            match lookup_prop_chain(mut vm, oid, kstr) {
+                .NotFound => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                    .None
+                }
+                .FoundData { val, .. } => {
+                    frame_write_reg(mut vm, dst, val)
+                    .None
+                }
+                .FoundAccessor { getter, .. } => {
+                    if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                        push_call_val(mut vm, prog, gfn, receiver, move [], .WriteReg { dst })
+                    } else {
+                        frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                        .None
+                    }
+                }
+            }
+        }
+        .SetProp { obj, key, val } => {
+            let receiver = frame_read_reg(vm, obj)
+            let kval = frame_read_reg(vm, key)
+            let v = frame_read_reg(vm, val)
+            let kstr = val_to_str(vm, kval)
+            let .Some(oid) = receiver.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot set properties of non-object"))
+            }
+            match lookup_prop_chain(mut vm, oid, kstr) {
+                .FoundAccessor { setter, .. } => {
+                    if setter is .Some(sfn) && is_callable_val(vm, sfn) {
+                        push_call_val(mut vm, prog, sfn, receiver, move [v], .Discard)
+                    } else {
+                        .Some(alloc_error_val(mut vm, .TypeError, "Cannot set property with only a getter"))
+                    }
+                }
+                .FoundData { writable, .. } => {
+                    if !writable {
+                        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot assign to read only property"))
+                    }
+                    match set_own_data_prop(mut vm, oid, kstr, v) {
+                        .Ok(()) => .None,
+                        .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                    }
+                }
+                .NotFound => {
+                    match set_own_data_prop(mut vm, oid, kstr, v) {
+                        .Ok(()) => .None,
+                        .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                    }
+                }
+            }
+        }
+        .DefineDataProp { obj, key, val, writable, allow_sealed_setup } => {
+            let target = frame_read_reg(vm, obj)
+            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let v = frame_read_reg(vm, val)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            match define_own_prop_inner(mut vm, oid, kstr, .Data { val: v, writable }, allow_sealed_setup) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+            }
+        }
+        .DefineAccessor { obj, key, getter, setter, allow_sealed_setup } => {
+            let target = frame_read_reg(vm, obj)
+            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let gv: Option<vein.abi.Val> = if getter is .Some(gr) { .Some(frame_read_reg(vm, gr)) } else { .None }
+            let sv: Option<vein.abi.Val> = if setter is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            match define_own_prop_inner(mut vm, oid, kstr, .Accessor { getter: gv, setter: sv }, allow_sealed_setup) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+            }
+        }
+        .DeleteProp { dst, obj, key } => {
+            let target = frame_read_reg(vm, obj)
+            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot delete property on non-object"))
+            }
+            match delete_own_prop(mut vm, oid, kstr) {
+                .Ok(b) => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                    .None
+                }
+                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+            }
+        }
+        .SetPrototypeOf { obj, proto } => {
+            let target = frame_read_reg(vm, obj)
+            let pval = frame_read_reg(vm, proto)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            let new_proto: Option<vein.abi.ObjId> = if pval.bits == vein.abi.VAL_NULL_BITS {
+                .None
+            } else {
+                pval.as_obj()
+            }
+            match set_object_proto(mut vm, oid, new_proto) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+            }
+        }
+        .HasOwn { dst, obj, key } => {
+            let target = frame_read_reg(vm, obj)
+            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let res = if target.as_obj() is .Some(oid) {
+                obj_has_own(vm, oid, kstr)
+            } else {
+                false
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(res))
+            .None
+        }
+        .NewArray { dst, elems } => {
+            let vals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(elems.len())
+            for r in elems {
+                vals.push(frame_read_reg(vm, r))
+            }
+            let aid = alloc_arr(mut vm, .None, move vals)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+        .ArrayPush { arr, val } => {
+            let v = frame_read_reg(vm, val)
+            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                vm.arrs[ai].elems.push(v)
+            }
+            .None
+        }
+        .ArrayGet { dst, arr, idx } => {
+            let i_f = val_to_number(vm, frame_read_reg(vm, idx))
+            let out = vein.abi.Val.undefined()
+            if i_f >= 0.0 && i_f.trunc() == i_f {
+                let ii = i_f.to_u64()
+                if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                    if ii < vm.arrs[ai].elems.len() {
+                        let el = vm.arrs[ai].elems[ii]
+                        out = if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS {
+                            vein.abi.Val.undefined()
+                        } else {
+                            el
+                        }
+                    }
+                }
+            }
+            frame_write_reg(mut vm, dst, out)
+            .None
+        }
+        .ArraySet { arr, idx, val } => {
+            let i_f = val_to_number(vm, frame_read_reg(vm, idx))
+            let v = frame_read_reg(vm, val)
+            if i_f >= 0.0 && i_f.trunc() == i_f {
+                let ii = i_f.to_u64()
+                if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                    while vm.arrs[ai].elems.len() <= ii {
+                        vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
+                    }
+                    vm.arrs[ai].elems[ii] = v
+                }
+            }
+            .None
+        }
+        .ArrayLen { dst, arr } => {
+            let len: u64 = if frame_read_reg(vm, arr).as_obj() is .Some(aid)
+                && get_heap_ref(vm, aid) is .Some(.Arr(ai))
+            {
+                vm.arrs[ai].elems.len()
+            } else {
+                0
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(len.to_f64()))
+            .None
+        }
+        .Call { dst, callee, this_arg, args } => {
+            let cval = frame_read_reg(vm, callee)
+            let tval = frame_read_reg(vm, this_arg)
+            let avals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(args.len())
+            for r in args {
+                avals.push(frame_read_reg(vm, r))
+            }
+            push_call_val(mut vm, prog, cval, tval, move avals, .WriteReg { dst })
+        }
+        .Construct { dst, ctor, class_id, proto, args } => {
+            let cval = frame_read_reg(vm, ctor)
+            let proto_id: Option<vein.abi.ObjId> = if proto is .Some(pr) {
+                frame_read_reg(vm, pr).as_obj()
+            } else {
+                .None
+            }
+            let avals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(args.len())
+            for r in args {
+                avals.push(frame_read_reg(vm, r))
+            }
+            let this_id = if class_id is .Some(cid) {
+                let ci = cid.raw.to_u64()
+                let names: Vec<str> = []
+                let sealed = false
+                if ci < prog.classes.len() {
+                    sealed = prog.classes[ci].sealed
+                    for sid in prog.classes[ci].slot_names {
+                        names.push(prog.strings[sid.raw.to_u64()].clone())
+                    }
+                }
+                let slots: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(names.len())
+                for _ in 0u64..names.len() {
+                    slots.push(vein.abi.Val.tdz_uninit())
+                }
+                alloc_class_obj(mut vm, proto_id, cid, sealed, move names, move slots)
+            } else {
+                alloc_plain_obj(mut vm, proto_id, false)
+            }
+            push_call_val(
+                mut vm,
+                prog,
+                cval,
+                vein.abi.Val.from_obj(this_id),
+                move avals,
+                .ConstructFinish { dst, allocated_this: this_id, mark_init_done: class_id is .Some(_) },
+            )
+        }
+        .ConstructWithThis { dst, ctor, this_obj, args } => {
+            let cval = frame_read_reg(vm, ctor)
+            let tval = frame_read_reg(vm, this_obj)
+            let .Some(this_id) = tval.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "ConstructWithThis requires object this"))
+            }
+            let avals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(args.len())
+            for r in args {
+                avals.push(frame_read_reg(vm, r))
+            }
+            push_call_val(
+                mut vm,
+                prog,
+                cval,
+                tval,
+                move avals,
+                .ConstructFinish { dst, allocated_this: this_id, mark_init_done: false },
+            )
+        }
+        .EsmGetBinding { dst, mod_id, slot } => {
+            let mi = mod_id.raw.to_u64()
+            let si = slot.to_u64()
+            if mi >= vm.esm_bindings.len() || si >= vm.esm_bindings[mi].len() {
+                return .Some(alloc_error_val(mut vm, .ReferenceError, "Invalid ESM binding slot"))
+            }
+            let v = vm.esm_bindings[mi][si]
+            if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS {
+                return .Some(alloc_error_val(mut vm, .ReferenceError, "Cannot access lexical binding before initialization"))
+            }
+            frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .EsmSetBinding { mod_id, slot, val } => {
+            let mi = mod_id.raw.to_u64()
+            let si = slot.to_u64()
+            let v = frame_read_reg(vm, val)
+            if mi < vm.esm_bindings.len() && si < vm.esm_bindings[mi].len() {
+                vm.esm_bindings[mi][si] = v
+            }
+            .None
+        }
+        .CjsRequire { dst, mod_id } => {
+            let mi = mod_id.raw.to_u64()
+            if mi >= vm.cjs_states.len() || mi >= prog.modules.len() {
+                return .Some(alloc_error_val(mut vm, .Error, "Unknown CJS module"))
+            }
+            match vm.cjs_states[mi] {
+                .Loaded { exports_val } => {
+                    frame_write_reg(mut vm, dst, exports_val)
+                    .None
+                }
+                .InProgress { exports_val } => {
+                    frame_write_reg(mut vm, dst, exports_val)
+                    .None
+                }
+                .Unloaded => {
+                    let exports_obj = alloc_plain_obj(mut vm, .None, false)
+                    let exports_val = vein.abi.Val.from_obj(exports_obj)
+                    let module_obj = alloc_plain_obj(mut vm, .None, false)
+                    let _ = define_own_prop_inner(
+                        mut vm,
+                        module_obj,
+                        "exports",
+                        .Data { val: exports_val, writable: true },
+                        false,
+                    )
+                    vm.cjs_states[mi] = .InProgress { exports_val }
+                    let init_fn = prog.modules[mi].init_fn
+                    if vm.frames.len() >= vm.max_call_depth {
+                        vm.cjs_states[mi] = .Unloaded
+                        return .Some(alloc_error_val(mut vm, .RangeError, "Maximum call stack size exceeded"))
+                    }
+                    let frame = make_call_frame(
+                        prog,
+                        init_fn,
+                        exports_val,
+                        .None,
+                        move [vein.abi.Val.from_obj(module_obj), exports_val],
+                        .CjsFinish { dst, mod_id, module_obj },
+                    )
+                    vm.frames.push(move frame)
+                    .None
+                }
+            }
+        }
+        .IteratorClose { iter, active_comp } => {
+            let iter_val = frame_read_reg(vm, iter)
+            let from_throw = active_comp.kind is .Throw
+            let outer_err = if from_throw {
+                frame_read_reg(vm, active_comp.val_reg)
+            } else {
+                vein.abi.Val.undefined()
+            }
+            let .Some(iid) = iter_val.as_obj() else {
+                if from_throw {
+                    return .Some(outer_err)
+                }
+                return .Some(alloc_error_val(mut vm, .TypeError, "Iterator must be an object"))
+            }
+            match lookup_prop_chain(mut vm, iid, "return") {
+                .NotFound => {
+                    if from_throw { .Some(outer_err) } else { .None }
+                }
+                .FoundData { val: ret_fn, .. } => {
+                    if ret_fn.bits == vein.abi.VAL_UNDEFINED_BITS || ret_fn.bits == vein.abi.VAL_NULL_BITS {
+                        if from_throw { return .Some(outer_err) }
+                        return .None
+                    }
+                    if !is_callable_val(vm, ret_fn) {
+                        if from_throw { return .Some(outer_err) }
+                        return .Some(alloc_error_val(mut vm, .TypeError, "Iterator return property is not callable"))
+                    }
+                    push_call_val(
+                        mut vm,
+                        prog,
+                        ret_fn,
+                        iter_val,
+                        move [],
+                        .IterCloseFinish { from_throw, outer_err },
+                    )
+                }
+                .FoundAccessor { getter, .. } => {
+                    if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                        let ii = vm.iter_tasks.len()
+                        vm.iter_tasks.push(IterCloseTask {
+                            iter_val,
+                            from_throw,
+                            outer_err,
+                            last_result: .None,
+                        })
+                        vm.tasks.push(.IterClose(ii))
+                        push_call_val(mut vm, prog, gfn, iter_val, move [], .ResumeTask)
+                    } else if from_throw {
+                        .Some(outer_err)
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        .EnqueueJob { callee, this_arg, args } => {
+            let cval = frame_read_reg(vm, callee)
+            let tval = frame_read_reg(vm, this_arg)
+            let avals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(args.len())
+            for r in args {
+                avals.push(frame_read_reg(vm, r))
+            }
+            let ji = vm.call_jobs.len()
+            vm.call_jobs.push(CallJobData { callee: cval, this_val: tval, args: move avals })
+            vm.microtasks.push(.CallJob(ji))
+            .None
+        }
+        .PromiseNew { dst } => {
+            let pid = alloc_promise(mut vm, .Pending, false)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(pid))
+            .None
+        }
+        .PromiseResolve { dst, val } => {
+            let v = frame_read_reg(vm, val)
+            let pid = alloc_promise(mut vm, .Pending, false)
+            resolve_promise_with_val(mut vm, prog, pid, v, .Some(dst))
+        }
+        .PromiseReject { dst, reason } => {
+            let r = frame_read_reg(vm, reason)
+            let pid = alloc_promise(mut vm, .Rejected(r), true)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(pid))
+            .None
+        }
+        .PromiseThen { dst, promise, on_fulfilled, on_rejected } => {
+            let pval = frame_read_reg(vm, promise)
+            let of_val: Option<vein.abi.Val> = if on_fulfilled is .Some(r) { .Some(frame_read_reg(vm, r)) } else { .None }
+            let or_val: Option<vein.abi.Val> = if on_rejected is .Some(r) { .Some(frame_read_reg(vm, r)) } else { .None }
+            let .Some(pid) = pval.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "PromiseThen requires a Promise"))
+            }
+            let .Some(.Promise(pi)) = get_heap_ref(vm, pid) else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "PromiseThen requires a Promise"))
+            }
+            let derived = alloc_promise(mut vm, .Pending, false)
+            let reaction = VmPromiseReaction {
+                on_fulfilled: of_val,
+                on_rejected: or_val,
+                derived_promise: derived,
+            }
+            match vm.promises[pi].state {
+                .Pending => vm.promises[pi].reactions.push(reaction),
+                .Fulfilled(fv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: fv }),
+                .Rejected(rv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: false, arg: rv }),
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(derived))
+            .None
+        }
+        .DrainMicrotasks => {
+            let caller_fi = vm.frames.len() - 1
+            let started = drain_one_microtask(mut vm, prog)
+            if started && has_pending_microtasks(vm) && vm.frames[caller_fi].ip > 0 {
+                vm.frames[caller_fi].ip -= 1
+            }
+            .None
+        }
+        .JsonParse { dst, text, reviver } => {
+            let tstr = val_to_str(vm, frame_read_reg(vm, text))
+            match parse_json_into_vm(mut vm, tstr) {
+                .Err((kind, msg)) => .Some(alloc_error_val(mut vm, kind, move msg)),
+                .Ok(parsed) => {
+                    if reviver is .Some(rev_reg) {
+                        let rev_val = frame_read_reg(vm, rev_reg)
+                        if is_callable_val(vm, rev_val) {
+                            let root_holder = alloc_plain_obj(mut vm, .None, false)
+                            let _ = define_own_prop_inner(
+                                mut vm,
+                                root_holder,
+                                "",
+                                .Data { val: parsed, writable: true },
+                                false,
+                            )
+                            let ri = vm.revive_tasks.len()
+                            vm.revive_tasks.push(ReviveTask {
+                                dst,
+                                reviver: rev_val,
+                                root_holder,
+                                stack: [ReviveStep.Enter {
+                                    holder: root_holder,
+                                    key: "",
+                                    val: parsed,
+                                    is_arr: false,
+                                    arr_idx: 0,
+                                }],
+                                last_result: .None,
+                            })
+                            vm.tasks.push(.Revive(ri))
+                            return .None
+                        }
+                    }
+                    frame_write_reg(mut vm, dst, parsed)
+                    .None
+                }
+            }
+        }
+        .JsonStringify { dst, val, replacer, space: _ } => {
+            let v = frame_read_reg(vm, val)
+            let rep: Option<vein.abi.Val> = if replacer is .Some(rr) { .Some(frame_read_reg(vm, rr)) } else { .None }
+            let wrapper = alloc_plain_obj(mut vm, .None, false)
+            let _ = define_own_prop_inner(mut vm, wrapper, "", .Data { val: v, writable: true }, false)
+            let si = vm.stringify_tasks.len()
+            vm.stringify_tasks.push(StringifyTask {
+                dst,
+                replacer: rep,
+                ancestors: [],
+                stack: [StringifyPhase.SerializeVal {
+                    holder: vein.abi.Val.from_obj(wrapper),
+                    key: "",
+                    val: v,
+                    in_array: false,
+                    is_root: true,
+                }],
+                out: "",
+                has_value: false,
+                last_result: .None,
+            })
+            vm.tasks.push(.Stringify(si))
+            .None
+        }
+        .MakeError { dst, kind, msg } => {
+            let mstr = val_to_str(vm, frame_read_reg(vm, msg))
+            let ev = alloc_error_val(mut vm, kind, move mstr)
+            frame_write_reg(mut vm, dst, ev)
+            .None
+        }
+        .Log { val } => {
+            vm.logs.push(frame_read_reg(vm, val))
+            .None
+        }
+        .PushLabel { label, break_block, continue_block } => {
+            let fi = vm.frames.len() - 1
+            vm.frames[fi].control_stack.push(.Label { label, break_block, continue_block })
+            .None
+        }
+        .PopLabel { label } => {
+            let fi = vm.frames.len() - 1
+            while vm.frames[fi].control_stack.len() > 0 {
+                let ci = vm.frames[fi].control_stack.len() - 1
+                match vm.frames[fi].control_stack[ci] {
+                    .Label { label: l, .. } if l == label => {
+                        vm.frames[fi].control_stack.truncate(ci)
+                        break
+                    }
+                    _ => break,
+                }
+            }
+            .None
+        }
+        .PushTry { catch_block, catch_reg, finally_block, after_block } => {
+            let fi = vm.frames.len() - 1
+            vm.frames[fi].control_stack.push(.Try {
+                catch_block,
+                catch_reg,
+                finally_block,
+                after_block,
+                phase: .InTry,
+                saved_kind: .Normal,
+                saved_val: vein.abi.Val.undefined(),
+            })
+            .None
+        }
+    }
+}
+
+priv fn exec_term(
+    mut vm: MirVm,
+    prog: MirProgram,
+    term: MirTerm,
+) -> Option<VmRunOutcome> {
+    let fi = vm.frames.len() - 1
+    match term {
+        .Jump { target } => {
+            frame_jump(mut vm, target)
+            .None
+        }
+        .Branch { cond, then_block, else_block } => {
+            let c = val_to_boolean(vm, frame_read_reg(vm, cond))
+            frame_jump(mut vm, if c { then_block } else { else_block })
+            .None
+        }
+        .Complete { comp } => {
+            let v = frame_read_reg(vm, comp.val_reg)
+            unwind_completion(mut vm, prog, comp.kind, v)
+        }
+        .LeaveTry => {
+            while vm.frames[fi].control_stack.len() > 0 {
+                let ci = vm.frames[fi].control_stack.len() - 1
+                let entry = vm.frames[fi].control_stack[ci]
+                match entry {
+                    .Try { catch_block, catch_reg, finally_block, after_block, phase: .InTry, .. } => {
+                        if finally_block is .Some(fb) {
+                            vm.frames[fi].control_stack[ci] = .Try {
+                                catch_block,
+                                catch_reg,
+                                finally_block,
+                                after_block,
+                                phase: .InFinally,
+                                saved_kind: .Normal,
+                                saved_val: vein.abi.Val.undefined(),
+                            }
+                            frame_jump(mut vm, fb)
+                        } else {
+                            vm.frames[fi].control_stack.truncate(ci)
+                            frame_jump(mut vm, after_block)
+                        }
+                        return .None
+                    }
+                    _ => vm.frames[fi].control_stack.truncate(ci),
+                }
+            }
+            .None
+        }
+        .LeaveCatch => {
+            while vm.frames[fi].control_stack.len() > 0 {
+                let ci = vm.frames[fi].control_stack.len() - 1
+                let entry = vm.frames[fi].control_stack[ci]
+                match entry {
+                    .Try { catch_block, catch_reg, finally_block, after_block, phase: .InCatch, .. } => {
+                        if finally_block is .Some(fb) {
+                            vm.frames[fi].control_stack[ci] = .Try {
+                                catch_block,
+                                catch_reg,
+                                finally_block,
+                                after_block,
+                                phase: .InFinally,
+                                saved_kind: .Normal,
+                                saved_val: vein.abi.Val.undefined(),
+                            }
+                            frame_jump(mut vm, fb)
+                        } else {
+                            vm.frames[fi].control_stack.truncate(ci)
+                            frame_jump(mut vm, after_block)
+                        }
+                        return .None
+                    }
+                    _ => vm.frames[fi].control_stack.truncate(ci),
+                }
+            }
+            .None
+        }
+        .FinallyEnd => {
+            while vm.frames[fi].control_stack.len() > 0 {
+                let ci = vm.frames[fi].control_stack.len() - 1
+                let entry = vm.frames[fi].control_stack[ci]
+                match entry {
+                    .Try { phase: .InFinally, saved_kind, saved_val, after_block, .. } => {
+                        vm.frames[fi].control_stack.truncate(ci)
+                        if saved_kind is .Normal {
+                            frame_jump(mut vm, after_block)
+                            return .None
+                        }
+                        return unwind_completion(mut vm, prog, saved_kind, saved_val)
+                    }
+                    _ => vm.frames[fi].control_stack.truncate(ci),
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// Runs `entry_fn` on `vm` using an explicit iterative frame loop (zero host recursion for JS calls).
+pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutcome {
+    let entry_frame = make_call_frame(prog, entry_fn, vein.abi.Val.undefined(), .None, move [], .TopLevel)
+    vm.frames.push(move entry_frame)
+
+    loop {
+        if vm.step_count >= vm.max_steps {
+            let err = alloc_error_val(mut vm, .RangeError, "Execution step budget exceeded")
+            return .UncaughtThrow(err)
+        }
+        vm.step_count += 1
+
+        if vm.frames.len() == 0 {
+            if drain_one_microtask(mut vm, prog) {
+                continue
+            }
+            return .Ok(vein.abi.Val.undefined())
+        }
+
+        if vm.tasks.len() > 0 {
+            let top_action = vm.frames[vm.frames.len() - 1].on_return
+            if !(top_action is .ResumeTask) {
+                if step_top_protocol_task(mut vm, prog) is .Some(err_val) {
+                    if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
+                        return out
+                    }
+                }
+                continue
+            }
+        }
+
+        let fi = vm.frames.len() - 1
+        let fn_idx = vm.frames[fi].fn_id.raw.to_u64()
+        let blk_idx = vm.frames[fi].block_id.raw.to_u64()
+        let ip = vm.frames[fi].ip
+        let inst_len = prog.functions[fn_idx].blocks[blk_idx].insts.len()
+
+        if ip < inst_len {
+            vm.frames[fi].ip = ip + 1
+            let inst = prog.functions[fn_idx].blocks[blk_idx].insts[ip]
+            if exec_inst(mut vm, prog, inst) is .Some(err_val) {
+                if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
+                    return out
+                }
+            }
+        } else {
+            let term = prog.functions[fn_idx].blocks[blk_idx].term
+            if exec_term(mut vm, prog, term) is .Some(out) {
+                if has_pending_microtasks(vm) && out is .Ok(_) {
+                    let saved_ok = out
+                    while drain_one_microtask(mut vm, prog) {
+                        while vm.frames.len() > 0 {
+                            if vm.step_count >= vm.max_steps {
+                                let err = alloc_error_val(mut vm, .RangeError, "Execution step budget exceeded")
+                                return .UncaughtThrow(err)
+                            }
+                            vm.step_count += 1
+                            if vm.tasks.len() > 0 {
+                                let ta = vm.frames[vm.frames.len() - 1].on_return
+                                if !(ta is .ResumeTask) {
+                                    if step_top_protocol_task(mut vm, prog) is .Some(ev) {
+                                        let _ = unwind_completion(mut vm, prog, .Throw, ev)
+                                    }
+                                    continue
+                                }
+                            }
+                            let cfi = vm.frames.len() - 1
+                            let cfn = vm.frames[cfi].fn_id.raw.to_u64()
+                            let cblk = vm.frames[cfi].block_id.raw.to_u64()
+                            let cip = vm.frames[cfi].ip
+                            let clen = prog.functions[cfn].blocks[cblk].insts.len()
+                            if cip < clen {
+                                vm.frames[cfi].ip = cip + 1
+                                let cinst = prog.functions[cfn].blocks[cblk].insts[cip]
+                                if exec_inst(mut vm, prog, cinst) is .Some(ev) {
+                                    let _ = unwind_completion(mut vm, prog, .Throw, ev)
+                                }
+                            } else {
+                                let cterm = prog.functions[cfn].blocks[cblk].term
+                                let _ = exec_term(mut vm, prog, cterm)
+                            }
+                        }
+                    }
+                    return saved_ok
+                }
+                return out
+            }
+        }
+    }
+}
+
+/// Runs `prog.entry_module`'s `init_fn` inside `vm` and returns the final outcome.
+pub fn run_mir_program(mut vm: MirVm, prog: MirProgram) -> VmRunOutcome {
+    let em = prog.entry_module.raw.to_u64()
+    if em >= prog.modules.len() {
+        return .UncaughtThrow(alloc_error_val(mut vm, .Error, "Missing entry module"))
+    }
+    let entry_fn = prog.modules[em].init_fn
+    run_mir_fn(mut vm, prog, entry_fn)
+}
+
+priv enum ObsStep {
+    Val(vein.abi.Val)
+    Text(str)
+}
+
+priv fn alias_lookup_or_insert(mut seen: Vec<vein.abi.ObjId>, id: vein.abi.ObjId) -> (u64, bool) {
+    for i in 0u64..seen.len() {
+        if seen[i] == id {
+            return (i, true)
+        }
+    }
+    let next_id = seen.len()
+    seen.push(id)
+    (next_id, false)
+}
+
+priv fn format_l2_val_into(
+    vm: MirVm,
+    root_val: vein.abi.Val,
+    mut seen: Vec<vein.abi.ObjId>,
+    mut out: str,
+) {
+    let stack: Vec<ObsStep> = [.Val(root_val)]
+    while stack.len() > 0 {
+        let item = try {
+            stack.pop()?
+        } catch {
+            std.NotFound { .. } => break,
+        }
+        match item {
+            .Text(t) => out.push(t),
+            .Val(v) => {
+                match v.classify() {
+                    .F64 { bits } => {
+                        let f = std.f64.from_bits(bits)
+                        let repr = if bits == NEG_ZERO_BITS {
+                            "-0"
+                        } else if f.is_nan() {
+                            "NaN"
+                        } else if f == std.f64.INFINITY {
+                            "+Infinity"
+                        } else if f == std.f64.NEG_INFINITY {
+                            "-Infinity"
+                        } else {
+                            js_num_to_str(f)
+                        }
+                        out.push("{\"t\":\"num\",\"v\":\"$repr\"}")
+                    }
+                    .Bool(b) => {
+                        if b {
+                            out.push("{\"t\":\"bool\",\"v\":true}")
+                        } else {
+                            out.push("{\"t\":\"bool\",\"v\":false}")
+                        }
+                    }
+                    .Null => out.push("{\"t\":\"null\"}"),
+                    .Undefined => out.push("{\"t\":\"undef\"}"),
+                    .ArrayHole => out.push("{\"t\":\"hole\"}"),
+                    .TdzUninit => out.push("{\"t\":\"tdz\"}"),
+                    .Symbol(sym) => out.push("{\"t\":\"sym\",\"id\":${sym.raw}}"),
+                    .Invalid(bits) => out.push("{\"t\":\"invalid\",\"bits\":$bits}"),
+                    .Obj(id) => {
+                        let .Some(href) = get_heap_ref(vm, id) else {
+                            out.push("{\"t\":\"null\"}")
+                            continue
+                        }
+                        match href {
+                            .Str(si) => {
+                                out.push("{\"t\":\"str\",\"v\":")
+                                out.push(escape_json_str(vm.strs[si]))
+                                out.push("}")
+                            }
+                            .Closure(_) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"fn\",\"id\":$aid}")
+                                }
+                            }
+                            .BuiltinFn(_) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"fn\",\"id\":$aid}")
+                                }
+                            }
+                            .Err(ei) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    let kname = error_kind_name(vm.errs[ei].kind)
+                                    out.push("{\"t\":\"err\",\"id\":$aid,\"kind\":\"$kname\",\"msg\":")
+                                    out.push(escape_json_str(vm.errs[ei].message))
+                                    out.push("}")
+                                }
+                            }
+                            .Promise(pi) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    match vm.promises[pi].state {
+                                        .Pending => {
+                                            out.push("{\"t\":\"promise\",\"id\":$aid,\"state\":\"pending\"}")
+                                        }
+                                        .Fulfilled(fv) => {
+                                            out.push("{\"t\":\"promise\",\"id\":$aid,\"state\":\"fulfilled\",\"val\":")
+                                            stack.push(.Text("}"))
+                                            stack.push(.Val(fv))
+                                        }
+                                        .Rejected(rv) => {
+                                            out.push("{\"t\":\"promise\",\"id\":$aid,\"state\":\"rejected\",\"val\":")
+                                            stack.push(.Text("}"))
+                                            stack.push(.Val(rv))
+                                        }
+                                    }
+                                }
+                            }
+                            .Arr(ai) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"arr\",\"id\":$aid,\"elems\":[")
+                                    stack.push(.Text("]}"))
+                                    let ei = vm.arrs[ai].elems.len()
+                                    while ei > 0 {
+                                        ei -= 1
+                                        stack.push(.Val(vm.arrs[ai].elems[ei]))
+                                        if ei > 0 {
+                                            stack.push(.Text(","))
+                                        }
+                                    }
+                                }
+                            }
+                            .Obj(oi) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[")
+                                    stack.push(.Text("]}"))
+                                    let keys: Vec<str> = []
+                                    let vals: Vec<vein.abi.Val> = []
+                                    for i in 0u64..vm.objs[oi].class_slot_names.len() {
+                                        if i < vm.objs[oi].class_slots.len()
+                                            && vm.objs[oi].class_slots[i].bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                                        {
+                                            keys.push(vm.objs[oi].class_slot_names[i].clone())
+                                            vals.push(vm.objs[oi].class_slots[i])
+                                        }
+                                    }
+                                    for i in 0u64..vm.objs[oi].props.len() {
+                                        match vm.objs[oi].props[i].prop {
+                                            .Data { val: pv, .. } => {
+                                                if pv.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                                                    keys.push(vm.objs[oi].props[i].key.clone())
+                                                    vals.push(pv)
+                                                }
+                                            }
+                                            .Accessor { .. } => {
+                                                keys.push(vm.objs[oi].props[i].key.clone())
+                                                vals.push(vein.abi.Val.undefined())
+                                            }
+                                        }
+                                    }
+                                    let pi = keys.len()
+                                    while pi > 0 {
+                                        pi -= 1
+                                        stack.push(.Text("]"))
+                                        stack.push(.Val(vals[pi]))
+                                        let ek = escape_json_str(keys[pi])
+                                        stack.push(.Text("[$ek,"))
+                                        if pi > 0 {
+                                            stack.push(.Text(","))
+                                        }
+                                    }
+                                }
+                            }
+                            .Env(_) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"env\",\"id\":$aid}")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Serializes a VM execution outcome and captured logs into canonical L2 differential JSON (§4.3.3).
+/// Explicitly distinguishes `+0` vs `-0`, `NaN`, `±Infinity`, `ARRAY_HOLE`, object alias IDs (`#0, #1`),
+/// and error categories (`TypeError`, `RangeError`, `SyntaxError`, `ReferenceError`, `UserThrow`).
+pub fn format_l2_observation(vm: MirVm, outcome: VmRunOutcome) -> str {
+    let seen: Vec<vein.abi.ObjId> = []
+    let out = "{"
+    match outcome {
+        .Ok(v) => {
+            out.push("\"status\":\"ok\",\"value\":")
+            format_l2_val_into(vm, v, mut seen, mut out)
+        }
+        .UncaughtThrow(ev) => {
+            let err_kind = "UserThrow"
+            if ev.as_obj() is .Some(eid) && get_heap_ref(vm, eid) is .Some(.Err(ei)) {
+                err_kind = error_kind_name(vm.errs[ei].kind)
+            }
+            out.push("\"status\":\"throw\",\"error\":{\"kind\":\"$err_kind\",\"value\":")
+            format_l2_val_into(vm, ev, mut seen, mut out)
+            out.push("}")
+        }
+    }
+    out.push(",\"logs\":[")
+    for i in 0u64..vm.logs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        format_l2_val_into(vm, vm.logs[i], mut seen, mut out)
+    }
+    out.push("]}")
+    out
+}
+
+/// Executes a compact MIR self-check covering five-state completion, `R04/R05/R09/R10`,
+/// and L2 observation formatting for `vein doctor`.
+pub fn run_mir_self_check() -> Result<u32, str> {
+    let prog = MirProgram.new()
+    let c_id = prog.add_class("Boxed", .None, true, ["x"])
+    let f_main = prog.add_fn("self_check", 0, 12)
+    let b_entry = BlockId { raw: 0 }
+    let b_try = prog.add_block(f_main)
+    let b_fin = prog.add_block(f_main)
+    let b_after = prog.add_block(f_main)
+
+    let s_fin = prog.intern_str("fin")
+    let s_x = prog.intern_str("x")
+
+    prog.push_inst(f_main, b_entry, move MirInst.PushTry {
+        catch_block: .None,
+        catch_reg: RegId { raw: 0 },
+        finally_block: .Some(b_fin),
+        after_block: b_after,
+    })
+    prog.set_term(f_main, b_entry, .Jump { target: b_try })
+
+    prog.push_inst(f_main, b_try, move MirInst.NewClassInstance {
+        dst: RegId { raw: 1 },
+        class_id: c_id,
+        sealed: true,
+        slot_count: 1,
+        proto: .None,
+    })
+    prog.push_inst(f_main, b_try, move MirInst.ConstStr { dst: RegId { raw: 2 }, str_id: s_x })
+    prog.push_inst(f_main, b_try, move MirInst.ConstF64 { dst: RegId { raw: 3 }, bits: (42.0f64).to_bits() })
+    prog.push_inst(f_main, b_try, move MirInst.SetProp { obj: RegId { raw: 1 }, key: RegId { raw: 2 }, val: RegId { raw: 3 } })
+    prog.push_inst(f_main, b_try, move MirInst.MarkInitDone { obj: RegId { raw: 1 } })
+    prog.push_inst(f_main, b_try, move MirInst.GetProp { dst: RegId { raw: 4 }, obj: RegId { raw: 1 }, key: RegId { raw: 2 } })
+    prog.set_term(f_main, b_try, .Complete {
+        comp: CompletionVal { kind: .Return, val_reg: RegId { raw: 4 } },
+    })
+
+    prog.push_inst(f_main, b_fin, move MirInst.ConstStr { dst: RegId { raw: 5 }, str_id: s_fin })
+    prog.push_inst(f_main, b_fin, move MirInst.Log { val: RegId { raw: 5 } })
+    prog.set_term(f_main, b_fin, .FinallyEnd)
+
+    prog.set_term(f_main, b_after, .Complete {
+        comp: CompletionVal { kind: .Normal, val_reg: RegId { raw: 0 } },
+    })
+
+    let m_entry = prog.add_module("self_check", .Esm, f_main, ["exported"])
+    prog.entry_module = m_entry
+
+    let vm = MirVm.new(prog)
+    let outcome = run_mir_program(mut vm, prog)
+    let obs = format_l2_observation(vm, outcome)
+    if vm.log_count() != 1 || vm.steps() == 0 {
+        return .Err("mir self-check failed log/step invariants")
+    }
+    let expected = "{\"status\":\"ok\",\"value\":{\"t\":\"num\",\"v\":\"42\"},\"logs\":[{\"t\":\"str\",\"v\":\"fin\"}]}"
+    if obs != expected {
+        return .Err("mir self-check observation mismatch: $obs")
+    }
+    .Ok(1)
+}

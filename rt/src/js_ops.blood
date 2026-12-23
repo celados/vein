@@ -1,0 +1,1012 @@
+namespace vein.rt
+
+/// Dynamic JS object `KIND_RECORD` shape tag (`meta_word = (proto_id, ext_table_id)`).
+pub const SHAPE_DYN_OBJECT: u16 = 0x5601
+
+/// Five-slot dynamic property table `KIND_RECORD` shape tag (`[keys, vals, kinds, setters, len]`).
+pub const SHAPE_DYN_TABLE: u16 = 0x5602
+
+/// Two-slot closure `KIND_RECORD` shape tag (`[fn_id_val, env_val]`).
+pub const SHAPE_CLOSURE: u16 = 0x5603
+
+/// Lexical environment `KIND_RECORD` shape tag (`meta_word.lo = parent_env_id`, `slots = captured vars`).
+pub const SHAPE_ENV: u16 = 0x5604
+
+/// Property descriptor flag bit indicating a writable data property in `PropDesc.kind_and_flags`.
+pub const PROP_FLAG_WRITABLE: u64 = 0x100
+
+/// `js_typeof_tag` result codes aligned with JS `typeof` strings.
+pub const TYPEOF_UNDEFINED: u32 = 0
+pub const TYPEOF_BOOLEAN: u32 = 1
+pub const TYPEOF_NUMBER: u32 = 2
+pub const TYPEOF_STRING: u32 = 3
+pub const TYPEOF_SYMBOL: u32 = 4
+pub const TYPEOF_FUNCTION: u32 = 5
+pub const TYPEOF_OBJECT: u32 = 6
+
+priv const DYN_TBL_KEYS: u32 = 0
+priv const DYN_TBL_VALS: u32 = 1
+priv const DYN_TBL_KINDS: u32 = 2
+priv const DYN_TBL_SETTERS: u32 = 3
+priv const DYN_TBL_LEN: u32 = 4
+
+priv const CLOSURE_SLOT_FN_ID: u32 = 0
+priv const CLOSURE_SLOT_ENV: u32 = 1
+
+priv const NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000
+priv const MAX_ARRAY_CAP: u32 = 0x3fff_ffff
+
+/// Allocates a lexical environment `KIND_RECORD` (`SHAPE_ENV`) linked to optional `parent_root` (`MayGC`).
+pub fn js_alloc_env(
+    mut ctx: vein.abi.VmCtx,
+    parent_root: Option<vein.abi.RootIdx>,
+    slot_count: u32,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    alloc_record(mut ctx, SHAPE_ENV, vein.abi.OBJ_FLAG_INIT_DONE, slot_count, parent_root)
+}
+
+/// Loads captured variable `(depth, slot)` walking `SHAPE_ENV` parent links (`NoGC`).
+pub fn js_env_load(
+    ctx: vein.abi.VmCtx,
+    env_id: vein.abi.ObjId,
+    depth: u32,
+    slot: u32,
+) -> vein.abi.Val needs { std.Unsafe } {
+    let cur = env_id
+    let rem = depth
+    while rem > 0 && cur.raw != 0 {
+        let hdr = raw_read_header(ctx.heap_base, cur)
+        if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_ENV {
+            return vein.abi.Val.undefined()
+        }
+        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        rem -= 1
+    }
+    if cur.raw == 0 {
+        return vein.abi.Val.undefined()
+    }
+    record_get_slot(ctx, cur, slot)
+}
+
+/// Stores captured variable `(depth, slot)` walking `SHAPE_ENV` parent links (`NoGC`).
+pub fn js_env_store(
+    mut ctx: vein.abi.VmCtx,
+    env_id: vein.abi.ObjId,
+    depth: u32,
+    slot: u32,
+    val: vein.abi.Val,
+) -> bool needs { std.Unsafe } {
+    let cur = env_id
+    let rem = depth
+    while rem > 0 && cur.raw != 0 {
+        let hdr = raw_read_header(ctx.heap_base, cur)
+        if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_ENV {
+            return false
+        }
+        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        rem -= 1
+    }
+    if cur.raw == 0 {
+        return false
+    }
+    record_set_slot(mut ctx, cur, slot, val)
+}
+
+/// Allocates a closure `KIND_RECORD` (`SHAPE_CLOSURE`) capturing `(fn_id, env_root)` (`MayGC`).
+pub fn js_alloc_closure(
+    mut ctx: vein.abi.VmCtx,
+    fn_id: u32,
+    env_root: Option<vein.abi.RootIdx>,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(cid) = alloc_record(mut ctx, SHAPE_CLOSURE, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+        return .None
+    }
+    let env_val = if env_root is .Some(er) {
+        root_get(ctx, er)
+    } else {
+        vein.abi.Val.null()
+    }
+    let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_FN_ID, vein.abi.box_f64(fn_id.to_f64()))
+    let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_ENV, env_val)
+    .Some(cid)
+}
+
+/// Reads the target function identifier from a `SHAPE_CLOSURE` object (`NoGC`).
+pub fn js_closure_fn_id(ctx: vein.abi.VmCtx, closure_id: vein.abi.ObjId) -> Option<u32> needs { std.Unsafe } {
+    if closure_id.raw == 0 {
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, closure_id)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_CLOSURE || hdr.aux_len() < 2 {
+        return .None
+    }
+    let .Some(f) = record_get_slot(ctx, closure_id, CLOSURE_SLOT_FN_ID).as_f64() else {
+        return .None
+    }
+    if f < 0.0 || !f.is_finite() {
+        return .None
+    }
+    .Some(f.to_u32())
+}
+
+/// Reads the captured environment `ObjId` from a `SHAPE_CLOSURE` object (`NoGC`).
+pub fn js_closure_env(ctx: vein.abi.VmCtx, closure_id: vein.abi.ObjId) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    if closure_id.raw == 0 {
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, closure_id)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_CLOSURE || hdr.aux_len() < 2 {
+        return .None
+    }
+    record_get_slot(ctx, closure_id, CLOSURE_SLOT_ENV).as_obj()
+}
+
+/// Allocates a `KIND_ARRAY` with logical length `0` and reserved backing capacity `cap` (`MayGC`).
+pub fn js_alloc_array_cap(mut ctx: vein.abi.VmCtx, cap: u32) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let words = 2 + cap.to_u64()
+    let .Some(id) = alloc_cage_words(mut ctx, words, false) else {
+        return .None
+    }
+    let hdr = vein.abi.HeapHeader.make(
+        vein.abi.KIND_ARRAY,
+        vein.abi.OBJ_FLAG_INIT_DONE,
+        0,
+        0,
+        vein.abi.pack_u32_pair(0, cap),
+    )
+    raw_write_header(ctx.heap_base, id, hdr)
+    let addr = vein.abi.cage_addr(ctx.heap_base, id)
+    for i in 0u64..(cap.to_u64()) {
+        raw_write_u64(addr, 2 + i, vein.abi.VAL_ARRAY_HOLE_BITS)
+    }
+    .Some(id)
+}
+
+/// Appends `val_root` to the `KIND_ARRAY` at `arr_root`, growing capacity geometrically across moving GC (`MayGC`).
+/// Updates `arr_root` in place when reallocated and returns the live array `ObjId`.
+pub fn js_array_push_rooted(
+    mut ctx: vein.abi.VmCtx,
+    arr_root: vein.abi.RootIdx,
+    val_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(pre_id) = root_get(ctx, arr_root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, pre_id)
+    if hdr.kind() != vein.abi.KIND_ARRAY {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let len = hdr.aux_len()
+    let cap = vein.abi.unpack_hi_u32(hdr.meta_word)
+
+    if len < cap {
+        let next_hdr = hdr.with_aux_len(len + 1)
+        raw_write_header(ctx.heap_base, pre_id, next_hdr)
+        let v = root_get(ctx, val_root)
+        let _ = array_set(mut ctx, pre_id, len, v)
+        return .Some(pre_id)
+    }
+
+    if len >= MAX_ARRAY_CAP {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
+    let new_cap = if cap == 0 {
+        4u32
+    } else if cap <= (MAX_ARRAY_CAP >> 1) {
+        cap * 2
+    } else {
+        MAX_ARRAY_CAP
+    }
+    if new_cap <= len {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
+
+    let .Some(new_id) = alloc_cage_words(mut ctx, 2 + new_cap.to_u64(), false) else {
+        return .None
+    }
+    let .Some(live_old_id) = root_get(ctx, arr_root).as_obj() else {
+        return .None
+    }
+    let live_val = root_get(ctx, val_root)
+    let live_old_hdr = raw_read_header(ctx.heap_base, live_old_id)
+    let live_proto_raw = vein.abi.unpack_lo_u32(live_old_hdr.meta_word)
+
+    let new_hdr = vein.abi.HeapHeader.make(
+        vein.abi.KIND_ARRAY,
+        vein.abi.OBJ_FLAG_INIT_DONE,
+        0,
+        len + 1,
+        vein.abi.pack_u32_pair(live_proto_raw, new_cap),
+    )
+    raw_write_header(ctx.heap_base, new_id, new_hdr)
+    let new_addr = vein.abi.cage_addr(ctx.heap_base, new_id)
+    for i in 0u64..(new_cap.to_u64()) {
+        raw_write_u64(new_addr, 2 + i, vein.abi.VAL_ARRAY_HOLE_BITS)
+    }
+    for i in 0u32..len {
+        let old_addr = vein.abi.cage_addr(ctx.heap_base, live_old_id)
+        let elem = vein.abi.Val { bits: raw_read_u64(old_addr, 2 + i.to_u64()) }
+        let _ = array_set(mut ctx, new_id, i, elem)
+    }
+    let _ = array_set(mut ctx, new_id, len, live_val)
+    root_set(ctx, arr_root, vein.abi.Val.from_obj(new_id))
+    .Some(new_id)
+}
+
+/// Concatenates two rooted `KIND_STRING` objects safely across moving GC with `> u32::MAX` OOM guard (`MayGC`).
+pub fn js_str_concat_rooted(
+    mut ctx: vein.abi.VmCtx,
+    a_root: vein.abi.RootIdx,
+    b_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(pre_a) = root_get(ctx, a_root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let .Some(pre_b) = root_get(ctx, b_root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let ahdr = raw_read_header(ctx.heap_base, pre_a)
+    let bhdr = raw_read_header(ctx.heap_base, pre_b)
+    if ahdr.kind() != vein.abi.KIND_STRING || bhdr.kind() != vein.abi.KIND_STRING {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let a_bytes = ahdr.aux_len().to_u64()
+    let b_bytes = bhdr.aux_len().to_u64()
+    let a_u16 = vein.abi.unpack_lo_u32(ahdr.meta_word).to_u64()
+    let b_u16 = vein.abi.unpack_lo_u32(bhdr.meta_word).to_u64()
+
+    let out_bytes = a_bytes + b_bytes
+    let out_u16 = a_u16 + b_u16
+    if !string_len_within_budget(out_bytes, out_u16) {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
+    let payload_words = (out_bytes + 7) >> 3
+    let .Some(out_id) = alloc_cage_words(mut ctx, 2 + payload_words, false) else {
+        return .None
+    }
+    let .Some(live_a) = root_get(ctx, a_root).as_obj() else {
+        return .None
+    }
+    let .Some(live_b) = root_get(ctx, b_root).as_obj() else {
+        return .None
+    }
+
+    let out_hdr = vein.abi.HeapHeader.make(
+        vein.abi.KIND_STRING,
+        vein.abi.OBJ_FLAG_INIT_DONE,
+        0,
+        out_bytes.to_u32(),
+        vein.abi.pack_u32_pair(out_u16.to_u32(), 0),
+    )
+    raw_write_header(ctx.heap_base, out_id, out_hdr)
+    let out_addr = vein.abi.cage_addr(ctx.heap_base, out_id)
+    if payload_words > 0 {
+        raw_write_u64(out_addr, 1 + payload_words, 0)
+    }
+    let dst = out_addr + 16
+    if a_bytes > 0 {
+        let src_a = vein.abi.cage_addr(ctx.heap_base, live_a) + 16
+        let _ = SysMem.c_memcpy(dst, src_a, std.ffi.CSize.from_u64(a_bytes))
+    }
+    if b_bytes > 0 {
+        let src_b = vein.abi.cage_addr(ctx.heap_base, live_b) + 16
+        let _ = SysMem.c_memcpy(dst + a_bytes, src_b, std.ffi.CSize.from_u64(b_bytes))
+    }
+    .Some(out_id)
+}
+
+/// Allocates a dynamic JS object (`SHAPE_DYN_OBJECT`) with optional prototype `proto_root` (`MayGC`).
+pub fn js_alloc_dyn_object(
+    mut ctx: vein.abi.VmCtx,
+    proto_root: Option<vein.abi.RootIdx>,
+    flags: u8,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    alloc_record(mut ctx, SHAPE_DYN_OBJECT, flags, 0, proto_root)
+}
+
+priv fn dyn_table_of(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    if obj_id.raw == 0 {
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        return .None
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 {
+        return .None
+    }
+    let ext_id = vein.abi.ObjId { raw: ext_raw }
+    let ehdr = raw_read_header(ctx.heap_base, ext_id)
+    if ehdr.kind() == vein.abi.KIND_RECORD && ehdr.shape_id() == SHAPE_DYN_TABLE && ehdr.aux_len() >= 5 {
+        .Some(ext_id)
+    } else {
+        .None
+    }
+}
+
+priv fn dyn_table_find_key(
+    ctx: vein.abi.VmCtx,
+    tbl_id: vein.abi.ObjId,
+    key_str_id: vein.abi.ObjId,
+) -> Option<u32> needs { std.Unsafe } {
+    let .Some(keys_id) = record_get_slot(ctx, tbl_id, DYN_TBL_KEYS).as_obj() else {
+        return .None
+    }
+    let n = array_len(ctx, keys_id)
+    for i in 0u32..n {
+        if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_str_id) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ensure_dyn_table_rooted(
+    mut ctx: vein.abi.VmCtx,
+    target_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(pre_id) = root_get(ctx, target_root).as_obj() else {
+        return .None
+    }
+    if dyn_table_of(ctx, pre_id) is .Some(existing) {
+        return .Some(existing)
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 5) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+
+    let r_keys = vein.abi.RootIdx { raw: base }
+    let r_vals = vein.abi.RootIdx { raw: base + 1 }
+    let r_kinds = vein.abi.RootIdx { raw: base + 2 }
+    let r_setters = vein.abi.RootIdx { raw: base + 3 }
+    let r_tbl = vein.abi.RootIdx { raw: base + 4 }
+
+    let .Some(k_id) = js_alloc_array_cap(mut ctx, 4) else { return .None }
+    root_set(ctx, r_keys, vein.abi.Val.from_obj(k_id))
+    let .Some(v_id) = js_alloc_array_cap(mut ctx, 4) else { return .None }
+    root_set(ctx, r_vals, vein.abi.Val.from_obj(v_id))
+    let .Some(kd_id) = js_alloc_array_cap(mut ctx, 4) else { return .None }
+    root_set(ctx, r_kinds, vein.abi.Val.from_obj(kd_id))
+    let .Some(s_id) = js_alloc_array_cap(mut ctx, 4) else { return .None }
+    root_set(ctx, r_setters, vein.abi.Val.from_obj(s_id))
+
+    let .Some(tbl_id) = alloc_record(mut ctx, SHAPE_DYN_TABLE, vein.abi.OBJ_FLAG_INIT_DONE, 5, .None) else {
+        return .None
+    }
+    root_set(ctx, r_tbl, vein.abi.Val.from_obj(tbl_id))
+
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_KEYS, root_get(ctx, r_keys))
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_VALS, root_get(ctx, r_vals))
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_KINDS, root_get(ctx, r_kinds))
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_SETTERS, root_get(ctx, r_setters))
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_LEN, vein.abi.box_f64(0.0))
+
+    let .Some(live_target) = root_get(ctx, target_root).as_obj() else {
+        return .None
+    }
+    let .Some(live_tbl) = root_get(ctx, r_tbl).as_obj() else {
+        return .None
+    }
+    let thdr = raw_read_header(ctx.heap_base, live_target)
+    let proto_raw = vein.abi.unpack_lo_u32(thdr.meta_word)
+    let next_hdr = vein.abi.HeapHeader {
+        tag_word: thdr.tag_word,
+        meta_word: vein.abi.pack_u32_pair(proto_raw, live_tbl.raw),
+    }
+    raw_write_header(ctx.heap_base, live_target, next_hdr)
+    .Some(live_tbl)
+}
+
+/// Pure atomic prototype-chain property lookup by string key (`NoGC`, `R04/R10`).
+/// Skips `TDZ_UNINIT` entries and returns `PROP_ACCESSOR` + getter closure without calling JS.
+pub fn js_prop_lookup_str(
+    ctx: vein.abi.VmCtx,
+    start_id: vein.abi.ObjId,
+    key_str_id: vein.abi.ObjId,
+) -> vein.abi.PropDesc needs { std.Unsafe } {
+    if start_id.raw == 0 || key_str_id.raw == 0 {
+        return vein.abi.PropDesc {
+            kind_and_flags: vein.abi.PROP_ABSENT,
+            payload_val: vein.abi.VAL_UNDEFINED_BITS,
+        }
+    }
+    let cur = start_id
+    let hops: u32 = 0
+    while cur.raw != 0 && hops < 256 {
+        let hdr = raw_read_header(ctx.heap_base, cur)
+        if hdr.kind() != vein.abi.KIND_RECORD {
+            return vein.abi.PropDesc {
+                kind_and_flags: vein.abi.PROP_ABSENT,
+                payload_val: vein.abi.VAL_UNDEFINED_BITS,
+            }
+        }
+        if hdr.shape_id() == SHAPE_JSON_OBJECT && hdr.aux_len() == 2 {
+            if record_get_slot(ctx, cur, 0).as_obj() is .Some(jk)
+                && record_get_slot(ctx, cur, 1).as_obj() is .Some(jv)
+            {
+                let n = array_len(ctx, jk)
+                for i in 0u32..n {
+                    if array_get(ctx, jk, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_str_id) {
+                        let v = array_get(ctx, jv, i)
+                        if v.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                            return vein.abi.PropDesc {
+                                kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+                                payload_val: v.bits,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if dyn_table_of(ctx, cur) is .Some(tbl_id) {
+            if dyn_table_find_key(ctx, tbl_id, key_str_id) is .Some(idx) {
+                if record_get_slot(ctx, tbl_id, DYN_TBL_VALS).as_obj() is .Some(vals_id)
+                    && record_get_slot(ctx, tbl_id, DYN_TBL_KINDS).as_obj() is .Some(kinds_id)
+                {
+                    let kf_f = array_get(ctx, kinds_id, idx).as_f64() ?? 0.0
+                    let kf = kf_f.to_u64()
+                    let val = array_get(ctx, vals_id, idx)
+                    let base_kind = kf & 0xff
+                    if base_kind == vein.abi.PROP_ACCESSOR {
+                        return vein.abi.PropDesc {
+                            kind_and_flags: kf,
+                            payload_val: val.bits,
+                        }
+                    }
+                    if base_kind == vein.abi.PROP_DATA && val.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                        return vein.abi.PropDesc {
+                            kind_and_flags: kf,
+                            payload_val: val.bits,
+                        }
+                    }
+                }
+            }
+        }
+        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        hops += 1
+    }
+    vein.abi.PropDesc {
+        kind_and_flags: vein.abi.PROP_ABSENT,
+        payload_val: vein.abi.VAL_UNDEFINED_BITS,
+    }
+}
+
+/// Pure atomic prototype-chain setter/writability lookup by string key (`NoGC`, `R05/R10`).
+pub fn js_prop_lookup_setter_str(
+    ctx: vein.abi.VmCtx,
+    start_id: vein.abi.ObjId,
+    key_str_id: vein.abi.ObjId,
+) -> vein.abi.PropDesc needs { std.Unsafe } {
+    if start_id.raw == 0 || key_str_id.raw == 0 {
+        return vein.abi.PropDesc {
+            kind_and_flags: vein.abi.PROP_ABSENT,
+            payload_val: vein.abi.VAL_UNDEFINED_BITS,
+        }
+    }
+    let cur = start_id
+    let hops: u32 = 0
+    while cur.raw != 0 && hops < 256 {
+        let hdr = raw_read_header(ctx.heap_base, cur)
+        if hdr.kind() != vein.abi.KIND_RECORD {
+            return vein.abi.PropDesc {
+                kind_and_flags: vein.abi.PROP_ABSENT,
+                payload_val: vein.abi.VAL_UNDEFINED_BITS,
+            }
+        }
+        if dyn_table_of(ctx, cur) is .Some(tbl_id) {
+            if dyn_table_find_key(ctx, tbl_id, key_str_id) is .Some(idx) {
+                if record_get_slot(ctx, tbl_id, DYN_TBL_KINDS).as_obj() is .Some(kinds_id)
+                    && record_get_slot(ctx, tbl_id, DYN_TBL_SETTERS).as_obj() is .Some(setters_id)
+                {
+                    let kf_f = array_get(ctx, kinds_id, idx).as_f64() ?? 0.0
+                    let kf = kf_f.to_u64()
+                    let base_kind = kf & 0xff
+                    if base_kind == vein.abi.PROP_ACCESSOR {
+                        let setter_val = array_get(ctx, setters_id, idx)
+                        return vein.abi.PropDesc {
+                            kind_and_flags: kf,
+                            payload_val: setter_val.bits,
+                        }
+                    }
+                    if base_kind == vein.abi.PROP_DATA {
+                        if record_get_slot(ctx, tbl_id, DYN_TBL_VALS).as_obj() is .Some(vals_id) {
+                            let val = array_get(ctx, vals_id, idx)
+                            if val.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                                return vein.abi.PropDesc {
+                                    kind_and_flags: kf,
+                                    payload_val: val.bits,
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        hops += 1
+    }
+    vein.abi.PropDesc {
+        kind_and_flags: vein.abi.PROP_ABSENT,
+        payload_val: vein.abi.VAL_UNDEFINED_BITS,
+    }
+}
+
+priv fn dyn_table_upsert_rooted(
+    mut ctx: vein.abi.VmCtx,
+    target_root: vein.abi.RootIdx,
+    key_root: vein.abi.RootIdx,
+    val_root: vein.abi.RootIdx,
+    setter_root: vein.abi.RootIdx,
+    kind_flags: u64,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+        return false
+    }
+    defer frame_leave(mut ctx, base)
+
+    let r_tbl = vein.abi.RootIdx { raw: base }
+    let r_arr = vein.abi.RootIdx { raw: base + 1 }
+    let r_kind = vein.abi.RootIdx { raw: base + 2 }
+
+    let .Some(tbl_id) = ensure_dyn_table_rooted(mut ctx, target_root) else {
+        return false
+    }
+    root_set(ctx, r_tbl, vein.abi.Val.from_obj(tbl_id))
+
+    let .Some(live_key) = root_get(ctx, key_root).as_obj() else {
+        return false
+    }
+    if dyn_table_find_key(ctx, tbl_id, live_key) is .Some(idx) {
+        if record_get_slot(ctx, tbl_id, DYN_TBL_VALS).as_obj() is .Some(vals_id)
+            && record_get_slot(ctx, tbl_id, DYN_TBL_KINDS).as_obj() is .Some(kinds_id)
+            && record_get_slot(ctx, tbl_id, DYN_TBL_SETTERS).as_obj() is .Some(setters_id)
+        {
+            let _ = array_set(mut ctx, vals_id, idx, root_get(ctx, val_root))
+            let _ = array_set(mut ctx, kinds_id, idx, vein.abi.box_f64(kind_flags.to_f64()))
+            let _ = array_set(mut ctx, setters_id, idx, root_get(ctx, setter_root))
+            return true
+        }
+        return false
+    }
+
+    root_set(ctx, r_kind, vein.abi.box_f64(kind_flags.to_f64()))
+
+    let .Some(t0) = root_get(ctx, r_tbl).as_obj() else { return false }
+    root_set(ctx, r_arr, record_get_slot(ctx, t0, DYN_TBL_KEYS))
+    let .Some(new_k) = js_array_push_rooted(mut ctx, r_arr, key_root) else { return false }
+    let .Some(t1) = root_get(ctx, r_tbl).as_obj() else { return false }
+    let _ = record_set_slot(mut ctx, t1, DYN_TBL_KEYS, vein.abi.Val.from_obj(new_k))
+
+    root_set(ctx, r_arr, record_get_slot(ctx, t1, DYN_TBL_VALS))
+    let .Some(new_v) = js_array_push_rooted(mut ctx, r_arr, val_root) else { return false }
+    let .Some(t2) = root_get(ctx, r_tbl).as_obj() else { return false }
+    let _ = record_set_slot(mut ctx, t2, DYN_TBL_VALS, vein.abi.Val.from_obj(new_v))
+
+    root_set(ctx, r_arr, record_get_slot(ctx, t2, DYN_TBL_KINDS))
+    let .Some(new_kd) = js_array_push_rooted(mut ctx, r_arr, r_kind) else { return false }
+    let .Some(t3) = root_get(ctx, r_tbl).as_obj() else { return false }
+    let _ = record_set_slot(mut ctx, t3, DYN_TBL_KINDS, vein.abi.Val.from_obj(new_kd))
+
+    root_set(ctx, r_arr, record_get_slot(ctx, t3, DYN_TBL_SETTERS))
+    let .Some(new_s) = js_array_push_rooted(mut ctx, r_arr, setter_root) else { return false }
+    let .Some(t4) = root_get(ctx, r_tbl).as_obj() else { return false }
+    let _ = record_set_slot(mut ctx, t4, DYN_TBL_SETTERS, vein.abi.Val.from_obj(new_s))
+
+    let .Some(k_live) = record_get_slot(ctx, t4, DYN_TBL_KEYS).as_obj() else { return false }
+    let new_len = array_len(ctx, k_live)
+    let _ = record_set_slot(mut ctx, t4, DYN_TBL_LEN, vein.abi.box_f64(new_len.to_f64()))
+    true
+}
+
+/// Sets an own data property on `target_root`, enforcing `R05` receiver sealing checks.
+/// Shadowing a writable property inherited from a `SEALED_BUILTIN` prototype succeeds on a plain receiver.
+pub fn js_prop_set_data_rooted(
+    mut ctx: vein.abi.VmCtx,
+    target_root: vein.abi.RootIdx,
+    proto_holder_check: bool,
+    key_root: vein.abi.RootIdx,
+    val_root: vein.abi.RootIdx,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(target_id) = root_get(ctx, target_root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    let .Some(key_id) = root_get(ctx, key_root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    let hdr = raw_read_header(ctx.heap_base, target_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    if (hdr.flags() & vein.abi.OBJ_FLAG_SEALED_BUILTIN) != 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    if proto_holder_check {
+        let desc = js_prop_lookup_setter_str(ctx, target_id, key_id)
+        let base_kind = desc.kind_and_flags & 0xff
+        if base_kind == vein.abi.PROP_ACCESSOR {
+            return false
+        }
+        if base_kind == vein.abi.PROP_DATA && (desc.kind_and_flags & PROP_FLAG_WRITABLE) == 0 {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            return false
+        }
+    }
+
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+        return false
+    }
+    defer frame_leave(mut ctx, base)
+    let r_undef = vein.abi.RootIdx { raw: base }
+    root_set(ctx, r_undef, vein.abi.Val.undefined())
+
+    dyn_table_upsert_rooted(
+        mut ctx,
+        target_root,
+        key_root,
+        val_root,
+        r_undef,
+        vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+    )
+}
+
+/// Defines an own accessor property `(getter_root, setter_root)` on `target_root` (`MayGC`, `R05`).
+/// Fails with `ERR_TYPE_SEALED` when the final target itself is sealed unless `allow_sealed_setup` is true.
+pub fn js_prop_define_accessor_rooted(
+    mut ctx: vein.abi.VmCtx,
+    target_root: vein.abi.RootIdx,
+    key_root: vein.abi.RootIdx,
+    getter_root: vein.abi.RootIdx,
+    setter_root: vein.abi.RootIdx,
+    allow_sealed_setup: bool,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(target_id) = root_get(ctx, target_root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    if !allow_sealed_setup && !check_define_or_delete_target(mut ctx, target_id) {
+        return false
+    }
+    dyn_table_upsert_rooted(
+        mut ctx,
+        target_root,
+        key_root,
+        getter_root,
+        setter_root,
+        vein.abi.PROP_ACCESSOR,
+    )
+}
+
+/// Deletes an own dynamic property from `target_id`, failing with `ERR_TYPE_SEALED` on sealed targets (`NoGC`, `R05`).
+pub fn js_prop_delete(
+    mut ctx: vein.abi.VmCtx,
+    target_id: vein.abi.ObjId,
+    key_str_id: vein.abi.ObjId,
+) -> bool needs { std.Unsafe } {
+    if target_id.raw == 0 || key_str_id.raw == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    if !check_define_or_delete_target(mut ctx, target_id) {
+        return false
+    }
+    let .Some(tbl_id) = dyn_table_of(ctx, target_id) else {
+        return true
+    }
+    let .Some(idx) = dyn_table_find_key(ctx, tbl_id, key_str_id) else {
+        return true
+    }
+    let .Some(keys_id) = record_get_slot(ctx, tbl_id, DYN_TBL_KEYS).as_obj() else { return false }
+    let .Some(vals_id) = record_get_slot(ctx, tbl_id, DYN_TBL_VALS).as_obj() else { return false }
+    let .Some(kinds_id) = record_get_slot(ctx, tbl_id, DYN_TBL_KINDS).as_obj() else { return false }
+    let .Some(setters_id) = record_get_slot(ctx, tbl_id, DYN_TBL_SETTERS).as_obj() else { return false }
+    let n = array_len(ctx, keys_id)
+    let cur = idx
+    while cur + 1 < n {
+        let next = cur + 1
+        let _ = array_set(mut ctx, keys_id, cur, array_get(ctx, keys_id, next))
+        let _ = array_set(mut ctx, vals_id, cur, array_get(ctx, vals_id, next))
+        let _ = array_set(mut ctx, kinds_id, cur, array_get(ctx, kinds_id, next))
+        let _ = array_set(mut ctx, setters_id, cur, array_get(ctx, setters_id, next))
+        cur = next
+    }
+    let new_n = n - 1
+    let kh = raw_read_header(ctx.heap_base, keys_id)
+    let vh = raw_read_header(ctx.heap_base, vals_id)
+    let kdh = raw_read_header(ctx.heap_base, kinds_id)
+    let sh = raw_read_header(ctx.heap_base, setters_id)
+    raw_write_header(ctx.heap_base, keys_id, kh.with_aux_len(new_n))
+    raw_write_header(ctx.heap_base, vals_id, vh.with_aux_len(new_n))
+    raw_write_header(ctx.heap_base, kinds_id, kdh.with_aux_len(new_n))
+    raw_write_header(ctx.heap_base, setters_id, sh.with_aux_len(new_n))
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_LEN, vein.abi.box_f64(new_n.to_f64()))
+    true
+}
+
+/// Sets the prototype of `target_id` and bumps `ctx.proto_epoch`, failing on sealed targets (`NoGC`, `R05`).
+pub fn js_set_prototype_of(
+    mut ctx: vein.abi.VmCtx,
+    target_id: vein.abi.ObjId,
+    proto_id: vein.abi.ObjId,
+) -> bool needs { std.Unsafe } {
+    if target_id.raw == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    if !check_define_or_delete_target(mut ctx, target_id) {
+        return false
+    }
+    let hdr = raw_read_header(ctx.heap_base, target_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return false
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    raw_write_header(
+        ctx.heap_base,
+        target_id,
+        vein.abi.HeapHeader {
+            tag_word: hdr.tag_word,
+            meta_word: vein.abi.pack_u32_pair(proto_id.raw, ext_raw),
+        },
+    )
+    ctx.proto_epoch += 1
+    true
+}
+
+/// Implements JS strict equality (`===`), handling `NaN`, `-0 === +0`, and UTF-8 string contents (`NoGC`).
+pub fn js_strict_eq(ctx: vein.abi.VmCtx, a: vein.abi.Val, b: vein.abi.Val) -> bool needs { std.Unsafe } {
+    if a.is_f64() && b.is_f64() {
+        let fa = a.as_f64() ?? std.f64.NAN
+        let fb = b.as_f64() ?? std.f64.NAN
+        return fa == fb
+    }
+    if a.as_obj() is .Some(ia) && b.as_obj() is .Some(ib) {
+        if ia == ib {
+            return true
+        }
+        if ia.raw != 0 && ib.raw != 0 {
+            let ah = raw_read_header(ctx.heap_base, ia)
+            let bh = raw_read_header(ctx.heap_base, ib)
+            if ah.kind() == vein.abi.KIND_STRING && bh.kind() == vein.abi.KIND_STRING {
+                return string_equals(ctx, ia, ib)
+            }
+        }
+        return false
+    }
+    a.bits == b.bits
+}
+
+/// Implements JS `ToBoolean` (`NoGC`).
+pub fn js_to_boolean(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> bool needs { std.Unsafe } {
+    match v.classify() {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .ArrayHole => false,
+        .TdzUninit => false,
+        .Invalid(_) => false,
+        .Symbol(_) => true,
+        .F64 { bits } => {
+            let f = std.f64.from_bits(bits)
+            !f.is_nan() && f != 0.0
+        }
+        .Obj(id) => {
+            if id.raw == 0 {
+                return false
+            }
+            let hdr = raw_read_header(ctx.heap_base, id)
+            if hdr.kind() == vein.abi.KIND_STRING {
+                hdr.aux_len() > 0
+            } else {
+                true
+            }
+        }
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d || b == 0x0b || b == 0x0c
+}
+
+/// Implements JS `ToNumber` for primitive values without invoking JS callbacks (`NoGC`).
+pub fn js_to_number(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> vein.abi.Val needs { std.Unsafe } {
+    match v.classify() {
+        .F64 { .. } => v,
+        .Undefined => vein.abi.Val { bits: vein.abi.CANON_NAN_BITS },
+        .Null => vein.abi.box_f64(0.0),
+        .Bool(b) => vein.abi.box_f64(if b { 1.0 } else { 0.0 }),
+        .ArrayHole => vein.abi.Val { bits: vein.abi.CANON_NAN_BITS },
+        .TdzUninit => vein.abi.Val { bits: vein.abi.CANON_NAN_BITS },
+        .Invalid(_) => vein.abi.Val { bits: vein.abi.CANON_NAN_BITS },
+        .Symbol(_) => {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            vein.abi.Val { bits: vein.abi.CANON_NAN_BITS }
+        }
+        .Obj(id) => {
+            if id.raw == 0 {
+                return vein.abi.box_f64(0.0)
+            }
+            let hdr = raw_read_header(ctx.heap_base, id)
+            if hdr.kind() != vein.abi.KIND_STRING {
+                return vein.abi.Val { bits: vein.abi.CANON_NAN_BITS }
+            }
+            let bytes = string_copy_utf8(ctx, id)
+            let n = bytes.len()
+            let lo: u64 = 0
+            while lo < n && is_ascii_ws(bytes[lo]) {
+                lo += 1
+            }
+            let hi = n
+            while hi > lo && is_ascii_ws(bytes[hi - 1]) {
+                hi -= 1
+            }
+            if lo == hi {
+                return vein.abi.box_f64(0.0)
+            }
+            let slice = bytes.view_of()[lo..hi]
+            let s = std.text.from_utf8_lossy(slice)
+            if s == "Infinity" || s == "+Infinity" {
+                return vein.abi.box_f64(std.f64.INFINITY)
+            }
+            if s == "-Infinity" {
+                return vein.abi.box_f64(std.f64.NEG_INFINITY)
+            }
+            let num = try {
+                std.num.parse_f64_bytes(slice)?
+            } catch {
+                std.Malformed { .. } => std.f64.NAN,
+            }
+            vein.abi.box_f64(num)
+        }
+    }
+}
+
+/// Classifies `v` into a `TYPEOF_*` tag constant (`NoGC`).
+pub fn js_typeof_tag(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> u32 needs { std.Unsafe } {
+    match v.classify() {
+        .Undefined => TYPEOF_UNDEFINED,
+        .ArrayHole => TYPEOF_UNDEFINED,
+        .TdzUninit => TYPEOF_UNDEFINED,
+        .Invalid(_) => TYPEOF_UNDEFINED,
+        .Null => TYPEOF_OBJECT,
+        .Bool(_) => TYPEOF_BOOLEAN,
+        .F64 { .. } => TYPEOF_NUMBER,
+        .Symbol(_) => TYPEOF_SYMBOL,
+        .Obj(id) => {
+            if id.raw == 0 {
+                return TYPEOF_OBJECT
+            }
+            let hdr = raw_read_header(ctx.heap_base, id)
+            if hdr.kind() == vein.abi.KIND_STRING {
+                return TYPEOF_STRING
+            }
+            if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_CLOSURE {
+                return TYPEOF_FUNCTION
+            }
+            TYPEOF_OBJECT
+        }
+    }
+}
+
+/// Allocates the JS `typeof` result string (`"undefined"`, `"number"`, `"function"`, etc.) (`MayGC`).
+pub fn js_typeof_str(mut ctx: vein.abi.VmCtx, v_root: vein.abi.RootIdx) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let tag = js_typeof_tag(ctx, root_get(ctx, v_root))
+    if tag == TYPEOF_UNDEFINED {
+        return alloc_string(mut ctx, b"undefined", 9)
+    }
+    if tag == TYPEOF_BOOLEAN {
+        return alloc_string(mut ctx, b"boolean", 7)
+    }
+    if tag == TYPEOF_NUMBER {
+        return alloc_string(mut ctx, b"number", 6)
+    }
+    if tag == TYPEOF_STRING {
+        return alloc_string(mut ctx, b"string", 6)
+    }
+    if tag == TYPEOF_SYMBOL {
+        return alloc_string(mut ctx, b"symbol", 6)
+    }
+    if tag == TYPEOF_FUNCTION {
+        return alloc_string(mut ctx, b"function", 8)
+    }
+    alloc_string(mut ctx, b"object", 6)
+}
+
+priv fn escape_l2_json_str(bytes: [u8]) -> str {
+    let out = "\""
+    let hex: [u8] = "0123456789abcdef"
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b == 0x22 {
+            out.push("\\\"")
+            i += 1
+        } else if b == 0x5c {
+            out.push("\\\\")
+            i += 1
+        } else if b == 0x0a {
+            out.push("\\n")
+            i += 1
+        } else if b == 0x0d {
+            out.push("\\r")
+            i += 1
+        } else if b == 0x09 {
+            out.push("\\t")
+            i += 1
+        } else if b < 0x20 {
+            out.push("\\u00")
+            out.push(std.text.from_utf8_lossy([hex[(b >> 4).to_u64()], hex[(b & 0x0f).to_u64()]]))
+            i += 1
+        } else {
+            let start = i
+            while i < n && bytes[i] >= 0x20 && bytes[i] != 0x22 && bytes[i] != 0x5c {
+                i += 1
+            }
+            out.push(std.text.from_utf8_lossy(bytes[start..i]))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Formats a runtime `Val` into canonical L2 differential observation JSON (`NoGC`, §4.3.3).
+pub fn js_format_l2_val(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> str needs { std.Unsafe } {
+    match v.classify() {
+        .F64 { bits } => {
+            let f = std.f64.from_bits(bits)
+            let repr = if bits == NEG_ZERO_BITS {
+                "-0"
+            } else if f.is_nan() {
+                "NaN"
+            } else if f == std.f64.INFINITY {
+                "+Infinity"
+            } else if f == std.f64.NEG_INFINITY {
+                "-Infinity"
+            } else if f == 0.0 {
+                "0"
+            } else if f.trunc() == f && f >= -9_007_199_254_740_991.0 && f <= 9_007_199_254_740_991.0 {
+                "${f.to_i64()}"
+            } else {
+                "$f"
+            }
+            "{\"t\":\"num\",\"v\":\"$repr\"}"
+        }
+        .Bool(b) => if b { "{\"t\":\"bool\",\"v\":true}" } else { "{\"t\":\"bool\",\"v\":false}" },
+        .Null => "{\"t\":\"null\"}",
+        .Undefined => "{\"t\":\"undef\"}",
+        .ArrayHole => "{\"t\":\"hole\"}",
+        .TdzUninit => "{\"t\":\"tdz\"}",
+        .Symbol(sym) => "{\"t\":\"sym\",\"id\":${sym.raw}}",
+        .Invalid(bits) => "{\"t\":\"invalid\",\"bits\":$bits}",
+        .Obj(id) => {
+            if id.raw == 0 {
+                return "{\"t\":\"null\"}"
+            }
+            let hdr = raw_read_header(ctx.heap_base, id)
+            if hdr.kind() == vein.abi.KIND_STRING {
+                let bytes = string_copy_utf8(ctx, id)
+                let esc = escape_l2_json_str(bytes.view_of())
+                return "{\"t\":\"str\",\"v\":$esc}"
+            }
+            if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_CLOSURE {
+                return "{\"t\":\"fn\",\"id\":0}"
+            }
+            "{\"t\":\"obj\",\"id\":0}"
+        }
+    }
+}
