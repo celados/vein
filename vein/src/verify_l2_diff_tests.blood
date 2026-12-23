@@ -1,0 +1,1323 @@
+namespace vein.verify
+
+priv struct DiffCase {
+    pub name: str
+    pub files: Vec<(str, str)>
+    pub entry_file: str
+    pub compare_node: bool
+    pub expect_throw_kind: Option<str>
+}
+
+priv fn node_l2_runner_script() -> str {
+    r#"import { pathToFileURL } from "node:url";
+
+const origLog = console.log;
+let capturedLogs = [];
+
+function errKindOf(v) {
+  if (v instanceof TypeError) return "TypeError";
+  if (v instanceof RangeError) return "RangeError";
+  if (v instanceof SyntaxError) return "SyntaxError";
+  if (v instanceof ReferenceError) return "ReferenceError";
+  if (v instanceof Error) return "Error";
+  return "UserThrow";
+}
+
+function formatVal(root, seen) {
+  if (typeof root === "number") {
+    let repr;
+    if (Object.is(root, -0)) repr = "-0";
+    else if (Number.isNaN(root)) repr = "NaN";
+    else if (root === Infinity) repr = "+Infinity";
+    else if (root === -Infinity) repr = "-Infinity";
+    else repr = String(root);
+    return `{"t":"num","v":${JSON.stringify(repr)}}`;
+  }
+  if (typeof root === "boolean") {
+    return root ? '{"t":"bool","v":true}' : '{"t":"bool","v":false}';
+  }
+  if (root === null) return '{"t":"null"}';
+  if (root === undefined) return '{"t":"undef"}';
+  if (typeof root === "string") return `{"t":"str","v":${JSON.stringify(root)}}`;
+  if (typeof root === "symbol") return '{"t":"sym","id":0}';
+  if (typeof root === "function") {
+    if (seen.has(root)) return `{"t":"ref","id":${seen.get(root)}}`;
+    const id = seen.size;
+    seen.set(root, id);
+    return `{"t":"fn","id":${id}}`;
+  }
+  if (typeof root === "object") {
+    if (seen.has(root)) return `{"t":"ref","id":${seen.get(root)}}`;
+    const id = seen.size;
+    seen.set(root, id);
+    if (root instanceof Error) {
+      const k = errKindOf(root);
+      const m = String(root.message ?? "");
+      return `{"t":"err","id":${id},"kind":${JSON.stringify(k)},"msg":${JSON.stringify(m)}}`;
+    }
+    if (Array.isArray(root)) {
+      const parts = [];
+      for (let i = 0; i < root.length; i++) {
+        if (Object.prototype.hasOwnProperty.call(root, i)) {
+          parts.push(formatVal(root[i], seen));
+        } else {
+          parts.push('{"t":"hole"}');
+        }
+      }
+      return `{"t":"arr","id":${id},"elems":[${parts.join(",")}]}`;
+    }
+    const keys = Object.keys(root);
+    const props = [];
+    for (const k of keys) {
+      const desc = Object.getOwnPropertyDescriptor(root, k);
+      if (desc && "value" in desc) {
+        props.push(`[${JSON.stringify(k)},${formatVal(desc.value, seen)}]`);
+      }
+    }
+    return `{"t":"obj","id":${id},"props":[${props.join(",")}]}`;
+  }
+  return '{"t":"undef"}';
+}
+
+async function runOne(entryPath) {
+  capturedLogs = [];
+  console.log = (...args) => {
+    for (const a of args) capturedLogs.push(a);
+  };
+  let statusOk = true;
+  let thrown = undefined;
+  try {
+    await import(pathToFileURL(entryPath).href);
+    for (let t = 0; t < 16; t++) {
+      await Promise.resolve();
+    }
+  } catch (e) {
+    statusOk = false;
+    thrown = e;
+  } finally {
+    console.log = origLog;
+  }
+  const seen = new Map();
+  let out = "{";
+  if (statusOk) {
+    out += '"status":"ok","value":{"t":"undef"}';
+  } else {
+    const k = errKindOf(thrown);
+    out += `"status":"throw","error":{"kind":${JSON.stringify(k)},"value":${formatVal(thrown, seen)}}`;
+  }
+  out += ',"logs":[';
+  for (let i = 0; i < capturedLogs.length; i++) {
+    if (i > 0) out += ",";
+    out += formatVal(capturedLogs[i], seen);
+  }
+  out += "]}";
+  return out;
+}
+
+const entries = process.argv.slice(2);
+for (const ep of entries) {
+  const line = await runOne(ep);
+  process.stdout.write(line + "\n");
+}
+"#
+}
+
+priv fn normalize_obs_for_node(obs: str) -> str {
+    let bytes: [u8] = obs
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    let pat: [u8] = "\"msg\":\""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let matched = if i + pat.len() <= bytes.len() {
+            let ok = true
+            for j in 0u64..pat.len() {
+                if bytes[i + j] != pat[j] {
+                    ok = false
+                    break
+                }
+            }
+            ok
+        } else {
+            false
+        }
+        if matched {
+            for j in 0u64..pat.len() {
+                out.push(pat[j])
+            }
+            out.push(42u8)
+            i += pat.len()
+            while i < bytes.len() {
+                if bytes[i] == 92u8 && i + 1 < bytes.len() {
+                    i += 2
+                } else if bytes[i] == 34u8 {
+                    out.push(34u8)
+                    i += 1
+                    break
+                } else {
+                    i += 1
+                }
+            }
+        } else {
+            out.push(bytes[i])
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn run_node_batch(
+    runner_path: str,
+    entry_paths: Vec<str>,
+) -> Result<Vec<str>, str> needs { std.sys.Process } {
+    let args: Vec<str> = [runner_path.clone()]
+    for ep in entry_paths {
+        args.push(ep.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "node",
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn node")
+    }
+    match res.status {
+        .Code { code } if code == 0 => {
+            let raw_lines = res.stdout.lines()
+            let out: Vec<str> = []
+            for ln in raw_lines {
+                let t = ln.trim()
+                if t.len() > 0 {
+                    out.push(t)
+                }
+            }
+            .Ok(out)
+        }
+        _ => .Err("node batch runner failed: ${res.stderr}")
+    }
+}
+
+priv fn run_diff_batch(
+    batch_name: str,
+    cases: Vec<DiffCase>,
+    work_dir: str,
+    rt_lib: str,
+    runner_path: str,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let batch_dir = std.path.join(work_dir, batch_name)
+    try {
+        std.sys.Fs.make_dir_all(batch_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create batch dir $batch_dir")
+    }
+
+    let entry_paths: Vec<str> = []
+    let node_entry_paths: Vec<str> = []
+    let node_case_indices: Vec<u64> = []
+    let progs: Vec<vein.ir.MirProgram> = []
+    let vm_obs_list: Vec<str> = []
+
+    for ci in 0u64..cases.len() {
+        let c = cases[ci]
+        let cdir = std.path.join(batch_dir, "c_$ci")
+        try {
+            std.sys.Fs.make_dir_all(cdir)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to create case dir $cdir")
+        }
+        for (rel, content) in c.files {
+            let fpath = std.path.join(cdir, rel)
+            let par_opt: Option<str> = try { .Some(std.path.parent(fpath)?) } catch { std.NotFound { .. } => .None }
+            if par_opt is .Some(par) && par.len() > 0 {
+                try {
+                    std.sys.Fs.make_dir_all(par)?
+                } catch {
+                    std.sys.IoError { .. } => return .Err("failed to create parent dir $par")
+                }
+            }
+            try {
+                std.sys.write_text(fpath, content)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to write $fpath")
+            }
+        }
+        let ep = std.path.join(cdir, c.entry_file)
+        entry_paths.push(ep.clone())
+        if c.compare_node {
+            node_entry_paths.push(ep.clone())
+            node_case_indices.push(ci)
+        }
+
+        let linked = match vein.fe.check_entry_file(ep) {
+            .Ok(lp) => lp,
+            .Err(diag) => return .Err("frontend error in ${c.name}: ${vein.fe.format_diag(diag)}"),
+        }
+        let prog = match vein.ir.lower_linked_program(move linked) {
+            .Ok(p) => p,
+            .Err(e) => return .Err("lowering error in ${c.name}: $e"),
+        }
+        let vm = vein.ir.MirVm.new(prog)
+        let vm_out = vein.ir.run_mir_program(mut vm, prog)
+        let vm_obs = vein.ir.format_l2_observation(vm, vm_out)
+        vm_obs_list.push(vm_obs)
+        progs.push(move prog)
+    }
+
+    let ll_dual = match vein.emit.emit_aot_batch_dual_ll(progs) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("emit_aot_batch_dual_ll failed in $batch_name: $e"),
+    }
+    let ll_path = std.path.join(batch_dir, "batch_dual.ll")
+    let bin_path = std.path.join(batch_dir, "batch_dual")
+    try {
+        std.sys.write_text(ll_path, ll_dual)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write batch .ll file")
+    }
+    if vein.emit.link_native_pie([ll_path], rt_lib, "", bin_path, false) is .Err(e) {
+        return .Err("link dual batch $batch_name failed: $e")
+    }
+
+    let run_d = match vein.emit.run_native_binary(bin_path, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("run dual batch $batch_name failed: $e"),
+    }
+    if run_d.exit_code != 0 || run_d.signaled != 0 {
+        return .Err("dual batch $batch_name exited code=${run_d.exit_code} sig=${run_d.signaled} stderr=${run_d.stderr}")
+    }
+
+    let aot_n_lines: Vec<str> = []
+    let aot_s_lines: Vec<str> = []
+    let raw_idx: u64 = 0
+    for ln in run_d.stdout.lines() {
+        let t = ln.trim()
+        if t.len() > 0 {
+            if (raw_idx & 1) == 0 {
+                aot_n_lines.push(t)
+            } else {
+                aot_s_lines.push(t)
+            }
+            raw_idx += 1
+        }
+    }
+    if aot_n_lines.len() != cases.len() || aot_s_lines.len() != cases.len() {
+        return .Err("batch $batch_name line count mismatch: cases=${cases.len()} normal=${aot_n_lines.len()} stress=${aot_s_lines.len()}")
+    }
+
+    let node_lines: Vec<str> = if node_entry_paths.len() > 0 {
+        match run_node_batch(runner_path, node_entry_paths) {
+            .Ok(ls) => ls,
+            .Err(e) => return .Err("node batch $batch_name failed: $e"),
+        }
+    } else {
+        []
+    }
+    if node_lines.len() != node_case_indices.len() {
+        return .Err("node batch $batch_name line count mismatch: expected=${node_case_indices.len()} got=${node_lines.len()}")
+    }
+
+    let node_cursor: u64 = 0
+    for ci in 0u64..cases.len() {
+        let c = cases[ci]
+        let vm_o = vm_obs_list[ci]
+        let an_o = aot_n_lines[ci]
+        let as_o = aot_s_lines[ci]
+        if vm_o != an_o || an_o != as_o {
+            let repro_dir = std.path.join(batch_dir, "repro_fail_$ci")
+            let _ = vein.emit.write_repro_bundle(entry_paths[ci], repro_dir, rt_lib)
+            return .Err("3-way Vein mismatch in ${c.name} (repro at $repro_dir):\n  VM:     $vm_o\n  AOT_N:  $an_o\n  AOT_S:  $as_o")
+        }
+        if c.expect_throw_kind is .Some(ek) {
+            let needle = "\"kind\":\"$ek\""
+            if !vm_o.contains("\"status\":\"throw\"") || !vm_o.contains(needle) {
+                let repro_dir = std.path.join(batch_dir, "repro_fail_$ci")
+                let _ = vein.emit.write_repro_bundle(entry_paths[ci], repro_dir, rt_lib)
+                return .Err("expected throw kind $ek in ${c.name} (repro at $repro_dir), got: $vm_o")
+            }
+        }
+        if c.compare_node {
+            let no_o = node_lines[node_cursor]
+            node_cursor += 1
+            let n_vm = normalize_obs_for_node(vm_o)
+            let n_no = normalize_obs_for_node(no_o)
+            if n_vm != n_no {
+                let repro_dir = std.path.join(batch_dir, "repro_fail_$ci")
+                let _ = vein.emit.write_repro_bundle(entry_paths[ci], repro_dir, rt_lib)
+                return .Err("4-way Node mismatch in ${c.name} (repro at $repro_dir):\n  NODE:   $no_o\n  VM:     $vm_o\n  AOT_N:  $an_o\n  AOT_S:  $as_o")
+            }
+        }
+    }
+
+    .Ok(cases.len())
+}
+
+priv fn single_ts(name: str, src: str) -> DiffCase {
+    DiffCase {
+        name: name.clone(),
+        files: [("entry.ts", src.clone())],
+        entry_file: "entry.ts",
+        compare_node: true,
+        expect_throw_kind: .None,
+    }
+}
+
+priv fn single_ts_vein_throw(name: str, src: str, kind: str) -> DiffCase {
+    DiffCase {
+        name: name.clone(),
+        files: [("entry.ts", src.clone())],
+        entry_file: "entry.ts",
+        compare_node: false,
+        expect_throw_kind: .Some(kind.clone()),
+    }
+}
+
+priv fn build_suite_a_cases() -> Vec<DiffCase> {
+    let cases: Vec<DiffCase> = []
+
+    cases.push(single_ts(
+        "r07_utf16_astral_and_ops",
+        r#"const s: string = "a😀b";
+console.log(s.length, s.charCodeAt(0), s.charCodeAt(1), s.charCodeAt(2), s.charCodeAt(3));
+console.log(s.codePointAt(0), s.codePointAt(1), s.codePointAt(2), s.codePointAt(3));
+console.log(s.slice(0, 1), s.slice(1, 3), s.slice(3), s.substring(3, 1));
+console.log(s.indexOf("😀"), s.indexOf("b"), s.includes("😀"), s.startsWith("a"), s.endsWith("b"));
+console.log("  hi  ".trim(), "a,b,c".split(","), "ab".repeat(3), "AbC".toLowerCase(), "AbC".toUpperCase());
+console.log(String.fromCharCode(65, 66), String.fromCodePoint(65, 0x1f600));
+console.log("😀" < "\uE000", "😀x".slice(1).toWellFormed());
+const big: string = "0123456789abcdef".repeat(5) + "😀" + "0123456789abcdef".repeat(3);
+console.log(big.length, big.charCodeAt(80), big.codePointAt(80), big.slice(79, 83));
+"#,
+    ))
+
+    cases.push(single_ts(
+        "r08_json_parse_stringify_reviver_replacer",
+        r#"const obj = { a: 1, b: -0, c: undefined, d: [1, undefined, NaN, Infinity, -Infinity] };
+console.log(JSON.stringify(obj));
+console.log(JSON.stringify({ x: 1, y: 2, z: 3 }, ["z", "x"], 2));
+console.log(JSON.stringify({ a: 2, b: 3 }, (k: string, v: any) => (typeof v === "number" ? v * 10 : v), ".."));
+const withToJson = { v: 7, toJSON() { return { wrapped: this.v + 1 }; } };
+console.log(JSON.stringify(withToJson));
+const protoTj = { get toJSON() { return function(this: any) { return this.k * 2; }; } };
+const instTj = Object.create(protoTj);
+instTj.k = 9;
+console.log(JSON.stringify(instTj));
+const fnTj: any = () => 1;
+fnTj.toJSON = () => "fn-json";
+console.log(JSON.stringify(fnTj));
+const shared = { u: 1 };
+console.log(JSON.stringify([shared, shared]), JSON.stringify([1, , 3]));
+const parsed = JSON.parse('{"a":1,"b":[2,3],"c":"hi"}', (k: string, v: any) => (k === "a" ? v + 100 : v));
+console.log(parsed);
+const dup = JSON.parse('{"b":1,"a":2,"b":3}');
+console.log(Object.keys(dup), dup.b);
+console.log(JSON.parse("1e400"), JSON.parse("-1e400"), JSON.parse("-0"));
+const protoParsed = JSON.parse('{"__proto__":42,"ok":1}');
+console.log(Object.hasOwn(protoParsed, "__proto__"), protoParsed["__proto__"], protoParsed.ok);
+let badParseKind = "none";
+try { JSON.parse("{bad"); } catch (e: any) { badParseKind = e instanceof SyntaxError ? "SyntaxError" : "other"; }
+let trailingKind = "none";
+try { JSON.parse("123 trailing"); } catch (e: any) { trailingKind = e instanceof SyntaxError ? "SyntaxError" : "other"; }
+console.log(badParseKind, trailingKind);
+const cyc: any = { n: 1 };
+cyc.self = cyc;
+let cycKind = "none";
+try { JSON.stringify(cyc); } catch (e: any) { cycKind = e instanceof TypeError ? "TypeError" : "other"; }
+console.log(cycKind);
+"#,
+    ))
+
+    cases.push(DiffCase {
+        name: "r09_esm_live_bindings_and_namespace",
+        files: [
+            (
+                "counter.ts",
+                r#"export let count: number = 10;
+export function inc(d: number): number {
+  count = count + d;
+  return count;
+}
+export const label: string = "ctr";
+"#,
+            ),
+            (
+                "reexport.ts",
+                r#"export { count as aliasCount, inc } from "./counter.ts";
+export * from "./counter.ts";
+"#,
+            ),
+            (
+                "entry.ts",
+                r#"import { count, inc } from "./counter.ts";
+import { aliasCount } from "./reexport.ts";
+import * as ns from "./reexport.ts";
+console.log(count, aliasCount, ns.count, ns.label);
+inc(5);
+console.log(count, aliasCount, ns.count);
+inc(7);
+console.log(count, aliasCount, ns.count);
+"#,
+            ),
+        ],
+        entry_file: "entry.ts",
+        compare_node: true,
+        expect_throw_kind: .None,
+    })
+
+    cases.push(DiffCase {
+        name: "r09_esm_circular_hoist_and_tdz",
+        files: [
+            (
+                "a.ts",
+                r#"import { bVal, getB } from "./b.ts";
+export function getA(): number { return 100; }
+export let aVal: number = 1;
+let tdzHit = false;
+try {
+  const _x = bVal;
+} catch (e: any) {
+  tdzHit = e instanceof ReferenceError;
+}
+export const reportA = [getB(), tdzHit, aVal];
+"#,
+            ),
+            (
+                "b.ts",
+                r#"import { getA, aVal } from "./a.ts";
+export function getB(): number { return getA() + 23; }
+let sawA = "ok";
+try {
+  const _v = aVal;
+  sawA = "val:" + _v;
+} catch (e: any) {
+  sawA = e instanceof ReferenceError ? "tdz" : "other";
+}
+export let bVal: number = 2;
+export const reportB = [sawA, bVal];
+"#,
+            ),
+            (
+                "entry.ts",
+                r#"import { reportA } from "./a.ts";
+import { reportB } from "./b.ts";
+console.log(reportA, reportB);
+"#,
+            ),
+        ],
+        entry_file: "entry.ts",
+        compare_node: true,
+        expect_throw_kind: .None,
+    })
+
+    cases.push(DiffCase {
+        name: "r09_cjs_lazy_cache_and_rollback",
+        files: [
+            (
+                "flaky.cjs",
+                r#"globalThis.__cjsAttempts = (globalThis.__cjsAttempts || 0) + 1;
+if (globalThis.__cjsAttempts === 1) {
+  throw new Error("first-fail");
+}
+module.exports = { attempt: globalThis.__cjsAttempts, tag: "ok" };
+"#,
+            ),
+            (
+                "entry.cjs",
+                r#"const log = [];
+log.push("before");
+let failed = false;
+try {
+  require("./flaky.cjs");
+} catch (e) {
+  failed = true;
+  log.push("caught:" + e.message);
+}
+const r1 = require("./flaky.cjs");
+const r2 = require("./flaky.cjs");
+console.log(log, failed, r1.attempt, r1.tag, r1 === r2);
+"#,
+            ),
+        ],
+        entry_file: "entry.cjs",
+        compare_node: true,
+        expect_throw_kind: .None,
+    })
+
+    cases.push(DiffCase {
+        name: "r09_cjs_conditional_and_cyclic",
+        files: [
+            (
+                "side.cjs",
+                r#"globalThis.__sideRan = true;
+module.exports = { ran: true };
+"#,
+            ),
+            (
+                "ca.cjs",
+                r#"exports.step = 1;
+const cb = require("./cb.cjs");
+exports.fromB = cb.seenA;
+exports.step = 2;
+"#,
+            ),
+            (
+                "cb.cjs",
+                r#"const ca = require("./ca.cjs");
+module.exports = { seenA: ca.step };
+"#,
+            ),
+            (
+                "entry.cjs",
+                r#"if (false) {
+  require("./side.cjs");
+}
+const ca = require("./ca.cjs");
+console.log(Boolean(globalThis.__sideRan), ca.step, ca.fromB);
+"#,
+            ),
+        ],
+        entry_file: "entry.cjs",
+        compare_node: true,
+        expect_throw_kind: .None,
+    })
+
+    cases.push(single_ts(
+        "r10_promise_thenable_assimilation_order",
+        r#"const trace: string[] = [];
+const nested = {
+  then(resolve: any) {
+    trace.push("nested:then");
+    resolve(77);
+  }
+};
+const outer = {
+  get then() {
+    trace.push("outer:get_then");
+    return function(resolve: any) {
+      trace.push("outer:call_then");
+      resolve(nested);
+    };
+  }
+};
+const p = Promise.resolve(outer);
+trace.push("after_sync");
+p.then((v: number) => {
+  trace.push("resolved:" + v);
+  console.log(trace);
+});
+"#,
+    ))
+
+    cases.push(single_ts(
+        "r10_for_of_iterator_close",
+        r#"const events: string[] = [];
+function makeIter(tag: string, throwInReturn: boolean, badReturn: boolean) {
+  return {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          i += 1;
+          if (i <= 4) return { value: i * 10, done: false };
+          return { value: undefined, done: true };
+        },
+        return() {
+          events.push("close:" + tag);
+          if (throwInReturn) throw new Error("close-err:" + tag);
+          if (badReturn) return 123 as any;
+          return { value: undefined, done: true };
+        }
+      };
+    }
+  };
+}
+
+for (const v of makeIter("brk", false, false)) {
+  events.push("v:" + v);
+  if (v === 20) break;
+}
+
+function retTest(): number {
+  for (const v of makeIter("ret", false, false)) {
+    events.push("rv:" + v);
+    if (v === 10) return 99;
+  }
+  return 0;
+}
+events.push("retRes:" + retTest());
+
+try {
+  for (const v of makeIter("thr", true, false)) {
+    events.push("tv:" + v);
+    throw new Error("body-err");
+  }
+} catch (e: any) {
+  events.push("caught:" + e.message);
+}
+
+outer: for (let o = 0; o < 2; o++) {
+  for (const v of makeIter("lbl" + o, false, false)) {
+    events.push("lv:" + o + ":" + v);
+    continue outer;
+  }
+}
+
+let badRetKind = "none";
+try {
+  for (const _v of makeIter("bad", false, true)) {
+    break;
+  }
+} catch (e: any) {
+  badRetKind = e instanceof TypeError ? "TypeError" : "other";
+}
+console.log(events, badRetKind);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "r04_classes_inheritance_private_and_override",
+        r#"class Base {
+  a: number = 1;
+  #secret: number = 40;
+  constructor(x: number) {
+    this.a = this.a + x;
+  }
+  getSecret(): number {
+    return this.#secret + this.a;
+  }
+}
+class Mid extends Base {
+  b: number = 10;
+  constructor(x: number, y: number) {
+    super(x);
+    this.b = this.b + y;
+  }
+  sum(): number {
+    return this.a + this.b + this.getSecret();
+  }
+}
+class Leaf extends Mid {
+  c: number = 5;
+  constructor(x: number, y: number) {
+    super(x, y);
+  }
+}
+class OverrideCtor {
+  x: number = 1;
+  constructor() {
+    return { overridden: 777 } as any;
+  }
+}
+const inst = new Leaf(2, 3);
+console.log(inst.a, inst.b, inst.c, inst.getSecret(), inst.sum());
+console.log(Object.keys(inst), JSON.stringify(inst));
+console.log(new OverrideCtor());
+"#,
+    ))
+
+    cases.push(single_ts(
+        "r05_reflect_set_receiver_forwarding",
+        r#"const log: any[] = [];
+const proto = {
+  set x(v: number) {
+    log.push([this.tag, v]);
+    this.stored = v;
+  }
+};
+const target: any = Object.create(proto);
+target.tag = "target";
+const receiver: any = { tag: "receiver", stored: 0 };
+const ok = Reflect.set(target, "x", 55, receiver);
+console.log(ok, log, receiver.stored, Object.hasOwn(target, "stored"));
+"#,
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "r05_sealed_builtin_mutation_throws_typeerror",
+        r#"Object.prototype.injected = 1;
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts(
+        "r05_open_obj_shadow_and_class_dynamic_tail",
+        r#"const o: any = {};
+o.toString = 4;
+const q: any = {};
+const ok = Reflect.set(Object.prototype, "toString", 6, q);
+class Box {
+  x: number = 10;
+  m(): number { return this.x; }
+}
+const b: any = new Box();
+b.extra = 99;
+console.log(o.toString, ok, q.toString, b.m(), b.extra);
+"#,
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "r05_sealed_class_delete_declared_field_throws_typeerror",
+        r#"class Point {
+  x: number = 1;
+  y: number = 2;
+}
+const p: any = new Point();
+delete p.x;
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "r05_sealed_class_proto_delete_method_throws_typeerror",
+        r#"class Point {
+  m(): number { return 1; }
+}
+delete (Point.prototype as any).m;
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts(
+        "f05_five_state_try_catch_finally",
+        r#"const trace: string[] = [];
+function f1(): number {
+  try {
+    trace.push("f1:try");
+    return 1;
+  } finally {
+    trace.push("f1:fin");
+    return 2;
+  }
+}
+function f2(): number {
+  try {
+    try {
+      throw new Error("e1");
+    } finally {
+      trace.push("f2:fin");
+      return 3;
+    }
+  } catch (_e) {
+    trace.push("f2:catch");
+    return 4;
+  }
+}
+function f3(): string {
+  let acc = "";
+  outer: for (let i = 0; i < 3; i++) {
+    try {
+      acc += "t" + i;
+      if (i === 1) continue outer;
+      if (i === 2) break outer;
+    } finally {
+      acc += "f" + i;
+    }
+    acc += "a" + i;
+  }
+  return acc;
+}
+console.log(f1(), f2(), f3(), trace);
+"#,
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "t5_indirect_eval_fails_loud_typeerror",
+        r#"const ev: any = eval;
+ev("1 + 1");
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "t5_indirect_function_fails_loud_typeerror",
+        r#"const F: any = Function;
+new F("return 1");
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "t5_fn_constructor_fails_loud_typeerror",
+        r#"const fn = () => 1;
+(fn as any).constructor("return 2");
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts(
+        "async_await_promise_microtask_order",
+        r#"const order: string[] = [];
+queueMicrotask(() => order.push("mt1"));
+const p = new Promise((resolve: any) => {
+  order.push("exec");
+  resolve(10);
+});
+p.then((v: number) => {
+  order.push("t1:" + v);
+  return v + 5;
+}).then((v: number) => {
+  order.push("t2:" + v);
+});
+async function runAsync(): Promise<number> {
+  order.push("a0");
+  const a = await Promise.resolve(20);
+  order.push("a1:" + a);
+  let caught = "";
+  try {
+    await Promise.reject(new Error("boom"));
+  } catch (e: any) {
+    caught = e.message;
+  } finally {
+    order.push("afin:" + caught);
+  }
+  let sum = 0;
+  for (let i = 1; i <= 3; i++) {
+    sum += await Promise.resolve(i * 10);
+  }
+  order.push("asum:" + sum);
+  return sum;
+}
+runAsync().then((r: number) => {
+  order.push("done:" + r);
+  console.log(order);
+});
+"#,
+    ))
+
+    cases.push(single_ts(
+        "closures_per_iter_let_destructuring_spread_optchain",
+        r#"const fns: Array<() => number> = [];
+for (let i = 0; i < 4; i++) {
+  fns.push(() => i * i);
+}
+const vals = fns.map((f) => f());
+const [first, second = 99, ...rest] = [10, undefined, 30, 40];
+const { a: ax, b: bx = 55, ...omore } = { a: 1, c: 3, d: 4 };
+const arr2 = [0, ...rest, 50];
+const obj2 = { x: 1, ...omore, y: 9 };
+const maybeNull: any = null;
+const maybeObj: any = { nested: { v: 42 } };
+console.log(vals, first, second, rest, ax, bx, omore, arr2, obj2);
+console.log(maybeNull?.nested?.v ?? "fallback", maybeObj?.nested?.v ?? "fallback");
+"#,
+    ))
+
+    cases.push(single_ts(
+        "array_object_math_number_builtins",
+        r#"const xs = [1, 2, 3, 4, 5];
+console.log(
+  xs.map((x) => x * 2),
+  xs.filter((x) => x % 2 === 1),
+  xs.reduce((a, b) => a + b, 0),
+  xs.find((x) => x > 3),
+  xs.findIndex((x) => x > 3),
+  xs.some((x) => x > 4),
+  xs.every((x) => x > 0),
+  xs.slice(1, 4),
+  xs.concat([6, 7]),
+  xs.join("-"),
+  xs.indexOf(3),
+  xs.includes(9),
+  Array.isArray(xs),
+  Array.of(7, 8),
+  Array.from([9, 10], (v: number) => v + 1)
+);
+const o = Object.assign({ a: 1 }, { b: 2 }, { a: 3 });
+console.log(Object.keys(o), Object.values(o), Object.entries(o), Object.hasOwn(o, "b"));
+console.log(
+  Math.abs(-7), Math.floor(3.9), Math.ceil(3.1), Math.round(2.5), Math.trunc(-3.9),
+  Math.sqrt(81), Math.sign(-0), Math.clz32(1), Math.pow(2, 10), Math.imul(3, -4),
+  Math.min(5, -2, 9), Math.max(5, -2, 9)
+);
+console.log(
+  parseInt("42px", 10), parseFloat("3.25x"), isNaN(NaN), isFinite(100),
+  Number.isNaN(NaN), Number.isNaN("NaN" as any), Number.isFinite(10),
+  Number.isInteger(4.0), Number.isSafeInteger(9007199254740991)
+);
+"#,
+    ))
+
+    cases
+}
+
+@derive(Copy)
+priv struct Rng64 {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng64) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+priv fn rng_range(mut r: Rng64, bound: u64) -> u64 {
+    if bound == 0 { 0 } else { rng_next(mut r) % bound }
+}
+
+priv fn gen_random_case(idx: u64, mut rng: Rng64) -> DiffCase {
+    let family = idx % 10
+    let a = (rng_range(mut rng, 41).to_i64()) - 20
+    let b = (rng_range(mut rng, 41).to_i64()) - 20
+    let c = (rng_range(mut rng, 17).to_i64()) + 1
+    let k = rng_range(mut rng, 6) + 2
+    let src: str = if family == 0 {
+        let op = rng_range(mut rng, 4)
+        let expr = if op == 0 { "($a + $b) * $c" }
+        else if op == 1 { "($a - $b) ^ ($c << 2)" }
+        else if op == 2 { "Math.imul($a, $b) + Math.trunc($a / $c)" }
+        else { "Math.min($a, $b, $c) + Math.max($a, $b, $c)" }
+        "const r = $expr;\nconst nz = -0 * ($c - $c);\nconsole.log(r, nz, Number.isFinite(r), typeof r);\n"
+    } else if family == 1 {
+        let stop = rng_range(mut rng, k)
+        "let acc = 0;\nconst fns: Array<() => number> = [];\nfor (let i = 0; i < $k; i++) {\n  fns.push(() => i * $c + $a);\n  if (i === $stop) continue;\n  acc += i + $b;\n}\nconsole.log(acc, fns.map((f) => f()));\n"
+    } else if family == 2 {
+        let s1 = if rng_range(mut rng, 2) == 0 { "a😀b$k" } else { "xy${c}z" }
+        let sl = rng_range(mut rng, 4)
+        "const s = \"$s1\";\nconsole.log(s.length, s.charCodeAt($sl), s.slice(0, $sl + 1).toWellFormed(), s.repeat(2).toUpperCase(), [...s]);\n"
+    } else if family == 3 {
+        let do_throw = rng_range(mut rng, 2)
+        let do_override = rng_range(mut rng, 2)
+        let th_stmt = if do_throw == 1 { "throw new Error(\"e$idx\");" } else { "return $a + $b;" }
+        let ov_stmt = if do_override == 1 { "return $c * 10;" } else { "out.push(\"fin\");" }
+        "const out: any[] = [];\nfunction run(): number {\n  try {\n    out.push(\"try\");\n    $th_stmt\n  } catch (e: any) {\n    out.push(\"catch:\" + e.message);\n    return $a;\n  } finally {\n    $ov_stmt\n  }\n}\nconsole.log(run(), out);\n"
+    } else if family == 4 {
+        "const arr = [$a, $b, $c, $a + $b, $b - $c];\nconst mapped = arr.map((x, i) => x * (i + 1));\nconst filt = mapped.filter((x) => x >= 0);\nconst red = filt.reduce((p, q) => p + q, $c);\nconsole.log(mapped, filt, red, arr.includes($b), arr.slice(1, 4).join(\":\"));\n"
+    } else if family == 5 {
+        "const o: any = { x: $a, y: $b, nested: [$c, -0, null, undefined] };\nconst s = JSON.stringify(o);\nconst p = JSON.parse(s, (key: string, val: any) => (key === \"x\" ? val + $c : val));\nconsole.log(s, p, Object.keys(p));\n"
+    } else if family == 6 {
+        "class Base$idx {\n  x: number = $a;\n  #p: number = $c;\n  getP(): number { return this.#p + this.x; }\n}\nclass Sub$idx extends Base$idx {\n  y: number = $b;\n  constructor() { super(); this.y += $c; }\n  total(): number { return this.getP() + this.y; }\n}\nconst ins = new Sub$idx();\nconsole.log(ins.x, ins.y, ins.total(), Object.keys(ins));\n"
+    } else if family == 7 {
+        let brk_at = rng_range(mut rng, 3) + 1
+        "const ev: any[] = [];\nconst it = {\n  [Symbol.iterator]() {\n    let n = 0;\n    return {\n      next() { n += 1; return n <= 4 ? { value: n * $c, done: false } : { value: undefined, done: true }; },\n      return() { ev.push(\"closed\"); return { value: undefined, done: true }; }\n    };\n  }\n};\nlet sum = 0;\nfor (const v of it) {\n  sum += v;\n  if (v === $brk_at * $c) break;\n}\nconsole.log(sum, ev);\n"
+    } else if family == 8 {
+        "const out: any[] = [];\nasync function compute(x: number): Promise<number> {\n  const v1 = await Promise.resolve(x + $a);\n  const v2 = await Promise.resolve(v1 * $c);\n  return v2 + $b;\n}\nqueueMicrotask(() => out.push(\"mt:$c\"));\ncompute($k).then((r) => {\n  out.push(r);\n  console.log(out);\n});\n"
+    } else {
+        "const [h, t = 77, ...rest] = [$a, undefined, $b, $c];\nconst base = { k1: h, k2: t };\nconst ext = { ...base, k3: rest.length };\nconst m: any = ($c % 2 === 0) ? { inner: ext } : null;\nconsole.log(h, t, rest, ext, m?.inner?.k1 ?? $b);\n"
+    }
+    single_ts("rand_$idx", src)
+}
+
+priv fn check_ok(cond: bool, msg: str) needs { std.sys.Stdio } {
+    if !cond {
+        std.sys.Stdio.eprintln("FAIL: $msg")
+        assert false
+    }
+}
+
+test "l2_diff_suite_a_discriminating_semantics" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_suite_a_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        let rt_lib = match vein.emit.build_runtime_staticlib(".", rt_dir) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, "build_runtime_staticlib failed: $e"); "" }
+        }
+        let runner = std.path.join(dir, "node_l2_runner.mjs")
+        std.sys.write_text(runner, node_l2_runner_script())?
+
+        let direct_eval_ts = std.path.join(dir, "direct_eval.ts")
+        std.sys.write_text(direct_eval_ts, "eval(\"1 + 1\");\n")?
+        match vein.fe.check_entry_file(direct_eval_ts) {
+            .Ok(_) => check_ok(false, "direct eval() must be rejected statically with VEIN_T5_EVAL"),
+            .Err(d) => check_ok(vein.fe.format_diag(d).contains("VEIN_T5_EVAL"), "expected VEIN_T5_EVAL diag"),
+        }
+
+        let direct_fn_ts = std.path.join(dir, "direct_fn.ts")
+        std.sys.write_text(direct_fn_ts, "new Function(\"return 1\");\n")?
+        match vein.fe.check_entry_file(direct_fn_ts) {
+            .Ok(_) => check_ok(false, "direct new Function() must be rejected statically with VEIN_T5_NEW_FUNCTION"),
+            .Err(d) => check_ok(vein.fe.format_diag(d).contains("VEIN_T5_NEW_FUNCTION"), "expected VEIN_T5_NEW_FUNCTION diag"),
+        }
+
+        let cases = build_suite_a_cases()
+        let res = run_diff_batch("suite_a", cases, dir, rt_lib, runner)
+        match res {
+            .Ok(n) => check_ok(n >= 16, "expected at least 16 discriminating cases, got $n"),
+            .Err(e) => check_ok(false, e),
+        }
+    }
+}
+
+test "l2_diff_suite_b_2000_randomized_4way" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_suite_b_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        let rt_lib = match vein.emit.build_runtime_staticlib(".", rt_dir) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, "build_runtime_staticlib failed: $e"); "" }
+        }
+        let runner = std.path.join(dir, "node_l2_runner.mjs")
+        std.sys.write_text(runner, node_l2_runner_script())?
+
+        let rng = Rng64 { state: 0x9e37_79b9_7f4a_7c15 }
+        let all_batches: Vec<(u64, Vec<DiffCase>)> = []
+        for batch_i in 0u64..40u64 {
+            let batch_cases: Vec<DiffCase> = []
+            for local_i in 0u64..50u64 {
+                let gid = batch_i * 50 + local_i
+                batch_cases.push(gen_random_case(gid, mut rng))
+            }
+            all_batches.push((batch_i, move batch_cases))
+        }
+
+        let total_passed: u64 = 0
+        let first_err: Option<str> = .None
+        scope(max_concurrency = 8) {
+            let tasks = Vec.new_linear<std.tasks.Task<Result<u64, str>, std.tasks.NoError>>()
+            for bi in 0u64..all_batches.len() {
+                let b_idx = all_batches[bi].0
+                let t = fork {
+                    run_diff_batch("b_$b_idx", all_batches[bi].1, dir, rt_lib, runner)
+                }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t =>
+                match std.tasks.Task.join_ok(move t) {
+                    .Ok(n) => total_passed += n,
+                    .Err(e) => {
+                        if first_err is .None {
+                            first_err = .Some(e)
+                        }
+                    }
+                }
+            }
+        }
+        if first_err is .Some(err_msg) {
+            check_ok(false, "Suite B failed: $err_msg")
+        }
+        std.sys.Stdio.eprintln("Suite B: passed $total_passed/2000 randomized 4-way programs")
+        check_ok(total_passed == 2000, "expected 2000/2000 randomized 4-way matches, got $total_passed")
+    }
+}
+
+priv fn suite_c_build_and_run(
+    e_path: str,
+    dir: str,
+    cdir: str,
+    out_name: str,
+    rt_lib: str,
+) -> Result<(u32, u32, bool, str), str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let lp = match vein.fe.check_entry_file(e_path) {
+        .Ok(x) => x,
+        .Err(d) => return .Err(vein.fe.format_diag(d)),
+    }
+    let prog = match vein.ir.lower_linked_program(move lp) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let out_bin = std.path.join(dir, out_name)
+    let cfg = vein.emit.AotBuildConfig {
+        cache_dir: cdir.clone(),
+        out_path: out_bin.clone(),
+        rt_staticlib_path: rt_lib.clone(),
+        l2_mode: true,
+        gc_stress: false,
+        strip_pie: false,
+    }
+    let rep = match vein.emit.build_aot_cached(prog, cfg) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let run = match vein.emit.run_native_binary(out_bin, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if run.exit_code != 0 {
+        return .Err("binary exited ${run.exit_code}")
+    }
+    .Ok((rep.obj_hits, rep.obj_misses, rep.link_hit, run.stdout.trim()))
+}
+
+test "l2_diff_suite_c_blake3_cache_invalidation" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_suite_c_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        let src_dir = std.path.join(dir, "src")
+        let cache_dir = std.path.join(dir, "cache")
+        let cold_cache_dir = std.path.join(dir, "cold_cache")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.Fs.make_dir_all(src_dir)?
+        let rt_lib = match vein.emit.build_runtime_staticlib(".", rt_dir) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, "build_runtime_staticlib failed: $e"); "" }
+        }
+
+        let b_path = std.path.join(src_dir, "b.ts")
+        let a_path = std.path.join(src_dir, "a.ts")
+        let e_path = std.path.join(src_dir, "entry.ts")
+        std.sys.write_text(b_path, "export function leafVal(): number { return 10; }\n")?
+        std.sys.write_text(a_path, "import { leafVal } from \"./b.ts\";\nexport function midVal(): number { return leafVal() + 5; }\n")?
+        std.sys.write_text(e_path, "import { midVal } from \"./a.ts\";\nconsole.log(\"res:\", midVal());\n")?
+
+        let (h0, m0, lh0, out0) = match suite_c_build_and_run(e_path, dir, cache_dir, "bin_cold", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        let _ = h0
+        check_ok(!lh0 && m0 > 0, "cold build must miss cache")
+
+        let (h1, m1, lh1, out1) = match suite_c_build_and_run(e_path, dir, cache_dir, "bin_warm", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        check_ok(lh1 && m1 == 0 && h1 > 0, "warm rebuild must hit L1+L2 cache (hits=$h1 misses=$m1 link=$lh1)")
+        check_ok(out1 == out0, "warm output mismatch")
+
+        std.sys.write_text(b_path, "export function leafVal(): number { return 25; }\n")?
+        let (h2, m2, lh2, out2) = match suite_c_build_and_run(e_path, dir, cache_dir, "bin_mut1", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        let (_, _, _, cold2) = match suite_c_build_and_run(e_path, dir, std.path.join(cold_cache_dir, "m1"), "bin_cold1", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        check_ok(!lh2 && m2 > 0 && h2 > 0, "mutation 1 should partially hit L1 and miss L2 (hits=$h2 misses=$m2)")
+        check_ok(out2 == cold2 && out2 != out0, "mutation 1 output must match fresh cold build")
+
+        std.sys.write_text(a_path, "import { leafVal } from \"./b.ts\";\nexport function midVal(): number { return leafVal() * 3; }\n")?
+        let (_, m3, lh3, out3) = match suite_c_build_and_run(e_path, dir, cache_dir, "bin_mut2", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        let (_, _, _, cold3) = match suite_c_build_and_run(e_path, dir, std.path.join(cold_cache_dir, "m2"), "bin_cold2", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        check_ok(!lh3 && m3 > 0, "mutation 2 must invalidate cache")
+        check_ok(out3 == cold3 && out3 != out2, "mutation 2 output must match fresh cold build")
+
+        std.sys.write_text(e_path, "import { midVal } from \"./a.ts\";\nconsole.log(\"updated:\", midVal() + 1);\n")?
+        let (_, m4, lh4, out4) = match suite_c_build_and_run(e_path, dir, cache_dir, "bin_mut3", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        let (_, _, _, cold4) = match suite_c_build_and_run(e_path, dir, std.path.join(cold_cache_dir, "m3"), "bin_cold3", rt_lib) {
+            .Ok(x) => x,
+            .Err(e) => { check_ok(false, e); (0u32, 0u32, false, "") }
+        }
+        check_ok(!lh4 && m4 > 0, "mutation 3 must invalidate cache")
+        check_ok(out4 == cold4 && out4 != out3, "mutation 3 output must match fresh cold build")
+    }
+}
+
+test "l2_diff_suite_d_size_unwind_and_cold_start" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_suite_d_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        let cache_dir = std.path.join(dir, "cache")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        let rt_lib = match vein.emit.build_runtime_staticlib(".", rt_dir) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, "build_runtime_staticlib failed: $e"); "" }
+        }
+
+        let hello_ts = std.path.join(dir, "hello.ts")
+        let hello_bin = std.path.join(dir, "hello_vein")
+        std.sys.write_text(hello_ts, "console.log(\"hello\");\n")?
+
+        let lp = match vein.fe.check_entry_file(hello_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog = match vein.ir.lower_linked_program(move lp) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let rep = match vein.emit.build_aot_cached(prog, vein.emit.AotBuildConfig {
+            cache_dir,
+            out_path: hello_bin.clone(),
+            rt_staticlib_path: rt_lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: true,
+        }) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(rep.binary_bytes < 250_000, "hello stripped PIE must be < 250000 bytes, got ${rep.binary_bytes}")
+
+        let syms = match vein.emit.dump_binary_symbols(hello_bin) {
+            .Ok(s) => s,
+            .Err(e) => { check_ok(false, e); "" }
+        }
+        check_ok(!syms.contains("__Unwind_Resume"), "unexpected __Unwind_Resume in hello binary")
+        check_ok(!syms.contains("gxx_personality"), "unexpected gxx_personality in hello binary")
+
+        let vrun = match vein.emit.run_native_binary(hello_bin, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(vrun.exit_code == 0 && vrun.stdout == "hello\n", "hello output mismatch: ${vrun.stdout}")
+
+        let c_src = std.path.join(dir, "hello.c")
+        let c_bin = std.path.join(dir, "hello_c")
+        std.sys.write_text(c_src, "#include <stdio.h>\nint main(void) { printf(\"hello\\n\"); return 0; }\n")?
+        let c_cmd = std.sys.Command {
+            program: "clang",
+            args: ["-O2", "-Wl,-dead_strip", c_src.clone(), "-o", c_bin.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let c_res = std.sys.Process.run_status(c_cmd)?
+        check_ok(c_res.status is .Code { code: 0 }, "clang failed on hello.c: ${c_res.stderr}")
+        let strip_cmd = std.sys.Command {
+            program: "strip",
+            args: [c_bin.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let _ = std.sys.Process.run_status(strip_cmd)?
+
+        for _ in 0u64..3u64 {
+            let _ = vein.emit.run_native_binary(c_bin, [])
+            let _ = vein.emit.run_native_binary(hello_bin, [])
+        }
+
+        let c_times: Vec<u64> = []
+        let v_times: Vec<u64> = []
+        for _ in 0u64..25u64 {
+            let tc = std.time.Timer.start()
+            let rc = vein.emit.run_native_binary(c_bin, [])
+            let dc = tc.elapsed_ns()
+            check_ok(rc is .Ok(_), "hello_c run failed")
+            c_times.push(dc)
+
+            let tv = std.time.Timer.start()
+            let rv = vein.emit.run_native_binary(hello_bin, [])
+            let dv = tv.elapsed_ns()
+            check_ok(rv is .Ok(_), "hello_vein run failed")
+            v_times.push(dv)
+        }
+        c_times.sort()
+        v_times.sort()
+        let c_p50 = c_times[12]
+        let v_p50 = v_times[12]
+        let delta_ns: i64 = v_p50.to_i64() - c_p50.to_i64()
+        std.sys.Stdio.eprintln("Suite D: hello_vein=${rep.binary_bytes}B, c_p50=${c_p50}ns, vein_p50=${v_p50}ns, delta=${delta_ns}ns")
+        check_ok(delta_ns < 500_000, "cold-start p50 delta >= 0.50 ms: vein=${v_p50}ns c=${c_p50}ns delta=${delta_ns}ns")
+    }
+}

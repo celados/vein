@@ -77,9 +77,299 @@ pub fn run_doctor_smoke(workspace_dir: str, out_dir: str) -> Result<u64, str> ne
     .Ok(size_bytes)
 }
 
-/// Vein CLI entry point (`vein [--version | doctor | check <entry.ts>]`).
+priv fn find_workspace_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("VEIN_WORKSPACE") is .Some(ws) && ws.len() > 0 {
+        return ws
+    }
+    let has_rt = try { std.sys.Fs.exists("rt/package.blood")? } catch { std.sys.IoError { .. } => false }
+    if has_rt { "." } else { "." }
+}
+
+priv fn ensure_rt_staticlib(cache_dir: str, explicit_rt: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if explicit_rt.len() > 0 {
+        return .Ok(explicit_rt.clone())
+    }
+    let rt_dir = std.path.join(cache_dir, "rt")
+    try {
+        std.sys.Fs.make_dir_all(rt_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create runtime cache dir $rt_dir")
+    }
+    let cached_lib = std.path.join(rt_dir, "libvein_rt.a")
+    let lib_exists = try { std.sys.Fs.exists(cached_lib)? } catch { std.sys.IoError { .. } => false }
+    if lib_exists {
+        return .Ok(cached_lib)
+    }
+    match build_runtime_staticlib(find_workspace_dir(), rt_dir) {
+        .Ok((lib_path, _)) => .Ok(lib_path),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vein build <entry.ts> [-o <out>] [--cache-dir <dir>] [--l2] [--gc-stress] [--no-strip] [--rt-lib <path>]")
+        return 2
+    }
+    let entry_path = args[1].clone()
+    let out_path: str = "a.out"
+    let cache_dir: str = ".vein-cache"
+    let explicit_rt: str = ""
+    let l2_mode = false
+    let gc_stress = false
+    let strip_pie = true
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "-o" && i + 1 < args.len() {
+            out_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--cache-dir" && i + 1 < args.len() {
+            cache_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--rt-lib" && i + 1 < args.len() {
+            explicit_rt = args[i + 1].clone()
+            i += 2
+        } else if a == "--l2" {
+            l2_mode = true
+            i += 1
+        } else if a == "--gc-stress" {
+            gc_stress = true
+            i += 1
+        } else if a == "--no-strip" {
+            strip_pie = false
+            i += 1
+        } else {
+            std.sys.Stdio.eprintln("unknown option for vein build: $a")
+            return 2
+        }
+    }
+    let linked = match vein.fe.check_entry_file(entry_path) {
+        .Ok(lp) => lp,
+        .Err(diag) => {
+            std.sys.Stdio.eprintln(vein.fe.format_diag(diag))
+            return 1
+        }
+    }
+    let prog = match vein.ir.lower_linked_program(move linked) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein build lowering failed: $e")
+            return 1
+        }
+    }
+    let rt_lib = match ensure_rt_staticlib(cache_dir, explicit_rt) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein build runtime failed: $e")
+            return 1
+        }
+    }
+    let cfg = AotBuildConfig {
+        out_path: out_path.clone(),
+        cache_dir,
+        rt_staticlib_path: rt_lib,
+        l2_mode,
+        gc_stress,
+        strip_pie,
+    }
+    match build_aot_cached(prog, cfg) {
+        .Ok(rep) => {
+            let wrote = try {
+                std.sys.Stdio.write_out("vein build: ok ($out_path, ${rep.binary_bytes} bytes, obj_hits=${rep.obj_hits}, obj_misses=${rep.obj_misses}, link_hit=${rep.link_hit})\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if wrote { 0 } else { 1 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein build failed: $e")
+            1
+        }
+    }
+}
+
+priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vein run <entry.ts> [--vm | --aot] [--gc-stress] [--l2] [--cache-dir <dir>] [--rt-lib <path>]")
+        return 2
+    }
+    let entry_path = args[1].clone()
+    let use_vm = false
+    let gc_stress = false
+    let l2_mode = false
+    let cache_dir: str = ".vein-cache"
+    let explicit_rt: str = ""
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--vm" {
+            use_vm = true
+            i += 1
+        } else if a == "--aot" {
+            use_vm = false
+            i += 1
+        } else if a == "--gc-stress" {
+            gc_stress = true
+            i += 1
+        } else if a == "--l2" {
+            l2_mode = true
+            i += 1
+        } else if a == "--cache-dir" && i + 1 < args.len() {
+            cache_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--rt-lib" && i + 1 < args.len() {
+            explicit_rt = args[i + 1].clone()
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("unknown option for vein run: $a")
+            return 2
+        }
+    }
+    let linked = match vein.fe.check_entry_file(entry_path) {
+        .Ok(lp) => lp,
+        .Err(diag) => {
+            std.sys.Stdio.eprintln(vein.fe.format_diag(diag))
+            return 1
+        }
+    }
+    let prog = match vein.ir.lower_linked_program(move linked) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein run lowering failed: $e")
+            return 1
+        }
+    }
+    if use_vm {
+        let vm = vein.ir.MirVm.new(prog)
+        let outcome = vein.ir.run_mir_program(mut vm, prog)
+        if l2_mode {
+            let obs = vein.ir.format_l2_observation(vm, outcome)
+            let wrote = try {
+                std.sys.Stdio.write_out("$obs\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            return if wrote { 0 } else { 1 }
+        }
+        return match outcome {
+            .Ok(_) => 0
+            .UncaughtThrow(_) => {
+                let obs = vein.ir.format_l2_observation(vm, outcome)
+                std.sys.Stdio.eprintln(obs)
+                1
+            }
+        }
+    }
+
+    let rt_lib = match ensure_rt_staticlib(cache_dir, explicit_rt) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein run runtime failed: $e")
+            return 1
+        }
+    }
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("vein_run_")?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    let bin_path = std.path.join(tmp.path(), "vein_app")
+    let cfg = AotBuildConfig {
+        out_path: bin_path.clone(),
+        cache_dir,
+        rt_staticlib_path: rt_lib,
+        l2_mode,
+        gc_stress,
+        strip_pie: false,
+    }
+    if build_aot_cached(prog, cfg) is .Err(e) {
+        std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Stdio.eprintln("vein run build failed: $e")
+        return 1
+    }
+    let run_res = run_native_binary(bin_path, [])
+    std.r#test.TempDir.close_quiet(move tmp)
+    match run_res {
+        .Ok(r) => {
+            if r.stdout.len() > 0 {
+                let wrote = try {
+                    std.sys.Stdio.write_out(r.stdout)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if !wrote { return 1 }
+            }
+            if r.stderr.len() > 0 {
+                std.sys.Stdio.eprintln(r.stderr)
+            }
+            if r.signaled != 0 { 128 } else { (r.exit_code & 255).to_u8() }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein run execution failed: $e")
+            1
+        }
+    }
+}
+
+priv fn cmd_repro(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if args.len() < 4 || args[2] != "-o" {
+        std.sys.Stdio.eprintln("usage: vein repro <entry.ts> -o <out_dir> [--rt-lib <path>]")
+        return 2
+    }
+    let entry_path = args[1].clone()
+    let out_dir = args[3].clone()
+    let explicit_rt: str = ""
+    if args.len() >= 6 && args[4] == "--rt-lib" {
+        explicit_rt = args[5].clone()
+    }
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("vein_repro_rt_")?
+    } catch {
+        std.sys.IoError { .. } => return 1
+    }
+    let rt_lib = match ensure_rt_staticlib(tmp.path(), explicit_rt) {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.r#test.TempDir.close_quiet(move tmp)
+            std.sys.Stdio.eprintln("vein repro runtime failed: $e")
+            return 1
+        }
+    }
+    let res = write_repro_bundle(entry_path, out_dir, rt_lib)
+    std.r#test.TempDir.close_quiet(move tmp)
+    match res {
+        .Ok(_) => {
+            let wrote = try {
+                std.sys.Stdio.write_out("vein repro: wrote 4-layer bundle to $out_dir\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if wrote { 0 } else { 1 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("vein repro failed: $e")
+            1
+        }
+    }
+}
+
+/// Vein CLI entry point (`vein [--version | doctor | check | build | run | repro]`).
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let args = std.os.args()
+    if args.len() > 0 && args[0] == "build" {
+        return provide { std.tasks.Tasks = std.tasks.PoolTasks } { cmd_build(args) }
+    }
+    if args.len() > 0 && args[0] == "run" {
+        return provide { std.tasks.Tasks = std.tasks.PoolTasks } { cmd_run(args) }
+    }
+    if args.len() > 0 && args[0] == "repro" {
+        return provide { std.tasks.Tasks = std.tasks.PoolTasks } { cmd_repro(args) }
+    }
     if args.len() > 0 && args[0] == "check" {
         if args.len() < 2 {
             std.sys.Stdio.eprintln("usage: vein check <entry.ts>")
@@ -154,6 +444,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
         return if ok { 0 } else { 1 }
     }
 
-    std.sys.Stdio.eprintln("usage: vein [--version | doctor | check <entry.ts>]")
+    std.sys.Stdio.eprintln("usage: vein [--version | doctor | check | build | run | repro]")
     2
 }
