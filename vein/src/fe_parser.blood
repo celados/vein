@@ -1,0 +1,3428 @@
+namespace vein.fe
+
+@derive(Copy, Eq)
+priv struct Checkpoint {
+    pos: u32
+    pending_gt: u8
+    pending_eq: bool
+}
+
+@derive(Copy)
+priv struct PrattFrame {
+    lhs: ExprId
+    op: BinaryOp
+    prec: u8
+}
+
+@derive(Copy)
+priv struct PrefixOp {
+    op: UnaryOp
+    is_await: bool
+    line: u32
+    col: u32
+}
+
+priv struct Parser {
+    file: str
+    tokens: Vec<Token>
+    pos: u32
+    pending_gt: u8
+    pending_eq: bool
+    depth: u32
+    mod_out: ParsedModule
+    local_type_names: std.Set<str>
+    local_value_names: std.Set<str>
+}
+
+priv const MAX_PARSE_DEPTH: u32 = 256
+
+priv fn save_cp(p: Parser) -> Checkpoint {
+    Checkpoint {
+        pos: p.pos,
+        pending_gt: p.pending_gt,
+        pending_eq: p.pending_eq,
+    }
+}
+
+priv fn restore_cp(mut p: Parser, cp: Checkpoint) {
+    p.pos = cp.pos
+    p.pending_gt = cp.pending_gt
+    p.pending_eq = cp.pending_eq
+}
+
+priv fn cur_tok(p: Parser) -> Token {
+    let idx = p.pos.to_u64()
+    if idx < p.tokens.len() {
+        p.tokens[idx].clone()
+    } else {
+        p.tokens[p.tokens.len() - 1].clone()
+    }
+}
+
+priv fn peek_kind(p: Parser) -> TokenKind {
+    if p.pending_gt > 0 {
+        return .Gt
+    }
+    if p.pending_eq {
+        return .Eq
+    }
+    let idx = p.pos.to_u64()
+    if idx < p.tokens.len() {
+        p.tokens[idx].kind
+    } else {
+        .Eof
+    }
+}
+
+priv fn peek_kind_at(p: Parser, offset: u32) -> TokenKind {
+    if offset == 0 {
+        return peek_kind(p)
+    }
+    let idx = (p.pos + offset).to_u64()
+    if idx < p.tokens.len() {
+        p.tokens[idx].kind
+    } else {
+        .Eof
+    }
+}
+
+priv fn peek_text(p: Parser) -> str {
+    if p.pending_gt > 0 {
+        return ">"
+    }
+    if p.pending_eq {
+        return "="
+    }
+    let idx = p.pos.to_u64()
+    if idx < p.tokens.len() {
+        p.tokens[idx].text.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn peek_line_before(p: Parser) -> bool {
+    if p.pending_gt > 0 || p.pending_eq {
+        return false
+    }
+    let idx = p.pos.to_u64()
+    if idx < p.tokens.len() {
+        p.tokens[idx].line_before
+    } else {
+        true
+    }
+}
+
+priv fn peek_line(p: Parser) -> u32 {
+    let idx = p.pos.to_u64()
+    if idx < p.tokens.len() { p.tokens[idx].line } else { 1 }
+}
+
+priv fn peek_col(p: Parser) -> u32 {
+    let idx = p.pos.to_u64()
+    if idx < p.tokens.len() { p.tokens[idx].col } else { 1 }
+}
+
+priv fn is_contextual(p: Parser, word: str) -> bool {
+    peek_kind(p) == .Ident && peek_text(p) == word
+}
+
+priv fn advance(mut p: Parser) -> Token {
+    if p.pending_gt > 0 {
+        let t = cur_tok(p)
+        p.pending_gt = p.pending_gt - 1
+        if p.pending_gt == 0 && !p.pending_eq {
+            p.pos = p.pos + 1
+        }
+        return Token {
+            kind: .Gt,
+            text: ">",
+            extra: "",
+            num_bits: 0,
+            line: t.line,
+            col: t.col,
+            line_before: false,
+            dynamic_before: false,
+        }
+    }
+    if p.pending_eq {
+        let t = cur_tok(p)
+        p.pending_eq = false
+        p.pos = p.pos + 1
+        return Token {
+            kind: .Eq,
+            text: "=",
+            extra: "",
+            num_bits: 0,
+            line: t.line,
+            col: t.col,
+            line_before: false,
+            dynamic_before: false,
+        }
+    }
+    let t = cur_tok(p)
+    if (p.pos.to_u64() + 1) < p.tokens.len() {
+        p.pos = p.pos + 1
+    }
+    t
+}
+
+priv fn consume_type_gt(mut p: Parser) -> bool {
+    if p.pending_gt > 0 {
+        p.pending_gt = p.pending_gt - 1
+        if p.pending_gt == 0 && !p.pending_eq {
+            p.pos = p.pos + 1
+        }
+        return true
+    }
+    if p.pending_eq {
+        return false
+    }
+    match peek_kind(p) {
+        .Gt => {
+            p.pos = p.pos + 1
+            true
+        }
+        .GtGt => {
+            p.pending_gt = 1
+            true
+        }
+        .GtGtGt => {
+            p.pending_gt = 2
+            true
+        }
+        .Ge => {
+            p.pending_eq = true
+            true
+        }
+        .GtGtEq => {
+            p.pending_gt = 1
+            p.pending_eq = true
+            true
+        }
+        .GtGtGtEq => {
+            p.pending_gt = 2
+            p.pending_eq = true
+            true
+        }
+        _ => false,
+    }
+}
+
+priv fn parse_err(p: Parser, msg: str, hint: str) -> FeDiagnostic {
+    make_diag(.ParseError, p.file, peek_line(p), peek_col(p), msg, hint)
+}
+
+priv fn expect_kind(mut p: Parser, kind: TokenKind, expected_desc: str) -> Result<Token, FeDiagnostic> {
+    if peek_kind(p) == kind {
+        .Ok(advance(mut p))
+    } else {
+        let got = peek_text(p)
+        .Err(parse_err(p, "expected $expected_desc, found `$got`", "check syntax near `$got`"))
+    }
+}
+
+priv fn push_expr(mut p: Parser, move e: HirExpr) -> ExprId {
+    let idx = p.mod_out.exprs.len().to_u32()
+    p.mod_out.exprs.push(move e)
+    ExprId { idx }
+}
+
+priv fn push_stmt(mut p: Parser, move s: HirStmt) -> StmtId {
+    let idx = p.mod_out.stmts.len().to_u32()
+    p.mod_out.stmts.push(move s)
+    StmtId { idx }
+}
+
+priv fn push_decl(mut p: Parser, move d: HirDecl) -> DeclId {
+    let idx = p.mod_out.decls.len().to_u32()
+    p.mod_out.decls.push(move d)
+    DeclId { idx }
+}
+
+priv fn is_strict_forbidden_binding(name: str) -> bool {
+    name == "eval" || name == "arguments"
+}
+
+priv fn check_strict_binding(p: Parser, name: str, line: u32, col: u32) -> Result<(), FeDiagnostic> {
+    if is_strict_forbidden_binding(name) {
+        return .Err(make_diag(
+            .StrictEvalArgsAssign,
+            p.file,
+            line,
+            col,
+            "binding or assigning to `$name` is forbidden in strict mode",
+            "rename identifier `$name` (T5 strict mode)",
+        ))
+    }
+    .Ok(())
+}
+
+priv fn enter_depth(mut p: Parser) -> Result<(), FeDiagnostic> {
+    if p.depth >= MAX_PARSE_DEPTH {
+        return .Err(parse_err(p, "maximum nesting depth ($MAX_PARSE_DEPTH) exceeded", "simplify deeply nested expression or statement"))
+    }
+    p.depth = p.depth + 1
+    .Ok(())
+}
+
+priv fn leave_depth(mut p: Parser) {
+    if p.depth > 0 {
+        p.depth = p.depth - 1
+    }
+}
+
+priv fn is_word_or_keyword(kind: TokenKind) -> bool {
+    match kind {
+        .Ident => true,
+        .PrivateIdent => true,
+        .KwBreak => true,
+        .KwCase => true,
+        .KwCatch => true,
+        .KwClass => true,
+        .KwConst => true,
+        .KwContinue => true,
+        .KwDefault => true,
+        .KwDelete => true,
+        .KwDo => true,
+        .KwElse => true,
+        .KwEnum => true,
+        .KwExport => true,
+        .KwExtends => true,
+        .KwFalse => true,
+        .KwFinally => true,
+        .KwFor => true,
+        .KwFunction => true,
+        .KwIf => true,
+        .KwImport => true,
+        .KwIn => true,
+        .KwInstanceof => true,
+        .KwLet => true,
+        .KwNew => true,
+        .KwNull => true,
+        .KwReturn => true,
+        .KwSuper => true,
+        .KwSwitch => true,
+        .KwThis => true,
+        .KwThrow => true,
+        .KwTrue => true,
+        .KwTry => true,
+        .KwTypeof => true,
+        .KwVar => true,
+        .KwVoid => true,
+        .KwWhile => true,
+        .KwWith => true,
+        _ => false,
+    }
+}
+
+priv fn consume_semi_optional(mut p: Parser) {
+    if peek_kind(p) == .Semicolon {
+        let _ = advance(mut p)
+    }
+}
+
+priv fn can_asi(p: Parser) -> bool {
+    let k = peek_kind(p)
+    k == .Semicolon || k == .RBrace || k == .Eof || peek_line_before(p)
+}
+
+priv fn skip_balanced_braces(mut p: Parser) -> bool {
+    if peek_kind(p) != .LBrace {
+        return false
+    }
+    let _ = advance(mut p)
+    let depth = 1u32
+    loop {
+        let k = peek_kind(p)
+        if k == .Eof {
+            return false
+        }
+        if k == .LBrace {
+            depth = depth + 1
+            let _ = advance(mut p)
+            continue
+        }
+        if k == .RBrace {
+            depth = depth - 1
+            let _ = advance(mut p)
+            if depth == 0 {
+                return true
+            }
+            continue
+        }
+        let _ = advance(mut p)
+    }
+}
+
+priv fn try_skip_type_args(mut p: Parser) -> bool {
+    if peek_kind(p) != .Lt {
+        return false
+    }
+    if p.depth >= MAX_PARSE_DEPTH {
+        return false
+    }
+    p.depth = p.depth + 1
+    let cp = save_cp(p)
+    let _ = advance(mut p)
+    if consume_type_gt(mut p) {
+        p.depth = p.depth - 1
+        restore_cp(mut p, cp)
+        return false
+    }
+    let ok = loop {
+        if !skip_type_expr(mut p, true) {
+            break false
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            if consume_type_gt(mut p) {
+                break true
+            }
+            continue
+        }
+        if consume_type_gt(mut p) {
+            break true
+        }
+        break false
+    }
+    p.depth = p.depth - 1
+    if !ok {
+        restore_cp(mut p, cp)
+    }
+    ok
+}
+
+priv fn try_skip_type_params(mut p: Parser) -> bool {
+    if peek_kind(p) != .Lt {
+        return false
+    }
+    if p.depth >= MAX_PARSE_DEPTH {
+        return false
+    }
+    p.depth = p.depth + 1
+    let cp = save_cp(p)
+    let _ = advance(mut p)
+    let ok = loop {
+        if consume_type_gt(mut p) {
+            break true
+        }
+        if is_contextual(p, "const") || peek_kind(p) == .KwConst {
+            let _ = advance(mut p)
+        }
+        if is_contextual(p, "in") || is_contextual(p, "out") {
+            if peek_kind_at(p, 1) == .Ident {
+                let _ = advance(mut p)
+            }
+        }
+        if peek_kind(p) != .Ident {
+            break false
+        }
+        let _ = advance(mut p)
+        if peek_kind(p) == .KwExtends {
+            let _ = advance(mut p)
+            if !skip_type_expr(mut p, true) {
+                break false
+            }
+        }
+        if peek_kind(p) == .Eq {
+            let _ = advance(mut p)
+            if !skip_type_expr(mut p, true) {
+                break false
+            }
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            continue
+        }
+        if consume_type_gt(mut p) {
+            break true
+        }
+        break false
+    }
+    p.depth = p.depth - 1
+    if !ok {
+        restore_cp(mut p, cp)
+    }
+    ok
+}
+
+priv fn try_skip_fn_type(mut p: Parser) -> bool {
+    let cp = save_cp(p)
+    if peek_kind(p) == .KwNew {
+        let _ = advance(mut p)
+    }
+    if peek_kind(p) == .Lt {
+        if !try_skip_type_params(mut p) {
+            restore_cp(mut p, cp)
+            return false
+        }
+    }
+    if peek_kind(p) != .LParen {
+        restore_cp(mut p, cp)
+        return false
+    }
+    let _ = advance(mut p)
+    let paren_depth = 1u32
+    loop {
+        let k = peek_kind(p)
+        if k == .Eof {
+            restore_cp(mut p, cp)
+            return false
+        }
+        if k == .LParen {
+            paren_depth = paren_depth + 1
+        } else if k == .RParen {
+            paren_depth = paren_depth - 1
+            let _ = advance(mut p)
+            if paren_depth == 0 {
+                break
+            }
+            continue
+        }
+        let _ = advance(mut p)
+    }
+    if peek_kind(p) != .Arrow {
+        restore_cp(mut p, cp)
+        return false
+    }
+    let _ = advance(mut p)
+    if !skip_type_expr(mut p, true) {
+        restore_cp(mut p, cp)
+        return false
+    }
+    true
+}
+
+priv fn skip_primary_type(mut p: Parser) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        return false
+    }
+    p.depth = p.depth + 1
+    let ok = skip_primary_type_inner(mut p)
+    p.depth = p.depth - 1
+    ok
+}
+
+priv fn skip_primary_type_inner(mut p: Parser) -> bool {
+    let k = peek_kind(p)
+    if k == .KwNew || k == .Lt || k == .LParen {
+        if try_skip_fn_type(mut p) {
+            return true
+        }
+    }
+    if k == .LParen {
+        let _ = advance(mut p)
+        if !skip_type_expr(mut p, true) {
+            return false
+        }
+        if peek_kind(p) != .RParen {
+            return false
+        }
+        let _ = advance(mut p)
+        return true
+    }
+    if k == .LBrace {
+        return skip_balanced_braces(mut p)
+    }
+    if k == .LBracket {
+        let _ = advance(mut p)
+        if peek_kind(p) == .RBracket {
+            let _ = advance(mut p)
+            return true
+        }
+        loop {
+            if peek_kind(p) == .RBracket {
+                let _ = advance(mut p)
+                return true
+            }
+            if peek_kind(p) == .Ellipsis {
+                let _ = advance(mut p)
+            }
+            let cp_label = save_cp(p)
+            if is_word_or_keyword(peek_kind(p)) {
+                let _ = advance(mut p)
+                if peek_kind(p) == .Question {
+                    let _ = advance(mut p)
+                }
+                if peek_kind(p) == .Colon {
+                    let _ = advance(mut p)
+                } else {
+                    restore_cp(mut p, cp_label)
+                }
+            }
+            if !skip_type_expr(mut p, true) {
+                return false
+            }
+            if peek_kind(p) == .Question {
+                let _ = advance(mut p)
+            }
+            if peek_kind(p) == .Comma {
+                let _ = advance(mut p)
+                continue
+            }
+            if peek_kind(p) == .RBracket {
+                let _ = advance(mut p)
+                return true
+            }
+            return false
+        }
+    }
+    if is_contextual(p, "keyof") || is_contextual(p, "readonly") || is_contextual(p, "unique") {
+        let _ = advance(mut p)
+        return skip_primary_type(mut p)
+    }
+    if is_contextual(p, "infer") {
+        let _ = advance(mut p)
+        if peek_kind(p) != .Ident {
+            return false
+        }
+        let _ = advance(mut p)
+        if peek_kind(p) == .KwExtends {
+            let _ = advance(mut p)
+            return skip_type_expr(mut p, false)
+        }
+        return true
+    }
+    if k == .KwTypeof {
+        let _ = advance(mut p)
+        if peek_kind(p) == .KwImport {
+            let _ = advance(mut p)
+            if peek_kind(p) == .LParen {
+                let _ = advance(mut p)
+                if peek_kind(p) == .StringLit { let _ = advance(mut p) }
+                if peek_kind(p) == .RParen { let _ = advance(mut p) }
+            }
+        } else if is_word_or_keyword(peek_kind(p)) {
+            let _ = advance(mut p)
+        } else {
+            return false
+        }
+        loop {
+            if peek_kind(p) == .Dot {
+                let _ = advance(mut p)
+                if !is_word_or_keyword(peek_kind(p)) {
+                    return false
+                }
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+        if peek_kind(p) == .Lt {
+            let _ = try_skip_type_args(mut p)
+        }
+        return true
+    }
+    if k == .StringLit || k == .Number || k == .KwTrue || k == .KwFalse || k == .KwNull || k == .KwVoid || k == .KwThis || k == .NoSubTemplate {
+        let _ = advance(mut p)
+        return true
+    }
+    if k == .TemplateHead {
+        let _ = advance(mut p)
+        loop {
+            if !skip_type_expr(mut p, true) {
+                return false
+            }
+            let tk = peek_kind(p)
+            if tk == .TemplateMiddle {
+                let _ = advance(mut p)
+                continue
+            }
+            if tk == .TemplateTail {
+                let _ = advance(mut p)
+                return true
+            }
+            return false
+        }
+    }
+    if k == .Minus || k == .Plus {
+        let _ = advance(mut p)
+        if peek_kind(p) == .Number {
+            let _ = advance(mut p)
+            return true
+        }
+        return false
+    }
+    if k == .Ident {
+        if peek_text(p) == "asserts" {
+            let cp = save_cp(p)
+            let _ = advance(mut p)
+            if (peek_kind(p) == .Ident || peek_kind(p) == .KwThis) && !peek_line_before(p) {
+                let _ = advance(mut p)
+                if is_contextual(p, "is") && !peek_line_before(p) {
+                    let _ = advance(mut p)
+                    return skip_type_expr(mut p, true)
+                }
+                return true
+            }
+            restore_cp(mut p, cp)
+        }
+        let _ = advance(mut p)
+        if is_contextual(p, "is") && !peek_line_before(p) {
+            let _ = advance(mut p)
+            return skip_type_expr(mut p, true)
+        }
+        loop {
+            if peek_kind(p) == .Dot {
+                let _ = advance(mut p)
+                if !is_word_or_keyword(peek_kind(p)) {
+                    return false
+                }
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+        if peek_kind(p) == .Lt {
+            let _ = try_skip_type_args(mut p)
+        }
+        return true
+    }
+    false
+}
+
+priv fn skip_postfix_type(mut p: Parser) -> bool {
+    if !skip_primary_type(mut p) {
+        return false
+    }
+    loop {
+        if peek_kind(p) == .LBracket {
+            let _ = advance(mut p)
+            if peek_kind(p) == .RBracket {
+                let _ = advance(mut p)
+                continue
+            }
+            if !skip_type_expr(mut p, true) {
+                return false
+            }
+            if peek_kind(p) != .RBracket {
+                return false
+            }
+            let _ = advance(mut p)
+            continue
+        }
+        return true
+    }
+}
+
+priv fn skip_type_expr(mut p: Parser, allow_conditional: bool) -> bool {
+    if p.depth >= MAX_PARSE_DEPTH {
+        return false
+    }
+    p.depth = p.depth + 1
+    if peek_kind(p) == .Pipe || peek_kind(p) == .Amp {
+        let _ = advance(mut p)
+    }
+    if !skip_postfix_type(mut p) {
+        p.depth = p.depth - 1
+        return false
+    }
+    loop {
+        let k = peek_kind(p)
+        if k == .Amp || k == .Pipe {
+            let _ = advance(mut p)
+            if !skip_postfix_type(mut p) {
+                p.depth = p.depth - 1
+                return false
+            }
+            continue
+        }
+        break
+    }
+    if allow_conditional && peek_kind(p) == .KwExtends {
+        let _ = advance(mut p)
+        if !skip_type_expr(mut p, false) {
+            p.depth = p.depth - 1
+            return false
+        }
+        if peek_kind(p) != .Question {
+            p.depth = p.depth - 1
+            return false
+        }
+        let _ = advance(mut p)
+        if !skip_type_expr(mut p, true) {
+            p.depth = p.depth - 1
+            return false
+        }
+        if peek_kind(p) != .Colon {
+            p.depth = p.depth - 1
+            return false
+        }
+        let _ = advance(mut p)
+        if !skip_type_expr(mut p, true) {
+            p.depth = p.depth - 1
+            return false
+        }
+    }
+    p.depth = p.depth - 1
+    true
+}
+
+priv fn classify_ident_hint(name: str) -> ShallowTypeHint {
+    match name {
+        "number" => .Number,
+        "string" => .String,
+        "boolean" => .Boolean,
+        "Uint8Array" => .Uint8Array,
+        "Array" => .Array,
+        "any" => .Any,
+        "unknown" => .Any,
+        "void" => .Any,
+        "never" => .Any,
+        "object" => .Any,
+        "symbol" => .Any,
+        "bigint" => .Any,
+        "null" => .Any,
+        "undefined" => .Any,
+        _ => .NamedClass { name: name.clone() },
+    }
+}
+
+priv fn parse_type_hint(mut p: Parser) -> Result<ShallowTypeHint, FeDiagnostic> {
+    let start_cp = save_cp(p)
+    let first_kind = peek_kind(p)
+    let first_text = peek_text(p)
+    if !skip_type_expr(mut p, true) {
+        return .Err(parse_err(p, "invalid TypeScript type annotation", "check type annotation syntax"))
+    }
+    let end_pos = p.pos
+    if p.pending_gt > 0 || p.pending_eq {
+        return .Ok(.Any)
+    }
+    let span = if end_pos > start_cp.pos { end_pos - start_cp.pos } else { 0u32 }
+    if span == 1 && first_kind == .Ident {
+        return .Ok(classify_ident_hint(first_text))
+    }
+    if span >= 3 && p.tokens[(end_pos - 2).to_u64()].kind == .LBracket && p.tokens[(end_pos - 1).to_u64()].kind == .RBracket {
+        let has_top_comb = false
+        let depth = 0i32
+        let i = start_cp.pos
+        loop {
+            if i + 2 >= end_pos {
+                break
+            }
+            let tk = p.tokens[i.to_u64()].kind
+            if tk == .LParen || tk == .LBrace || tk == .LBracket || tk == .Lt {
+                depth = depth + 1
+            } else if tk == .RParen || tk == .RBrace || tk == .RBracket || tk == .Gt {
+                if depth > 0 { depth = depth - 1 }
+            } else if depth == 0 && (tk == .Pipe || tk == .Amp || tk == .Question) {
+                has_top_comb = true
+                break
+            }
+            i = i + 1
+        }
+        if !has_top_comb {
+            return .Ok(.Array)
+        }
+    }
+    if span >= 3 && first_kind == .Ident && p.tokens[(start_cp.pos + 1).to_u64()].kind == .Lt {
+        let has_top_comb = false
+        let angle = 0i32
+        let i = start_cp.pos + 1
+        loop {
+            if i >= end_pos {
+                break
+            }
+            let tk = p.tokens[i.to_u64()].kind
+            if tk == .Lt {
+                angle = angle + 1
+            } else if tk == .Gt {
+                angle = angle - 1
+            } else if tk == .GtGt {
+                angle = angle - 2
+            } else if tk == .GtGtGt {
+                angle = angle - 3
+            } else if angle <= 0 && (tk == .Pipe || tk == .Amp || tk == .Question || tk == .Dot) {
+                has_top_comb = true
+                break
+            }
+            i = i + 1
+        }
+        if !has_top_comb {
+            return .Ok(classify_ident_hint(first_text))
+        }
+    }
+    .Ok(.Any)
+}
+
+priv fn can_follow_generic_call_args(p: Parser) -> bool {
+    let k = peek_kind(p)
+    k == .LParen || k == .NoSubTemplate || k == .TemplateHead || (k == .QuestionDot && peek_kind_at(p, 1) == .LParen)
+}
+
+priv fn try_scan_arrow_head(mut p: Parser) -> bool {
+    let cp = save_cp(p)
+    if is_contextual(p, "async") && !peek_line_before(p) {
+        let _ = advance(mut p)
+    }
+    if peek_kind(p) == .Lt {
+        if !try_skip_type_params(mut p) {
+            restore_cp(mut p, cp)
+            return false
+        }
+    }
+    if peek_kind(p) != .LParen {
+        restore_cp(mut p, cp)
+        return false
+    }
+    let _ = advance(mut p)
+    let depth = 1u32
+    loop {
+        let k = peek_kind(p)
+        if k == .Eof {
+            restore_cp(mut p, cp)
+            return false
+        }
+        if k == .LParen {
+            depth = depth + 1
+            let _ = advance(mut p)
+            continue
+        }
+        if k == .RParen {
+            depth = depth - 1
+            let _ = advance(mut p)
+            if depth == 0 {
+                break
+            }
+            continue
+        }
+        let _ = advance(mut p)
+    }
+    if peek_kind(p) == .Colon {
+        let _ = advance(mut p)
+        if !skip_type_expr(mut p, true) {
+            restore_cp(mut p, cp)
+            return false
+        }
+    }
+    let is_arrow = peek_kind(p) == .Arrow && !peek_line_before(p)
+    restore_cp(mut p, cp)
+    is_arrow
+}
+
+priv fn binary_op_info(kind: TokenKind) -> Option<(BinaryOp, u8, bool)> {
+    match kind {
+        .QuestionQuestion => .Some((.NullishCoalesce, 1, false)),
+        .PipePipe => .Some((.LogicalOr, 2, false)),
+        .AmpAmp => .Some((.LogicalAnd, 3, false)),
+        .Pipe => .Some((.BitOr, 4, false)),
+        .Caret => .Some((.BitXor, 5, false)),
+        .Amp => .Some((.BitAnd, 6, false)),
+        .EqEq => .Some((.EqEq, 7, false)),
+        .BangEq => .Some((.NotEq, 7, false)),
+        .EqEqEq => .Some((.StrictEq, 7, false)),
+        .BangEqEq => .Some((.StrictNotEq, 7, false)),
+        .Lt => .Some((.Lt, 8, false)),
+        .Le => .Some((.Le, 8, false)),
+        .Gt => .Some((.Gt, 8, false)),
+        .Ge => .Some((.Ge, 8, false)),
+        .KwIn => .Some((.In, 8, false)),
+        .KwInstanceof => .Some((.Instanceof, 8, false)),
+        .LtLt => .Some((.Shl, 9, false)),
+        .GtGt => .Some((.Shr, 9, false)),
+        .GtGtGt => .Some((.UShr, 9, false)),
+        .Plus => .Some((.Add, 10, false)),
+        .Minus => .Some((.Sub, 10, false)),
+        .Star => .Some((.Mul, 11, false)),
+        .Slash => .Some((.Div, 11, false)),
+        .Percent => .Some((.Mod, 11, false)),
+        .StarStar => .Some((.Pow, 12, true)),
+        _ => .None,
+    }
+}
+
+priv fn assign_op_of(kind: TokenKind) -> Option<AssignOp> {
+    match kind {
+        .Eq => .Some(.Assign),
+        .PlusEq => .Some(.AddAssign),
+        .MinusEq => .Some(.SubAssign),
+        .StarEq => .Some(.MulAssign),
+        .SlashEq => .Some(.DivAssign),
+        .PercentEq => .Some(.ModAssign),
+        .StarStarEq => .Some(.PowAssign),
+        .LtLtEq => .Some(.ShlAssign),
+        .GtGtEq => .Some(.ShrAssign),
+        .GtGtGtEq => .Some(.UShrAssign),
+        .AmpEq => .Some(.BitAndAssign),
+        .CaretEq => .Some(.BitXorAssign),
+        .PipeEq => .Some(.BitOrAssign),
+        .AmpAmpEq => .Some(.LogicalAndAssign),
+        .PipePipeEq => .Some(.LogicalOrAssign),
+        .QuestionQuestionEq => .Some(.NullishAssign),
+        _ => .None,
+    }
+}
+
+priv fn note_cjs_exports_if_target(mut p: Parser, target: ExprId) {
+    match p.mod_out.exprs[target.idx.to_u64()] {
+        .Member { object, prop, .. } => {
+            match p.mod_out.exprs[object.idx.to_u64()] {
+                .Ident { name } => {
+                    if (name == "module" && prop == "exports") || name == "exports" {
+                        p.mod_out.manifest.uses_cjs_exports = true
+                    }
+                }
+                .Member { object: inner_obj, prop: inner_prop, .. } => {
+                    if p.mod_out.exprs[inner_obj.idx.to_u64()] is .Ident { name } {
+                        if name == "module" && inner_prop == "exports" {
+                            p.mod_out.manifest.uses_cjs_exports = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .Index { object, .. } => {
+            if p.mod_out.exprs[object.idx.to_u64()] is .Ident { name } {
+                if name == "exports" {
+                    p.mod_out.manifest.uses_cjs_exports = true
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn parse_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let first = match parse_assign_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    if peek_kind(p) != .Comma {
+        return .Ok(first)
+    }
+    let exprs: Vec<ExprId> = [first]
+    loop {
+        if peek_kind(p) != .Comma {
+            return .Ok(push_expr(mut p, .Sequence { exprs }))
+        }
+        let _ = advance(mut p)
+        let next = match parse_assign_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        exprs.push(next)
+    }
+}
+
+priv fn parse_assign_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    if enter_depth(mut p) is .Err(e) {
+        return .Err(e)
+    }
+    let res = parse_assign_expr_inner(mut p)
+    leave_depth(mut p)
+    res
+}
+
+priv fn parse_assign_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let k = peek_kind(p)
+    if k == .Ident && peek_kind_at(p, 1) == .Arrow && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        return parse_single_param_arrow(mut p, false)
+    }
+    if is_contextual(p, "async") && peek_kind_at(p, 1) == .Ident && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        if peek_kind_at(p, 2) == .Arrow && !p.tokens[(p.pos + 2).to_u64()].line_before {
+            let _ = advance(mut p)
+            return parse_single_param_arrow(mut p, true)
+        }
+    }
+    if (k == .LParen || k == .Lt || is_contextual(p, "async")) && try_scan_arrow_head(mut p) {
+        return parse_arrow_fn(mut p)
+    }
+
+    let lhs = match parse_ternary_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    if assign_op_of(peek_kind(p)) is .Some(op) {
+        let op_line = peek_line(p)
+        let op_col = peek_col(p)
+        let _ = advance(mut p)
+        if p.mod_out.exprs[lhs.idx.to_u64()] is .Ident { name } {
+            if check_strict_binding(p, name, op_line, op_col) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        note_cjs_exports_if_target(mut p, lhs)
+        let rhs = match parse_assign_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(push_expr(mut p, .Assign { op, target: lhs, value: rhs }))
+    }
+    .Ok(lhs)
+}
+
+priv fn parse_single_param_arrow(mut p: Parser, is_async: bool) -> Result<ExprId, FeDiagnostic> {
+    let tok = advance(mut p)
+    if check_strict_binding(p, tok.text, tok.line, tok.col) is .Err(e) {
+        return .Err(e)
+    }
+    let _ = match expect_kind(mut p, .Arrow, "`=>`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let params: Vec<HirParam> = [HirParam {
+        name: tok.text.clone(),
+        type_hint: .Any,
+        default_val: .None,
+        is_rest: false,
+    }]
+    let body = match parse_arrow_body(mut p) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let decl_id = push_decl(mut p, .Func {
+        decl: HirFnDecl {
+            name: "",
+            params,
+            return_hint: .Any,
+            body,
+            is_async,
+            is_arrow: true,
+            line: tok.line,
+            col: tok.col,
+        },
+    })
+    .Ok(push_expr(mut p, .ArrowFn { decl: decl_id }))
+}
+
+priv fn parse_arrow_fn(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let start_line = peek_line(p)
+    let start_col = peek_col(p)
+    let is_async = false
+    if is_contextual(p, "async") {
+        is_async = true
+        let _ = advance(mut p)
+    }
+    if peek_kind(p) == .Lt {
+        if !try_skip_type_params(mut p) {
+            return .Err(parse_err(p, "invalid generic arrow type parameter list", "check `<T>` syntax"))
+        }
+    }
+    let params = match parse_param_list(mut p) {
+        .Ok(ps) => ps,
+        .Err(e) => return .Err(e),
+    }
+    let return_hint = ShallowTypeHint.Any
+    if peek_kind(p) == .Colon {
+        let _ = advance(mut p)
+        return_hint = match parse_type_hint(mut p) {
+            .Ok(h) => h,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let _ = match expect_kind(mut p, .Arrow, "`=>`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let body = match parse_arrow_body(mut p) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let decl_id = push_decl(mut p, .Func {
+        decl: HirFnDecl {
+            name: "",
+            params,
+            return_hint,
+            body,
+            is_async,
+            is_arrow: true,
+            line: start_line,
+            col: start_col,
+        },
+    })
+    .Ok(push_expr(mut p, .ArrowFn { decl: decl_id }))
+}
+
+priv fn parse_arrow_body(mut p: Parser) -> Result<Vec<StmtId>, FeDiagnostic> {
+    if peek_kind(p) == .LBrace {
+        return parse_block_stmts(mut p)
+    }
+    let expr = match parse_assign_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let ret = push_stmt(mut p, .ReturnStmt { value: .Some(expr) })
+    .Ok([ret])
+}
+
+priv fn parse_ternary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let cond = match parse_pratt_binary(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    if peek_kind(p) != .Question {
+        return .Ok(cond)
+    }
+    let _ = advance(mut p)
+    let then_expr = match parse_assign_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let _ = match expect_kind(mut p, .Colon, "`:` in ternary expression") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let else_expr = match parse_assign_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(push_expr(mut p, .Ternary { cond, then_expr, else_expr }))
+}
+
+priv fn parse_pratt_binary(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let lhs = match parse_unary_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let stack: Vec<PrattFrame> = []
+    loop {
+        if !peek_line_before(p) && (is_contextual(p, "as") || is_contextual(p, "satisfies")) {
+            loop {
+                if stack.len() == 0 {
+                    break
+                }
+                let top = stack[stack.len() - 1]
+                if top.prec >= 8 {
+                    let _ = try { stack.pop()? } catch { std.NotFound {} => top }
+                    lhs = push_expr(mut p, .Binary { op: top.op, left: top.lhs, right: lhs })
+                    continue
+                }
+                break
+            }
+            let kw = advance(mut p).text
+            if kw == "as" && peek_kind(p) == .KwConst {
+                let _ = advance(mut p)
+            } else if !skip_type_expr(mut p, true) {
+                return .Err(parse_err(p, "invalid type after `$kw`", "provide a valid TypeScript type"))
+            }
+            continue
+        }
+        let info = binary_op_info(peek_kind(p))
+        let .Some((op, prec, is_right)) = info else {
+            break
+        }
+        let _ = advance(mut p)
+        loop {
+            if stack.len() == 0 {
+                break
+            }
+            let top = stack[stack.len() - 1]
+            let should_pop = if is_right { top.prec > prec } else { top.prec >= prec }
+            if should_pop {
+                let _ = try { stack.pop()? } catch { std.NotFound {} => top }
+                lhs = push_expr(mut p, .Binary { op: top.op, left: top.lhs, right: lhs })
+                continue
+            }
+            break
+        }
+        stack.push(PrattFrame { lhs, op, prec })
+        lhs = match parse_unary_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+    }
+    loop {
+        if stack.len() == 0 {
+            return .Ok(lhs)
+        }
+        let top = stack[stack.len() - 1]
+        let _ = try { stack.pop()? } catch { std.NotFound {} => top }
+        lhs = push_expr(mut p, .Binary { op: top.op, left: top.lhs, right: lhs })
+    }
+}
+
+priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let ops: Vec<PrefixOp> = []
+    loop {
+        let k = peek_kind(p)
+        let line = peek_line(p)
+        let col = peek_col(p)
+        if k == .Plus {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .Plus, is_await: false, line, col })
+            continue
+        }
+        if k == .Minus {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .Minus, is_await: false, line, col })
+            continue
+        }
+        if k == .Bang {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .LogicalNot, is_await: false, line, col })
+            continue
+        }
+        if k == .Tilde {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .BitNot, is_await: false, line, col })
+            continue
+        }
+        if k == .KwTypeof {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .Typeof, is_await: false, line, col })
+            continue
+        }
+        if k == .KwVoid {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .Void, is_await: false, line, col })
+            continue
+        }
+        if k == .KwDelete {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .Delete, is_await: false, line, col })
+            continue
+        }
+        if k == .PlusPlus {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .PreInc, is_await: false, line, col })
+            continue
+        }
+        if k == .MinusMinus {
+            let _ = advance(mut p)
+            ops.push(PrefixOp { op: .PreDec, is_await: false, line, col })
+            continue
+        }
+        if is_contextual(p, "await") {
+            let next_k = peek_kind_at(p, 1)
+            if next_k != .Semicolon && next_k != .RParen && next_k != .RBracket && next_k != .RBrace && next_k != .Comma && next_k != .Dot && next_k != .Eq {
+                let _ = advance(mut p)
+                ops.push(PrefixOp { op: .Plus, is_await: true, line, col })
+                continue
+            }
+        }
+        break
+    }
+
+    let expr = match parse_postfix_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        if ops.len() == 0 {
+            return .Ok(expr)
+        }
+        let item = ops[ops.len() - 1]
+        let _ = try { ops.pop()? } catch { std.NotFound {} => item }
+        if item.is_await {
+            expr = push_expr(mut p, .AwaitExpr { arg: expr })
+        } else {
+            if item.op == .PreInc || item.op == .PreDec {
+                if p.mod_out.exprs[expr.idx.to_u64()] is .Ident { name } {
+                    if check_strict_binding(p, name, item.line, item.col) is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+            }
+            expr = push_expr(mut p, .Unary { op: item.op, arg: expr })
+        }
+    }
+}
+
+priv fn parse_call_args(mut p: Parser) -> Result<Vec<ExprId>, FeDiagnostic> {
+    let _ = match expect_kind(mut p, .LParen, "`(`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let args: Vec<ExprId> = []
+    if peek_kind(p) == .RParen {
+        let _ = advance(mut p)
+        return .Ok(args)
+    }
+    loop {
+        if peek_kind(p) == .RParen {
+            let _ = advance(mut p)
+            return .Ok(args)
+        }
+        if peek_kind(p) == .Ellipsis {
+            let _ = advance(mut p)
+            let inner = match parse_assign_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            args.push(push_expr(mut p, .Spread { arg: inner }))
+        } else {
+            let arg = match parse_assign_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            args.push(arg)
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            continue
+        }
+        let _ = match expect_kind(mut p, .RParen, "`)`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(args)
+    }
+}
+
+priv fn lower_call_expr(
+    mut p: Parser,
+    callee: ExprId,
+    move args: Vec<ExprId>,
+    optional: bool,
+    call_line: u32,
+    call_col: u32,
+) -> Result<ExprId, FeDiagnostic> {
+    let callee_ident: Option<str> = match p.mod_out.exprs[callee.idx.to_u64()] {
+        .Ident { name } => .Some(name.clone()),
+        _ => .None,
+    }
+    if callee_ident is .Some(name) {
+        if name == "eval" {
+            return .Err(make_diag(
+                .EvalUnsupported,
+                p.file,
+                call_line,
+                call_col,
+                "direct `eval(...)` call is forbidden under T5",
+                "remove dynamic eval() call; Vein enforces static lexical scoping",
+            ))
+        }
+        if name == "require" {
+            let lit_spec: Option<str> = if args.len() == 1 {
+                match p.mod_out.exprs[args[0].idx.to_u64()] {
+                    .StringLit { value } => .Some(value.clone()),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            if lit_spec is .Some(value) {
+                let expr_id = push_expr(mut p, .StaticRequire {
+                    specifier: value.clone(),
+                    line: call_line,
+                    col: call_col,
+                })
+                p.mod_out.manifest.static_requires.push(StaticRequireSite {
+                    expr_id,
+                    specifier: value,
+                    line: call_line,
+                    col: call_col,
+                })
+                return .Ok(expr_id)
+            }
+            return .Err(make_diag(
+                .DynamicRequireUnsupported,
+                p.file,
+                call_line,
+                call_col,
+                "dynamic `require(expr)` is forbidden under T5",
+                "pass a single static string literal such as require(\"./mod\")",
+            ))
+        }
+    }
+    .Ok(push_expr(mut p, .Call { callee, args, optional }))
+}
+
+priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let expr = match parse_primary_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        let k = peek_kind(p)
+        if k == .Dot {
+            let _ = advance(mut p)
+            if !is_word_or_keyword(peek_kind(p)) {
+                return .Err(parse_err(p, "expected property name after `.`", "provide a property identifier"))
+            }
+            let prop = advance(mut p).text
+            let next_expr = push_expr(mut p, .Member { object: expr, prop, optional: false })
+            note_cjs_exports_if_target(mut p, next_expr)
+            expr = next_expr
+            continue
+        }
+        if k == .QuestionDot {
+            let _ = advance(mut p)
+            let nk = peek_kind(p)
+            if nk == .LBracket {
+                let _ = advance(mut p)
+                let idx = match parse_expr(mut p) {
+                    .Ok(e) => e,
+                    .Err(e) => return .Err(e),
+                }
+                let _ = match expect_kind(mut p, .RBracket, "`]`") {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                expr = push_expr(mut p, .Index { object: expr, index: idx, optional: true })
+                continue
+            }
+            if nk == .LParen {
+                let call_line = peek_line(p)
+                let call_col = peek_col(p)
+                let args = match parse_call_args(mut p) {
+                    .Ok(a) => a,
+                    .Err(e) => return .Err(e),
+                }
+                expr = match lower_call_expr(mut p, expr, move args, true, call_line, call_col) {
+                    .Ok(e) => e,
+                    .Err(e) => return .Err(e),
+                }
+                continue
+            }
+            if !is_word_or_keyword(nk) {
+                return .Err(parse_err(p, "expected property name after `?.`", "provide a property name, `[index]`, or `(args)`"))
+            }
+            let prop = advance(mut p).text
+            expr = push_expr(mut p, .Member { object: expr, prop, optional: true })
+            continue
+        }
+        if k == .LBracket {
+            let _ = advance(mut p)
+            let idx = match parse_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            let _ = match expect_kind(mut p, .RBracket, "`]`") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            expr = push_expr(mut p, .Index { object: expr, index: idx, optional: false })
+            continue
+        }
+        if k == .Lt {
+            let cp = save_cp(p)
+            if try_skip_type_args(mut p) && can_follow_generic_call_args(p) {
+                continue
+            }
+            restore_cp(mut p, cp)
+            return .Ok(expr)
+        }
+        if k == .LParen {
+            let call_line = peek_line(p)
+            let call_col = peek_col(p)
+            let args = match parse_call_args(mut p) {
+                .Ok(a) => a,
+                .Err(e) => return .Err(e),
+            }
+            expr = match lower_call_expr(mut p, expr, move args, false, call_line, call_col) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            continue
+        }
+        if k == .NoSubTemplate || k == .TemplateHead {
+            let tpl = match parse_template_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            expr = push_expr(mut p, .Call { callee: expr, args: [tpl], optional: false })
+            continue
+        }
+        if k == .Bang && !peek_line_before(p) {
+            let _ = advance(mut p)
+            continue
+        }
+        if (k == .PlusPlus || k == .MinusMinus) && !peek_line_before(p) {
+            let op_line = peek_line(p)
+            let op_col = peek_col(p)
+            let _ = advance(mut p)
+            if p.mod_out.exprs[expr.idx.to_u64()] is .Ident { name } {
+                if check_strict_binding(p, name, op_line, op_col) is .Err(e) {
+                    return .Err(e)
+                }
+            }
+            let op = if k == .PlusPlus { UnaryOp.PostInc } else { UnaryOp.PostDec }
+            expr = push_expr(mut p, .Unary { op, arg: expr })
+            continue
+        }
+        return .Ok(expr)
+    }
+}
+
+priv fn parse_new_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let _ = advance(mut p)
+    let callee = match parse_primary_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        let k = peek_kind(p)
+        if k == .Dot {
+            let _ = advance(mut p)
+            if !is_word_or_keyword(peek_kind(p)) {
+                return .Err(parse_err(p, "expected property name after `.`", "provide a property name"))
+            }
+            let prop = advance(mut p).text
+            callee = push_expr(mut p, .Member { object: callee, prop, optional: false })
+            continue
+        }
+        if k == .LBracket {
+            let _ = advance(mut p)
+            let idx = match parse_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            let _ = match expect_kind(mut p, .RBracket, "`]`") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            callee = push_expr(mut p, .Index { object: callee, index: idx, optional: false })
+            continue
+        }
+        if k == .Lt {
+            let cp = save_cp(p)
+            if try_skip_type_args(mut p) {
+                continue
+            }
+            restore_cp(mut p, cp)
+        }
+        break
+    }
+    let args: Vec<ExprId> = if peek_kind(p) == .LParen {
+        match parse_call_args(mut p) {
+            .Ok(a) => a,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        []
+    }
+    .Ok(push_expr(mut p, .NewExpr { callee, args }))
+}
+
+priv fn parse_template_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let tok = advance(mut p)
+    if tok.kind == .NoSubTemplate {
+        return .Ok(push_expr(mut p, .TemplateLit { quasis: [tok.text.clone()], exprs: [] }))
+    }
+    let quasis: Vec<str> = [tok.text.clone()]
+    let exprs: Vec<ExprId> = []
+    loop {
+        let e = match parse_expr(mut p) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        exprs.push(e)
+        let nk = peek_kind(p)
+        if nk == .TemplateMiddle {
+            let mid = advance(mut p)
+            quasis.push(mid.text.clone())
+            continue
+        }
+        if nk == .TemplateTail {
+            let tail = advance(mut p)
+            quasis.push(tail.text.clone())
+            return .Ok(push_expr(mut p, .TemplateLit { quasis, exprs }))
+        }
+        return .Err(parse_err(p, "expected closing template literal continuation", "check template interpolation syntax"))
+    }
+}
+
+priv fn parse_array_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let _ = advance(mut p)
+    let elems: Vec<Option<ExprId>> = []
+    let spreads: Vec<bool> = []
+    loop {
+        if peek_kind(p) == .RBracket {
+            let _ = advance(mut p)
+            return .Ok(push_expr(mut p, .ArrayLit { elems, spreads }))
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            elems.push(.None)
+            spreads.push(false)
+            continue
+        }
+        let is_spread = false
+        if peek_kind(p) == .Ellipsis {
+            is_spread = true
+            let _ = advance(mut p)
+        }
+        let elem = match parse_assign_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        elems.push(.Some(elem))
+        spreads.push(is_spread)
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            continue
+        }
+        let _ = match expect_kind(mut p, .RBracket, "`]`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(push_expr(mut p, .ArrayLit { elems, spreads }))
+    }
+}
+
+priv fn parse_obj_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let _ = advance(mut p)
+    let props: Vec<HirObjProp> = []
+    loop {
+        if peek_kind(p) == .RBrace {
+            let _ = advance(mut p)
+            return .Ok(push_expr(mut p, .ObjectLit { props }))
+        }
+        if peek_kind(p) == .Ellipsis {
+            let _ = advance(mut p)
+            let arg = match parse_assign_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            props.push(HirObjProp {
+                key: .Ident { name: "" },
+                kind: .Init,
+                value: arg,
+                is_spread: true,
+            })
+        } else {
+            let prop = match parse_obj_prop(mut p) {
+                .Ok(pr) => pr,
+                .Err(e) => return .Err(e),
+            }
+            props.push(prop)
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            continue
+        }
+        let _ = match expect_kind(mut p, .RBrace, "`}`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(push_expr(mut p, .ObjectLit { props }))
+    }
+}
+
+priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
+    let start_line = peek_line(p)
+    let start_col = peek_col(p)
+    let is_async = false
+    let kind = PropKind.Init
+    if is_contextual(p, "async") && peek_kind_at(p, 1) != .Colon && peek_kind_at(p, 1) != .Comma && peek_kind_at(p, 1) != .RBrace && peek_kind_at(p, 1) != .LParen {
+        is_async = true
+        let _ = advance(mut p)
+    } else if (is_contextual(p, "get") || is_contextual(p, "set")) {
+        let nk = peek_kind_at(p, 1)
+        if nk != .Colon && nk != .Comma && nk != .RBrace && nk != .LParen {
+            kind = if peek_text(p) == "get" { PropKind.Getter } else { PropKind.Setter }
+            let _ = advance(mut p)
+        }
+    }
+
+    let key = if peek_kind(p) == .LBracket {
+        let _ = advance(mut p)
+        let kexpr = match parse_assign_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        let _ = match expect_kind(mut p, .RBracket, "`]`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        PropKey.Computed { expr: kexpr }
+    } else if peek_kind(p) == .StringLit || peek_kind(p) == .Number || is_word_or_keyword(peek_kind(p)) {
+        let kt = advance(mut p)
+        PropKey.Ident { name: kt.text.clone() }
+    } else {
+        return .Err(parse_err(p, "expected object property key", "use an identifier, string, number, or `[expr]`"))
+    }
+
+    if peek_kind(p) == .Lt || peek_kind(p) == .LParen {
+        if peek_kind(p) == .Lt {
+            let _ = try_skip_type_params(mut p)
+        }
+        let params = match parse_param_list(mut p) {
+            .Ok(ps) => ps,
+            .Err(e) => return .Err(e),
+        }
+        let ret_hint = ShallowTypeHint.Any
+        if peek_kind(p) == .Colon {
+            let _ = advance(mut p)
+            ret_hint = match parse_type_hint(mut p) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            }
+        }
+        let body = match parse_block_stmts(mut p) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        let fn_name = match key {
+            .Ident { name } => name.clone(),
+            .Computed { .. } => "",
+        }
+        let decl_id = push_decl(mut p, .Func {
+            decl: HirFnDecl {
+                name: fn_name,
+                params,
+                return_hint: ret_hint,
+                body,
+                is_async,
+                is_arrow: false,
+                line: start_line,
+                col: start_col,
+            },
+        })
+        let final_kind = if kind == .Init { PropKind.Method } else { kind }
+        let val = push_expr(mut p, .FnExpr { decl: decl_id })
+        return .Ok(HirObjProp { key, kind: final_kind, value: val, is_spread: false })
+    }
+
+    if peek_kind(p) == .Colon {
+        let _ = advance(mut p)
+        let val = match parse_assign_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(HirObjProp { key, kind: .Init, value: val, is_spread: false })
+    }
+
+    match key {
+        .Ident { name } => {
+            let val = push_expr(mut p, .Ident { name: name.clone() })
+            .Ok(HirObjProp { key, kind: .Init, value: val, is_spread: false })
+        }
+        .Computed { .. } => .Err(parse_err(p, "computed property requires `: value` or method body", "add `: expr`")),
+    }
+}
+
+priv fn parse_primary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    let k = peek_kind(p)
+    if k == .Number {
+        let t = advance(mut p)
+        return .Ok(push_expr(mut p, .NumberLit { bits: t.num_bits }))
+    }
+    if k == .StringLit {
+        let t = advance(mut p)
+        return .Ok(push_expr(mut p, .StringLit { value: t.text }))
+    }
+    if k == .RegexLit {
+        let t = advance(mut p)
+        return .Ok(push_expr(mut p, .RegexLit { pattern: t.text, flags: t.extra }))
+    }
+    if k == .NoSubTemplate || k == .TemplateHead {
+        return parse_template_expr(mut p)
+    }
+    if k == .KwTrue {
+        let _ = advance(mut p)
+        return .Ok(push_expr(mut p, .BoolLit { value: true }))
+    }
+    if k == .KwFalse {
+        let _ = advance(mut p)
+        return .Ok(push_expr(mut p, .BoolLit { value: false }))
+    }
+    if k == .KwNull {
+        let _ = advance(mut p)
+        return .Ok(push_expr(mut p, .NullLit))
+    }
+    if k == .KwThis {
+        let _ = advance(mut p)
+        return .Ok(push_expr(mut p, .ThisExpr))
+    }
+    if k == .KwSuper {
+        let _ = advance(mut p)
+        return .Ok(push_expr(mut p, .SuperExpr))
+    }
+    if k == .KwNew {
+        return parse_new_expr(mut p)
+    }
+    if k == .LBracket {
+        return parse_array_lit(mut p)
+    }
+    if k == .LBrace {
+        return parse_obj_lit(mut p)
+    }
+    if k == .LParen {
+        let _ = advance(mut p)
+        let inner = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        let _ = match expect_kind(mut p, .RParen, "`)`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(inner)
+    }
+    if k == .KwFunction {
+        let decl_id = match parse_fn_decl(mut p, false, false) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(push_expr(mut p, .FnExpr { decl: decl_id }))
+    }
+    if is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        let _ = advance(mut p)
+        let decl_id = match parse_fn_decl(mut p, true, false) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(push_expr(mut p, .FnExpr { decl: decl_id }))
+    }
+    if k == .KwClass {
+        let decl_id = match parse_class_decl(mut p, false) {
+            .Ok(d) => d,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(push_expr(mut p, .ClassExpr { decl: decl_id }))
+    }
+    if k == .Ident || k == .PrivateIdent {
+        let t = advance(mut p)
+        if t.text == "undefined" {
+            return .Ok(push_expr(mut p, .UndefinedLit))
+        }
+        return .Ok(push_expr(mut p, .Ident { name: t.text }))
+    }
+    .Err(parse_err(p, "unexpected token `${peek_text(p)}` in expression", "expected a primary expression"))
+}
+
+priv fn parse_param_list(mut p: Parser) -> Result<Vec<HirParam>, FeDiagnostic> {
+    let _ = match expect_kind(mut p, .LParen, "`(`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let params: Vec<HirParam> = []
+    if peek_kind(p) == .RParen {
+        let _ = advance(mut p)
+        return .Ok(params)
+    }
+    loop {
+        if peek_kind(p) == .RParen {
+            let _ = advance(mut p)
+            return .Ok(params)
+        }
+        if peek_kind(p) == .At {
+            return .Err(make_diag(
+                .LegacyDecoratorUnsupported,
+                p.file,
+                peek_line(p),
+                peek_col(p),
+                "experimental parameter decorator is forbidden under T4",
+                "remove `@decorator` on parameters; use explicit wrapper functions instead",
+            ))
+        }
+        loop {
+            if is_contextual(p, "public") || is_contextual(p, "private") || is_contextual(p, "protected") || is_contextual(p, "readonly") || is_contextual(p, "override") {
+                if peek_kind_at(p, 1) != .Colon && peek_kind_at(p, 1) != .Comma && peek_kind_at(p, 1) != .RParen && peek_kind_at(p, 1) != .Eq && peek_kind_at(p, 1) != .Question {
+                    let _ = advance(mut p)
+                    continue
+                }
+            }
+            break
+        }
+        let is_rest = false
+        if peek_kind(p) == .Ellipsis {
+            is_rest = true
+            let _ = advance(mut p)
+        }
+        let name = if peek_kind(p) == .KwThis {
+            let _ = advance(mut p)
+            "this"
+        } else if peek_kind(p) == .LBrace || peek_kind(p) == .LBracket {
+            let _ = skip_destructure_pattern(mut p)
+            "_destructured"
+        } else {
+            let tok = match expect_kind(mut p, .Ident, "parameter name") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if check_strict_binding(p, tok.text, tok.line, tok.col) is .Err(e) {
+                return .Err(e)
+            }
+            tok.text
+        }
+        if peek_kind(p) == .Question {
+            let _ = advance(mut p)
+        }
+        let type_hint = ShallowTypeHint.Any
+        if peek_kind(p) == .Colon {
+            let _ = advance(mut p)
+            type_hint = match parse_type_hint(mut p) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            }
+        }
+        let default_val: Option<ExprId> = if peek_kind(p) == .Eq {
+            let _ = advance(mut p)
+            let e = match parse_assign_expr(mut p) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            .Some(e)
+        } else {
+            .None
+        }
+        if name != "this" {
+            params.push(HirParam {
+                name,
+                type_hint,
+                default_val,
+                is_rest,
+            })
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            continue
+        }
+        let _ = match expect_kind(mut p, .RParen, "`)`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(params)
+    }
+}
+
+priv fn skip_destructure_pattern(mut p: Parser) -> bool {
+    let open = peek_kind(p)
+    let close = if open == .LBrace { TokenKind.RBrace } else { TokenKind.RBracket }
+    let _ = advance(mut p)
+    let depth = 1u32
+    loop {
+        let k = peek_kind(p)
+        if k == .Eof {
+            return false
+        }
+        if k == open {
+            depth = depth + 1
+        } else if k == close {
+            depth = depth - 1
+            let _ = advance(mut p)
+            if depth == 0 {
+                return true
+            }
+            continue
+        }
+        let _ = advance(mut p)
+    }
+}
+
+priv fn parse_block_stmts(mut p: Parser) -> Result<Vec<StmtId>, FeDiagnostic> {
+    let _ = match expect_kind(mut p, .LBrace, "`{`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let stmts: Vec<StmtId> = []
+    loop {
+        if peek_kind(p) == .RBrace {
+            let _ = advance(mut p)
+            return .Ok(stmts)
+        }
+        if peek_kind(p) == .Eof {
+            return .Err(parse_err(p, "unterminated block", "add closing `}`"))
+        }
+        let s = match parse_stmt(mut p, false) {
+            .Ok(st) => st,
+            .Err(e) => return .Err(e),
+        }
+        if s is .Some(sid) {
+            stmts.push(sid)
+        }
+    }
+}
+
+priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Result<DeclId, FeDiagnostic> {
+    let fn_tok = advance(mut p)
+    if peek_kind(p) == .Star {
+        let _ = advance(mut p)
+    }
+    let name = if peek_kind(p) == .Ident {
+        let nt = advance(mut p)
+        if check_strict_binding(p, nt.text, nt.line, nt.col) is .Err(e) {
+            return .Err(e)
+        }
+        nt.text
+    } else if require_name {
+        return .Err(parse_err(p, "expected function name", "provide a function identifier"))
+    } else {
+        ""
+    }
+    if peek_kind(p) == .Lt {
+        if !try_skip_type_params(mut p) {
+            return .Err(parse_err(p, "invalid function type parameter list", "check `<T>` syntax"))
+        }
+    }
+    let params = match parse_param_list(mut p) {
+        .Ok(ps) => ps,
+        .Err(e) => return .Err(e),
+    }
+    let return_hint = ShallowTypeHint.Any
+    if peek_kind(p) == .Colon {
+        let _ = advance(mut p)
+        return_hint = match parse_type_hint(mut p) {
+            .Ok(h) => h,
+            .Err(e) => return .Err(e),
+        }
+    }
+    let body = if peek_kind(p) == .LBrace {
+        match parse_block_stmts(mut p) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        consume_semi_optional(mut p)
+        []
+    }
+    .Ok(push_decl(mut p, .Func {
+        decl: HirFnDecl {
+            name,
+            params,
+            return_hint,
+            body,
+            is_async,
+            is_arrow: false,
+            line: fn_tok.line,
+            col: fn_tok.col,
+        },
+    }))
+}
+
+priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, FeDiagnostic> {
+    let cls_tok = advance(mut p)
+    let is_dynamic = cls_tok.dynamic_before
+    let name = if peek_kind(p) == .Ident {
+        let nt = advance(mut p)
+        if check_strict_binding(p, nt.text, nt.line, nt.col) is .Err(e) {
+            return .Err(e)
+        }
+        nt.text
+    } else if require_name {
+        return .Err(parse_err(p, "expected class name", "provide a class identifier"))
+    } else {
+        ""
+    }
+    if peek_kind(p) == .Lt {
+        let _ = try_skip_type_params(mut p)
+    }
+    let super_name: Option<str> = if peek_kind(p) == .KwExtends {
+        let _ = advance(mut p)
+        let base_tok = match expect_kind(mut p, .Ident, "superclass name") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if peek_kind(p) == .Lt {
+            let _ = try_skip_type_args(mut p)
+        }
+        .Some(base_tok.text)
+    } else {
+        .None
+    }
+    if is_contextual(p, "implements") {
+        let _ = advance(mut p)
+        loop {
+            if !skip_type_expr(mut p, false) {
+                return .Err(parse_err(p, "invalid `implements` type clause", "provide valid interface names"))
+            }
+            if peek_kind(p) == .Comma {
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+    }
+    let _ = match expect_kind(mut p, .LBrace, "`{` for class body") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let members: Vec<HirClassMember> = []
+    loop {
+        if peek_kind(p) == .RBrace {
+            let _ = advance(mut p)
+            break
+        }
+        if peek_kind(p) == .Eof {
+            return .Err(parse_err(p, "unterminated class body", "add closing `}`"))
+        }
+        if peek_kind(p) == .Semicolon {
+            let _ = advance(mut p)
+            continue
+        }
+        if peek_kind(p) == .At {
+            return .Err(make_diag(
+                .LegacyDecoratorUnsupported,
+                p.file,
+                peek_line(p),
+                peek_col(p),
+                "legacy decorator on class member is forbidden under T4",
+                "remove `@decorator` (use `/** @dynamic */` comment for M2 dynamic class opt-out)",
+            ))
+        }
+        let m_line = peek_line(p)
+        let m_col = peek_col(p)
+        let is_static = false
+        let is_async = false
+        let accessor_kind: Option<ClassMemberKind> = .None
+        loop {
+            let nk = peek_kind_at(p, 1)
+            let is_prop_start = nk != .LParen && nk != .Colon && nk != .Eq && nk != .Semicolon && nk != .Question && nk != .Bang && nk != .RBrace
+            if is_contextual(p, "static") && is_prop_start {
+                is_static = true
+                let _ = advance(mut p)
+                continue
+            }
+            if is_contextual(p, "async") && is_prop_start {
+                is_async = true
+                let _ = advance(mut p)
+                continue
+            }
+            if is_contextual(p, "get") && is_prop_start {
+                accessor_kind = .Some(.Getter)
+                let _ = advance(mut p)
+                continue
+            }
+            if is_contextual(p, "set") && is_prop_start {
+                accessor_kind = .Some(.Setter)
+                let _ = advance(mut p)
+                continue
+            }
+            if (is_contextual(p, "public") || is_contextual(p, "private") || is_contextual(p, "protected") || is_contextual(p, "readonly") || is_contextual(p, "override") || is_contextual(p, "abstract") || is_contextual(p, "declare")) && is_prop_start {
+                let _ = advance(mut p)
+                continue
+            }
+            break
+        }
+
+        let is_private = peek_kind(p) == .PrivateIdent
+        let mname = if peek_kind(p) == .LBracket {
+            let _ = advance(mut p)
+            let _ = match parse_assign_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            let _ = match expect_kind(mut p, .RBracket, "`]`") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            "[computed]"
+        } else if is_word_or_keyword(peek_kind(p)) || peek_kind(p) == .StringLit || peek_kind(p) == .Number {
+            advance(mut p).text
+        } else {
+            return .Err(parse_err(p, "expected class member name", "provide a valid field or method name"))
+        }
+
+        if peek_kind(p) == .Question || peek_kind(p) == .Bang {
+            let _ = advance(mut p)
+        }
+        if peek_kind(p) == .Lt || peek_kind(p) == .LParen {
+            if peek_kind(p) == .Lt {
+                let _ = try_skip_type_params(mut p)
+            }
+            let params = match parse_param_list(mut p) {
+                .Ok(ps) => ps,
+                .Err(e) => return .Err(e),
+            }
+            let ret_hint = ShallowTypeHint.Any
+            if peek_kind(p) == .Colon {
+                let _ = advance(mut p)
+                ret_hint = match parse_type_hint(mut p) {
+                    .Ok(h) => h,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let body = if peek_kind(p) == .LBrace {
+                match parse_block_stmts(mut p) {
+                    .Ok(b) => b,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                consume_semi_optional(mut p)
+                []
+            }
+            let fdecl = push_decl(mut p, .Func {
+                decl: HirFnDecl {
+                    name: mname.clone(),
+                    params,
+                    return_hint: ret_hint,
+                    body,
+                    is_async,
+                    is_arrow: false,
+                    line: m_line,
+                    col: m_col,
+                },
+            })
+            let mkind = match accessor_kind {
+                .Some(ak) => ak,
+                .None => if mname == "constructor" && !is_static {
+                    ClassMemberKind.Constructor
+                } else if is_private {
+                    ClassMemberKind.PrivateMethod
+                } else {
+                    ClassMemberKind.Method
+                },
+            }
+            members.push(HirClassMember {
+                name: mname,
+                kind: mkind,
+                is_static,
+                type_hint: .Any,
+                init_expr: .None,
+                func_decl: .Some(fdecl),
+            })
+        } else {
+            let type_hint = ShallowTypeHint.Any
+            if peek_kind(p) == .Colon {
+                let _ = advance(mut p)
+                type_hint = match parse_type_hint(mut p) {
+                    .Ok(h) => h,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let init_expr: Option<ExprId> = if peek_kind(p) == .Eq {
+                let _ = advance(mut p)
+                let e = match parse_assign_expr(mut p) {
+                    .Ok(v) => v,
+                    .Err(err) => return .Err(err),
+                }
+                .Some(e)
+            } else {
+                .None
+            }
+            consume_semi_optional(mut p)
+            let mkind = if is_private { ClassMemberKind.PrivateField } else { ClassMemberKind.Field }
+            members.push(HirClassMember {
+                name: mname,
+                kind: mkind,
+                is_static,
+                type_hint,
+                init_expr,
+                func_decl: .None,
+            })
+        }
+    }
+    .Ok(push_decl(mut p, .Class {
+        decl: HirClassDecl {
+            name,
+            super_name,
+            is_dynamic,
+            members,
+            line: cls_tok.line,
+            col: cls_tok.col,
+        },
+    }))
+}
+
+priv fn parse_var_decl_list(mut p: Parser, kind: VarKind, exported: bool) -> Result<Vec<StmtId>, FeDiagnostic> {
+    let out: Vec<StmtId> = []
+    loop {
+        let name = if peek_kind(p) == .LBrace || peek_kind(p) == .LBracket {
+            let _ = skip_destructure_pattern(mut p)
+            "_destructured"
+        } else {
+            let nt = match expect_kind(mut p, .Ident, "variable name") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if check_strict_binding(p, nt.text, nt.line, nt.col) is .Err(e) {
+                return .Err(e)
+            }
+            nt.text
+        }
+        if peek_kind(p) == .Bang {
+            let _ = advance(mut p)
+        }
+        let type_hint = ShallowTypeHint.Any
+        if peek_kind(p) == .Colon {
+            let _ = advance(mut p)
+            type_hint = match parse_type_hint(mut p) {
+                .Ok(h) => h,
+                .Err(e) => return .Err(e),
+            }
+        }
+        let init: Option<ExprId> = if peek_kind(p) == .Eq {
+            let _ = advance(mut p)
+            let e = match parse_assign_expr(mut p) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            .Some(e)
+        } else {
+            .None
+        }
+        if name != "_destructured" {
+            let _ = p.local_value_names.insert(name.clone())
+            if exported {
+                p.mod_out.manifest.value_exports.push(name.clone())
+            }
+        }
+        out.push(push_stmt(mut p, .VarDecl { kind, name, type_hint, init }))
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+            continue
+        }
+        return .Ok(out)
+    }
+}
+
+priv fn parse_import_stmt(mut p: Parser) -> Result<(), FeDiagnostic> {
+    let _ = advance(mut p)
+    if peek_kind(p) == .StringLit {
+        let spec = advance(mut p).text
+        p.mod_out.manifest.side_effect_imports.push(spec)
+        consume_semi_optional(mut p)
+        return .Ok(())
+    }
+    let is_type_only = false
+    if is_contextual(p, "type") {
+        let nk = peek_kind_at(p, 1)
+        if nk == .LBrace || nk == .Star || (nk == .Ident && p.tokens[(p.pos + 1).to_u64()].text != "from") {
+            is_type_only = true
+            let _ = advance(mut p)
+        }
+    }
+    let pending: Vec<ValueImportReq> = []
+    if peek_kind(p) == .Ident {
+        let dt = advance(mut p)
+        if !is_type_only {
+            pending.push(ValueImportReq {
+                local_name: dt.text.clone(),
+                imported_name: "default",
+                specifier: "",
+                is_default: true,
+                is_namespace: false,
+                line: dt.line,
+                col: dt.col,
+            })
+        }
+        if peek_kind(p) == .Comma {
+            let _ = advance(mut p)
+        }
+    }
+    if peek_kind(p) == .Star {
+        let st = advance(mut p)
+        if !is_contextual(p, "as") {
+            return .Err(parse_err(p, "expected `as` after `import *`", "write `import * as ns from \"...\"`"))
+        }
+        let _ = advance(mut p)
+        let ns = match expect_kind(mut p, .Ident, "namespace alias") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        if !is_type_only {
+            pending.push(ValueImportReq {
+                local_name: ns.text.clone(),
+                imported_name: "*",
+                specifier: "",
+                is_default: false,
+                is_namespace: true,
+                line: st.line,
+                col: st.col,
+            })
+        }
+    } else if peek_kind(p) == .LBrace {
+        let _ = advance(mut p)
+        loop {
+            if peek_kind(p) == .RBrace {
+                let _ = advance(mut p)
+                break
+            }
+            let item_type_only = is_type_only
+            if is_contextual(p, "type") && peek_kind_at(p, 1) != .Comma && peek_kind_at(p, 1) != .RBrace && !is_word_as(p, 1) {
+                item_type_only = true
+                let _ = advance(mut p)
+            }
+            if !is_word_or_keyword(peek_kind(p)) {
+                return .Err(parse_err(p, "expected imported binding name", "check named import list"))
+            }
+            let imp_tok = advance(mut p)
+            let local_name = imp_tok.text.clone()
+            if is_contextual(p, "as") {
+                let _ = advance(mut p)
+                let alias = match expect_kind(mut p, .Ident, "import alias") {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                local_name = alias.text
+            }
+            if !item_type_only {
+                pending.push(ValueImportReq {
+                    local_name,
+                    imported_name: imp_tok.text.clone(),
+                    specifier: "",
+                    is_default: false,
+                    is_namespace: false,
+                    line: imp_tok.line,
+                    col: imp_tok.col,
+                })
+            }
+            if peek_kind(p) == .Comma {
+                let _ = advance(mut p)
+                continue
+            }
+            let _ = match expect_kind(mut p, .RBrace, "`}`") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            break
+        }
+    }
+    if !is_contextual(p, "from") {
+        return .Err(parse_err(p, "expected `from` in import statement", "add `from \"./module\"`"))
+    }
+    let _ = advance(mut p)
+    let spec_tok = match expect_kind(mut p, .StringLit, "module specifier string") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    for req in pending {
+        let _ = p.local_value_names.insert(req.local_name.clone())
+        p.mod_out.manifest.value_imports.push(ValueImportReq {
+            local_name: req.local_name.clone(),
+            imported_name: req.imported_name.clone(),
+            specifier: spec_tok.text.clone(),
+            is_default: req.is_default,
+            is_namespace: req.is_namespace,
+            line: req.line,
+            col: req.col,
+        })
+    }
+    consume_semi_optional(mut p)
+    .Ok(())
+}
+
+priv fn is_word_as(p: Parser, offset: u32) -> bool {
+    let idx = (p.pos + offset).to_u64()
+    idx < p.tokens.len() && p.tokens[idx].kind == .Ident && p.tokens[idx].text == "as"
+}
+
+priv fn parse_interface_or_type_decl(mut p: Parser, exported: bool) -> Result<(), FeDiagnostic> {
+    let kw = advance(mut p).text
+    let name_tok = match expect_kind(mut p, .Ident, "$kw name") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let _ = p.local_type_names.insert(name_tok.text.clone())
+    if exported {
+        p.mod_out.manifest.type_only_exports.push(name_tok.text.clone())
+    }
+    if peek_kind(p) == .Lt {
+        let _ = try_skip_type_params(mut p)
+    }
+    if kw == "interface" {
+        if peek_kind(p) == .KwExtends {
+            let _ = advance(mut p)
+            loop {
+                if !skip_type_expr(mut p, false) {
+                    return .Err(parse_err(p, "invalid interface `extends` clause", "check base type syntax"))
+                }
+                if peek_kind(p) == .Comma {
+                    let _ = advance(mut p)
+                    continue
+                }
+                break
+            }
+        }
+        if !skip_balanced_braces(mut p) {
+            return .Err(parse_err(p, "expected `{ ... }` for interface body", "close interface body with `}`"))
+        }
+        return .Ok(())
+    }
+    let _ = match expect_kind(mut p, .Eq, "`=` in type alias") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if !skip_type_expr(mut p, true) {
+        return .Err(parse_err(p, "invalid type alias right-hand side", "check type expression"))
+    }
+    consume_semi_optional(mut p)
+    .Ok(())
+}
+
+priv fn parse_namespace_check(mut p: Parser, is_ambient: bool) -> Result<(), FeDiagnostic> {
+    let ns_tok = advance(mut p)
+    let _ = match expect_kind(mut p, .Ident, "namespace name") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        if peek_kind(p) == .Dot {
+            let _ = advance(mut p)
+            let _ = match expect_kind(mut p, .Ident, "nested namespace name") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            continue
+        }
+        break
+    }
+    if is_ambient {
+        if !skip_balanced_braces(mut p) {
+            return .Err(parse_err(p, "expected `{ ... }` for ambient namespace", "close namespace body with `}`"))
+        }
+        return .Ok(())
+    }
+    let _ = match expect_kind(mut p, .LBrace, "`{` for namespace body") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        if peek_kind(p) == .RBrace {
+            let _ = advance(mut p)
+            return .Ok(())
+        }
+        if peek_kind(p) == .Eof {
+            return .Err(parse_err(p, "unterminated namespace body", "add closing `}`"))
+        }
+        if peek_kind(p) == .KwExport {
+            let _ = advance(mut p)
+        }
+        if is_contextual(p, "interface") || is_contextual(p, "type") {
+            if parse_interface_or_type_decl(mut p, false) is .Err(e) {
+                return .Err(e)
+            }
+            continue
+        }
+        return .Err(make_diag(
+            .NamespaceValueUnsupported,
+            p.file,
+            ns_tok.line,
+            ns_tok.col,
+            "runtime `namespace` value declaration/merging is forbidden under T4",
+            "replace runtime `namespace` with ES module exports (only type-only or `declare namespace` is erasable)",
+        ))
+    }
+}
+
+priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic> {
+    let _ = advance(mut p)
+    let k = peek_kind(p)
+    if k == .KwDefault {
+        let _ = advance(mut p)
+        p.mod_out.manifest.has_default_value_export = true
+        if peek_kind(p) == .KwFunction {
+            let d = match parse_fn_decl(mut p, false, false) {
+                .Ok(id) => id,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+        }
+        if is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction {
+            let _ = advance(mut p)
+            let d = match parse_fn_decl(mut p, true, false) {
+                .Ok(id) => id,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+        }
+        if peek_kind(p) == .KwClass {
+            let d = match parse_class_decl(mut p, false) {
+                .Ok(id) => id,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+        }
+        let expr = match parse_assign_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.Some(push_stmt(mut p, .ExportDefaultExpr { expr })))
+    }
+    if k == .Star {
+        let _ = advance(mut p)
+        let ns_alias: Option<str> = if is_contextual(p, "as") {
+            let _ = advance(mut p)
+            let nt = match expect_kind(mut p, .Ident, "export namespace alias") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            .Some(nt.text)
+        } else {
+            .None
+        }
+        if !is_contextual(p, "from") {
+            return .Err(parse_err(p, "expected `from` after `export *`", "add `from \"./module\"`"))
+        }
+        let _ = advance(mut p)
+        let spec = match expect_kind(mut p, .StringLit, "module specifier") {
+            .Ok(t) => t.text,
+            .Err(e) => return .Err(e),
+        }
+        match ns_alias {
+            .Some(alias) => {
+                p.mod_out.manifest.value_exports.push(alias)
+                p.mod_out.manifest.side_effect_imports.push(spec)
+            }
+            .None => {
+                p.mod_out.manifest.star_reexports.push(spec)
+            }
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.None)
+    }
+    if k == .LBrace || (is_contextual(p, "type") && peek_kind_at(p, 1) == .LBrace) {
+        let all_type = false
+        if is_contextual(p, "type") {
+            all_type = true
+            let _ = advance(mut p)
+        }
+        let _ = advance(mut p)
+        let items: Vec<(str, str, bool, u32, u32)> = []
+        loop {
+            if peek_kind(p) == .RBrace {
+                let _ = advance(mut p)
+                break
+            }
+            let item_type = all_type
+            if is_contextual(p, "type") && peek_kind_at(p, 1) != .Comma && peek_kind_at(p, 1) != .RBrace && !is_word_as(p, 1) {
+                item_type = true
+                let _ = advance(mut p)
+            }
+            if !is_word_or_keyword(peek_kind(p)) {
+                return .Err(parse_err(p, "expected export specifier name", "check `export { ... }` list"))
+            }
+            let loc = advance(mut p)
+            let exp_name = loc.text.clone()
+            if is_contextual(p, "as") {
+                let _ = advance(mut p)
+                if !is_word_or_keyword(peek_kind(p)) {
+                    return .Err(parse_err(p, "expected export alias name", "provide identifier after `as`"))
+                }
+                exp_name = advance(mut p).text
+            }
+            items.push((loc.text.clone(), exp_name, item_type, loc.line, loc.col))
+            if peek_kind(p) == .Comma {
+                let _ = advance(mut p)
+                continue
+            }
+            let _ = match expect_kind(mut p, .RBrace, "`}`") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            break
+        }
+        if is_contextual(p, "from") {
+            let _ = advance(mut p)
+            let spec = match expect_kind(mut p, .StringLit, "re-export module specifier") {
+                .Ok(t) => t.text,
+                .Err(e) => return .Err(e),
+            }
+            for (local_name, exported_name, is_type_only, line, col) in items {
+                p.mod_out.manifest.named_reexports.push(NamedReexport {
+                    exported_name: exported_name.clone(),
+                    local_name: local_name.clone(),
+                    specifier: spec.clone(),
+                    is_type_only,
+                    line,
+                    col,
+                })
+            }
+        } else {
+            for (local_name, exported_name, is_type_only, _, _) in items {
+                let local_is_only_type = is_type_only || (p.local_type_names.contains_str(local_name) && !p.local_value_names.contains_str(local_name))
+                if local_is_only_type {
+                    p.mod_out.manifest.type_only_exports.push(exported_name.clone())
+                } else {
+                    p.mod_out.manifest.value_exports.push(exported_name.clone())
+                }
+            }
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.None)
+    }
+    if is_contextual(p, "interface") || is_contextual(p, "type") {
+        if parse_interface_or_type_decl(mut p, true) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if is_contextual(p, "namespace") {
+        if parse_namespace_check(mut p, false) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if is_contextual(p, "declare") {
+        let _ = advance(mut p)
+        if skip_declare_stmt(mut p) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if k == .KwConst && peek_kind_at(p, 1) == .KwEnum {
+        return .Err(make_diag(
+            .ConstEnumUnsupported,
+            p.file,
+            peek_line(p),
+            peek_col(p),
+            "`const enum` is forbidden under T4 (--erasableSyntaxOnly)",
+            "replace `const enum` with a string/number literal union or `as const` object",
+        ))
+    }
+    if k == .KwConst || k == .KwLet || k == .KwVar {
+        let _ = advance(mut p)
+        let vk = match k {
+            .KwConst => VarKind.Const,
+            .KwLet => VarKind.Let,
+            _ => VarKind.Var,
+        }
+        let decls = match parse_var_decl_list(mut p, vk, true) {
+            .Ok(ds) => ds,
+            .Err(e) => return .Err(e),
+        }
+        consume_semi_optional(mut p)
+        if decls.len() == 1 {
+            return .Ok(.Some(decls[0]))
+        }
+        return .Ok(.Some(push_stmt(mut p, .Block { stmts: decls })))
+    }
+    if k == .KwFunction {
+        let d = match parse_fn_decl(mut p, false, true) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } {
+            let _ = p.local_value_names.insert(decl.name.clone())
+            p.mod_out.manifest.value_exports.push(decl.name.clone())
+        }
+        return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+    }
+    if is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction {
+        let _ = advance(mut p)
+        let d = match parse_fn_decl(mut p, true, true) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } {
+            let _ = p.local_value_names.insert(decl.name.clone())
+            p.mod_out.manifest.value_exports.push(decl.name.clone())
+        }
+        return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+    }
+    if k == .KwClass {
+        let d = match parse_class_decl(mut p, true) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } {
+            let _ = p.local_value_names.insert(decl.name.clone())
+            p.mod_out.manifest.value_exports.push(decl.name.clone())
+        }
+        return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+    }
+    if k == .At {
+        return .Err(make_diag(
+            .LegacyDecoratorUnsupported,
+            p.file,
+            peek_line(p),
+            peek_col(p),
+            "legacy decorator is forbidden under T4",
+            "remove `@decorator` (use `/** @dynamic */` comment for dynamic classes)",
+        ))
+    }
+    .Err(parse_err(p, "unsupported export declaration near `${peek_text(p)}`", "export a variable, function, class, type, interface, or named list"))
+}
+
+priv fn skip_declare_stmt(mut p: Parser) -> Result<(), FeDiagnostic> {
+    if is_contextual(p, "namespace") || is_contextual(p, "module") {
+        if peek_kind_at(p, 1) == .StringLit {
+            let _ = advance(mut p)
+            let _ = advance(mut p)
+            if peek_kind(p) == .LBrace {
+                let _ = skip_balanced_braces(mut p)
+            } else {
+                consume_semi_optional(mut p)
+            }
+            return .Ok(())
+        }
+        return parse_namespace_check(mut p, true)
+    }
+    if is_contextual(p, "interface") || is_contextual(p, "type") {
+        return parse_interface_or_type_decl(mut p, false)
+    }
+    loop {
+        let k = peek_kind(p)
+        if k == .Eof {
+            return .Ok(())
+        }
+        if k == .Semicolon {
+            let _ = advance(mut p)
+            return .Ok(())
+        }
+        if k == .LBrace {
+            let _ = skip_balanced_braces(mut p)
+            return .Ok(())
+        }
+        let _ = advance(mut p)
+    }
+}
+
+priv fn parse_if_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    let _ = advance(mut p)
+    let _ = match expect_kind(mut p, .LParen, "`(` after `if`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let cond = match parse_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let _ = match expect_kind(mut p, .RParen, "`)`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let then_branch = match parse_required_stmt(mut p) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    let else_branch: Option<StmtId> = if peek_kind(p) == .KwElse {
+        let _ = advance(mut p)
+        let eb = match parse_required_stmt(mut p) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        .Some(eb)
+    } else {
+        .None
+    }
+    .Ok(push_stmt(mut p, .IfStmt { cond, then_branch, else_branch }))
+}
+
+priv fn parse_for_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    let _ = advance(mut p)
+    if is_contextual(p, "await") {
+        let _ = advance(mut p)
+    }
+    let _ = match expect_kind(mut p, .LParen, "`(` after `for`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let k = peek_kind(p)
+    if k == .KwLet || k == .KwConst || k == .KwVar {
+        let cp = save_cp(p)
+        let _ = advance(mut p)
+        let vk = match k {
+            .KwLet => VarKind.Let,
+            .KwConst => VarKind.Const,
+            _ => VarKind.Var,
+        }
+        if peek_kind(p) == .Ident {
+            let btok = advance(mut p)
+            if is_contextual(p, "of") {
+                if check_strict_binding(p, btok.text, btok.line, btok.col) is .Err(e) {
+                    return .Err(e)
+                }
+                let _ = advance(mut p)
+                let iterable = match parse_expr(mut p) {
+                    .Ok(e) => e,
+                    .Err(e) => return .Err(e),
+                }
+                let _ = match expect_kind(mut p, .RParen, "`)`") {
+                    .Ok(t) => t,
+                    .Err(e) => return .Err(e),
+                }
+                let body = match parse_required_stmt(mut p) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                return .Ok(push_stmt(mut p, .ForOfStmt { kind: vk, binding: btok.text, iterable, body }))
+            }
+        }
+        restore_cp(mut p, cp)
+    }
+
+    let init: Option<StmtId> = if peek_kind(p) == .Semicolon {
+        .None
+    } else if peek_kind(p) == .KwLet || peek_kind(p) == .KwConst || peek_kind(p) == .KwVar {
+        let vk_tok = advance(mut p).kind
+        let vk = match vk_tok {
+            .KwLet => VarKind.Let,
+            .KwConst => VarKind.Const,
+            _ => VarKind.Var,
+        }
+        let decls = match parse_var_decl_list(mut p, vk, false) {
+            .Ok(ds) => ds,
+            .Err(e) => return .Err(e),
+        }
+        if decls.len() == 1 {
+            .Some(decls[0])
+        } else {
+            .Some(push_stmt(mut p, .Block { stmts: decls }))
+        }
+    } else {
+        let ie = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        .Some(push_stmt(mut p, .ExprStmt { expr: ie }))
+    }
+    let _ = match expect_kind(mut p, .Semicolon, "`;` in `for` header") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let cond: Option<ExprId> = if peek_kind(p) == .Semicolon {
+        .None
+    } else {
+        let ce = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        .Some(ce)
+    }
+    let _ = match expect_kind(mut p, .Semicolon, "`;` in `for` header") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let update: Option<ExprId> = if peek_kind(p) == .RParen {
+        .None
+    } else {
+        let ue = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        .Some(ue)
+    }
+    let _ = match expect_kind(mut p, .RParen, "`)`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let body = match parse_required_stmt(mut p) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(push_stmt(mut p, .ForStmt { init, cond, update, body }))
+}
+
+priv fn parse_switch_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    let _ = advance(mut p)
+    let _ = match expect_kind(mut p, .LParen, "`(` after `switch`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let disc = match parse_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let _ = match expect_kind(mut p, .RParen, "`)`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let _ = match expect_kind(mut p, .LBrace, "`{`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let cases: Vec<HirSwitchCase> = []
+    loop {
+        if peek_kind(p) == .RBrace {
+            let _ = advance(mut p)
+            return .Ok(push_stmt(mut p, .SwitchStmt { disc, cases }))
+        }
+        let case_expr: Option<ExprId> = if peek_kind(p) == .KwCase {
+            let _ = advance(mut p)
+            let te = match parse_expr(mut p) {
+                .Ok(e) => e,
+                .Err(e) => return .Err(e),
+            }
+            .Some(te)
+        } else if peek_kind(p) == .KwDefault {
+            let _ = advance(mut p)
+            .None
+        } else {
+            return .Err(parse_err(p, "expected `case` or `default` inside `switch`", "add a case clause"))
+        }
+        let _ = match expect_kind(mut p, .Colon, "`:`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let body: Vec<StmtId> = []
+        loop {
+            let k = peek_kind(p)
+            if k == .KwCase || k == .KwDefault || k == .RBrace || k == .Eof {
+                break
+            }
+            let st = match parse_stmt(mut p, false) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            if st is .Some(sid) {
+                body.push(sid)
+            }
+        }
+        cases.push(HirSwitchCase { case_expr, body })
+    }
+}
+
+priv fn parse_try_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    let _ = advance(mut p)
+    let try_body = match parse_block_stmts(mut p) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(e),
+    }
+    let catch_binding: Option<str> = .None
+    let catch_body: Option<Vec<StmtId>> = .None
+    if peek_kind(p) == .KwCatch {
+        let _ = advance(mut p)
+        if peek_kind(p) == .LParen {
+            let _ = advance(mut p)
+            let bt = match expect_kind(mut p, .Ident, "catch binding") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            if check_strict_binding(p, bt.text, bt.line, bt.col) is .Err(e) {
+                return .Err(e)
+            }
+            if peek_kind(p) == .Colon {
+                let _ = advance(mut p)
+                let _ = match parse_type_hint(mut p) {
+                    .Ok(h) => h,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let _ = match expect_kind(mut p, .RParen, "`)`") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            catch_binding = .Some(bt.text)
+        }
+        let cb = match parse_block_stmts(mut p) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        catch_body = .Some(cb)
+    }
+    let finally_body: Option<Vec<StmtId>> = if peek_kind(p) == .KwFinally {
+        let _ = advance(mut p)
+        let fb = match parse_block_stmts(mut p) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        .Some(fb)
+    } else {
+        .None
+    }
+    .Ok(push_stmt(mut p, .TryStmt { try_body, catch_binding, catch_body, finally_body }))
+}
+
+priv fn parse_required_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    let opt = match parse_stmt(mut p, false) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    match opt {
+        .Some(s) => .Ok(s),
+        .None => .Ok(push_stmt(mut p, .Empty)),
+    }
+}
+
+priv fn parse_stmt(mut p: Parser, allow_module_items: bool) -> Result<Option<StmtId>, FeDiagnostic> {
+    if enter_depth(mut p) is .Err(e) {
+        return .Err(e)
+    }
+    let res = parse_stmt_inner(mut p, allow_module_items)
+    leave_depth(mut p)
+    res
+}
+
+priv fn parse_stmt_inner(mut p: Parser, allow_module_items: bool) -> Result<Option<StmtId>, FeDiagnostic> {
+    let k = peek_kind(p)
+    if k == .Semicolon {
+        let _ = advance(mut p)
+        return .Ok(.Some(push_stmt(mut p, .Empty)))
+    }
+    if k == .At {
+        return .Err(make_diag(
+            .LegacyDecoratorUnsupported,
+            p.file,
+            peek_line(p),
+            peek_col(p),
+            "legacy/experimental decorator is forbidden under T4",
+            "remove `@decorator`; use explicit wrapper functions or `/** @dynamic */` comment",
+        ))
+    }
+    if k == .KwWith {
+        return .Err(make_diag(
+            .WithUnsupported,
+            p.file,
+            peek_line(p),
+            peek_col(p),
+            "`with` statement is forbidden in strict mode under T5",
+            "bind the object to a local variable and access properties explicitly",
+        ))
+    }
+    if k == .KwImport && allow_module_items {
+        if parse_import_stmt(mut p) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if k == .KwExport && allow_module_items {
+        return parse_export_stmt(mut p)
+    }
+    if k == .KwConst && peek_kind_at(p, 1) == .KwEnum {
+        return .Err(make_diag(
+            .ConstEnumUnsupported,
+            p.file,
+            peek_line(p),
+            peek_col(p),
+            "`const enum` is forbidden under T4 (--erasableSyntaxOnly)",
+            "replace `const enum` with a string/number literal union or `as const` object",
+        ))
+    }
+    if is_contextual(p, "interface") && peek_kind_at(p, 1) == .Ident && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        if parse_interface_or_type_decl(mut p, false) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if is_contextual(p, "type") && peek_kind_at(p, 1) == .Ident && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        let k2 = peek_kind_at(p, 2)
+        if k2 == .Eq || k2 == .Lt {
+            if parse_interface_or_type_decl(mut p, false) is .Err(e) {
+                return .Err(e)
+            }
+            return .Ok(.None)
+        }
+    }
+    if is_contextual(p, "namespace") && peek_kind_at(p, 1) == .Ident && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        if parse_namespace_check(mut p, false) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if is_contextual(p, "declare") && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        let _ = advance(mut p)
+        if skip_declare_stmt(mut p) is .Err(e) {
+            return .Err(e)
+        }
+        return .Ok(.None)
+    }
+    if k == .LBrace {
+        let stmts = match parse_block_stmts(mut p) {
+            .Ok(b) => b,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(push_stmt(mut p, .Block { stmts })))
+    }
+    if k == .KwLet || k == .KwConst || k == .KwVar {
+        let _ = advance(mut p)
+        let vk = match k {
+            .KwLet => VarKind.Let,
+            .KwConst => VarKind.Const,
+            _ => VarKind.Var,
+        }
+        let decls = match parse_var_decl_list(mut p, vk, false) {
+            .Ok(ds) => ds,
+            .Err(e) => return .Err(e),
+        }
+        consume_semi_optional(mut p)
+        if decls.len() == 1 {
+            return .Ok(.Some(decls[0]))
+        }
+        return .Ok(.Some(push_stmt(mut p, .Block { stmts: decls })))
+    }
+    if k == .KwFunction {
+        let d = match parse_fn_decl(mut p, false, true) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } {
+            let _ = p.local_value_names.insert(decl.name.clone())
+        }
+        return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+    }
+    if is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction && !p.tokens[(p.pos + 1).to_u64()].line_before {
+        let _ = advance(mut p)
+        let d = match parse_fn_decl(mut p, true, true) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } {
+            let _ = p.local_value_names.insert(decl.name.clone())
+        }
+        return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+    }
+    if k == .KwClass {
+        let d = match parse_class_decl(mut p, true) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } {
+            let _ = p.local_value_names.insert(decl.name.clone())
+        }
+        return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
+    }
+    if k == .KwIf {
+        let s = match parse_if_stmt(mut p) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(s))
+    }
+    if k == .KwWhile {
+        let _ = advance(mut p)
+        let _ = match expect_kind(mut p, .LParen, "`(` after `while`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let cond = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        let _ = match expect_kind(mut p, .RParen, "`)`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let body = match parse_required_stmt(mut p) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(push_stmt(mut p, .WhileStmt { cond, body })))
+    }
+    if k == .KwDo {
+        let _ = advance(mut p)
+        let body = match parse_required_stmt(mut p) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let _ = match expect_kind(mut p, .KwWhile, "`while`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let _ = match expect_kind(mut p, .LParen, "`(`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        let cond = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        let _ = match expect_kind(mut p, .RParen, "`)`") {
+            .Ok(t) => t,
+            .Err(e) => return .Err(e),
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.Some(push_stmt(mut p, .DoWhileStmt { body, cond })))
+    }
+    if k == .KwFor {
+        let s = match parse_for_stmt(mut p) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(s))
+    }
+    if k == .KwSwitch {
+        let s = match parse_switch_stmt(mut p) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(s))
+    }
+    if k == .KwReturn {
+        let _ = advance(mut p)
+        let val: Option<ExprId> = if can_asi(p) {
+            .None
+        } else {
+            let e = match parse_expr(mut p) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            .Some(e)
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.Some(push_stmt(mut p, .ReturnStmt { value: val })))
+    }
+    if k == .KwBreak {
+        let _ = advance(mut p)
+        let label: Option<str> = if !can_asi(p) && peek_kind(p) == .Ident {
+            .Some(advance(mut p).text)
+        } else {
+            .None
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.Some(push_stmt(mut p, .BreakStmt { label })))
+    }
+    if k == .KwContinue {
+        let _ = advance(mut p)
+        let label: Option<str> = if !can_asi(p) && peek_kind(p) == .Ident {
+            .Some(advance(mut p).text)
+        } else {
+            .None
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.Some(push_stmt(mut p, .ContinueStmt { label })))
+    }
+    if k == .KwThrow {
+        let _ = advance(mut p)
+        if peek_line_before(p) {
+            return .Err(parse_err(p, "illegal newline after `throw`", "place thrown expression on the same line as `throw`"))
+        }
+        let val = match parse_expr(mut p) {
+            .Ok(e) => e,
+            .Err(e) => return .Err(e),
+        }
+        consume_semi_optional(mut p)
+        return .Ok(.Some(push_stmt(mut p, .ThrowStmt { value: val })))
+    }
+    if k == .KwTry {
+        let s = match parse_try_stmt(mut p) {
+            .Ok(id) => id,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(s))
+    }
+    if k == .Ident && peek_kind_at(p, 1) == .Colon {
+        let label = advance(mut p).text
+        let _ = advance(mut p)
+        let body = match parse_required_stmt(mut p) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        return .Ok(.Some(push_stmt(mut p, .LabeledStmt { label, body })))
+    }
+
+    let expr = match parse_expr(mut p) {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    consume_semi_optional(mut p)
+    .Ok(.Some(push_stmt(mut p, .ExprStmt { expr })))
+}
+
+/// Parses a single TypeScript/JavaScript source file into a flat HIR module and `ExportManifest`.
+pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic> {
+    let tokens = match lex_source(path, source) {
+        .Ok(ts) => ts,
+        .Err(e) => return .Err(e),
+    }
+    let p = Parser {
+        file: path.clone(),
+        tokens,
+        pos: 0,
+        pending_gt: 0,
+        pending_eq: false,
+        depth: 0,
+        mod_out: new_parsed_module(path),
+        local_type_names: std.Set.new<str>(),
+        local_value_names: std.Set.new<str>(),
+    }
+    loop {
+        if peek_kind(p) == .Eof {
+            let kept_val: Vec<str> = []
+            for name in p.mod_out.manifest.value_exports {
+                if p.local_type_names.contains_str(name) && !p.local_value_names.contains_str(name) {
+                    p.mod_out.manifest.type_only_exports.push(name.clone())
+                } else {
+                    kept_val.push(name.clone())
+                }
+            }
+            p.mod_out.manifest.value_exports = kept_val
+            return .Ok(p.mod_out)
+        }
+        let st = match parse_stmt(mut p, true) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        if st is .Some(sid) {
+            p.mod_out.top_stmts.push(sid)
+        }
+    }
+}
+
+priv fn parse_source_pair(item: (str, str)) -> Result<ParsedModule, FeDiagnostic> {
+    let (path, source) = item
+    parse_module(path, source)
+}
+
+/// Parses multiple independent TypeScript/JavaScript files in parallel using `std.tasks.par_map`,
+/// preserving deterministic input ordering and bit-identical output to sequential parsing.
+pub fn parse_modules_parallel(sources: Vec<(str, str)>) -> Vec<Result<ParsedModule, FeDiagnostic>> needs { std.tasks.Tasks } {
+    std.tasks.par_map(sources.view_of(), parse_source_pair)
+}
