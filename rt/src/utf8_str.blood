@@ -3,6 +3,15 @@ namespace vein.rt
 /// Byte stride between UTF-16 checkpoint entries for non-ASCII strings (`docs/proposal.md` §3.5.1).
 pub const UTF8_CHECKPOINT_STRIDE: u32 = 64
 
+/// Maximum UTF-8 byte length or UTF-16 code unit length permitted for a `KIND_STRING` (`u32::MAX`).
+pub const MAX_STRING_BYTES: u64 = 4_294_967_295
+
+/// Returns true iff `(byte_len, utf16_len)` fits within `KIND_STRING` `u32` header limits.
+pub fn string_len_within_budget(byte_len: u64, utf16_len: u64) -> bool {
+    let max_u32 = std.u32.MAX.to_u64()
+    byte_len <= max_u32 && utf16_len <= max_u32 && utf16_len <= byte_len
+}
+
 priv const USV_REPLACEMENT: u32 = 0xfffd
 priv const SURROGATE_HI_MIN: u32 = 0xd800
 priv const SURROGATE_HI_MAX: u32 = 0xdbff
@@ -64,10 +73,15 @@ priv fn push_replacement_utf8(mut out: Vec<u8>) {
 
 /// Normalizes a UTF-16 code unit slice into well-formed USV UTF-8 bytes and its UTF-16 unit length (`R07`).
 /// Adjacent valid surrogate pairs merge into 4-byte supplementary scalars; unpaired surrogates become `U+FFFD`.
-pub fn normalize_utf16_units_to_utf8(units: [u16]) -> (Vec<u8>, u32) {
+/// Returns `.None` if input or normalized byte length exceeds `u32::MAX`.
+pub fn normalize_utf16_units_to_utf8(units: [u16]) -> Option<(Vec<u8>, u32)> {
+    let max_u32 = std.u32.MAX.to_u64()
     let n = units.len()
+    if n > max_u32 {
+        return .None
+    }
     let out: Vec<u8> = Vec.with_capacity<u8>(n)
-    let u16_len: u32 = 0
+    let u16_len: u64 = 0
     let i: u64 = 0
     while i < n {
         let u = units[i].to_u32()
@@ -79,6 +93,9 @@ pub fn normalize_utf16_units_to_utf8(units: [u16]) -> (Vec<u8>, u32) {
                     push_usv_utf8(mut out, cp)
                     u16_len += 2
                     i += 2
+                    if out.len() > max_u32 || u16_len > max_u32 {
+                        return .None
+                    }
                     continue
                 }
             }
@@ -94,13 +111,26 @@ pub fn normalize_utf16_units_to_utf8(units: [u16]) -> (Vec<u8>, u32) {
             u16_len += 1
             i += 1
         }
+        if out.len() > max_u32 || u16_len > max_u32 {
+            return .None
+        }
     }
-    (out, u16_len)
+    if !string_len_within_budget(out.len(), u16_len) {
+        return .None
+    }
+    .Some((out, u16_len.to_u32()))
 }
 
 /// Allocates a USV-normalized `KIND_STRING` in the cage from UTF-16 code units (`MayGC`, `R07`).
 pub fn alloc_string_from_utf16_units(mut ctx: vein.abi.VmCtx, units: [u16]) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let (utf8, utf16_len) = normalize_utf16_units_to_utf8(units)
+    if units.len() > (std.u32.MAX.to_u64()) {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
+    let .Some((utf8, utf16_len)) = normalize_utf16_units_to_utf8(units) else {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
     alloc_string(mut ctx, utf8.view_of(), utf16_len)
 }
 
@@ -108,7 +138,6 @@ priv fn is_utf8_cont(b: u8) -> bool {
     (b & 0xc0) == 0x80
 }
 
-/// Attempts to decode a 3-byte WTF-8 surrogate at `raw[pos..pos+3]`, returning its surrogate code unit (`0xD800..=0xDFFF`).
 priv fn try_decode_wtf8_surrogate(raw: [u8], pos: u64) -> Option<u32> {
     if pos + 2 >= raw.len() {
         return .None
@@ -123,11 +152,14 @@ priv fn try_decode_wtf8_surrogate(raw: [u8], pos: u64) -> Option<u32> {
     .None
 }
 
-/// Checks if `raw` is already strictly valid USV UTF-8, returning `Some(utf16_len)` on fast-path hit.
 priv fn check_valid_usv_utf8(raw: [u8]) -> Option<u32> {
+    let max_u32 = std.u32.MAX.to_u64()
     let n = raw.len()
+    if n > max_u32 {
+        return .None
+    }
     let i: u64 = 0
-    let u16_len: u32 = 0
+    let u16_len: u64 = 0
     while i < n {
         let b0 = raw[i]
         if b0 < 0x80 {
@@ -172,16 +204,23 @@ priv fn check_valid_usv_utf8(raw: [u8]) -> Option<u32> {
             return .None
         }
     }
-    .Some(u16_len)
+    if u16_len > max_u32 {
+        return .None
+    }
+    .Some(u16_len.to_u32())
 }
 
 /// Sanitizes arbitrary UTF-8 / WTF-8 byte sequences into well-formed USV UTF-8 and its UTF-16 unit length (`R07`).
 /// Adjacent WTF-8 high+low surrogate pairs merge into 4-byte scalars; unpaired surrogates and ill-formed
-/// maximal subparts are replaced by `U+FFFD`.
-pub fn normalize_usv_bytes(raw: [u8]) -> (Vec<u8>, u32) {
+/// maximal subparts are replaced by `U+FFFD`. Returns `.None` if input or normalized byte length exceeds `u32::MAX`.
+pub fn normalize_usv_bytes(raw: [u8]) -> Option<(Vec<u8>, u32)> {
+    let max_u32 = std.u32.MAX.to_u64()
     let n = raw.len()
+    if n > max_u32 {
+        return .None
+    }
     let out: Vec<u8> = Vec.with_capacity<u8>(n)
-    let u16_len: u32 = 0
+    let u16_len: u64 = 0
     let i: u64 = 0
     while i < n {
         let b0 = raw[i]
@@ -208,6 +247,9 @@ pub fn normalize_usv_bytes(raw: [u8]) -> (Vec<u8>, u32) {
                         push_usv_utf8(mut out, cp)
                         u16_len += 2
                         i += 6
+                        if out.len() > max_u32 || u16_len > max_u32 {
+                            return .None
+                        }
                         continue
                     }
                 }
@@ -267,16 +309,29 @@ pub fn normalize_usv_bytes(raw: [u8]) -> (Vec<u8>, u32) {
             u16_len += 1
             i += 1
         }
+        if out.len() > max_u32 || u16_len > max_u32 {
+            return .None
+        }
     }
-    (out, u16_len)
+    if !string_len_within_budget(out.len(), u16_len) {
+        return .None
+    }
+    .Some((out, u16_len.to_u32()))
 }
 
 /// Allocates a USV-normalized `KIND_STRING` in the cage from raw UTF-8 / WTF-8 bytes (`MayGC`, `R07`).
 pub fn alloc_usv_string(mut ctx: vein.abi.VmCtx, raw: [u8]) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if raw.len() > (std.u32.MAX.to_u64()) {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
     if check_valid_usv_utf8(raw) is .Some(utf16_len) {
         return alloc_string(mut ctx, raw, utf16_len)
     }
-    let (cleaned, utf16_len) = normalize_usv_bytes(raw)
+    let .Some((cleaned, utf16_len)) = normalize_usv_bytes(raw) else {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
     alloc_string(mut ctx, cleaned.view_of(), utf16_len)
 }
 
@@ -285,14 +340,14 @@ pub fn alloc_usv_string(mut ctx: vein.abi.VmCtx, raw: [u8]) -> Option<vein.abi.O
 pub fn build_utf16_checkpoints(bytes: [u8]) -> Vec<u64> {
     let n = bytes.len()
     let stride = UTF8_CHECKPOINT_STRIDE.to_u64()
-    if n < stride {
+    if n < stride || n > (std.u32.MAX.to_u64()) {
         return []
     }
     let count = (n + stride - 1) / stride
     let table: Vec<u64> = Vec.with_capacity<u64>(count)
     let next_block: u64 = 0
     let pos: u64 = 0
-    let cur_u16: u32 = 0
+    let cur_u16: u64 = 0
     while pos < n {
         let b0 = bytes[pos]
         let seq_len: u64 = if b0 < 0x80 {
@@ -304,10 +359,10 @@ pub fn build_utf16_checkpoints(bytes: [u8]) -> Vec<u64> {
         } else {
             4
         }
-        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
+        let u16_step: u64 = if seq_len == 4 { 2 } else { 1 }
         let end_pos = if pos + seq_len <= n { pos + seq_len } else { n }
         while next_block < end_pos {
-            table.push(pack_utf16_checkpoint(cur_u16, pos.to_u32()))
+            table.push(pack_utf16_checkpoint(cur_u16.to_u32(), pos.to_u32()))
             next_block += stride
         }
         pos = end_pos
@@ -324,15 +379,16 @@ pub fn utf8_locate_code_unit(
     checkpoints: [u64],
     u16_idx: u32,
 ) -> Option<Utf16CursorPos> {
-    if u16_idx >= utf16_len {
+    let n = bytes.len()
+    if n > (std.u32.MAX.to_u64()) || u16_idx >= utf16_len {
         return .None
     }
-    let n = bytes.len()
     if n == utf16_len.to_u64() {
         return .Some(Utf16CursorPos { scalar_byte_idx: u16_idx, in_surrogate_mid: false })
     }
+    let target_u16 = u16_idx.to_u64()
     let pos: u64 = 0
-    let cur_u16: u32 = 0
+    let cur_u16: u64 = 0
     let cp_len = checkpoints.len()
     if cp_len > 0 {
         let lo: u64 = 0
@@ -346,7 +402,7 @@ pub fn utf8_locate_code_unit(
             }
         }
         if checkpoint_utf16_units(checkpoints[lo]) <= u16_idx {
-            cur_u16 = checkpoint_utf16_units(checkpoints[lo])
+            cur_u16 = checkpoint_utf16_units(checkpoints[lo]).to_u64()
             pos = checkpoint_byte_start(checkpoints[lo]).to_u64()
         }
     }
@@ -361,11 +417,11 @@ pub fn utf8_locate_code_unit(
         } else {
             4
         }
-        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
-        if cur_u16 == u16_idx {
+        let u16_step: u64 = if seq_len == 4 { 2 } else { 1 }
+        if cur_u16 == target_u16 {
             return .Some(Utf16CursorPos { scalar_byte_idx: pos.to_u32(), in_surrogate_mid: false })
         }
-        if u16_step == 2 && cur_u16 + 1 == u16_idx {
+        if u16_step == 2 && cur_u16 + 1 == target_u16 {
             return .Some(Utf16CursorPos { scalar_byte_idx: pos.to_u32(), in_surrogate_mid: true })
         }
         pos += seq_len
@@ -451,10 +507,11 @@ pub fn string_locate_utf16(
     }
     let payload_addr = vein.abi.cage_addr(ctx.heap_base, str_id) + 16
     let n = byte_len.to_u64()
+    let target_u16 = u16_idx.to_u64()
     let pos: u64 = 0
-    let cur_u16: u32 = 0
+    let cur_u16: u64 = 0
     while pos < n {
-        if (pos & 7) == 0 && pos + 8 <= n && (u16_idx - cur_u16) >= 8 {
+        if (pos & 7) == 0 && pos + 8 <= n && (target_u16 - cur_u16) >= 8 {
             let word = raw_read_u64(payload_addr, pos >> 3)
             if (word & 0x8080_8080_8080_8080) == 0 {
                 pos += 8
@@ -472,11 +529,11 @@ pub fn string_locate_utf16(
         } else {
             4
         }
-        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
-        if cur_u16 == u16_idx {
+        let u16_step: u64 = if seq_len == 4 { 2 } else { 1 }
+        if cur_u16 == target_u16 {
             return .Some(Utf16CursorPos { scalar_byte_idx: pos.to_u32(), in_surrogate_mid: false })
         }
-        if u16_step == 2 && cur_u16 + 1 == u16_idx {
+        if u16_step == 2 && cur_u16 + 1 == target_u16 {
             return .Some(Utf16CursorPos { scalar_byte_idx: pos.to_u32(), in_surrogate_mid: true })
         }
         pos += seq_len
@@ -594,6 +651,10 @@ pub fn string_slice_utf16(
     let lead_bytes: u64 = if start_mid { 3 } else { 0 }
     let trail_bytes: u64 = if end_mid { 3 } else { 0 }
     let out_byte_len = lead_bytes + mid_bytes + trail_bytes
+    if !string_len_within_budget(out_byte_len, out_u16_len.to_u64()) {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
     let payload_words = (out_byte_len + 7) >> 3
 
     let .Some(out_id) = alloc_cage_words(mut ctx, 2 + payload_words, false) else {
@@ -693,14 +754,12 @@ pub fn string_cmp_utf16(
         return .Equal
     }
 
-    // Both ASCII: first diverging byte is directly the first diverging UTF-16 code unit.
     if a_len == a_u16 && b_len == b_u16 {
         let ba = raw_read_u8(a_addr, i)
         let bb = raw_read_u8(b_addr, i)
         return if ba < bb { .Less } else { .Greater }
     }
 
-    // Back up to the shared UTF-8 scalar start boundary (at most 3 continuation bytes).
     let start = i
     while start > 0 && (is_utf8_cont(raw_read_u8(a_addr, start)) || is_utf8_cont(raw_read_u8(b_addr, start))) {
         start -= 1
