@@ -12,7 +12,7 @@ pub const JS_VM_MAX_TRAIL: u64 = 2_097_152
 priv const JS_VM_SEARCH_STEP_BASE: u64 = 40_000_000
 priv const JS_VM_SEARCH_INSN_BASE: u64 = 134_217_728
 priv const JS_VM_SEARCH_PER_BYTE: u64 = 64
-priv const JS_VM_MAX_LOOK_DEPTH: u64 = 256
+priv const JS_VM_MAX_LOOK_DEPTH: u64 = MAX_REGEXP_NESTING
 priv const UNSET_POS: u64 = std.u64.MAX
 
 priv const VM_OP_MATCH: u8 = 0
@@ -284,10 +284,17 @@ priv struct PendingLook {
 
 /// Compiles a parsed JS `/u` AST into flat `JsVmProg` bytecode without recursion.
 pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
-    let icase = (parsed.flags & REGEXP_FLAG_I) != 0
-    let multiline = (parsed.flags & REGEXP_FLAG_M) != 0
-    let dot_all = (parsed.flags & REGEXP_FLAG_S) != 0
-    let folds = if icase { build_sorted_folds() } else { [] }
+    let needs_folds = for i in 0u64..parsed.nodes.len() {
+        match parsed.nodes[i] {
+            .Literal { icase, .. } | .WordBound { icase, .. } | .Backref { icase, .. } | .NamedBackref { icase, .. } => {
+                if icase {
+                    break true
+                }
+            }
+            _ => {}
+        }
+    } else { false }
+    let folds = if needs_folds { build_sorted_folds() } else { [] }
 
     let sets: Vec<JsVmSetDesc> = Vec.with_capacity<JsVmSetDesc>(parsed.sets.len())
     let ranges: Vec<JsCharRange> = []
@@ -458,18 +465,18 @@ pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
                 }
                 .EmitNode { id, backward } => {
                     let bflag: u8 = if backward { VM_FLAG_BACKWARD } else { 0u8 }
-                    let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
                     match parsed.nodes[id.to_u64()] {
                         .Empty => {}
-                        .Literal { cp } => {
+                        .Literal { cp, icase } => {
                             if cp >= 0xd800 && cp <= 0xdfff {
                                 ops.push(JsVmOp { op: VM_OP_FAIL, flags: 0, a: 0, b: 0, c: 0, d: 0 })
                             } else {
+                                let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
                                 let target = if icase { js_fold_scalar(folds.view_of(), cp) } else { cp }
                                 ops.push(JsVmOp { op: VM_OP_CHAR, flags: bflag | iflag, a: 0, b: target, c: 0, d: 0 })
                             }
                         }
-                        .Dot => {
+                        .Dot { dot_all } => {
                             let dflag: u8 = if dot_all { VM_FLAG_DOTALL } else { 0u8 }
                             ops.push(JsVmOp { op: VM_OP_DOT, flags: bflag | dflag, a: 0, b: 0, c: 0, d: 0 })
                         }
@@ -480,19 +487,21 @@ pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
                                 ops.push(JsVmOp { op: VM_OP_SET, flags: bflag, a: 0, b: set_idx, c: 0, d: 0 })
                             }
                         }
-                        .AnchorStart => {
+                        .AnchorStart { multiline } => {
                             let mflag: u8 = if multiline { VM_FLAG_MULTILINE } else { 0u8 }
                             ops.push(JsVmOp { op: VM_OP_ANCHOR_START, flags: mflag, a: 0, b: 0, c: 0, d: 0 })
                         }
-                        .AnchorEnd => {
+                        .AnchorEnd { multiline } => {
                             let mflag: u8 = if multiline { VM_FLAG_MULTILINE } else { 0u8 }
                             ops.push(JsVmOp { op: VM_OP_ANCHOR_END, flags: mflag, a: 0, b: 0, c: 0, d: 0 })
                         }
-                        .WordBound { negate } => {
+                        .WordBound { negate, icase } => {
                             let nflag: u8 = if negate { VM_FLAG_NEGATE } else { 0u8 }
+                            let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
                             ops.push(JsVmOp { op: VM_OP_WORD_BOUND, flags: nflag | iflag, a: 0, b: 0, c: 0, d: 0 })
                         }
-                        .Backref { group } => {
+                        .Backref { group, icase } => {
+                            let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
                             ops.push(JsVmOp {
                                 op: VM_OP_BACKREF,
                                 flags: bflag | iflag,
@@ -502,7 +511,8 @@ pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
                                 d: 0,
                             })
                         }
-                        .NamedBackref { name_idx } => {
+                        .NamedBackref { name_idx, icase } => {
+                            let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
                             let nm = parsed.backref_names[name_idx.to_u64()]
                             let gstart = named_ref_groups.len().to_u32()
                             for g in 0u64..parsed.named_groups.len() {
@@ -1165,21 +1175,20 @@ pub fn js_vm_run_attempt(
             }
         } else if op == VM_OP_LOOK {
             if sc.look_stack.len() >= JS_VM_MAX_LOOK_DEPTH {
-                ok = false
-            } else {
-                if sc.steps >= JS_VM_STEP_BUDGET {
-                    return .BudgetExceeded
-                }
-                sc.steps += 1
-                sc.look_stack.push(JsVmLookFrame {
-                    next_pc: pc + 1,
-                    saved_pos: pos,
-                    choice_base: sc.choices.len(),
-                    trail_mark: sc.trail.len(),
-                    negative: (inst.flags & VM_FLAG_NEGATE) != 0,
-                })
-                pc = inst.b
+                return .BudgetExceeded
             }
+            if sc.steps >= JS_VM_STEP_BUDGET {
+                return .BudgetExceeded
+            }
+            sc.steps += 1
+            sc.look_stack.push(JsVmLookFrame {
+                next_pc: pc + 1,
+                saved_pos: pos,
+                choice_base: sc.choices.len(),
+                trail_mark: sc.trail.len(),
+                negative: (inst.flags & VM_FLAG_NEGATE) != 0,
+            })
+            pc = inst.b
         } else {
             ok = false
         }
@@ -1391,7 +1400,11 @@ pub fn js_advance_string_index_utf16(
     u16_index: u32,
     unicode: bool,
 ) -> u32 needs { std.Unsafe } {
-    if !unicode || str_id.raw == 0 {
+    if !unicode || ctx.heap_base == 0 || str_id.raw == 0 {
+        return u16_index + 1
+    }
+    let hdr = raw_read_header(ctx.heap_base, str_id)
+    if hdr.kind() != vein.abi.KIND_STRING {
         return u16_index + 1
     }
     let u16_len = string_utf16_len(ctx, str_id)
@@ -1548,6 +1561,16 @@ pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32)
     result
 }
 
+/// Implements ECMA-262 `RegExpBuiltinExec` single-step matching (`!g && !y` starts at `0`, `R06`).
+pub fn exec_js_regexp_builtin(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    let effective_start = if (re.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) == 0 {
+        0u32
+    } else {
+        last_index_u16
+    }
+    exec_js_regexp_at(mut re, hay, effective_start)
+}
+
 /// Inserts a compiled `CompiledRegExp` into `tbl`, reusing freed slots, returning a 1-based handle ID.
 pub fn RegExpTable.compile(mut tbl: RegExpTable, pattern: str, flags: str) -> Result<u32, JsRegExpError> {
     let compiled = compile_js_regexp(pattern, flags)?
@@ -1614,6 +1637,23 @@ pub fn RegExpTable.exec_at(mut tbl: RegExpTable, handle_id: u32, hay: [u8], last
         return .NoMatch
     }
     let res = exec_js_regexp_at(mut re, hay, last_index_u16)
+    tbl.slots[idx] = .Some(move re)
+    res
+}
+
+/// Executes compiled handle `handle_id` with ECMA-262 `RegExpBuiltinExec` `lastIndex` rules on `hay`.
+pub fn RegExpTable.exec_builtin(mut tbl: RegExpTable, handle_id: u32, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    if handle_id == 0 {
+        return .NoMatch
+    }
+    let idx = (handle_id - 1).to_u64()
+    if idx >= tbl.slots.len() {
+        return .NoMatch
+    }
+    let .Some(re) = std.mem.take(mut tbl.slots[idx]) else {
+        return .NoMatch
+    }
+    let res = exec_js_regexp_builtin(mut re, hay, last_index_u16)
     tbl.slots[idx] = .Some(move re)
     res
 }

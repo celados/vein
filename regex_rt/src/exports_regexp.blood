@@ -1,124 +1,12 @@
 namespace vein.rt
 
-priv const REGEX_FREE_NONE: u32 = std.u32.MAX
-priv const RAW_ENTRY_ALLOC_BYTES: u64 = 160
-
-@repr(C) @derive(Copy)
-priv struct RawRegExpMeta {
-    pub flags: u32
-    pub num_captures: u32
-    pub num_loops: u32
-    pub uses_pike: u32
-    pub rewritten: RawTable<u8>
+priv struct CompiledJsRegExpEntry {
+    pub owner_table: u64
+    pub re: CompiledRegExp
 }
 
-@repr(C) @derive(Copy)
-priv struct RawRegExpVmA {
-    pub ops: RawTable<JsVmOp>
-    pub sets: RawTable<JsVmSetDesc>
-}
-
-@repr(C) @derive(Copy)
-priv struct RawRegExpVmB {
-    pub ranges: RawTable<JsCharRange>
-    pub named_ref_groups: RawTable<u32>
-}
-
-@repr(C) @derive(Copy)
-priv struct RawRegExpVmC {
-    pub folds: RawTable<JsFoldEntry>
-}
-
-@repr(C) @derive(Copy)
-priv struct RawRegExpSlot {
-    pub alive: u32
-    pub next_free: u32
-    pub entry_ptr: u64
-}
-
-@repr(C) @derive(Copy)
-priv struct RawRegExpTableHeader {
-    pub entries: RawTable<RawRegExpSlot>
-    pub free_head: u32
-    pub live_count: u32
-}
-
-priv fn load_entry_meta(p: u64) -> RawRegExpMeta needs { std.Unsafe } {
-    std.ffi.Ptr.from_raw<RawRegExpMeta>(p).read()
-}
-
-priv fn store_entry_meta(p: u64, m: RawRegExpMeta) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RawRegExpMeta>(p).write(m)
-}
-
-@overflow(wrap)
-priv fn load_entry_vma(p: u64) -> RawRegExpVmA needs { std.Unsafe } {
-    std.ffi.Ptr.from_raw<RawRegExpVmA>(p + 40).read()
-}
-
-@overflow(wrap)
-priv fn store_entry_vma(p: u64, v: RawRegExpVmA) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RawRegExpVmA>(p + 40).write(v)
-}
-
-@overflow(wrap)
-priv fn load_entry_vmb(p: u64) -> RawRegExpVmB needs { std.Unsafe } {
-    std.ffi.Ptr.from_raw<RawRegExpVmB>(p + 88).read()
-}
-
-@overflow(wrap)
-priv fn store_entry_vmb(p: u64, v: RawRegExpVmB) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RawRegExpVmB>(p + 88).write(v)
-}
-
-@overflow(wrap)
-priv fn load_entry_vmc(p: u64) -> RawRegExpVmC needs { std.Unsafe } {
-    std.ffi.Ptr.from_raw<RawRegExpVmC>(p + 136).read()
-}
-
-@overflow(wrap)
-priv fn store_entry_vmc(p: u64, v: RawRegExpVmC) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RawRegExpVmC>(p + 136).write(v)
-}
-
-priv fn raw_table_from_slice<T: std.Copy>(items: [T]) -> Option<RawTable<T>> needs { SysMem, std.Unsafe } {
-    let tbl = RawTable.empty<T>()
-    if items.len() == 0 {
-        return .Some(tbl)
-    }
-    if !tbl.reserve(items.len()) {
-        return .None
-    }
-    for i in 0u64..items.len() {
-        let item = items[i]
-        let _ = tbl.push_within_cap(move item)
-    }
-    .Some(tbl)
-}
-
-priv fn raw_table_to_vec<T: std.Copy>(tbl: RawTable<T>) -> Vec<T> needs { std.Unsafe } {
-    let out: Vec<T> = Vec.with_capacity<T>(tbl.len)
-    for i in 0u64..tbl.len {
-        out.push(tbl.get_at(i))
-    }
-    out
-}
-
-priv fn free_entry_ptr(entry_ptr: u64) needs { SysMem, std.Unsafe } {
-    if entry_ptr == 0 {
-        return
-    }
-    let meta = load_entry_meta(entry_ptr)
-    let vma = load_entry_vma(entry_ptr)
-    let vmb = load_entry_vmb(entry_ptr)
-    let vmc = load_entry_vmc(entry_ptr)
-    meta.rewritten.free_storage()
-    vma.ops.free_storage()
-    vma.sets.free_storage()
-    vmb.ranges.free_storage()
-    vmb.named_ref_groups.free_storage()
-    vmc.folds.free_storage()
-    SysMem.c_free(entry_ptr)
+priv struct RegExpTableRegistry {
+    pub active: Vec<u64>
 }
 
 priv fn read_raw_bytes_to_str(ptr: u64, byte_len: u64) -> Option<str> needs { std.Unsafe } {
@@ -135,196 +23,102 @@ priv fn read_raw_bytes_to_str(ptr: u64, byte_len: u64) -> Option<str> needs { st
     try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
 }
 
-priv fn load_regex_hdr(table_handle: u64) -> RawRegExpTableHeader needs { std.Unsafe } {
-    std.ffi.Ptr.from_raw<RawRegExpTableHeader>(table_handle).read()
-}
-
-priv fn store_regex_hdr(table_handle: u64, hdr: RawRegExpTableHeader) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RawRegExpTableHeader>(table_handle).write(hdr)
-}
-
-/// Allocates a persistent `malloc`-backed compiled-RegExp handle table outside Blood's scratch arena (`NoGC`).
-pub fn js_regex_table_new() -> u64 needs { SysMem, std.Unsafe } {
-    let sz = std.mem.size_of<RawRegExpTableHeader>()
-    let raw = SysMem.c_malloc(std.ffi.CSize.from_u64(sz))
-    if raw == 0 {
-        return 0
+priv fn require_rooted_string(
+    mut ctx: vein.abi.VmCtx,
+    root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    if ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
     }
-    store_regex_hdr(
-        raw,
-        RawRegExpTableHeader {
-            entries: RawTable.empty<RawRegExpSlot>(),
-            free_head: REGEX_FREE_NONE,
-            live_count: 0,
-        },
-    )
-    raw
+    let .Some(obj_id) = root_get(ctx, root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    if obj_id.raw == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_STRING {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    .Some(obj_id)
 }
 
-/// Destroys a persistent compiled-RegExp table and frees every live entry (`NoGC`).
-pub fn js_regex_table_free(table_handle: u64) needs { SysMem, std.Unsafe } {
+/// Allocates a persistent `std.hot`-backed compiled-RegExp table registry (`NoGC`).
+pub fn js_regex_table_new() -> u64 {
+    let reg = RegExpTableRegistry { active: [] }
+    match std.hot.try_box_new<RegExpTableRegistry>(move reg) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Destroys a persistent compiled-RegExp table registry and drops every remaining live entry (`NoGC`).
+pub fn js_regex_table_free(table_handle: u64) {
     if table_handle == 0 {
         return
     }
-    let hdr = load_regex_hdr(table_handle)
-    for i in 0u64..hdr.entries.len {
-        let s = hdr.entries.get_at(i)
-        if s.alive != 0 {
-            free_entry_ptr(s.entry_ptr)
-        }
+    let .Some(reg) = std.hot.try_box_into_inner<RegExpTableRegistry>(table_handle) else {
+        return
     }
-    hdr.entries.free_storage()
-    SysMem.c_free(table_handle)
+    for i in 0u64..reg.active.len() {
+        let _ = std.hot.try_box_drop<CompiledJsRegExpEntry>(reg.active[i])
+    }
 }
 
-/// Returns the number of live compiled RegExp handles currently stored in `table_handle` (`NoGC`).
-pub fn js_regex_table_live_count(table_handle: u64) -> u32 needs { std.Unsafe } {
+/// Returns the number of live compiled RegExp handles currently registered in `table_handle` (`NoGC`).
+pub fn js_regex_table_live_count(table_handle: u64) -> u32 {
     if table_handle == 0 {
         return 0
     }
-    load_regex_hdr(table_handle).live_count
+    std.hot.try_with_box<RegExpTableRegistry, u32>(table_handle, |reg| reg.active.len().to_u32()) ?? 0
 }
 
 /// Compiles a JS `/u` RegExp from UTF-8 pattern and flags strings into persistent `table_handle` (`NoGC`).
-/// Returns a 1-based handle ID on success, or `0` on `SyntaxError` / OOM while recording `ctx` error state.
+/// Returns a generational `std.hot` handle on success, or `0` on `SyntaxError` / OOM while recording `ctx` error state.
 pub fn js_regex_compile_str(
     mut ctx: vein.abi.VmCtx,
     table_handle: u64,
     pattern: str,
     flags: str,
-) -> u32 needs { SysMem, std.Unsafe } {
-    if table_handle == 0 {
+) -> u64 {
+    let table_ok = table_handle != 0
+        && (std.hot.try_with_box<RegExpTableRegistry, bool>(table_handle, |_| true) ?? false)
+    if !table_ok {
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
         return 0
     }
-    let parsed = match parse_and_rewrite_js_regexp(pattern, flags) {
-        .Ok(p) => p,
+    let compiled = match compile_js_regexp(pattern, flags) {
+        .Ok(c) => c,
         .Err(_) => {
             set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
             return 0
         }
     }
-
-    let uses_pike = false
-    if parsed.features.can_use_pike {
-        let ok_pike = try {
-            let _ = regex.pike_unicode(parsed.rewritten)?
-            true
-        } catch {
-            regex.Refused { .. } => false,
-        }
-        uses_pike = ok_pike
+    let entry = CompiledJsRegExpEntry {
+        owner_table: table_handle,
+        re: move compiled,
     }
-
-    let rew_bytes: [u8] = parsed.rewritten
-    let .Some(rew_tbl) = raw_table_from_slice<u8>(rew_bytes) else {
+    let handle = match std.hot.try_box_new<CompiledJsRegExpEntry>(move entry) {
+        .Ok(h) => h,
+        .Err(_) => {
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+            return 0
+        }
+    }
+    let registered = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+        reg.active.push(handle)
+        true
+    }) ?? false
+    if !registered {
+        let _ = std.hot.try_box_drop<CompiledJsRegExpEntry>(handle)
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
         return 0
     }
-
-    let ops_tbl = RawTable.empty<JsVmOp>()
-    let sets_tbl = RawTable.empty<JsVmSetDesc>()
-    let ranges_tbl = RawTable.empty<JsCharRange>()
-    let nref_tbl = RawTable.empty<u32>()
-    let folds_tbl = RawTable.empty<JsFoldEntry>()
-    let num_loops: u32 = 0
-    let flags_mask = parsed.flags
-    let num_captures = parsed.num_captures
-
-    if !uses_pike {
-        let vm_prog = compile_ast_to_js_vm(parsed)
-        num_loops = vm_prog.num_loops
-        let .Some(t_ops) = raw_table_from_slice<JsVmOp>(vm_prog.ops.view_of()) else {
-            rew_tbl.free_storage()
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return 0
-        }
-        let .Some(t_sets) = raw_table_from_slice<JsVmSetDesc>(vm_prog.sets.view_of()) else {
-            rew_tbl.free_storage()
-            t_ops.free_storage()
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return 0
-        }
-        let .Some(t_ranges) = raw_table_from_slice<JsCharRange>(vm_prog.ranges.view_of()) else {
-            rew_tbl.free_storage()
-            t_ops.free_storage()
-            t_sets.free_storage()
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return 0
-        }
-        let .Some(t_nref) = raw_table_from_slice<u32>(vm_prog.named_ref_groups.view_of()) else {
-            rew_tbl.free_storage()
-            t_ops.free_storage()
-            t_sets.free_storage()
-            t_ranges.free_storage()
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return 0
-        }
-        let .Some(t_folds) = raw_table_from_slice<JsFoldEntry>(vm_prog.folds.view_of()) else {
-            rew_tbl.free_storage()
-            t_ops.free_storage()
-            t_sets.free_storage()
-            t_ranges.free_storage()
-            t_nref.free_storage()
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return 0
-        }
-        ops_tbl = t_ops
-        sets_tbl = t_sets
-        ranges_tbl = t_ranges
-        nref_tbl = t_nref
-        folds_tbl = t_folds
-    }
-
-    let entry_ptr = SysMem.c_malloc(std.ffi.CSize.from_u64(RAW_ENTRY_ALLOC_BYTES))
-    if entry_ptr == 0 {
-        rew_tbl.free_storage()
-        ops_tbl.free_storage()
-        sets_tbl.free_storage()
-        ranges_tbl.free_storage()
-        nref_tbl.free_storage()
-        folds_tbl.free_storage()
-        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-        return 0
-    }
-    store_entry_meta(
-        entry_ptr,
-        RawRegExpMeta {
-            flags: flags_mask,
-            num_captures,
-            num_loops,
-            uses_pike: if uses_pike { 1 } else { 0 },
-            rewritten: rew_tbl,
-        },
-    )
-    store_entry_vma(entry_ptr, RawRegExpVmA { ops: ops_tbl, sets: sets_tbl })
-    store_entry_vmb(entry_ptr, RawRegExpVmB { ranges: ranges_tbl, named_ref_groups: nref_tbl })
-    store_entry_vmc(entry_ptr, RawRegExpVmC { folds: folds_tbl })
-
-    let slot_rec = RawRegExpSlot {
-        alive: 1,
-        next_free: REGEX_FREE_NONE,
-        entry_ptr,
-    }
-
-    let hdr = load_regex_hdr(table_handle)
-    if hdr.free_head != REGEX_FREE_NONE && (hdr.free_head.to_u64()) < hdr.entries.len {
-        let slot = hdr.free_head
-        let old = hdr.entries.get_at(slot.to_u64())
-        hdr.free_head = old.next_free
-        hdr.entries.set_at(slot.to_u64(), slot_rec)
-        hdr.live_count += 1
-        store_regex_hdr(table_handle, hdr)
-        return slot + 1
-    }
-    let .Some(idx) = hdr.entries.push(slot_rec) else {
-        free_entry_ptr(entry_ptr)
-        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-        return 0
-    }
-    hdr.live_count += 1
-    store_regex_hdr(table_handle, hdr)
-    idx.to_u32() + 1
+    handle
 }
 
 /// Compiles a JS `/u` RegExp from rooted cage `KIND_STRING` handles into `table_handle` (`NoGC`).
@@ -333,13 +127,11 @@ pub fn js_regex_compile_rooted(
     table_handle: u64,
     pat_root: vein.abi.RootIdx,
     flags_root: vein.abi.RootIdx,
-) -> u32 needs { SysMem, std.Unsafe } {
-    let .Some(pat_id) = root_get(ctx, pat_root).as_obj() else {
-        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+) -> u64 needs { std.Unsafe } {
+    let .Some(pat_id) = require_rooted_string(mut ctx, pat_root) else {
         return 0
     }
-    let .Some(flags_id) = root_get(ctx, flags_root).as_obj() else {
-        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+    let .Some(flags_id) = require_rooted_string(mut ctx, flags_root) else {
         return 0
     }
     let pat_bytes = string_copy_utf8(ctx, pat_id)
@@ -359,183 +151,108 @@ pub fn js_regex_compile_rooted(
     js_regex_compile_str(mut ctx, table_handle, pat_str, flags_str)
 }
 
-/// Frees compiled RegExp handle `handle_id` in `table_handle` and recycles its slot (`NoGC`).
-pub fn js_regex_free(table_handle: u64, handle_id: u32) -> bool needs { SysMem, std.Unsafe } {
-    if table_handle == 0 || handle_id == 0 {
+/// Drops compiled RegExp handle `handle` owned by `table_handle` and retires its generation (`NoGC`).
+pub fn js_regex_free(table_handle: u64, handle: u64) -> bool {
+    if table_handle == 0 || handle == 0 {
         return false
     }
-    let hdr = load_regex_hdr(table_handle)
-    let idx = (handle_id - 1).to_u64()
-    if idx >= hdr.entries.len {
+    let owned = std.hot.try_with_box<CompiledJsRegExpEntry, bool>(
+        handle,
+        |e| e.owner_table == table_handle,
+    ) ?? false
+    if !owned {
         return false
     }
-    let s = hdr.entries.get_at(idx)
-    if s.alive == 0 {
-        return false
-    }
-    free_entry_ptr(s.entry_ptr)
-    hdr.entries.set_at(
-        idx,
-        RawRegExpSlot {
-            alive: 0,
-            next_free: hdr.free_head,
-            entry_ptr: 0,
-        },
-    )
-    hdr.free_head = handle_id - 1
-    if hdr.live_count > 0 {
-        hdr.live_count -= 1
-    }
-    store_regex_hdr(table_handle, hdr)
-    true
-}
-
-priv fn lookup_live_entry_ptr(table_handle: u64, handle_id: u32) -> u64 needs { std.Unsafe } {
-    if table_handle == 0 || handle_id == 0 {
-        return 0
-    }
-    let hdr = load_regex_hdr(table_handle)
-    let idx = (handle_id - 1).to_u64()
-    if idx >= hdr.entries.len {
-        return 0
-    }
-    let s = hdr.entries.get_at(idx)
-    if s.alive == 0 { 0 } else { s.entry_ptr }
-}
-
-/// Returns the explicit capture group count of compiled handle `handle_id` (`NoGC`).
-pub fn js_regex_group_count(table_handle: u64, handle_id: u32) -> u32 needs { std.Unsafe } {
-    let ep = lookup_live_entry_ptr(table_handle, handle_id)
-    if ep == 0 { 0 } else { load_entry_meta(ep).num_captures }
-}
-
-/// Returns the parsed flag bitmask of compiled handle `handle_id` (`NoGC`).
-pub fn js_regex_flags_mask(table_handle: u64, handle_id: u32) -> u32 needs { std.Unsafe } {
-    let ep = lookup_live_entry_ptr(table_handle, handle_id)
-    if ep == 0 { 0 } else { load_entry_meta(ep).flags }
-}
-
-/// Returns true iff compiled handle `handle_id` routes to linear-time `pkg/regex` `pike_unicode` (`NoGC`).
-pub fn js_regex_uses_pike(table_handle: u64, handle_id: u32) -> bool needs { std.Unsafe } {
-    let ep = lookup_live_entry_ptr(table_handle, handle_id)
-    ep != 0 && load_entry_meta(ep).uses_pike != 0
-}
-
-priv fn exec_entry_ptr(entry_ptr: u64, hay: [u8], last_index_u16: u32) -> JsExecResult needs { std.Unsafe } {
-    let meta = load_entry_meta(entry_ptr)
-    let u16_len = utf8_bytes_utf16_len(hay)
-    let .Some(start_byte) = utf16_index_to_utf8_scalar_start(hay, u16_len, last_index_u16) else {
-        return .NoMatch
-    }
-    let sticky = (meta.flags & REGEXP_FLAG_Y) != 0
-    let total_groups = meta.num_captures.to_u64() + 1
-
-    if meta.uses_pike != 0 {
-        let rew_vec = raw_table_to_vec<u8>(meta.rewritten)
-        let rew_str = try { std.text.from_utf8(rew_vec)? } catch {
-            std.Malformed { .. } => return .NoMatch,
-        }
-        let pike_opt = try {
-            let p = regex.pike_unicode(rew_str)?
-            Option<regex.Pike>.Some(move p)
-        } catch {
-            regex.Refused { .. } => Option<regex.Pike>.None,
-        }
-        let .Some(pike_prog) = pike_opt else {
-            return .NoMatch
-        }
-        let work = pike_prog.work()
-        let .Some(caps) = regex.captures_bytes(pike_prog, mut work, hay, start_byte) else {
-            return .NoMatch
-        }
-        let .Some(sp0) = caps.get(0) else {
-            return .NoMatch
-        }
-        if sticky && sp0.lo != start_byte {
-            return .NoMatch
-        }
-        let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
-        for g in 0u64..total_groups {
-            if caps.get(g) is .Some(sp) {
-                out.push(JsCaptureSpanU16 {
-                    matched: true,
-                    start_u16: utf8_byte_to_utf16_offset(hay, u16_len, sp.lo),
-                    end_u16: utf8_byte_to_utf16_offset(hay, u16_len, sp.hi),
-                })
-            } else {
-                out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
-            }
-        }
-        return .Match { groups: out }
-    }
-
-    let vma = load_entry_vma(entry_ptr)
-    let vmb = load_entry_vmb(entry_ptr)
-    let vmc = load_entry_vmc(entry_ptr)
-    let ops = raw_table_to_vec<JsVmOp>(vma.ops)
-    let sets = raw_table_to_vec<JsVmSetDesc>(vma.sets)
-    let ranges = raw_table_to_vec<JsCharRange>(vmb.ranges)
-    let nrefs = raw_table_to_vec<u32>(vmb.named_ref_groups)
-    let folds = raw_table_to_vec<JsFoldEntry>(vmc.folds)
-    let scratch = vm_scratch_new(meta.num_captures, meta.num_loops)
-
-    let outcome = js_vm_search_at(
-        ops.view_of(),
-        sets.view_of(),
-        ranges.view_of(),
-        nrefs.view_of(),
-        folds.view_of(),
-        meta.num_captures,
-        meta.num_loops,
-        hay,
-        start_byte,
-        sticky,
-        mut scratch,
-    )
-    match outcome {
-        .NoMatch => .NoMatch,
-        .BudgetExceeded => .BudgetExceeded,
-        .Matched => {
-            let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
-            for g in 0u64..total_groups {
-                let lo = scratch.caps[g * 2]
-                let hi = scratch.caps[g * 2 + 1]
-                if lo != UNSET_POS && hi != UNSET_POS && lo <= hi {
-                    out.push(JsCaptureSpanU16 {
-                        matched: true,
-                        start_u16: utf8_byte_to_utf16_offset(hay, u16_len, lo),
-                        end_u16: utf8_byte_to_utf16_offset(hay, u16_len, hi),
-                    })
-                } else {
-                    out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
+    let removed = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+        let n = reg.active.len()
+        for i in 0u64..n {
+            if reg.active[i] == handle {
+                if i + 1 < n {
+                    reg.active[i] = reg.active[n - 1]
                 }
+                reg.active.truncate(n - 1)
+                return true
             }
-            .Match { groups: out }
         }
+        false
+    }) ?? false
+    if !removed {
+        return false
     }
+    std.hot.try_box_drop<CompiledJsRegExpEntry>(handle)
 }
 
-/// Executes compiled handle `handle_id` on rooted `KIND_STRING` `str_root` at UTF-16 `last_index_u16` (`MayGC`, `R06`).
-/// Returns a `KIND_ARRAY` of `[start0, end0, start1, end1, ...]` (`-1` for unmatched groups),
-/// `Val.null()` on no-match, or `Val.undefined()` with `ctx.exc_has = 1` on error or budget exhaustion.
-pub fn js_regex_exec_at_rooted(
+/// Returns the explicit capture group count of compiled handle `handle` owned by `table_handle` (`NoGC`).
+pub fn js_regex_group_count(table_handle: u64, handle: u64) -> u32 {
+    if table_handle == 0 || handle == 0 {
+        return 0
+    }
+    std.hot.try_with_box<CompiledJsRegExpEntry, u32>(
+        handle,
+        |e| if e.owner_table == table_handle { e.re.num_captures } else { 0 },
+    ) ?? 0
+}
+
+/// Returns the parsed flag bitmask of compiled handle `handle` owned by `table_handle` (`NoGC`).
+pub fn js_regex_flags_mask(table_handle: u64, handle: u64) -> u32 {
+    if table_handle == 0 || handle == 0 {
+        return 0
+    }
+    std.hot.try_with_box<CompiledJsRegExpEntry, u32>(
+        handle,
+        |e| if e.owner_table == table_handle { e.re.flags } else { 0 },
+    ) ?? 0
+}
+
+/// Returns true iff compiled handle `handle` owned by `table_handle` routes to linear-time `pkg/regex` `pike_unicode` (`NoGC`).
+pub fn js_regex_uses_pike(table_handle: u64, handle: u64) -> bool {
+    if table_handle == 0 || handle == 0 {
+        return false
+    }
+    std.hot.try_with_box<CompiledJsRegExpEntry, bool>(
+        handle,
+        |e| e.owner_table == table_handle && e.re.uses_pike,
+    ) ?? false
+}
+
+priv fn js_regex_exec_rooted_impl(
     mut ctx: vein.abi.VmCtx,
     table_handle: u64,
-    handle_id: u32,
+    handle: u64,
     str_root: vein.abi.RootIdx,
     last_index_u16: u32,
+    builtin_mode: bool,
 ) -> vein.abi.Val needs { SysMem, std.Unsafe } {
-    let entry_ptr = lookup_live_entry_ptr(table_handle, handle_id)
-    if entry_ptr == 0 {
+    let valid_handle = table_handle != 0
+        && handle != 0
+        && (std.hot.try_with_box<CompiledJsRegExpEntry, bool>(handle, |e| e.owner_table == table_handle) ?? false)
+    if !valid_handle {
         set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
         return vein.abi.Val.undefined()
     }
-    let .Some(str_id) = root_get(ctx, str_root).as_obj() else {
-        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+    let .Some(str_id) = require_rooted_string(mut ctx, str_root) else {
         return vein.abi.Val.undefined()
     }
     let hay = string_copy_utf8(ctx, str_id)
-    match exec_entry_ptr(entry_ptr, hay.view_of(), last_index_u16) {
+    let hay_view = hay.view_of()
+    let exec_opt = std.hot.try_with_box_mut<CompiledJsRegExpEntry, Option<JsExecResult>>(handle, |mut e| {
+        if e.owner_table != table_handle {
+            return .None
+        }
+        if builtin_mode {
+            .Some(exec_js_regexp_builtin(mut e.re, hay_view, last_index_u16))
+        } else {
+            .Some(exec_js_regexp_at(mut e.re, hay_view, last_index_u16))
+        }
+    })
+    let exec_res = match exec_opt {
+        .Some(.Some(r)) => r,
+        _ => {
+            set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+            return vein.abi.Val.undefined()
+        }
+    }
+    match exec_res {
         .NoMatch => vein.abi.Val.null(),
         .BudgetExceeded => {
             set_error(mut ctx, ERR_RANGE_REGEXP_BUDGET, vein.abi.Val.undefined())
@@ -558,20 +275,40 @@ pub fn js_regex_exec_at_rooted(
     }
 }
 
+/// Executes compiled handle `handle` on rooted `KIND_STRING` `str_root` at explicit UTF-16 `last_index_u16` (`MayGC`, `R06`).
+/// Returns a `KIND_ARRAY` of `[start0, end0, start1, end1, ...]` (`-1` for unmatched groups),
+/// `Val.null()` on no-match, or `Val.undefined()` with `ctx.exc_has = 1` on error or budget exhaustion.
+pub fn js_regex_exec_at_rooted(
+    mut ctx: vein.abi.VmCtx,
+    table_handle: u64,
+    handle: u64,
+    str_root: vein.abi.RootIdx,
+    last_index_u16: u32,
+) -> vein.abi.Val needs { SysMem, std.Unsafe } {
+    js_regex_exec_rooted_impl(mut ctx, table_handle, handle, str_root, last_index_u16, false)
+}
+
+/// Executes ECMA-262 `RegExpBuiltinExec` on rooted `KIND_STRING` `str_root` (`!g && !y` resets start to `0`, `MayGC`, `R06`).
+pub fn js_regex_exec_builtin_rooted(
+    mut ctx: vein.abi.VmCtx,
+    table_handle: u64,
+    handle: u64,
+    str_root: vein.abi.RootIdx,
+    last_index_u16: u32,
+) -> vein.abi.Val needs { SysMem, std.Unsafe } {
+    js_regex_exec_rooted_impl(mut ctx, table_handle, handle, str_root, last_index_u16, true)
+}
+
 /// C-ABI root allocating a persistent compiled-RegExp table (`NoGC`).
 @export("vein_rt_regex_table_new")
 pub fn rt_regex_table_new() -> u64 {
-    provide { std.Unsafe, SysMem } {
-        js_regex_table_new()
-    }
+    js_regex_table_new()
 }
 
 /// C-ABI root freeing a persistent compiled-RegExp table (`NoGC`).
 @export("vein_rt_regex_table_free")
 pub fn rt_regex_table_free(table_handle: u64) {
-    provide { std.Unsafe, SysMem } {
-        js_regex_table_free(table_handle)
-    }
+    js_regex_table_free(table_handle)
 }
 
 /// C-ABI root compiling a JS `/u` RegExp from external UTF-8 pattern and flags buffers (`NoGC`).
@@ -583,8 +320,8 @@ pub fn rt_regex_compile(
     pat_len: u64,
     flags_ptr: u64,
     flags_len: u64,
-) -> u32 {
-    provide { std.Unsafe, SysMem } {
+) -> u64 {
+    provide { std.Unsafe } {
         let .Some(pat_str) = read_raw_bytes_to_str(pat_ptr, pat_len) else {
             set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
             return 0
@@ -604,8 +341,8 @@ pub fn rt_regex_compile_rooted(
     table_handle: u64,
     pat_root_raw: u32,
     flags_root_raw: u32,
-) -> u32 {
-    provide { std.Unsafe, SysMem } {
+) -> u64 {
+    provide { std.Unsafe } {
         js_regex_compile_rooted(
             mut ctx,
             table_handle,
@@ -615,36 +352,28 @@ pub fn rt_regex_compile_rooted(
     }
 }
 
-/// C-ABI root freeing a compiled RegExp handle and recycling its slot (`NoGC`).
+/// C-ABI root dropping a compiled RegExp handle and retiring its generation (`NoGC`).
 @export("vein_rt_regex_free")
-pub fn rt_regex_free(table_handle: u64, handle_id: u32) -> i32 {
-    provide { std.Unsafe, SysMem } {
-        if js_regex_free(table_handle, handle_id) { 1 } else { 0 }
-    }
+pub fn rt_regex_free(table_handle: u64, handle: u64) -> i32 {
+    if js_regex_free(table_handle, handle) { 1 } else { 0 }
 }
 
 /// C-ABI root returning the explicit capture group count of a compiled RegExp handle (`NoGC`).
 @export("vein_rt_regex_group_count")
-pub fn rt_regex_group_count(table_handle: u64, handle_id: u32) -> u32 {
-    provide { std.Unsafe, SysMem } {
-        js_regex_group_count(table_handle, handle_id)
-    }
+pub fn rt_regex_group_count(table_handle: u64, handle: u64) -> u32 {
+    js_regex_group_count(table_handle, handle)
 }
 
 /// C-ABI root returning the flag bitmask of a compiled RegExp handle (`NoGC`).
 @export("vein_rt_regex_flags_mask")
-pub fn rt_regex_flags_mask(table_handle: u64, handle_id: u32) -> u32 {
-    provide { std.Unsafe, SysMem } {
-        js_regex_flags_mask(table_handle, handle_id)
-    }
+pub fn rt_regex_flags_mask(table_handle: u64, handle: u64) -> u32 {
+    js_regex_flags_mask(table_handle, handle)
 }
 
 /// C-ABI root querying whether a compiled RegExp handle uses the linear-time `pike_unicode` engine (`NoGC`).
 @export("vein_rt_regex_uses_pike")
-pub fn rt_regex_uses_pike(table_handle: u64, handle_id: u32) -> i32 {
-    provide { std.Unsafe, SysMem } {
-        if js_regex_uses_pike(table_handle, handle_id) { 1 } else { 0 }
-    }
+pub fn rt_regex_uses_pike(table_handle: u64, handle: u64) -> i32 {
+    if js_regex_uses_pike(table_handle, handle) { 1 } else { 0 }
 }
 
 /// C-ABI root executing single-step `captures_at` on a rooted `KIND_STRING` (`MayGC`, `R06`).
@@ -652,7 +381,7 @@ pub fn rt_regex_uses_pike(table_handle: u64, handle_id: u32) -> i32 {
 pub fn rt_regex_exec_at_rooted(
     mut ctx: vein.abi.VmCtx,
     table_handle: u64,
-    handle_id: u32,
+    handle: u64,
     str_root_raw: u32,
     last_index_u16: u32,
 ) -> u64 {
@@ -660,7 +389,27 @@ pub fn rt_regex_exec_at_rooted(
         js_regex_exec_at_rooted(
             mut ctx,
             table_handle,
-            handle_id,
+            handle,
+            vein.abi.RootIdx { raw: str_root_raw },
+            last_index_u16,
+        ).bits
+    }
+}
+
+/// C-ABI root executing ECMA-262 `RegExpBuiltinExec` on a rooted `KIND_STRING` (`MayGC`, `R06`).
+@export("vein_rt_regex_exec_builtin_rooted")
+pub fn rt_regex_exec_builtin_rooted(
+    mut ctx: vein.abi.VmCtx,
+    table_handle: u64,
+    handle: u64,
+    str_root_raw: u32,
+    last_index_u16: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        js_regex_exec_builtin_rooted(
+            mut ctx,
+            table_handle,
+            handle,
             vein.abi.RootIdx { raw: str_root_raw },
             last_index_u16,
         ).bits
@@ -675,7 +424,7 @@ pub fn rt_regex_advance_utf16(
     u16_index: u32,
     unicode: i32,
 ) -> u32 {
-    provide { std.Unsafe, SysMem } {
+    provide { std.Unsafe } {
         js_advance_string_index_utf16(ctx, vein.abi.ObjId { raw: str_raw }, u16_index, unicode != 0)
     }
 }
