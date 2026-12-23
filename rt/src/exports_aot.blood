@@ -41,7 +41,8 @@ priv const REALM_IO_CTX_HI: u32 = 24
 priv const REALM_ARR_EXT_OBJS: u32 = 25
 priv const REALM_ARR_EXT_KEYS: u32 = 26
 priv const REALM_ARR_EXT_VALS: u32 = 27
-priv const REALM_SLOT_COUNT: u32 = 28
+priv const REALM_REJECTED_PROMISES: u32 = 28
+priv const REALM_SLOT_COUNT: u32 = 29
 
 /// Sign-bit sticky marker on `ctx.proto_epoch` indicating built-in prototype or custom array prototype mutation.
 pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
@@ -325,6 +326,10 @@ priv fn aot_set_array_ext_prop_rooted(
 ) -> bool needs { SysMem, std.Unsafe } {
     let .Some(arr_id) = root_get(ctx, arr_root).as_obj() else { return false }
     let .Some(key_id) = root_get(ctx, key_root).as_obj() else { return false }
+    let ahdr = raw_read_header(ctx.heap_base, arr_id)
+    if (ahdr.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) == 0 {
+        raw_write_header(ctx.heap_base, arr_id, ahdr.with_flags(ahdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED))
+    }
     if aot_realm_get(ctx, REALM_ARR_EXT_OBJS).as_obj() is .Some(objs_id)
         && aot_realm_get(ctx, REALM_ARR_EXT_KEYS).as_obj() is .Some(keys_id)
         && aot_realm_get(ctx, REALM_ARR_EXT_VALS).as_obj() is .Some(vals_id)
@@ -342,6 +347,12 @@ priv fn aot_set_array_ext_prop_rooted(
     if !aot_realm_push_arr(mut ctx, REALM_ARR_EXT_OBJS, arr_root) { return false }
     if !aot_realm_push_arr(mut ctx, REALM_ARR_EXT_KEYS, key_root) { return false }
     if !aot_realm_push_arr(mut ctx, REALM_ARR_EXT_VALS, val_root) { return false }
+    if root_get(ctx, arr_root).as_obj() is .Some(live_arr) {
+        let lhdr = raw_read_header(ctx.heap_base, live_arr)
+        if (lhdr.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) == 0 {
+            raw_write_header(ctx.heap_base, live_arr, lhdr.with_flags(lhdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED))
+        }
+    }
     true
 }
 
@@ -627,7 +638,7 @@ pub fn core_aot_realm_init(
         let .Some(cls_id) = alloc_array(mut ctx, num_classes, vein.abi.Val.undefined()) else { return 0 }
         aot_realm_set(mut ctx, REALM_CLASS_META, vein.abi.Val.from_obj(cls_id))
 
-        let .Some(protos_id) = alloc_array(mut ctx, 7, vein.abi.Val.null()) else { return 0 }
+        let .Some(protos_id) = alloc_array(mut ctx, 11, vein.abi.Val.null()) else { return 0 }
         aot_realm_set(mut ctx, REALM_PROTOS, vein.abi.Val.from_obj(protos_id))
 
         let .Some(mt_id) = js_alloc_array_cap(mut ctx, 8) else { return 0 }
@@ -687,6 +698,9 @@ pub fn core_aot_realm_init(
         aot_realm_set(mut ctx, REALM_ARR_EXT_KEYS, vein.abi.Val.from_obj(ae_k))
         let .Some(ae_v) = js_alloc_array_cap(mut ctx, 4) else { return 0 }
         aot_realm_set(mut ctx, REALM_ARR_EXT_VALS, vein.abi.Val.from_obj(ae_v))
+
+        let .Some(rej_p) = js_alloc_array_cap(mut ctx, 4) else { return 0 }
+        aot_realm_set(mut ctx, REALM_REJECTED_PROMISES, vein.abi.Val.from_obj(rej_p))
 
         aot_realm_set(mut ctx, REALM_L2_MODE, vein.abi.Val.bool_val(l2_mode != 0))
         ctx.next_symbol_id = 16
@@ -1107,6 +1121,21 @@ priv fn aot_get_proto_of(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<vein
             return if aot_realm_proto(ctx, 4) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
         }
         if sh == SHAPE_ERROR {
+            let ek = (record_get_slot(ctx, id, 0).as_f64() ?? 0.0).to_u32()
+            let sub_idx: u32 = if ek == AOT_ERR_TYPE {
+                7
+            } else if ek == AOT_ERR_RANGE {
+                8
+            } else if ek == AOT_ERR_SYNTAX {
+                9
+            } else if ek == AOT_ERR_REFERENCE {
+                10
+            } else {
+                5
+            }
+            if aot_realm_proto(ctx, sub_idx) is .Some(sp) {
+                return .Some(sp)
+            }
             return if aot_realm_proto(ctx, 5) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
         }
         let p_raw = vein.abi.unpack_lo_u32(hdr.meta_word)
@@ -1185,41 +1214,91 @@ priv fn aot_lookup_own_prop(
         return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
     }
     if kind == vein.abi.KIND_TYPED_VIEW {
-        let view_len = hdr.meta_word
-        if string_equals_bytes(ctx, key_id, b"length") || string_equals_bytes(ctx, key_id, b"byteLength") {
+        let addr = vein.abi.cage_addr(ctx.heap_base, cur)
+        let boff = raw_read_u64(addr, 2)
+        let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
+        let elem_sz: u64 = if elem_kind == vein.abi.VIEW_ELEM_F64 {
+            8
+        } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
+            4
+        } else {
+            1
+        }
+        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
+        let is_live = false
+        let slab_ptr: u64 = 0
+        let slab_len: u64 = 0
+        if ctx.runtime_handle != 0 && buf_id.raw != 0 {
+            let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
+            let bhdr = raw_read_header(ctx.heap_base, buf_id)
+            let sidx = bhdr.aux_len().to_u64()
+            if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
+                let rec = tbls.slabs.get_at(sidx)
+                if rec.alive != 0 && rec.detached == 0 {
+                    is_live = true
+                    slab_ptr = rec.raw_ptr
+                    slab_len = rec.byte_len
+                }
+            }
+        }
+        let eff_blen: u64 = if is_live { hdr.meta_word } else { 0 }
+        let eff_len: u64 = eff_blen / elem_sz
+        if string_equals_bytes(ctx, key_id, b"length") {
             return vein.abi.PropDesc {
                 kind_and_flags: vein.abi.PROP_DATA,
-                payload_val: vein.abi.box_f64(view_len.to_f64()).bits,
+                payload_val: vein.abi.box_f64(eff_len.to_f64()).bits,
+            }
+        }
+        if string_equals_bytes(ctx, key_id, b"byteLength") {
+            return vein.abi.PropDesc {
+                kind_and_flags: vein.abi.PROP_DATA,
+                payload_val: vein.abi.box_f64(eff_blen.to_f64()).bits,
             }
         }
         if string_equals_bytes(ctx, key_id, b"byteOffset") {
-            let addr = vein.abi.cage_addr(ctx.heap_base, cur)
-            let boff = raw_read_u64(addr, 2)
+            let out_off: u64 = if is_live { boff } else { 0 }
             return vein.abi.PropDesc {
                 kind_and_flags: vein.abi.PROP_DATA,
-                payload_val: vein.abi.box_f64(boff.to_f64()).bits,
+                payload_val: vein.abi.box_f64(out_off.to_f64()).bits,
+            }
+        }
+        if string_equals_bytes(ctx, key_id, b"buffer") {
+            let bval = if buf_id.raw != 0 { vein.abi.Val.from_obj(buf_id).bits } else { vein.abi.VAL_NULL_BITS }
+            return vein.abi.PropDesc {
+                kind_and_flags: vein.abi.PROP_DATA,
+                payload_val: bval,
             }
         }
         let kbytes = string_copy_utf8(ctx, key_id)
         let kstr = std.text.from_utf8_lossy(kbytes.view_of())
-        if aot_parse_array_index(kstr) is .Some(idx) && idx.to_u64() < view_len {
-            if ctx.runtime_handle != 0 {
-                let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
-                let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
-                if buf_id.raw != 0 {
-                    let bhdr = raw_read_header(ctx.heap_base, buf_id)
-                    let sidx = bhdr.aux_len().to_u64()
-                    if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
-                        let rec = tbls.slabs.get_at(sidx)
-                        let addr = vein.abi.cage_addr(ctx.heap_base, cur)
-                        let boff = raw_read_u64(addr, 2)
-                        if rec.alive != 0 && rec.detached == 0 && boff + idx.to_u64() < rec.byte_len {
-                            let bv = raw_read_u8(rec.raw_ptr, boff + idx.to_u64())
-                            return vein.abi.PropDesc {
-                                kind_and_flags: vein.abi.PROP_DATA,
-                                payload_val: vein.abi.box_f64(bv.to_f64()).bits,
-                            }
-                        }
+        if aot_parse_array_index(kstr) is .Some(idx) && is_live && idx.to_u64() < eff_len {
+            let byte_pos = boff + idx.to_u64() * elem_sz
+            if byte_pos + elem_sz <= slab_len {
+                if elem_sz == 1 {
+                    let bv = raw_read_u8(slab_ptr, byte_pos)
+                    return vein.abi.PropDesc {
+                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+                        payload_val: vein.abi.box_f64(bv.to_f64()).bits,
+                    }
+                } else if elem_sz == 4 {
+                    let b0 = raw_read_u8(slab_ptr, byte_pos).to_u32()
+                    let b1 = raw_read_u8(slab_ptr, byte_pos + 1).to_u32()
+                    let b2 = raw_read_u8(slab_ptr, byte_pos + 2).to_u32()
+                    let b3 = raw_read_u8(slab_ptr, byte_pos + 3).to_u32()
+                    let iv = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_i32()
+                    return vein.abi.PropDesc {
+                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+                        payload_val: vein.abi.box_f64(iv.to_f64()).bits,
+                    }
+                } else {
+                    let bits: u64 = 0
+                    for bi in 0u64..8u64 {
+                        bits = bits | (raw_read_u8(slab_ptr, byte_pos + bi).to_u64() << (bi * 8))
+                    }
+                    let fv = vein.abi.box_f64(f64.from_bits(bits))
+                    return vein.abi.PropDesc {
+                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+                        payload_val: fv.bits,
                     }
                 }
             }
@@ -1491,6 +1570,53 @@ priv fn aot_set_own_data_rooted(
             if !aot_set_array_ext_prop_rooted(mut ctx, target_root, key_root, val_root) {
                 return .Err((false, "Out of memory setting array property"))
             }
+        }
+        return .Ok(())
+    }
+    if kind == vein.abi.KIND_TYPED_VIEW {
+        let kbytes = string_copy_utf8(ctx, kid)
+        let kstr = std.text.from_utf8_lossy(kbytes.view_of())
+        if aot_parse_array_index(kstr) is .Some(idx) {
+            let num_v = aot_to_number_f64(mut ctx, root_get(ctx, val_root))
+            let addr = vein.abi.cage_addr(ctx.heap_base, tid)
+            let boff = raw_read_u64(addr, 2)
+            let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
+            let elem_sz: u64 = if elem_kind == vein.abi.VIEW_ELEM_F64 {
+                8
+            } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
+                4
+            } else {
+                1
+            }
+            let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
+            if ctx.runtime_handle != 0 && buf_id.raw != 0 {
+                let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
+                let bhdr = raw_read_header(ctx.heap_base, buf_id)
+                let sidx = bhdr.aux_len().to_u64()
+                if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
+                    let rec = tbls.slabs.get_at(sidx)
+                    let eff_len = hdr.meta_word / elem_sz
+                    let byte_pos = boff + idx.to_u64() * elem_sz
+                    if rec.alive != 0 && rec.detached == 0 && idx.to_u64() < eff_len && byte_pos + elem_sz <= rec.byte_len {
+                        if elem_sz == 1 {
+                            let u32_v = aot_to_uint32(num_v)
+                            raw_write_u8(rec.raw_ptr, byte_pos, (u32_v & 0xff).to_u8())
+                        } else if elem_sz == 4 {
+                            let i32_v = aot_to_int32(num_v).to_u32()
+                            raw_write_u8(rec.raw_ptr, byte_pos, (i32_v & 0xff).to_u8())
+                            raw_write_u8(rec.raw_ptr, byte_pos + 1, ((i32_v >> 8) & 0xff).to_u8())
+                            raw_write_u8(rec.raw_ptr, byte_pos + 2, ((i32_v >> 16) & 0xff).to_u8())
+                            raw_write_u8(rec.raw_ptr, byte_pos + 3, ((i32_v >> 24) & 0xff).to_u8())
+                        } else {
+                            let fbits = num_v.to_bits()
+                            for bi in 0u64..8u64 {
+                                raw_write_u8(rec.raw_ptr, byte_pos + bi, ((fbits >> (bi * 8)) & 0xff).to_u8())
+                            }
+                        }
+                    }
+                }
+            }
+            return .Ok(())
         }
         return .Ok(())
     }
@@ -2764,6 +2890,34 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
         }
         return out
     }
+    if kind == vein.abi.KIND_TYPED_VIEW {
+        let out: Vec<str> = []
+        let addr = vein.abi.cage_addr(ctx.heap_base, oid)
+        let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))
+        let elem_sz: u64 = if elem_kind == vein.abi.VIEW_ELEM_F64 {
+            8
+        } else if elem_kind == vein.abi.VIEW_ELEM_I32 {
+            4
+        } else {
+            1
+        }
+        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
+        if ctx.runtime_handle != 0 && buf_id.raw != 0 {
+            let tbls = std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read()
+            let bhdr = raw_read_header(ctx.heap_base, buf_id)
+            let sidx = bhdr.aux_len().to_u64()
+            if bhdr.kind() == vein.abi.KIND_ARRAY_BUFFER && sidx < tbls.slabs.len {
+                let rec = tbls.slabs.get_at(sidx)
+                if rec.alive != 0 && rec.detached == 0 {
+                    let eff_len = hdr.meta_word / elem_sz
+                    for i in 0u64..eff_len {
+                        out.push("$i")
+                    }
+                }
+            }
+        }
+        return out
+    }
     if kind != vein.abi.KIND_RECORD {
         return []
     }
@@ -3504,6 +3658,16 @@ priv fn aot_settle_promise_rooted(
     root_set(ctx, r_flag, vein.abi.Val.bool_val(is_fulfill))
     root_set(ctx, r_undef, vein.abi.Val.undefined())
     let n: u32 = if root_get(ctx, r_reacts).as_obj() is .Some(raid) { array_len(ctx, raid) } else { 0 }
+    if !is_fulfill && n == 0 {
+        let handled_now = if root_get(ctx, promise_root).as_obj() is .Some(lp) {
+            record_get_slot(ctx, lp, 3).bits == vein.abi.VAL_TRUE_BITS
+        } else {
+            false
+        }
+        if !handled_now {
+            let _ = aot_realm_push_arr(mut ctx, REALM_REJECTED_PROMISES, promise_root)
+        }
+    }
     for i in 0u32..n {
         if root_get(ctx, r_reacts).as_obj() is .Some(live_ra) {
             root_set(ctx, r_item, array_get(ctx, live_ra, i))
@@ -3513,15 +3677,22 @@ priv fn aot_settle_promise_rooted(
 }
 
 priv fn aot_alloc_promise_rooted(mut ctx: vein.abi.VmCtx, state: u32, val_root: vein.abi.RootIdx) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return .None }
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return .None }
     defer frame_leave(mut ctx, base)
     let r_ra = vein.abi.RootIdx { raw: base }
+    let r_p = vein.abi.RootIdx { raw: base + 1 }
     let .Some(ra) = js_alloc_array_cap(mut ctx, 2) else { return .None }
     root_set(ctx, r_ra, vein.abi.Val.from_obj(ra))
-    let .Some(pid) = alloc_record(mut ctx, SHAPE_PROMISE, vein.abi.OBJ_FLAG_INIT_DONE, 3, .None) else { return .None }
+    let .Some(pid) = alloc_record(mut ctx, SHAPE_PROMISE, vein.abi.OBJ_FLAG_INIT_DONE, 4, .None) else { return .None }
     let _ = record_set_slot(mut ctx, pid, 0, vein.abi.box_f64(state.to_f64()))
     let _ = record_set_slot(mut ctx, pid, 1, root_get(ctx, val_root))
     let _ = record_set_slot(mut ctx, pid, 2, root_get(ctx, r_ra))
+    let _ = record_set_slot(mut ctx, pid, 3, vein.abi.Val.bool_val(false))
+    if state == 2 {
+        root_set(ctx, r_p, vein.abi.Val.from_obj(pid))
+        let _ = aot_realm_push_arr(mut ctx, REALM_REJECTED_PROMISES, r_p)
+        return root_get(ctx, r_p).as_obj()
+    }
     .Some(pid)
 }
 
@@ -3668,6 +3839,7 @@ pub fn core_aot_promise_resolve_step(
                 let _ = record_set_slot(mut ctx, rid, 2, root_get(ctx, r_p))
                 root_set(ctx, r_re, vein.abi.Val.from_obj(rid))
                 if root_get(ctx, r_v).as_obj() is .Some(live_v) {
+                    let _ = record_set_slot(mut ctx, live_v, 3, vein.abi.Val.bool_val(true))
                     let st = (record_get_slot(ctx, live_v, 0).as_f64() ?? 0.0).to_u32()
                     if st == 0 {
                         let r_arr = r_flag
@@ -3941,6 +4113,7 @@ pub fn core_aot_promise_then(
         let _ = record_set_slot(mut ctx, rid, 2, root_get(ctx, r_derived))
         root_set(ctx, r_react, vein.abi.Val.from_obj(rid))
         if root_get(ctx, r_p).as_obj() is .Some(live_p) {
+            let _ = record_set_slot(mut ctx, live_p, 3, vein.abi.Val.bool_val(true))
             let st = (record_get_slot(ctx, live_p, 0).as_f64() ?? 0.0).to_u32()
             if st == 0 {
                 root_set(ctx, r_tmp0, record_get_slot(ctx, live_p, 2))
@@ -5987,27 +6160,126 @@ pub fn core_aot_format_l2_obs(mut ctx: vein.abi.VmCtx, status_ok: i32, val_root_
         }
     }
 
-/// Populates the Realm `process.argv` array from native C `main(argc, argv)` arguments (`MayGC`).
-@export("vein_rt_aot_set_argv")
-pub fn rt_aot_set_argv(mut ctx: vein.abi.VmCtx, argc: i32, argv_ptr: u64) -> i32 {
+/// Formats an uncaught JS throw value as a diagnostic line for stderr (`MayGC`).
+@export("vein_rt_aot_format_uncaught_err")
+pub fn rt_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32) -> u64 {
     provide { std.Unsafe, SysMem } {
-        core_aot_set_argv(mut ctx, argc, argv_ptr)
+        core_aot_format_uncaught_err(mut ctx, err_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_format_uncaught_err")`.
+pub fn core_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+    let ev = root_get(ctx, vein.abi.RootIdx { raw: err_root_raw })
+    let s = "Uncaught ${aot_val_to_str(ctx, ev)}\n"
+    let sb: [u8] = s
+    if alloc_usv_string(mut ctx, sb) is .Some(sid) {
+        vein.abi.Val.from_obj(sid).bits
+    } else {
+        vein.abi.VAL_NULL_BITS
+    }
+}
+
+/// Checks for any unhandled rejected Promises and returns a diagnostic `KIND_STRING` or `null` (`MayGC`).
+@export("vein_rt_aot_check_unhandled_rejections")
+pub fn rt_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_aot_check_unhandled_rejections(mut ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_check_unhandled_rejections")`.
+pub fn core_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe, SysMem } {
+    let .Some(arr_id) = aot_realm_get(ctx, REALM_REJECTED_PROMISES).as_obj() else {
+        return vein.abi.VAL_NULL_BITS
+    }
+    let n = array_len(ctx, arr_id)
+    for i in 0u32..n {
+        if array_get(ctx, arr_id, i).as_obj() is .Some(pid) && pid.raw != 0 {
+            let phdr = raw_read_header(ctx.heap_base, pid)
+            if phdr.kind() == vein.abi.KIND_RECORD && phdr.shape_id() == SHAPE_PROMISE && phdr.aux_len() >= 4 {
+                let st = (record_get_slot(ctx, pid, 0).as_f64() ?? 0.0).to_u32()
+                let handled = record_get_slot(ctx, pid, 3).bits == vein.abi.VAL_TRUE_BITS
+                if st == 2 && !handled {
+                    let reason = record_get_slot(ctx, pid, 1)
+                    let msg = "UnhandledPromiseRejection: ${aot_val_to_str(ctx, reason)}\n"
+                    let mb: [u8] = msg
+                    if alloc_usv_string(mut ctx, mb) is .Some(sid) {
+                        return vein.abi.Val.from_obj(sid).bits
+                    }
+                    return vein.abi.VAL_TRUE_BITS
+                }
+            }
+        }
+    }
+    vein.abi.VAL_NULL_BITS
+}
+
+/// Returns true iff an AOT JS Realm root is initialized on `ctx` (`NoGC`).
+pub fn aot_has_realm(ctx: vein.abi.VmCtx) -> bool needs { std.Unsafe } {
+    if ctx.heap_base == 0 || ctx.roots_top == 0 {
+        return false
+    }
+    if root_get(ctx, vein.abi.RootIdx { raw: 0 }).as_obj() is .Some(rid) && rid.raw != 0 {
+        let hdr = raw_read_header(ctx.heap_base, rid)
+        return hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_REALM_ROOT
+    }
+    false
+}
+
+/// Populates the Realm `process.argv` array as `[execPath, scriptPath, ...userArgs]` (`MayGC`).
+@export("vein_rt_aot_set_argv")
+pub fn rt_aot_set_argv(mut ctx: vein.abi.VmCtx, argc: i32, argv_ptr: u64, script_ptr: u64) -> i32 {
+    provide { std.Unsafe, SysMem } {
+        core_aot_set_argv(mut ctx, argc, argv_ptr, script_ptr)
     }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_set_argv")`.
-pub fn core_aot_set_argv(mut ctx: vein.abi.VmCtx, argc: i32, argv_ptr: u64) -> i32 needs { std.Unsafe, SysMem } {
-        if argc <= 0 || argv_ptr == 0 {
-            return 1
-        }
+pub fn core_aot_set_argv(mut ctx: vein.abi.VmCtx, argc: i32, argv_ptr: u64, script_ptr: u64) -> i32 needs { std.Unsafe, SysMem } {
         let .Some((base, _)) = frame_enter(mut ctx, 2) else { return 0 }
         defer frame_leave(mut ctx, base)
         let r_arr = vein.abi.RootIdx { raw: base }
         let r_el = vein.abi.RootIdx { raw: base + 1 }
-        let n = argc.to_u32()
-        let .Some(aid) = js_alloc_array_cap(mut ctx, n) else { return 0 }
+        let n_os: u32 = if argc > 0 && argv_ptr != 0 { argc.to_u32() } else { 0u32 }
+        let cap: u32 = if n_os > 0 { n_os + 1 } else { 2 }
+        let .Some(aid) = js_alloc_array_cap(mut ctx, cap) else { return 0 }
         root_set(ctx, r_arr, vein.abi.Val.from_obj(aid))
-        for i in 0u32..n {
+
+        let exec_buf: Vec<u8> = []
+        if n_os > 0 {
+            let p0 = raw_read_u64(argv_ptr, 0)
+            if p0 != 0 {
+                let off: u64 = 0
+                while off < 1_048_576 {
+                    let b = raw_read_u8(p0, off)
+                    if b == 0u8 { break }
+                    exec_buf.push(b)
+                    off += 1
+                }
+            }
+        }
+        let .Some(s0) = alloc_usv_string(mut ctx, exec_buf.view_of()) else { return 0 }
+        root_set(ctx, r_el, vein.abi.Val.from_obj(s0))
+        let .Some(na0) = js_array_push_rooted(mut ctx, r_arr, r_el) else { return 0 }
+        root_set(ctx, r_arr, vein.abi.Val.from_obj(na0))
+
+        let scr_buf: Vec<u8> = []
+        if script_ptr != 0 {
+            let off: u64 = 0
+            while off < 1_048_576 {
+                let b = raw_read_u8(script_ptr, off)
+                if b == 0u8 { break }
+                scr_buf.push(b)
+                off += 1
+            }
+        }
+        let .Some(s1) = alloc_usv_string(mut ctx, scr_buf.view_of()) else { return 0 }
+        root_set(ctx, r_el, vein.abi.Val.from_obj(s1))
+        let .Some(na1) = js_array_push_rooted(mut ctx, r_arr, r_el) else { return 0 }
+        root_set(ctx, r_arr, vein.abi.Val.from_obj(na1))
+
+        for i in 1u32..n_os {
             let cstr_ptr = raw_read_u64(argv_ptr, i.to_u64())
             let buf: Vec<u8> = []
             if cstr_ptr != 0 {

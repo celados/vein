@@ -6,7 +6,7 @@ import { gzipSync } from "vein:zlib";
 function parseCli(argv: string[]): { dbPath: string; port: number } {
   let dbPath = ":memory:";
   let port = 0;
-  for (let i = 1; i < argv.length; i++) {
+  for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--db" && i + 1 < argv.length) {
       dbPath = argv[i + 1];
@@ -53,11 +53,17 @@ const srv = listen(cfg.port, "127.0.0.1");
 console.log(`READY ${srv.port}`);
 
 let running = true;
+let idleRounds = 0;
 while (running) {
-  const req = srv.accept(5000);
+  const req = srv.accept(2000);
   if (req === null) {
-    break;
+    idleRounds += 1;
+    if (idleRounds >= 30) {
+      break;
+    }
+    continue;
   }
+  idleRounds = 0;
   if (req.method === "POST" && req.path === "/items") {
     try {
       const data = JSON.parse(req.body);

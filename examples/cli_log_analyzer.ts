@@ -79,7 +79,7 @@ const SAMPLE_LOGS = [
 function parseArgs(argv: string[]): { tzOffset: number; filterPat: string } {
   let tzOffset = 28800;
   let filterPat = ".";
-  for (let i = 1; i < argv.length; i++) {
+  for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--tz-offset" && i + 1 < argv.length) {
       tzOffset = Number(argv[i + 1]);

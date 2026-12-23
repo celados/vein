@@ -20,12 +20,12 @@ when: >
 
 | 包 | 命名空间 | 生产文件 / LOC | 测试文件 / LOC | 总 LOC | `std.Unsafe` | 角色 |
 |---|---|---:|---:|---:|---:|---|
-| `abi/` | `vein.abi` | 3 / 480 | 1 / 105 | 585 | **0** | 封闭 `BoxF64` NaN-Boxing、`HeapHeader`、`@repr(C) VmCtx`、`PropDesc` |
-| `rt/` | `vein.rt` | 12 / 13,637 | 5 / 4,951 | 18,588 | 受控内存原语 | **Tier 0** 纯核单静态库 `libvein_rt.a`（4 GiB 地址笼、GenImmix GC、两级根栈、`SlabTable`） |
-| `regex_rt/` | `vein.rt` | 5 / 5,813 | 1 / 930 | 6,743 | 薄 FFI 桥 | **Tier 1** 自包含单静态库 `libvein_regex.a`（`pkg/regex` JS `/u` 重写层 + 薄转发 `rt/`） |
-| `io_rt/` | `vein.rt` | 7 / 5,743 | 1 / 1,330 | 7,073 | 薄 FFI 桥 | **Tier 2** 自包含单静态库 `libvein_io.a`（定时器、`bsqlite`、`http`、`time`、`zlib` + 零 `Unsafe` VM 桥） |
-| `vein/` | `vein.{fe,ir,emit,verify}` | 16 / 37,938 | 7 / 6,997 | 44,935 | **0** | 并行前端、ESM/CJS 链接器、MIR + MIR VM、CHA/纯数值特化 LLVM 后端、L0–L3 Oracle |
-| **合计** | **6 个（达标）** | **43 / 63,611** | **15 / 14,313** | **77,924** | — | 全栈纯 Blood 实现 |
+| `abi/` | `vein.abi` | 3 / 479 | 1 / 105 | 584 | **0** | 封闭 `BoxF64` NaN-Boxing、`HeapHeader`、`@repr(C) VmCtx`、`PropDesc` |
+| `rt/` | `vein.rt` | 12 / 13,912 | 5 / 4,951 | 18,863 | 受控内存原语 | **Tier 0** 纯核单静态库 `libvein_rt.a`（4 GiB 地址笼、GenImmix GC、两级根栈、`SlabTable`） |
+| `regex_rt/` | `vein.rt` | 5 / 5,878 | 1 / 930 | 6,808 | 薄 FFI 桥 | **Tier 1** 自包含单静态库 `libvein_regex.a`（`pkg/regex` JS `/u` 重写层 + 命名捕获组 + 薄转发 `rt/`） |
+| `io_rt/` | `vein.rt` | 7 / 5,771 | 1 / 1,330 | 7,101 | 薄 FFI 桥 | **Tier 2** 自包含单静态库 `libvein_io.a`（O(1) 定时器、`bsqlite`、`http`、`time`、`zlib` + 零 `Unsafe` VM 桥） |
+| `vein/` | `vein.{fe,ir,emit,verify}` | 16 / 38,317 | 7 / 7,355 | 45,672 | **0** | 并行前端、ESM/CJS 链接器、MIR + MIR VM、CHA/纯数值特化 LLVM 后端、L0–L3 Oracle（含 `inline_hot: true` L2 真生产路径） |
+| **合计** | **6 个（达标）** | **43 / 64,357** | **15 / 14,671** | **79,028** | — | 全栈纯 Blood 实现 |
 
 ### 三层单静态库按需链接阶梯与子系统 Dead-Strip
 
@@ -38,7 +38,7 @@ flowchart LR
     P -->|"uses_io_ext"| T2["Tier 2: libvein_io.a<br/>含 rt+regex 薄转发 · 子系统 dead-strip"]
 ```
 
-- **实测裁剪效果**：将单体 `vein_rt_io_ext_aot_op` 拆分为 `timer` / `sqlite` / `time_basic` / `time_zone` / `gzip` / `deflate` / `utf8` / `http` 8 个独立 `@export` 入口，并结合 `vein:{time,zlib,http}` 按需导入裁剪与 `vein:prelude` 独立 `-Oz` 编译单元，使 `examples/cli_log_analyzer.ts` 剥离 PIE 体积从 **7,448,304 B（7.10 MiB）** 骤降至 **1,551,760 B（1.48 MiB，`< 1.5 MiB` 门禁达标）**，同时保持 `vein doctor` / `hello` 剥离 PIE 仅 **68,208 B / 68,152 B（`< 80 KiB` 门禁达标）**。
+- **实测裁剪效果**：将单体 `vein_rt_io_ext_aot_op` 拆分为 `timer` / `sqlite` / `time_basic` / `time_zone` / `gzip` / `deflate` / `utf8` / `http` 8 个独立 `@export` 入口，并结合 `vein:{time,zlib,http}` 按需导入裁剪与 `vein:prelude` 独立 `-Oz` 编译单元，使 `examples/cli_log_analyzer.ts` 剥离 PIE 体积从 **7,448,304 B（7.10 MiB）** 骤降至 **1,568,424 B（1.496 MiB，`< 1.5 MiB` 门禁达标）**，同时保持 `vein doctor` / `hello` 剥离 PIE 仅 **68,208 B / 68,152 B（`< 80 KiB` 门禁达标）**。
 
 ---
 
@@ -54,7 +54,7 @@ flowchart LR
 | **Vein AOT (`hello`, Tier 0)** | **68,152 B (66.6 KB)** | **2.61 ms** | **2.99 ms** | **+0.22 ms** | **1.39 MB** |
 | Bun 1.4.5 (`hello.ts`) | —（含运行时解释器） | 18.27 ms | 19.92 ms | +15.88 ms (7.0× Vein) | 13.81 MB |
 | Node v26.15.1 (`--experimental-strip-types`) | —（含 V8 运行时） | 55.39 ms | 57.00 ms | +53.00 ms (21.2× Vein) | 68.33 MB |
-| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,551,760 B (1.48 MiB)** | — | — | `< 1.5 MiB` 门禁通过 | — |
+| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,568,424 B (1.496 MiB)** | — | — | `< 1.5 MiB` 门禁通过 | — |
 | **Vein AOT (`examples/http_sqlite_service.ts`)** | **7,295,120 B (6.96 MiB)** | — | — | 含 `bsqlite+http+tls+regex+time+zlib` | **1.84 MiB** (物理足迹) |
 
 ### 2.2 六项核心计算基准（7 轮交替配对，参考 `tsn/bench/RESULTS.md` 设计）
@@ -65,21 +65,23 @@ flowchart LR
 | `intloop(20M)` | 70.84 ms | **183.74 ms** | 742.18 ms | 752.35 ms | **4.09× 更快** | **4.04× 更快** | **1.69 MB** | 21.25 MB | 75.56 MB | 303 KB |
 | `floatloop(4096×1500)` | 8.77 ms | **23.61 ms** | 29.99 ms | 71.55 ms | **3.03× 更快** | **1.27× 更快** | **2.42 MB** | 23.98 MB | 77.97 MB | 456 KB |
 | `sieve(200k×40)` | 20.97 ms | **56.75 ms** | 48.21 ms | 93.56 ms | **1.65× 更快** | 0.85× | **5.78 MB** | 30.59 MB | 82.06 MB | 456 KB |
-| `nbody(500k)` | 17.14 ms | **93.77 ms** | 56.70 ms | 95.00 ms | **1.01× 更快** | 0.60× | **1.83 MB** | 23.92 MB | 78.69 MB | 507 KB |
+| `nbody(500k)` | 17.14 ms | **93.77 ms** | 56.70 ms | 95.00 ms | **~0.93–1.4×（近似持平）** | 0.60× | **1.83 MB** | 23.92 MB | 78.69 MB | 507 KB |
 | `quicksort(50k×15)` | 43.15 ms | **110.26 ms** | 107.94 ms | 150.82 ms | **1.37× 更快** | 0.98× | **2.78 MB** | 23.34 MB | 80.39 MB | 439 KB |
-| **几何平均 / 汇总** | — | **全胜 Node** | — | — | **1.91× 更快** | **1.16× 更快** | **2.46 MB** | 23.5 MB | 78.1 MB | 405 KB |
+| **几何平均 / 汇总** | — | **5 胜 1 平 Node** | — | — | **1.91× 更快** | **1.16× 更快** | **2.46 MB** | 23.5 MB | 78.1 MB | 405 KB |
 
 - **Explain the Number（计算面板分析）**：
-  - Vein 在全部 6/6 计算基准上超越 Node 26（几何平均 **1.91×**，超越 M2 设定的 `≥ 1.5×` 门禁），RSS 仅为 Node 的 **2.2%–7.0%**（**14×–45× 内存优势**）。
+  - Vein 在 6 项计算基准上几何平均快于 Node 26 **1.91×**（超越 M2 设定的 `≥ 1.5×` 门禁；其中 5 项显著领先，`nbody` 与 Node 近似持平/视同机负载在 ~0.93–1.4× 间波动），RSS 仅为 Node 的 **2.2%–7.0%**（**14×–45× 内存优势**）。
   - `intloop`（**4.09× Node / 4.04× Bun**）与 `floatloop`（**3.03× Node / 1.27× Bun**）直接验证了 M2-B 纯数值循环寄存器特化（`f64` SSA 标量无拆装箱 + `@vein_fmod_fast` 整数取模快路径 + 零 JIT 预热开销）的巨大收益。
-  - `nbody`（93.77 ms vs C 17.14 ms / Bun 56.70 ms）是唯一与 C 差距 > 5× 的计算项：内层循环对封存 `Body` 实例的字段读写虽然走直槽偏移，但每次读/写仍保留 `check_sealed_cls` 守卫（未将外层循环中的类守卫 LICM 提到循环外），是下一阶段最明确的单点优化空间。
+  - **两项诚实工程边界观察**：
+    1. **`nbody` 与类守卫外提**：`nbody`（93.77 ms vs C 17.14 ms / Bun 56.70 ms）是与 C 差距 > 5× 且与 Node 近似持平的计算项；内层循环对封存 `Body` 实例的字段读写虽走直槽偏移，但每次读/写仍保留 `check_sealed_cls` 守卫（尚未对不逃逸外层循环实施类守卫 LICM 外提）。
+    2. **模块顶层循环 vs 函数体内循环**：因模块顶层绑定语义（ESM 活绑定 / 顶层环境槽），模块顶层直接编写的纯数值循环不进入函数帧局部 `f64` 影子槽特化，性能显著低于函数体内循环；计算密集型代码应置于函数体内。
 
 ### 2.3 三项 M3 真实生态负载基准（RegExp / JSON / SQLite，7 轮交替配对）
 
 | 生态负载 | **Vein AOT p50** | Bun 1.4.5 p50 | Node 26 p50 | Vein RSS | Bun RSS | Node RSS | 根因诊断（Explain the Number） |
 |---|---:|---:|---:|---:|---:|---:|---|
 | `sqlite_query`（2k 事务写入 + 200 参数化聚合查询） | **19.10 ms** | 31.70 ms | 52.93 ms | **6.16 MB** | 20.27 MB | 53.39 MB | **1.66× 快于 Bun、2.77× 快于 Node**；100% 纯 Blood `pkg/bsqlite` 原生执行且无 VM 冷启惩罚 |
-| `regexp_extract`（4k 行 × 双 `/u` 正则含反向引用 `\1`） | 2,374.08 ms | 22.15 ms | 63.27 ms | **11.61 MB** | 22.17 MB | 79.75 MB | 诚实暴露瓶颈：`dupRe` 含反向引用 `\1` 走解释型纯 Blood `PcreMatcher`（无 JIT，对比 V8 Irregexp/JSC YARR），且每次 `exec` 经 C-ABI 分配完整匹配数组与额外属性表 |
+| `regexp_extract`（4k 行 × 双 `/u` 正则含反向引用 `\1`） | 2,374.08 ms | 22.15 ms | 63.27 ms | **11.61 MB** | 22.17 MB | 79.75 MB | 诚实暴露双瓶颈：① `dupRe` 含反向引用 `\1` 走解释型纯 Blood `PcreMatcher`（无 JIT，对比 V8 Irregexp/JSC YARR）；② **即使对于高频短正则调用，当前每次 `exec` 都需跨 C-ABI 拷贝输入字符串并在 GC 堆上物化匹配数组与额外命名属性表**（后续可通过定长栈槽/静态预编译句柄内联显著降低开销） |
 | `json_roundtrip`（2k 对象 × 5 轮 `stringify`+`parse`） | 2,910.37 ms | 21.60 ms | 64.27 ms | 30.39 MB | 19.53 MB | 76.05 MB | 诚实暴露瓶颈：`JSON.stringify` 路径走 `vein:prelude` 通用动态属性反射 + 频繁小字符串拼接，尚未下沉至纯 `rt/` `Vec<u8>` 缓冲流式直出 |
 
 ### 2.4 Vein 三分段内存实测（`vmmap -summary` 真实活跃微服务）
@@ -152,11 +154,14 @@ flowchart LR
 ## 4. 两个真实端到端 TypeScript 应用验收
 
 1. **`examples/cli_log_analyzer.ts`**：
-   - 使用封存 `class LogRecord` / `AnalyzerReport`、`process.argv` 解析、6 组复杂 `/u` RegExp（含正向前瞻 `(?=...)`、反向引用 `\1`、`matchAll`、`replace` 函数回调、`split`）、`vein:time`（`fixedOffset` + `formatIso`）与 `vein:zlib`（`gzipSync` + `gunzipSync` + `utf8Decode`）。
-   - 编译为独立 `strip -x` 原生 PIE 体积 **1,551,760 B（1.48 MiB `< 1.5 MiB`）**，在 `verify_m3_e2e_tests.blood` 中与等效 Node 脚本对拍 JSON 输出 **100% 逐字段一致**。
+   - 使用封存 `class LogRecord` / `AnalyzerReport`、`process.argv.slice(2)`（完整对齐 Node `[execPath, scriptPath, ...userArgs]`）、6 组复杂 `/u` RegExp（含正向前瞻 `(?=...)`、反向引用 `\1`、`matchAll`、`replace` 函数回调、`split`）、`vein:time`（`fixedOffset` + `formatIso`）与 `vein:zlib`（`gzipSync` + `gunzipSync` + `utf8Decode`）。
+   - 编译为独立 `strip -x` 原生 PIE 体积 **1,568,424 B（1.496 MiB `< 1.5 MiB`）**，在 `verify_m3_e2e_tests.blood` 中与等效 Node 脚本对拍 JSON 输出 **100% 逐字段一致**。
 2. **`examples/http_sqlite_service.ts`**：
-   - 真实原生 HTTP/1.1 + WAL `vein:sqlite` + `vein:time` + `/u` RegExp 校验/搜索过滤 + `vein:zlib` gzip 响应微服务。
-   - 在 `verify_m3_e2e_tests.blood` 中以独立子进程启动监听 `127.0.0.1:0`，完成两轮 `POST /items`（参数化 `INSERT ... RETURNING`）、一次非法输入 `400` 拦截、`GET /items?q=%5Ealpha` 正则过滤、`GET /report.gz` 真 gzip 解压核对、`POST /shutdown` 退出码 `0`，随后重开 WAL SQLite 文件用纯 Blood `vm_sqlite_query` 验证 `COUNT(*)=4, SUM(score)=200` 持久化无损。
+   - 真实原生 HTTP/1.1 + WAL `vein:sqlite` + `vein:time` + `/u` RegExp 校验/搜索过滤 + `vein:zlib` gzip 响应微服务；具备空连接/坏 HTTP 请求容错（对畸形报文回 `400 Bad Request` 并仅关闭单连接，空闲超时续跑而不误退）。
+   - 在 `verify_m3_e2e_tests.blood` 中以独立子进程启动监听 `127.0.0.1:0`，先经受空 TCP 探活、`GARBAGE\r\n\r\n` 坏包与半包断开三轮对抗探测，再完成两轮 `POST /items`（参数化 `INSERT ... RETURNING`）、一次非法输入 `400` 拦截、`GET /items?q=%5Ealpha` 正则过滤、`GET /report.gz` 真 gzip 解压核对、`POST /shutdown` 退出码 `0`，随后重开 WAL SQLite 文件用纯 Blood `vm_sqlite_query` 验证 `COUNT(*)=4, SUM(score)=200` 持久化无损。
+3. **跨厂商对抗复验闭环与最终门禁实测**：
+   - 已全量闭合对抗复验检出的 `B1, B2` 与 `M1–M7`（L2 批量四路启用生产 `inline_hot: true`、`OBJ_FLAG_ARR_HAS_NAMED` 隔离数组自有命名属性 IC、`vein:{sqlite,zlib,time,http}` 抛出真实 JS `Error`/`RangeError`、`process.argv` `[execPath, scriptPath, ...userArgs]` 与 `--vm` 标准输出、ES2018 命名捕获组 `(?<name>...)` 与 `$<name>`、O(1) 定时器表与 32-bit `delayMs` 截断、VM `INSERT ... RETURNING` 与 AOT/VM `Uint8Array` 下标读写、Unhandled Promise Rejection 诊断非零退出、以及 `Error` 子类独立原型与 `Error.prototype.toString`）。
+   - 最终 5-crate 无缓存全量门禁：`blood check` `ok: check`、`blood lint` `ok: 0 lint findings`、`BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --timeout 900` **88/88 全绿**（`failed=0 skipped=0 refused=0`，含 2,000/2,000 `inline_hot: true` L2 随机四路差分与 2.32× Node 几何平均吞吐门禁）、`./target/vein doctor` 剥离 PIE **68,208 B**（`< 80 KiB`）。
 
 ---
 

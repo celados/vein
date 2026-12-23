@@ -31,7 +31,7 @@ when: >
   - `blood lint abi/ rt/ regex_rt/ io_rt/ vein/`
   - `BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --show-output --timeout 900`
 - 定向运行 M3 端到端与四路差分测试：
-  - `BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output`
+  - `BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600`
 - 扩大随机探索种子扫掠（L1 双种子 `AbstractGraphModel` 精化对拍）：
   - `blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32`
 
