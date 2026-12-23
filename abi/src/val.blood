@@ -3,5 +3,216 @@ namespace vein.abi
 /// Canonical quiet NaN bit pattern enforced by `box_f64_bits`.
 pub const CANON_NAN_BITS: u64 = 0x7ff8_0000_0000_0000
 
-/// Strict upper bound (`< NUM_LIMIT_BITS`) for all valid boxed `f64` values.
+/// Strict unsigned upper bound (`bits < NUM_LIMIT_BITS`) for all valid boxed `f64` values.
+/// Every IEEE-754 finite number and `±Infinity` (`<= 0xfff0_0000_0000_0000`), plus
+/// `CANON_NAN_BITS` (`0x7ff8_0000_0000_0000`), lies strictly below `0xfff8_0000_0000_0000`.
 pub const NUM_LIMIT_BITS: u64 = 0xfff8_0000_0000_0000
+
+/// Maximum unsigned bit pattern produced by `box_f64_bits` (`-Infinity`).
+pub const MAX_BOXED_F64_BITS: u64 = 0xfff0_0000_0000_0000
+
+/// High 16-bit non-number tag partitions (`bits >> 48`).
+pub const TAG_SINGLETON: u64 = 0xfff9
+pub const TAG_SENTINEL: u64 = 0xfffa
+pub const TAG_OBJ: u64 = 0xfffb
+pub const TAG_SYMBOL: u64 = 0xfffc
+
+/// Canonical singleton `Val` bit patterns (`0xfff9` tag space).
+pub const VAL_FALSE_BITS: u64 = 0xfff9_0000_0000_0000
+pub const VAL_TRUE_BITS: u64 = 0xfff9_0000_0000_0001
+pub const VAL_NULL_BITS: u64 = 0xfff9_0000_0000_0002
+pub const VAL_UNDEFINED_BITS: u64 = 0xfff9_0000_0000_0003
+
+/// Internal VM sentinel bit patterns (`0xfffa` tag space; forbidden from escaping to user JS).
+pub const VAL_ARRAY_HOLE_BITS: u64 = 0xfffa_0000_0000_0000
+pub const VAL_TDZ_UNINIT_BITS: u64 = 0xfffa_0000_0000_0001
+
+priv const F64_EXP_MASK: u64 = 0x7ff0_0000_0000_0000
+priv const F64_MANT_MASK: u64 = 0x000f_ffff_ffff_ffff
+priv const PAYLOAD_U32_MASK: u64 = 0x0000_0000_ffff_ffff
+priv const HIGH_PAD_16_MASK: u64 = 0x0000_ffff_0000_0000
+
+/// Compressed 32-bit object handle inside the 4/16 GiB unified cage (`0` = null handle).
+/// Byte address inside the cage is `heap_base + (zext(id.raw) << 3)`.
+@repr(transparent) @derive(Copy, Eq, Ord, Hash, Show, abi.C)
+pub struct ObjId {
+    pub raw: u32
+}
+
+pub fn ObjId.null() -> ObjId {
+    ObjId { raw: 0 }
+}
+
+pub fn ObjId.is_null(id: ObjId) -> bool {
+    id.raw == 0
+}
+
+/// Monotonic 32-bit symbol identifier (`0` = null handle).
+@repr(transparent) @derive(Copy, Eq, Ord, Hash, Show, abi.C)
+pub struct SymbolId {
+    pub raw: u32
+}
+
+pub fn SymbolId.null() -> SymbolId {
+    SymbolId { raw: 0 }
+}
+
+/// Flat root-stack slot index passed across `MayGC` runtime boundaries.
+@repr(transparent) @derive(Copy, Eq, Ord, Hash, Show, abi.C)
+pub struct RootIdx {
+    pub raw: u32
+}
+
+/// Closed 8-byte NaN-boxed value (T6: single canonical `f64`, no `SMI` tag).
+@repr(transparent) @derive(Copy, Eq, Ord, Hash, Show, abi.C)
+pub struct Val {
+    pub bits: u64
+}
+
+/// Decoded partition of a `Val`, including `Invalid` for uncanonicalized or corrupted tags.
+@derive(Copy, Eq, Show)
+pub enum ValKind {
+    F64 { bits: u64 }
+    Bool(bool)
+    Null
+    Undefined
+    ArrayHole
+    TdzUninit
+    Obj(ObjId)
+    Symbol(SymbolId)
+    Invalid(u64)
+}
+
+/// True iff `raw_bits` is any IEEE-754 quiet or signaling NaN (positive or negative).
+pub fn is_ieee_nan_bits(raw_bits: u64) -> bool {
+    (raw_bits & F64_EXP_MASK) == F64_EXP_MASK && (raw_bits & F64_MANT_MASK) != 0
+}
+
+/// Sole NaN-boxing gate (`BoxF64`): normalizes every IEEE-754 NaN bit pattern (including
+/// `-NAN + 1.0 = 0xfff8_0000_0000_0000`) to `CANON_NAN_BITS` while preserving `-0.0` and `±Inf`.
+pub fn box_f64_bits(raw_bits: u64) -> Val {
+    if is_ieee_nan_bits(raw_bits) {
+        Val { bits: CANON_NAN_BITS }
+    } else {
+        Val { bits: raw_bits }
+    }
+}
+
+/// Boxes a native `f64` through the canonical `BoxF64` gate.
+pub fn box_f64(v: f64) -> Val {
+    box_f64_bits(v.to_bits())
+}
+
+pub fn Val.bool_val(b: bool) -> Val {
+    if b {
+        Val { bits: VAL_TRUE_BITS }
+    } else {
+        Val { bits: VAL_FALSE_BITS }
+    }
+}
+
+pub fn Val.null() -> Val {
+    Val { bits: VAL_NULL_BITS }
+}
+
+pub fn Val.undefined() -> Val {
+    Val { bits: VAL_UNDEFINED_BITS }
+}
+
+pub fn Val.array_hole() -> Val {
+    Val { bits: VAL_ARRAY_HOLE_BITS }
+}
+
+pub fn Val.tdz_uninit() -> Val {
+    Val { bits: VAL_TDZ_UNINIT_BITS }
+}
+
+pub fn Val.from_obj(id: ObjId) -> Val {
+    Val { bits: (TAG_OBJ << 48) | id.raw.to_u64() }
+}
+
+pub fn Val.from_symbol(id: SymbolId) -> Val {
+    Val { bits: (TAG_SYMBOL << 48) | id.raw.to_u64() }
+}
+
+/// Fast 1-comparison number predicate (`icmp ult i64 %val, 0xfff8_0000_0000_0000`).
+pub fn Val.is_f64(v: Val) -> bool {
+    v.bits < NUM_LIMIT_BITS
+}
+
+/// Unboxes an already-verified `f64` value.
+pub fn Val.as_f64(v: Val) -> Option<f64> {
+    if v.bits < NUM_LIMIT_BITS && (!is_ieee_nan_bits(v.bits) || v.bits == CANON_NAN_BITS) {
+        .Some(std.f64.from_bits(v.bits))
+    } else {
+        .None
+    }
+}
+
+pub fn Val.as_obj(v: Val) -> Option<ObjId> {
+    if (v.bits >> 48) == TAG_OBJ && (v.bits & HIGH_PAD_16_MASK) == 0 {
+        .Some(ObjId { raw: (v.bits & PAYLOAD_U32_MASK).to_u32() })
+    } else {
+        .None
+    }
+}
+
+pub fn Val.as_symbol(v: Val) -> Option<SymbolId> {
+    if (v.bits >> 48) == TAG_SYMBOL && (v.bits & HIGH_PAD_16_MASK) == 0 {
+        .Some(SymbolId { raw: (v.bits & PAYLOAD_U32_MASK).to_u32() })
+    } else {
+        .None
+    }
+}
+
+pub fn Val.is_internal_sentinel(v: Val) -> bool {
+    v.bits == VAL_ARRAY_HOLE_BITS || v.bits == VAL_TDZ_UNINIT_BITS
+}
+
+/// Exhaustive classifier rejecting uncanonicalized NaNs and corrupted tag payloads.
+pub fn Val.classify(v: Val) -> ValKind {
+    if v.bits < NUM_LIMIT_BITS {
+        if is_ieee_nan_bits(v.bits) && v.bits != CANON_NAN_BITS {
+            return .Invalid(v.bits)
+        }
+        return .F64 { bits: v.bits }
+    }
+    let hi = v.bits >> 48
+    if hi == TAG_SINGLETON {
+        if v.bits == VAL_FALSE_BITS {
+            return .Bool(false)
+        }
+        if v.bits == VAL_TRUE_BITS {
+            return .Bool(true)
+        }
+        if v.bits == VAL_NULL_BITS {
+            return .Null
+        }
+        if v.bits == VAL_UNDEFINED_BITS {
+            return .Undefined
+        }
+        return .Invalid(v.bits)
+    }
+    if hi == TAG_SENTINEL {
+        if v.bits == VAL_ARRAY_HOLE_BITS {
+            return .ArrayHole
+        }
+        if v.bits == VAL_TDZ_UNINIT_BITS {
+            return .TdzUninit
+        }
+        return .Invalid(v.bits)
+    }
+    if hi == TAG_OBJ && (v.bits & HIGH_PAD_16_MASK) == 0 {
+        return .Obj(ObjId { raw: (v.bits & PAYLOAD_U32_MASK).to_u32() })
+    }
+    if hi == TAG_SYMBOL && (v.bits & HIGH_PAD_16_MASK) == 0 {
+        return .Symbol(SymbolId { raw: (v.bits & PAYLOAD_U32_MASK).to_u32() })
+    }
+    .Invalid(v.bits)
+}
+
+/// Sole heap pointer decoding formula across Static, Semispace/Immix, and in-cage LOS.
+@overflow(wrap)
+pub fn cage_addr(heap_base: u64, id: ObjId) -> u64 {
+    heap_base + (id.raw.to_u64() << 3)
+}
