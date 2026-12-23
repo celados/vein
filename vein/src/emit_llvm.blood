@@ -1,0 +1,280 @@
+namespace vein.emit
+
+/// Compile-time IR emission refusal reasons.
+@derive(Copy, Eq, Show)
+pub enum EmitError {
+    LocalAllocaExceedsLimit { requested: u64, limit: u64 }
+}
+
+/// Destination when `VmCtx.exc_has != 0` is observed after a `MayThrow` call.
+@derive(Eq, Show)
+pub enum ExcTarget {
+    UnwindFrame
+    SameFrameCatch { label: str }
+}
+
+/// Canonical LLVM IR function emitter enforcing the `< 1 KiB` local `alloca` ceiling,
+/// 64 KiB native stack guard moat, `[frame_base .. frame_end)` root reservation, and
+/// immediate `blood_last_trap_code() != 0 -> _Exit(101)` slow-path fuse (`F03, R01`).
+pub struct IrFnBuilder {
+    pub fn_name: str
+    pub frame_roots_k: u32
+    pub local_alloca_bytes: u64
+    pub next_id: u32
+    pub lines: Vec<str>
+}
+
+pub fn IrFnBuilder.new(fn_name: str, frame_roots_k: u32) -> IrFnBuilder {
+    IrFnBuilder {
+        fn_name: fn_name.clone(),
+        frame_roots_k,
+        local_alloca_bytes: 0,
+        next_id: 0,
+        lines: [],
+    }
+}
+
+priv fn fresh_id(mut b: IrFnBuilder) -> u32 {
+    let id = b.next_id
+    b.next_id = id + 1
+    id
+}
+
+pub fn IrFnBuilder.push_line(mut b: IrFnBuilder, move line: str) {
+    b.lines.push(move line)
+}
+
+/// Registers a native machine-stack `alloca` while enforcing `<= 1024` bytes per function (`R01`).
+pub fn IrFnBuilder.emit_checked_alloca(
+    mut b: IrFnBuilder,
+    reg_name: str,
+    llvm_ty: str,
+    align_bytes: u32,
+    size_bytes: u64,
+) -> Result<(), EmitError> {
+    let next_total = b.local_alloca_bytes + size_bytes
+    if next_total > vein.abi.MAX_LOCAL_ALLOCA_BYTES {
+        return .Err(.LocalAllocaExceedsLimit {
+            requested: next_total,
+            limit: vein.abi.MAX_LOCAL_ALLOCA_BYTES,
+        })
+    }
+    b.local_alloca_bytes = next_total
+    b.push_line("  $reg_name = alloca $llvm_ty, align $align_bytes")
+    .Ok(())
+}
+
+/// Emits the sole protected slow-path `@export` call sequence (`F03`):
+/// 1. Executes `call_expr`;
+/// 2. Immediately checks `blood_last_trap_code() != 0` and invokes `_Exit(101)` before any
+///    exception check, return-value read, or root reload;
+/// 3. Optionally checks `ctx.exc_has != 0` and branches to same-frame `catch` or frame unwind.
+pub fn IrFnBuilder.emit_rt_call(
+    mut b: IrFnBuilder,
+    result_reg: Option<str>,
+    call_rhs: str,
+    check_exc: Option<ExcTarget>,
+) {
+    let id = fresh_id(mut b)
+    if result_reg is .Some(reg) {
+        b.push_line("  $reg = $call_rhs")
+    } else {
+        b.push_line("  $call_rhs")
+    }
+    b.push_line("  %trap_code_$id = call i32 @blood_last_trap_code()")
+    b.push_line("  %is_trapped_$id = icmp ne i32 %trap_code_$id, 0")
+    b.push_line("  br i1 %is_trapped_$id, label %trap_fuse_$id, label %post_trap_$id")
+    b.push_line("trap_fuse_$id:")
+    b.push_line("  call void @_Exit(i32 101)")
+    b.push_line("  unreachable")
+    b.push_line("post_trap_$id:")
+
+    if check_exc is .Some(target) {
+        b.push_line("  %exc_ptr_$id = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+        b.push_line("  %exc_val_$id = load i32, ptr %exc_ptr_$id, align 4")
+        b.push_line("  %has_exc_$id = icmp ne i32 %exc_val_$id, 0")
+        let err_lbl = match target {
+            .UnwindFrame => "frame_unwind_exit",
+            .SameFrameCatch { label } => label.clone(),
+        }
+        b.push_line("  br i1 %has_exc_$id, label %$err_lbl, label %post_exc_$id")
+        b.push_line("post_exc_$id:")
+    }
+}
+
+/// Emits a JS-callable non-leaf function prologue (`R01`):
+/// 1. 64 KiB native stack guard moat check (`@llvm.frameaddress.p0(0) < ctx.stack_limit`);
+/// 2. Overflow-free `[%frame_base .. %frame_end)` flat root reservation (`K <= roots_cap - roots_top`);
+/// 3. Pre-filling `%frame_base .. %frame_end` with `VAL_UNDEFINED_BITS`.
+pub fn IrFnBuilder.emit_nonleaf_prologue(mut b: IrFnBuilder) {
+    let k = b.frame_roots_k
+    b.push_line("entry:")
+    b.push_line("  %fp_ptr = call ptr @llvm.frameaddress.p0(i32 0)")
+    b.push_line("  %fp_addr = ptrtoint ptr %fp_ptr to i64")
+    b.push_line("  %slim_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 15")
+    b.push_line("  %slim = load i64, ptr %slim_ptr, align 8")
+    b.push_line("  %slim_on = icmp ne i64 %slim, 0")
+    b.push_line("  %fp_low = icmp ult i64 %fp_addr, %slim")
+    b.push_line("  %stack_ovf = and i1 %slim_on, %fp_low")
+    b.push_line("  br i1 %stack_ovf, label %on_stack_ovf, label %check_roots")
+
+    b.push_line("on_stack_ovf:")
+    b.emit_rt_call(.None, "call void @vein_rt_throw_stack_overflow(ptr %ctx)", .None)
+    b.push_line("  ret i64 -1970324836974589")
+
+    b.push_line("check_roots:")
+    b.push_line("  %rtop_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 13")
+    b.push_line("  %rcap_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 14")
+    b.push_line("  %frame_base = load i32, ptr %rtop_ptr, align 4")
+    b.push_line("  %rcap = load i32, ptr %rcap_ptr, align 4")
+    b.push_line("  %avail = sub i32 %rcap, %frame_base")
+    b.push_line("  %roots_ovf = icmp ugt i32 $k, %avail")
+    b.push_line("  br i1 %roots_ovf, label %on_roots_ovf, label %init_roots")
+
+    b.push_line("on_roots_ovf:")
+    b.emit_rt_call(.None, "call void @vein_rt_throw_root_oom(ptr %ctx)", .None)
+    b.push_line("  ret i64 -1970324836974589")
+
+    b.push_line("init_roots:")
+    b.push_line("  %frame_end = add i32 %frame_base, $k")
+    b.push_line("  store i32 %frame_end, ptr %rtop_ptr, align 4")
+    for off in 0u32..k {
+        b.push_line("  %init_slot_$off = add i32 %frame_base, $off")
+        b.push_line("  call void @vein_root_store(ptr %ctx, i32 %init_slot_$off, i64 -1970324836974589)")
+    }
+    b.push_line("  br label %body")
+    b.push_line("body:")
+}
+
+/// Emits a same-frame `catch` landing block (`R01`):
+/// Rewinds `ctx.roots_top` strictly to `%frame_end` (preserving `[%frame_base .. %frame_end)`!)
+/// and writes the caught value into `%frame_base + catch_rel_slot`.
+pub fn IrFnBuilder.emit_same_frame_catch_landing(
+    mut b: IrFnBuilder,
+    label: str,
+    caught_reg: str,
+    catch_rel_slot: u32,
+) {
+    let id = fresh_id(mut b)
+    b.push_line("$label:")
+    b.push_line("  %catch_abs_$id = add i32 %frame_base, $catch_rel_slot")
+    b.emit_rt_call(
+        .Some(caught_reg.clone()),
+        "call i64 @vein_rt_frame_catch_reset(ptr %ctx, i32 %frame_end, i32 %catch_abs_$id)",
+        .None,
+    )
+}
+
+/// Emits the standard frame unwind block resetting `ctx.roots_top = %frame_base` on unhandled throw.
+pub fn IrFnBuilder.emit_frame_unwind_block(mut b: IrFnBuilder) {
+    b.push_line("frame_unwind_exit:")
+    b.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
+    b.push_line("  ret i64 -1970324836974589")
+}
+
+/// Emits a normal frame return resetting `ctx.roots_top = %frame_base`.
+pub fn IrFnBuilder.emit_frame_return(mut b: IrFnBuilder, val_operand: str) {
+    b.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
+    b.push_line("  ret i64 $val_operand")
+}
+
+pub fn IrFnBuilder.finish(b: IrFnBuilder, sig_header: str) -> str {
+    let out: str = ""
+    out.push(sig_header)
+    out.push(" {\n")
+    for line in b.lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out.push("}\n")
+    out
+}
+
+/// Emits the shared LLVM IR preamble declaring `%VmCtx` (128B), `%PropDesc` (16B),
+/// C-ABI `vein_rt_*` slow-path prototypes, and inline `vein_box_f64` / `vein_is_f64` / root helpers.
+///
+/// Signed 64-bit decimal equivalents of canonical constants:
+/// - `0x7ff8_0000_0000_0000` (`CANON_NAN_BITS`)    = `9221120237041090560`
+/// - `0xfff8_0000_0000_0000` (`NUM_LIMIT_BITS`)    = `-2251799813685248`
+/// - `0xfff9_0000_0000_0003` (`VAL_UNDEFINED_BITS`)= `-1970324836974589`
+pub fn emit_module_preamble() -> str {
+    r#"
+%VmCtx = type { i64, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i32, i32, i64, i64, i32, i32, i64, i64, i64, i64 }
+%PropDesc = type { i64, i64 }
+
+declare ptr @llvm.frameaddress.p0(i32 immarg) nounwind readnone
+declare void @_Exit(i32) noreturn nounwind
+
+declare i32 @blood_thread_enter()
+declare void @blood_thread_leave()
+declare i32 @blood_last_trap_code()
+
+declare i32 @vein_rt_init_default(ptr)
+declare i32 @vein_rt_init_stress(ptr, i64, i64, i32, i32)
+declare void @vein_rt_destroy(ptr)
+declare void @vein_rt_throw_stack_overflow(ptr)
+declare void @vein_rt_throw_root_oom(ptr)
+declare void @vein_rt_throw_val(ptr, i64)
+declare i64 @vein_rt_frame_catch_reset(ptr, i32, i32)
+declare void @vein_rt_collect_gc(ptr)
+declare i64 @vein_rt_alloc_record(ptr, i16, i8, i32)
+declare i64 @vein_rt_record_get_slot(ptr, i32, i32)
+declare i32 @vein_rt_record_set_slot(ptr, i32, i32, i64)
+declare %PropDesc @vein_rt_lookup_slot_chain(ptr, i32, i32)
+declare i64 @vein_rt_alloc_array(ptr, i32, i64)
+declare i64 @vein_rt_alloc_array_buffer(ptr, i64)
+declare i64 @vein_rt_alloc_typed_view(ptr, i32, i64, i64, i32)
+declare i64 @vein_rt_alloc_subarray_view(ptr, i32, i64, i64)
+declare i64 @vein_rt_io_submit(ptr, i32)
+declare i32 @vein_rt_io_finish(ptr, i64)
+declare i32 @vein_rt_array_buffer_detach(ptr, i32)
+declare i64 @vein_rt_probe_trap_div(i64, i64)
+
+define internal i64 @vein_box_f64(double %v) alwaysinline nounwind {
+  %ord = fcmp ord double %v, %v
+  %bits = bitcast double %v to i64
+  %out = select i1 %ord, i64 %bits, i64 9221120237041090560
+  ret i64 %out
+}
+
+define internal i1 @vein_is_f64(i64 %val) alwaysinline nounwind {
+  %ok = icmp ult i64 %val, -2251799813685248
+  ret i1 %ok
+}
+
+define internal i32 @vein_unbox_obj_id(i64 %val) alwaysinline nounwind {
+  %low = trunc i64 %val to i32
+  ret i32 %low
+}
+
+define internal ptr @vein_obj_ptr(ptr %ctx, i32 %obj_id) alwaysinline nounwind {
+  %hb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 0
+  %hb = load i64, ptr %hb_ptr, align 8
+  %id64 = zext i32 %obj_id to i64
+  %off = shl nuw i64 %id64, 3
+  %addr = add i64 %hb, %off
+  %ptr = inttoptr i64 %addr to ptr
+  ret ptr %ptr
+}
+
+define internal i64 @vein_root_load(ptr %ctx, i32 %slot) alwaysinline nounwind {
+  %rb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 12
+  %rb = load i64, ptr %rb_ptr, align 8
+  %base_ptr = inttoptr i64 %rb to ptr
+  %slot64 = zext i32 %slot to i64
+  %elem_ptr = getelementptr inbounds i64, ptr %base_ptr, i64 %slot64
+  %v = load i64, ptr %elem_ptr, align 8
+  ret i64 %v
+}
+
+define internal void @vein_root_store(ptr %ctx, i32 %slot, i64 %val) alwaysinline nounwind {
+  %rb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 12
+  %rb = load i64, ptr %rb_ptr, align 8
+  %base_ptr = inttoptr i64 %rb to ptr
+  %slot64 = zext i32 %slot to i64
+  %elem_ptr = getelementptr inbounds i64, ptr %base_ptr, i64 %slot64
+  store i64 %val, ptr %elem_ptr, align 8
+  ret void
+}
+"#
+}
