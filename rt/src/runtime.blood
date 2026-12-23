@@ -15,6 +15,7 @@ pub struct CageConfig {
     pub reserve_bytes: u64
     pub static_bytes: u64
     pub semispace_bytes: u64
+    pub old_immix_bytes: u64
     pub los_bytes: u64
     pub roots_cap: u32
     pub gc_flags: u32
@@ -24,7 +25,8 @@ pub fn CageConfig.production_default() -> CageConfig {
     CageConfig {
         reserve_bytes: 4_294_967_296,
         static_bytes: 65536,
-        semispace_bytes: 8_388_608,
+        semispace_bytes: 4_194_304,
+        old_immix_bytes: 33_554_432,
         los_bytes: 16_777_216,
         roots_cap: 65536,
         gc_flags: 0,
@@ -45,10 +47,47 @@ pub fn CageConfig.compact_stress(semispace_words: u64, los_words: u64, roots_cap
         reserve_bytes: total,
         static_bytes: static_b,
         semispace_bytes: semi_bytes,
+        old_immix_bytes: 0,
         los_bytes: los_b,
         roots_cap,
         gc_flags: flags,
     }
+}
+
+/// Builds a GenImmix generational cage configuration (`Nursery + 32 KiB Immix Old-Space + LOS`).
+pub fn CageConfig.generational(
+    nursery_words: u64,
+    old_immix_words: u64,
+    los_words: u64,
+    roots_cap: u32,
+    poison_free: bool,
+) -> CageConfig {
+    let semi_bytes = align_up(nursery_words * 8, PAGE_BYTES)
+    let immix_b = align_up(if old_immix_words == 0 { IMMIX_BLOCK_WORDS } else { old_immix_words } * 8, IMMIX_BLOCK_BYTES)
+    let los_b = align_up(los_words * 8, PAGE_BYTES)
+    let static_b = IMMIX_BLOCK_BYTES
+    let immix_start = align_up(static_b + (semi_bytes * 2), IMMIX_BLOCK_BYTES)
+    let total = immix_start + immix_b + los_b + PAGE_BYTES
+    let flags = if poison_free { vein.abi.GC_FLAG_POISON_FREE } else { 0u32 }
+    CageConfig {
+        reserve_bytes: total,
+        static_bytes: static_b,
+        semispace_bytes: semi_bytes,
+        old_immix_bytes: immix_b,
+        los_bytes: los_b,
+        roots_cap,
+        gc_flags: flags,
+    }
+}
+
+/// Builds a compact poisoned GenImmix cage configuration for generational stress and Oracle testing.
+pub fn CageConfig.compact_generational(
+    nursery_words: u64,
+    old_immix_words: u64,
+    los_words: u64,
+    roots_cap: u32,
+) -> CageConfig {
+    CageConfig.generational(nursery_words, old_immix_words, los_words, roots_cap, true)
 }
 
 /// External non-moving byte buffer record owned by an `ArrayBuffer` (`R03`).
@@ -139,14 +178,52 @@ pub struct RtSideState {
     pub free_pin_head: u32
 }
 
-priv const SIDE_ALLOC_BYTES: u64 = 192
+priv const SIDE_ALLOC_BYTES: u64 = 336
+
+priv fn load_slab_tables(h: u64) -> RtSlabTables needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<RtSlabTables>(h).read()
+}
+
+priv fn store_slab_tables(h: u64, t: RtSlabTables) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RtSlabTables>(h).write(move t)
+}
+
+@overflow(wrap)
+priv fn load_gc_tables(h: u64) -> RtGcTables needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<RtGcTables>(h + 48).read()
+}
+
+@overflow(wrap)
+priv fn store_gc_tables(h: u64, t: RtGcTables) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RtGcTables>(h + 48).write(move t)
+}
+
+@overflow(wrap)
+priv fn load_aux_tables(h: u64) -> RtAuxTables needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<RtAuxTables>(h + 96).read()
+}
+
+@overflow(wrap)
+priv fn store_aux_tables(h: u64, t: RtAuxTables) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RtAuxTables>(h + 96).write(move t)
+}
+
+@overflow(wrap)
+priv fn load_realm_stats(h: u64) -> RtRealmStats needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<RtRealmStats>(h + 144).read()
+}
+
+@overflow(wrap)
+priv fn store_realm_stats(h: u64, s: RtRealmStats) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RtRealmStats>(h + 144).write(move s)
+}
 
 priv fn load_side(ctx: vein.abi.VmCtx) -> RtSideState needs { std.Unsafe } {
     let base = ctx.runtime_handle
-    let s0 = std.ffi.Ptr.from_raw<RtSlabTables>(base).read()
-    let s1 = std.ffi.Ptr.from_raw<RtGcTables>(base + 48).read()
-    let s2 = std.ffi.Ptr.from_raw<RtAuxTables>(base + 96).read()
-    let s3 = std.ffi.Ptr.from_raw<RtRealmStats>(base + 144).read()
+    let s0 = load_slab_tables(base)
+    let s1 = load_gc_tables(base)
+    let s2 = load_aux_tables(base)
+    let s3 = load_realm_stats(base)
     RtSideState {
         slabs: s0.slabs,
         io_reqs: s0.io_reqs,
@@ -166,28 +243,22 @@ priv fn load_side(ctx: vein.abi.VmCtx) -> RtSideState needs { std.Unsafe } {
 }
 
 priv fn store_side_raw(base: u64, side: RtSideState) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RtSlabTables>(base).write(RtSlabTables {
-        slabs: side.slabs,
-        io_reqs: side.io_reqs,
-    })
-    std.ffi.MutPtr.from_raw<RtGcTables>(base + 48).write(RtGcTables {
-        io_pins: side.io_pins,
-        los_blocks: side.los_blocks,
-    })
-    std.ffi.MutPtr.from_raw<RtAuxTables>(base + 96).write(RtAuxTables {
-        los_worklist: side.los_worklist,
-        call_sites: side.call_sites,
-    })
-    std.ffi.MutPtr.from_raw<RtRealmStats>(base + 144).write(RtRealmStats {
-        reserve_bytes: side.reserve_bytes,
-        static_top_id: side.static_top_id,
-        static_sealed: side.static_sealed,
-        free_slab_head: side.free_slab_head,
-        external_slab_bytes: side.external_slab_bytes,
-        moved_objects_total: side.moved_objects_total,
-        free_req_head: side.free_req_head,
-        free_pin_head: side.free_pin_head,
-    })
+    store_slab_tables(base, RtSlabTables { slabs: side.slabs, io_reqs: side.io_reqs })
+    store_gc_tables(base, RtGcTables { io_pins: side.io_pins, los_blocks: side.los_blocks })
+    store_aux_tables(base, RtAuxTables { los_worklist: side.los_worklist, call_sites: side.call_sites })
+    store_realm_stats(
+        base,
+        RtRealmStats {
+            reserve_bytes: side.reserve_bytes,
+            static_top_id: side.static_top_id,
+            static_sealed: side.static_sealed,
+            free_slab_head: side.free_slab_head,
+            external_slab_bytes: side.external_slab_bytes,
+            moved_objects_total: side.moved_objects_total,
+            free_req_head: side.free_req_head,
+            free_pin_head: side.free_pin_head,
+        },
+    )
 }
 
 priv fn store_side(ctx: vein.abi.VmCtx, side: RtSideState) needs { std.Unsafe } {
@@ -207,6 +278,7 @@ pub fn clear_error(mut ctx: vein.abi.VmCtx) {
 }
 
 /// Initializes a new isolated `VmCtx` Realm with its unified address cage and separate flat root stack.
+@overflow(wrap)
 pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem, std.Unsafe } {
     let .Some(stack_limit) = detect_os_stack_limit() else {
         return false
@@ -216,8 +288,15 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
     }
     let static_b = align_up(cfg.static_bytes, PAGE_BYTES)
     let semi_b = align_up(cfg.semispace_bytes, PAGE_BYTES)
+    let immix_b = if cfg.old_immix_bytes == 0 { 0u64 } else { align_up(cfg.old_immix_bytes, IMMIX_BLOCK_BYTES) }
     let los_b = align_up(cfg.los_bytes, PAGE_BYTES)
-    let active_b = static_b + (semi_b * 2) + los_b
+    let immix_start_b = if immix_b == 0 {
+        static_b + (semi_b * 2)
+    } else {
+        align_up(static_b + (semi_b * 2), IMMIX_BLOCK_BYTES)
+    }
+    let los_start_b = immix_start_b + immix_b
+    let active_b = los_start_b + los_b
     let reserve_b = align_up(if cfg.reserve_bytes < active_b { active_b } else { cfg.reserve_bytes }, PAGE_BYTES)
     let roots_b = align_up((cfg.roots_cap.to_u64()) * 8, PAGE_BYTES)
 
@@ -238,8 +317,26 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
         let _ = munmap_region(cage_base, reserve_b)
         return false
     }
+    let _ = SysMem.c_memset(side_ptr, 0, std.ffi.CSize.from_u64(SIDE_ALLOC_BYTES))
 
-    // Reserve word 0..2 as the null object sentinel (`ObjId(0)`).
+    let immix_start_id = (immix_start_b >> 3).to_u32()
+    let immix_num_blocks = (immix_b >> 15).to_u32()
+    let gs = side_ptr + OFF_GEN_SLOTS
+    raw_write_u64(gs, SLOT_IMMIX_BOUNDS, immix_start_id.to_u64() | (immix_num_blocks.to_u64() << 32))
+    raw_write_u64(gs, SLOT_ALLOC_CUR, FREE_LIST_NONE.to_u64())
+    raw_write_u64(gs, SLOT_EVAC_CUR, FREE_LIST_NONE.to_u64())
+    if immix_num_blocks > 0 {
+        let meta_b = align_up(immix_num_blocks.to_u64() * 18504, PAGE_BYTES)
+        let .Some(mbase) = mmap_anon(meta_b, PROT_RW) else {
+            SysMem.c_free(side_ptr)
+            let _ = munmap_region(roots_base, roots_b)
+            let _ = munmap_region(cage_base, reserve_b)
+            return false
+        }
+        raw_write_u64(gs, SLOT_META_BASE, mbase)
+        raw_write_u64(gs, SLOT_META_BYTES, meta_b)
+    }
+
     raw_write_u64(cage_base, 0, 0)
     raw_write_u64(cage_base, 1, 0)
 
@@ -251,26 +348,13 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
     let semi_a_limit = semi_a_start + semi_words
     let semi_b_start = semi_a_limit
     let semi_b_limit = semi_b_start + semi_words
-    let los_start = semi_b_limit
+    let los_start = (los_start_b >> 3).to_u32()
     let los_limit = los_start + los_words
 
-    let side = RtSideState {
-        slabs: RawTable.empty<SlabRecord>(),
-        io_reqs: RawTable.empty<IoReqRecord>(),
-        io_pins: RawTable.empty<IoPinSlot>(),
-        los_blocks: RawTable.empty<LosBlock>(),
-        los_worklist: RawTable.empty<u32>(),
-        call_sites: RawTable.empty<u32>(),
-        reserve_bytes: reserve_b,
-        static_top_id: 2,
-        static_sealed: 0,
-        free_slab_head: FREE_LIST_NONE,
-        external_slab_bytes: 0,
-        moved_objects_total: 0,
-        free_req_head: FREE_LIST_NONE,
-        free_pin_head: FREE_LIST_NONE,
-    }
-    store_side_raw(side_ptr, side)
+    raw_write_u64(side_ptr + 144, 0, reserve_b)
+    raw_write_u64(side_ptr + 144, 1, 2)
+    raw_write_u64(side_ptr + 144, 2, FREE_LIST_NONE.to_u64())
+    raw_write_u64(side_ptr + 144, 5, FREE_LIST_NONE.to_u64() | (FREE_LIST_NONE.to_u64() << 32))
 
     ctx.heap_base = cage_base
     ctx.cage_words = reserve_b >> 3
@@ -299,29 +383,31 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
 }
 
 /// Releases all cage virtual mappings, root stack mappings, and cage-external `ArrayBuffer` slabs.
+@overflow(wrap)
 pub fn destroy_vm(mut ctx: vein.abi.VmCtx) needs { SysMem, std.Unsafe } {
     if ctx.runtime_handle != 0 {
-        let side = load_side(ctx)
-        for i in 0u64..side.slabs.len {
-            let rec = side.slabs.get_at(i)
-            if rec.raw_ptr != 0 {
-                SysMem.c_free(rec.raw_ptr)
+        let h = ctx.runtime_handle
+        let slabs_ptr = raw_read_u64(h, 0)
+        let slabs_len = raw_read_u64(h, 1)
+        for i in 0u64..slabs_len {
+            let rp = raw_read_u64(slabs_ptr, (i << 2) + 1)
+            if rp != 0 {
+                SysMem.c_free(rp)
             }
         }
-        let slabs = side.slabs
-        slabs.free_storage()
-        let io_reqs = side.io_reqs
-        io_reqs.free_storage()
-        let io_pins = side.io_pins
-        io_pins.free_storage()
-        let los_blocks = side.los_blocks
-        los_blocks.free_storage()
-        let los_wl = side.los_worklist
-        los_wl.free_storage()
-        let cs = side.call_sites
-        cs.free_storage()
-        let reserve_b = side.reserve_bytes
-        SysMem.c_free(ctx.runtime_handle)
+        for ti in 0u64..7 {
+            let widx = if ti == 6 { 24u64 } else { ti * 3 }
+            let tp = raw_read_u64(h, widx)
+            if tp != 0 {
+                SysMem.c_free(tp)
+            }
+        }
+        let mbase = raw_read_u64(h + OFF_GEN_SLOTS, SLOT_META_BASE)
+        if mbase != 0 {
+            let _ = munmap_region(mbase, raw_read_u64(h + OFF_GEN_SLOTS, SLOT_META_BYTES))
+        }
+        let reserve_b = raw_read_u64(h, 18)
+        SysMem.c_free(h)
         ctx.runtime_handle = 0
         if ctx.heap_base != 0 {
             let _ = munmap_region(ctx.heap_base, reserve_b)
@@ -343,9 +429,9 @@ pub fn seal_static_region(mut ctx: vein.abi.VmCtx) -> bool needs { SysMem, std.U
     if !mprotect_region(ctx.heap_base, static_bytes, PROT_READ) {
         return false
     }
-    let side = load_side(ctx)
-    side.static_sealed = 1
-    store_side(ctx, side)
+    let stats = load_realm_stats(ctx.runtime_handle)
+    stats.static_sealed = 1
+    store_realm_stats(ctx.runtime_handle, stats)
     true
 }
 
@@ -434,346 +520,147 @@ priv fn is_in_los(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool {
     id.raw >= ctx.los_start_id && id.raw < ctx.los_top_id
 }
 
-priv fn evacuate_or_mark_obj(
-    ctx: vein.abi.VmCtx,
-    mut side: RtSideState,
-    id: vein.abi.ObjId,
-    mut to_top: u32,
-) -> vein.abi.ObjId needs { SysMem, std.Unsafe } {
-    if id.raw == 0 || id.raw < ctx.static_end_id {
-        return id
+@overflow(wrap)
+priv fn raw_tbl_reserve(h: u64, widx: u64, elem_sz: u64, needed: u64) -> bool needs { SysMem, std.Unsafe } {
+    let cap = raw_read_u64(h, widx + 2)
+    if needed <= cap {
+        return true
     }
-    if is_in_from_space(ctx, id) {
-        let hdr = raw_read_header(ctx.heap_base, id)
-        if hdr.is_forwarded() {
-            return hdr.forwarded_id()
+    let next_cap = if cap == 0 {
+        if needed < 16 { 16 } else { needed }
+    } else {
+        let d = cap * 2
+        if d < needed { needed } else { d }
+    }
+    let next_ptr = SysMem.c_malloc(std.ffi.CSize.from_u64(next_cap * elem_sz))
+    if next_ptr == 0 {
+        return false
+    }
+    let old_ptr = raw_read_u64(h, widx)
+    let len = raw_read_u64(h, widx + 1)
+    if old_ptr != 0 {
+        if len > 0 {
+            let _ = SysMem.c_memcpy(next_ptr, old_ptr, std.ffi.CSize.from_u64(len * elem_sz))
         }
-        let words = hdr.total_words()
-        let new_id = vein.abi.ObjId { raw: to_top }
-        to_top += words.to_u32()
-        let src_addr = vein.abi.cage_addr(ctx.heap_base, id)
-        let dst_addr = vein.abi.cage_addr(ctx.heap_base, new_id)
-        let _ = SysMem.c_memcpy(dst_addr, src_addr, std.ffi.CSize.from_u64(words << 3))
-        raw_write_header(ctx.heap_base, id, vein.abi.HeapHeader.make_forwarded(new_id, hdr.meta_word))
-        side.moved_objects_total += 1
-        return new_id
+        SysMem.c_free(old_ptr)
     }
-    if is_in_los(ctx, id) {
-        let hdr = raw_read_header(ctx.heap_base, id)
-        if (hdr.flags() & vein.abi.OBJ_FLAG_LOS_MARKED) == 0 {
-            raw_write_header(ctx.heap_base, id, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_LOS_MARKED))
-            let _ = side.los_worklist.push_within_cap(move id.raw)
-        }
-        return id
-    }
-    id
+    raw_write_u64(h, widx, next_ptr)
+    raw_write_u64(h, widx + 2, next_cap)
+    true
 }
 
-priv fn trace_val_edge(
-    ctx: vein.abi.VmCtx,
-    mut side: RtSideState,
-    val: vein.abi.Val,
-    mut to_top: u32,
-) -> vein.abi.Val needs { SysMem, std.Unsafe } {
-    if val.as_obj() is .Some(id) {
-        let next_id = evacuate_or_mark_obj(ctx, mut side, id, mut to_top)
-        return vein.abi.Val.from_obj(next_id)
-    }
-    val
-}
-
-priv fn scan_grey_object(
-    ctx: vein.abi.VmCtx,
-    mut side: RtSideState,
-    obj_id: vein.abi.ObjId,
-    to_start: u32,
-    mut to_top: u32,
-) -> bool needs { SysMem, std.Unsafe } {
-    let addr = vein.abi.cage_addr(ctx.heap_base, obj_id)
-    let hdr = raw_read_header(ctx.heap_base, obj_id)
-    let kind = hdr.kind()
-    let has_young_edge = false
-
-    if kind == vein.abi.KIND_RECORD {
-        let proto_raw = vein.abi.unpack_lo_u32(hdr.meta_word)
-        let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
-        let next_proto = evacuate_or_mark_obj(ctx, mut side, vein.abi.ObjId { raw: proto_raw }, mut to_top)
-        let next_ext = evacuate_or_mark_obj(ctx, mut side, vein.abi.ObjId { raw: ext_raw }, mut to_top)
-        if is_in_to_space(to_start, to_top, next_proto) || is_in_to_space(to_start, to_top, next_ext) {
-            has_young_edge = true
-        }
-        let next_meta = vein.abi.pack_u32_pair(next_proto.raw, next_ext.raw)
-        if next_meta != hdr.meta_word {
-            raw_write_header(ctx.heap_base, obj_id, vein.abi.HeapHeader { tag_word: hdr.tag_word, meta_word: next_meta })
-        }
-        let slots = hdr.aux_len().to_u64()
-        for i in 0u64..slots {
-            let v = vein.abi.Val { bits: raw_read_u64(addr, 2 + i) }
-            let nv = trace_val_edge(ctx, mut side, v, mut to_top)
-            if nv.bits != v.bits {
-                raw_write_u64(addr, 2 + i, nv.bits)
-            }
-            if nv.as_obj() is .Some(tid) && is_in_to_space(to_start, to_top, tid) {
-                has_young_edge = true
-            }
-        }
-        return has_young_edge
-    }
-
-    if kind == vein.abi.KIND_ARRAY {
-        let proto_raw = vein.abi.unpack_lo_u32(hdr.meta_word)
-        let cap = vein.abi.unpack_hi_u32(hdr.meta_word)
-        let next_proto = evacuate_or_mark_obj(ctx, mut side, vein.abi.ObjId { raw: proto_raw }, mut to_top)
-        if is_in_to_space(to_start, to_top, next_proto) {
-            has_young_edge = true
-        }
-        if next_proto.raw != proto_raw {
-            let next_meta = vein.abi.pack_u32_pair(next_proto.raw, cap)
-            raw_write_header(ctx.heap_base, obj_id, vein.abi.HeapHeader { tag_word: hdr.tag_word, meta_word: next_meta })
-        }
-        let len = hdr.aux_len().to_u64()
-        for i in 0u64..len {
-            let v = vein.abi.Val { bits: raw_read_u64(addr, 2 + i) }
-            let nv = trace_val_edge(ctx, mut side, v, mut to_top)
-            if nv.bits != v.bits {
-                raw_write_u64(addr, 2 + i, nv.bits)
-            }
-            if nv.as_obj() is .Some(tid) && is_in_to_space(to_start, to_top, tid) {
-                has_young_edge = true
-            }
-        }
-        return has_young_edge
-    }
-
-    if kind == vein.abi.KIND_TYPED_VIEW {
-        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
-        let next_buf = evacuate_or_mark_obj(ctx, mut side, buf_id, mut to_top)
-        if next_buf.raw != buf_id.raw {
-            raw_write_header(ctx.heap_base, obj_id, hdr.with_aux_len(next_buf.raw))
-        }
-        if is_in_to_space(to_start, to_top, next_buf) {
-            has_young_edge = true
-        }
-        return has_young_edge
-    }
-
-    false
-}
-
-priv fn recycle_slab_slot(mut side: RtSideState, idx: u64, rec: SlabRecord) needs { SysMem, std.Unsafe } {
-    if rec.raw_ptr != 0 {
-        SysMem.c_free(rec.raw_ptr)
-        if side.external_slab_bytes >= rec.byte_len {
-            side.external_slab_bytes -= rec.byte_len
-        }
-    }
-    side.slabs.set_at(idx, move SlabRecord {
-        owner_id: side.free_slab_head,
-        active_io_reqs: 0,
-        raw_ptr: 0,
-        byte_len: 0,
-        detached: 0,
-        alive: 0,
-    })
-    side.free_slab_head = idx.to_u32()
-}
-
-/// Runs an exact Semispace copying + in-cage non-moving LOS mark-sweep collection,
-/// updating flat stack roots, active exception root, I/O pin roots, and external `SlabTable`.
-pub fn collect_garbage(mut ctx: vein.abi.VmCtx) needs { SysMem, std.Unsafe } {
-    let side = load_side(ctx)
-    side.los_worklist.clear()
-
-    let from_start = ctx.nursery_from_id
-    let from_old_top = ctx.nursery_top_id
-    let from_limit = ctx.nursery_limit_id
-    let to_start = ctx.nursery_alt_start_id
-    let to_limit = ctx.nursery_alt_limit_id
-    let to_top = to_start
-    let to_scan = to_start
-
-    for i in 0u64..(ctx.roots_top.to_u64()) {
-        let v = vein.abi.Val { bits: raw_read_u64(ctx.roots_base, i) }
-        let nv = trace_val_edge(ctx, mut side, v, mut to_top)
-        if nv.bits != v.bits {
-            raw_write_u64(ctx.roots_base, i, nv.bits)
-        }
-    }
-
-    if ctx.exc_has != 0 {
-        let ev = vein.abi.Val { bits: ctx.exc_val }
-        ctx.exc_val = trace_val_edge(ctx, mut side, ev, mut to_top).bits
-    }
-
-    for i in 0u64..side.io_pins.len {
-        let pin = side.io_pins.get_at(i)
-        if pin.active != 0 && pin.obj_id != 0 {
-            let next_id = evacuate_or_mark_obj(ctx, mut side, vein.abi.ObjId { raw: pin.obj_id }, mut to_top)
-            if next_id.raw != pin.obj_id {
-                side.io_pins.set_at(i, move IoPinSlot { obj_id: next_id.raw, active: 1 })
-            }
-        }
-    }
-
-    while to_scan < to_top || side.los_worklist.len > 0 {
-        while to_scan < to_top {
-            let cur_id = vein.abi.ObjId { raw: to_scan }
-            let cur_hdr = raw_read_header(ctx.heap_base, cur_id)
-            let words = cur_hdr.total_words().to_u32()
-            let _ = scan_grey_object(ctx, mut side, cur_id, to_start, mut to_top)
-            to_scan += words
-        }
-        if side.los_worklist.len > 0 {
-            let last_idx = side.los_worklist.len - 1
-            let los_raw = side.los_worklist.get_at(last_idx)
-            side.los_worklist.len = last_idx
-            let los_id = vein.abi.ObjId { raw: los_raw }
-            let has_young = scan_grey_object(ctx, mut side, los_id, to_start, mut to_top)
-            let lhdr = raw_read_header(ctx.heap_base, los_id)
-            let next_flags = if has_young {
-                lhdr.flags() | vein.abi.OBJ_FLAG_LOS_DIRTY
-            } else {
-                lhdr.flags() & (0xff ^ vein.abi.OBJ_FLAG_LOS_DIRTY)
-            }
-            raw_write_header(ctx.heap_base, los_id, lhdr.with_flags(next_flags))
-        }
-    }
-
-    for i in 0u64..side.slabs.len {
-        let rec = side.slabs.get_at(i)
-        if rec.alive == 0 {
-            continue
-        }
-        if rec.owner_id == 0 {
-            if rec.active_io_reqs == 0 {
-                recycle_slab_slot(mut side, i, rec)
-            }
-            continue
-        }
-        let oid = vein.abi.ObjId { raw: rec.owner_id }
-        if oid.raw >= from_start && oid.raw < from_old_top {
-            let ohdr = raw_read_header(ctx.heap_base, oid)
-            if ohdr.is_forwarded() {
-                rec.owner_id = ohdr.forwarded_id().raw
-                side.slabs.set_at(i, move rec)
-            } else if rec.active_io_reqs == 0 {
-                recycle_slab_slot(mut side, i, rec)
-            } else {
-                rec.owner_id = 0
-                side.slabs.set_at(i, move rec)
-            }
-        } else if is_in_los(ctx, oid) {
-            let lhdr = raw_read_header(ctx.heap_base, oid)
-            if (lhdr.flags() & vein.abi.OBJ_FLAG_LOS_MARKED) == 0 {
-                if rec.active_io_reqs == 0 {
-                    recycle_slab_slot(mut side, i, rec)
-                } else {
-                    rec.owner_id = 0
-                    side.slabs.set_at(i, move rec)
-                }
-            }
-        }
-    }
-
-    let poison = (ctx.gc_flags & vein.abi.GC_FLAG_POISON_FREE) != 0
-    for i in 0u64..side.los_blocks.len {
-        let blk = side.los_blocks.get_at(i)
-        if blk.alive != 0 {
-            let bid = vein.abi.ObjId { raw: blk.start_id }
+@overflow(wrap)
+priv fn sweep_los_blocks_major(mut ctx: vein.abi.VmCtx, poison: bool) needs { SysMem, std.Unsafe } {
+    let h = ctx.runtime_handle
+    let ptr = raw_read_u64(h, 9)
+    let len = raw_read_u64(h, 10)
+    for i in 0u64..len {
+        let bw = i << 1
+        let w1 = raw_read_u64(ptr, bw + 1)
+        if (w1 >> 32) != 0 {
+            let w0 = raw_read_u64(ptr, bw)
+            let start_id = (w0 & 0xffff_ffff).to_u32()
+            let word_len = (w0 >> 32).to_u32()
+            let bid = vein.abi.ObjId { raw: start_id }
             let lhdr = raw_read_header(ctx.heap_base, bid)
             if (lhdr.flags() & vein.abi.OBJ_FLAG_LOS_MARKED) != 0 {
-                let keep_dirty = if (lhdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) != 0 { 1u32 } else { 0u32 }
-                let clean_flags = lhdr.flags() & (0xff ^ vein.abi.OBJ_FLAG_LOS_MARKED)
-                raw_write_header(ctx.heap_base, bid, lhdr.with_flags(clean_flags))
-                blk.dirty = keep_dirty
-                side.los_blocks.set_at(i, move blk)
+                let keep_dirty: u64 = if (lhdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) != 0 { 1 } else { 0 }
+                raw_write_header(ctx.heap_base, bid, lhdr.with_flags(lhdr.flags() & (0xff ^ vein.abi.OBJ_FLAG_LOS_MARKED)))
+                raw_write_u64(ptr, bw + 1, keep_dirty | (1u64 << 32))
             } else {
-                let dead_words = blk.word_len
-                blk.alive = 0
-                blk.dirty = 0
-                side.los_blocks.set_at(i, move blk)
+                raw_write_u64(ptr, bw + 1, 0)
                 if poison {
-                    let baddr = vein.abi.cage_addr(ctx.heap_base, bid)
-                    let _ = SysMem.c_memset(baddr, POISON_LOS_BYTE, std.ffi.CSize.from_u64((dead_words.to_u64()) << 3))
+                    let _ = SysMem.c_memset(vein.abi.cage_addr(ctx.heap_base, bid), POISON_LOS_BYTE, std.ffi.CSize.from_u64((word_len.to_u64()) << 3))
                 }
             }
         }
     }
 
     let write_idx: u64 = 0
-    for i in 0u64..side.los_blocks.len {
-        let cur = side.los_blocks.get_at(i)
+    for i in 0u64..len {
+        let cw0 = raw_read_u64(ptr, i << 1)
+        let cw1 = raw_read_u64(ptr, (i << 1) + 1)
         if write_idx > 0 {
-            let prev = side.los_blocks.get_at(write_idx - 1)
-            if prev.alive == 0 && cur.alive == 0 && (prev.start_id + prev.word_len) == cur.start_id {
-                prev.word_len += cur.word_len
-                side.los_blocks.set_at(write_idx - 1, move prev)
+            let pw = (write_idx - 1) << 1
+            let pw0 = raw_read_u64(ptr, pw)
+            let pw1 = raw_read_u64(ptr, pw + 1)
+            let p_start = (pw0 & 0xffff_ffff).to_u32()
+            let p_len = (pw0 >> 32).to_u32()
+            let c_start = (cw0 & 0xffff_ffff).to_u32()
+            let c_len = (cw0 >> 32).to_u32()
+            if (pw1 >> 32) == 0 && (cw1 >> 32) == 0 && (p_start + p_len) == c_start {
+                raw_write_u64(ptr, pw, p_start.to_u64() | ((p_len + c_len).to_u64() << 32))
                 continue
             }
         }
         if write_idx != i {
-            side.los_blocks.set_at(write_idx, move cur)
+            raw_write_u64(ptr, write_idx << 1, cw0)
+            raw_write_u64(ptr, (write_idx << 1) + 1, cw1)
         }
         write_idx += 1
     }
-    side.los_blocks.len = write_idx
-    while side.los_blocks.len > 0 {
-        let last_idx = side.los_blocks.len - 1
-        let last = side.los_blocks.get_at(last_idx)
-        if last.alive == 0 && (last.start_id + last.word_len) == ctx.los_top_id {
-            ctx.los_top_id = last.start_id
-            side.los_blocks.len = last_idx
+    while write_idx > 0 {
+        let lw = (write_idx - 1) << 1
+        let lw0 = raw_read_u64(ptr, lw)
+        let lw1 = raw_read_u64(ptr, lw + 1)
+        let l_start = (lw0 & 0xffff_ffff).to_u32()
+        let l_len = (lw0 >> 32).to_u32()
+        if (lw1 >> 32) == 0 && (l_start + l_len) == ctx.los_top_id {
+            ctx.los_top_id = l_start
+            write_idx -= 1
         } else {
             break
         }
     }
-
-    if poison && from_old_top > from_start {
-        let from_addr = vein.abi.cage_addr(ctx.heap_base, vein.abi.ObjId { raw: from_start })
-        let used_bytes = ((from_old_top - from_start).to_u64()) << 3
-        let _ = SysMem.c_memset(from_addr, POISON_NURSERY_BYTE, std.ffi.CSize.from_u64(used_bytes))
-    }
-
-    ctx.nursery_from_id = to_start
-    ctx.nursery_top_id = to_top
-    ctx.nursery_limit_id = to_limit
-    ctx.nursery_alt_start_id = from_start
-    ctx.nursery_alt_limit_id = from_limit
-    ctx.gc_count += 1
-    store_side(ctx, side)
+    raw_write_u64(h, 10, write_idx)
 }
 
+/// Runs a full garbage collection (Major GenImmix Mark-Sweep + Defragmentation when Immix Old-Space
+/// is active, or full Semispace copying + LOS mark-sweep under `GC_FLAG_STRESS_MOVE_ALL`).
+pub fn collect_garbage(mut ctx: vein.abi.VmCtx) needs { SysMem, std.Unsafe } {
+    collect_major_garbage(mut ctx)
+}
+
+@overflow(wrap)
 priv fn try_alloc_los_words(mut ctx: vein.abi.VmCtx, words: u64) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
     let max_los_words = (ctx.los_limit_id - ctx.los_start_id).to_u64()
     if words > max_los_words || words > (std.u32.MAX.to_u64()) {
         return .None
     }
-    let side = load_side(ctx)
-    let wl_ok = side.los_worklist.reserve(side.los_blocks.len + 2)
-    store_side(ctx, side)
-    if !wl_ok {
+    let h = ctx.runtime_handle
+    let blen = raw_read_u64(h, 10)
+    if !raw_tbl_reserve(h, 12, 4, blen + 2)
+        || !raw_tbl_reserve(h, 24, 4, blen + 2)
+        || !raw_tbl_reserve(h, 9, 16, blen + 1)
+    {
         return .None
     }
-    let blk_ok = side.los_blocks.reserve(side.los_blocks.len + 1)
-    store_side(ctx, side)
-    if !blk_ok {
-        return .None
-    }
-
+    let ptr = raw_read_u64(h, 9)
     let w32 = words.to_u32()
-    for i in 0u64..side.los_blocks.len {
-        let blk = side.los_blocks.get_at(i)
-        if blk.alive == 0 && blk.word_len >= w32 {
-            let rem = blk.word_len - w32
-            let chosen_id = blk.start_id
+    for i in 0u64..blen {
+        let bw = i << 1
+        let w0 = raw_read_u64(ptr, bw)
+        let w1 = raw_read_u64(ptr, bw + 1)
+        let b_start = (w0 & 0xffff_ffff).to_u32()
+        let b_len = (w0 >> 32).to_u32()
+        if (w1 >> 32) == 0 && b_len >= w32 {
+            let rem = b_len - w32
             if rem >= 4 {
-                side.los_blocks.set_at(i, move LosBlock { start_id: chosen_id, word_len: w32, dirty: 0, alive: 1 })
-                let _ = side.los_blocks.insert_at(i + 1, move LosBlock { start_id: chosen_id + w32, word_len: rem, dirty: 0, alive: 0 })
+                let cur = blen
+                while cur > (i + 1) {
+                    raw_write_u64(ptr, cur << 1, raw_read_u64(ptr, (cur - 1) << 1))
+                    raw_write_u64(ptr, (cur << 1) + 1, raw_read_u64(ptr, ((cur - 1) << 1) + 1))
+                    cur -= 1
+                }
+                raw_write_u64(ptr, bw, b_start.to_u64() | (w32.to_u64() << 32))
+                raw_write_u64(ptr, bw + 1, 1u64 << 32)
+                raw_write_u64(ptr, (i + 1) << 1, (b_start + w32).to_u64() | (rem.to_u64() << 32))
+                raw_write_u64(ptr, ((i + 1) << 1) + 1, 0)
+                raw_write_u64(h, 10, blen + 1)
             } else {
-                side.los_blocks.set_at(i, move LosBlock { start_id: chosen_id, word_len: blk.word_len, dirty: 0, alive: 1 })
+                raw_write_u64(ptr, bw + 1, 1u64 << 32)
             }
-            store_side(ctx, side)
-            return .Some(vein.abi.ObjId { raw: chosen_id })
+            return .Some(vein.abi.ObjId { raw: b_start })
         }
     }
     let avail = (ctx.los_limit_id - ctx.los_top_id).to_u64()
@@ -781,13 +668,15 @@ priv fn try_alloc_los_words(mut ctx: vein.abi.VmCtx, words: u64) -> Option<vein.
         return .None
     }
     let start_id = ctx.los_top_id
-    let _ = side.los_blocks.push_within_cap(move LosBlock { start_id, word_len: w32, dirty: 0, alive: 1 })
+    raw_write_u64(ptr, blen << 1, start_id.to_u64() | (w32.to_u64() << 32))
+    raw_write_u64(ptr, (blen << 1) + 1, 1u64 << 32)
+    raw_write_u64(h, 10, blen + 1)
     ctx.los_top_id = start_id + w32
-    store_side(ctx, side)
     .Some(vein.abi.ObjId { raw: start_id })
 }
 
-/// Core cage word allocator routing `< 8 KiB` objects to Semispace Nursery and `>= 8 KiB` to in-cage LOS.
+/// Core cage word allocator routing `< 8 KiB` objects to Nursery/Immix and `>= 8 KiB` to in-cage LOS.
+@overflow(wrap)
 pub fn alloc_cage_words(mut ctx: vein.abi.VmCtx, words: u64, force_los: bool) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
     let max_los_words = (ctx.los_limit_id - ctx.los_start_id).to_u64()
     let is_los = force_los || words >= vein.abi.LOS_THRESHOLD_WORDS
@@ -795,16 +684,18 @@ pub fn alloc_cage_words(mut ctx: vein.abi.VmCtx, words: u64, force_los: bool) ->
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
         return .None
     }
+    let h = ctx.runtime_handle
     let stress = (ctx.gc_flags & vein.abi.GC_FLAG_STRESS_MOVE_ALL) != 0
+    let gen_enabled = !stress && ((raw_read_u64(h + OFF_GEN_SLOTS, SLOT_IMMIX_BOUNDS) >> 32) > 0)
     if stress {
-        collect_garbage(mut ctx)
+        collect_gc_core(mut ctx, true)
     }
     if is_los {
         if try_alloc_los_words(mut ctx, words) is .Some(id) {
             return .Some(id)
         }
         if !stress {
-            collect_garbage(mut ctx)
+            collect_gc_core(mut ctx, true)
             if try_alloc_los_words(mut ctx, words) is .Some(id2) {
                 return .Some(id2)
             }
@@ -815,11 +706,23 @@ pub fn alloc_cage_words(mut ctx: vein.abi.VmCtx, words: u64, force_los: bool) ->
 
     let avail = (ctx.nursery_limit_id - ctx.nursery_top_id).to_u64()
     if words > avail {
-        if !stress {
-            collect_garbage(mut ctx)
+        if gen_enabled {
+            collect_gc_core(mut ctx, false)
+            let need_maj = (raw_read_u64(h + OFF_GEN_SLOTS, SLOT_FLAGS) & 0xffff_ffff) != 0
+            let avail_after_minor = (ctx.nursery_limit_id - ctx.nursery_top_id).to_u64()
+            if need_maj || words > avail_after_minor {
+                collect_gc_core(mut ctx, true)
+            }
+        } else if !stress {
+            collect_gc_core(mut ctx, true)
         }
         let avail2 = (ctx.nursery_limit_id - ctx.nursery_top_id).to_u64()
         if words > avail2 {
+            if gen_enabled {
+                if immix_alloc_words(h, words, false) is .Some(old_id) {
+                    return .Some(old_id)
+                }
+            }
             set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
             return .None
         }
@@ -923,33 +826,9 @@ pub fn record_get_slot(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, slot: u32) -> ve
     vein.abi.Val { bits: raw_read_u64(addr, 2 + slot.to_u64()) }
 }
 
-/// Marks a LOS parent object dirty in both header flags and `los_blocks` when storing a young reference (`NoGC`).
+/// Marks an Old-Space or LOS parent object dirty when storing a young reference (`NoGC`).
 pub fn los_write_barrier_obj(ctx: vein.abi.VmCtx, target_id: vein.abi.ObjId, child_id: vein.abi.ObjId) needs { std.Unsafe } {
-    if !is_in_los(ctx, target_id) || child_id.raw == 0 || !is_in_from_space(ctx, child_id) {
-        return
-    }
-    let hdr = raw_read_header(ctx.heap_base, target_id)
-    if (hdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) == 0 {
-        raw_write_header(ctx.heap_base, target_id, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_LOS_DIRTY))
-    }
-    let side = load_side(ctx)
-    for i in 0u64..side.los_blocks.len {
-        let blk = side.los_blocks.get_at(i)
-        if blk.alive != 0 && blk.start_id == target_id.raw {
-            if blk.dirty == 0 {
-                blk.dirty = 1
-                side.los_blocks.set_at(i, move blk)
-                store_side(ctx, side)
-            }
-            return
-        }
-    }
-}
-
-priv fn record_los_write_barrier(ctx: vein.abi.VmCtx, target_id: vein.abi.ObjId, val: vein.abi.Val) needs { std.Unsafe } {
-    if val.as_obj() is .Some(child_id) {
-        los_write_barrier_obj(ctx, target_id, child_id)
-    }
+    gc_write_barrier_obj(ctx, target_id, child_id)
 }
 
 /// Writes an own data slot on `target_id`. Software-checks `OBJ_FLAG_SEALED_BUILTIN` BEFORE touching
@@ -971,7 +850,7 @@ pub fn record_set_slot(
     }
     let addr = vein.abi.cage_addr(ctx.heap_base, target_id)
     raw_write_u64(addr, 2 + slot.to_u64(), val.bits)
-    record_los_write_barrier(ctx, target_id, val)
+    gc_write_barrier_val(ctx, target_id, 2 + slot, val)
     true
 }
 
@@ -1068,7 +947,18 @@ pub fn alloc_array_rooted(
         raw_write_u64(addr, 2 + i, fill.bits)
     }
     if len > 0 {
-        record_los_write_barrier(ctx, id, fill)
+        if fill.as_obj() is .Some(child_id) {
+            if is_in_los(ctx, id) {
+                gc_write_barrier_slot(ctx, id, 2, child_id)
+            } else if is_in_immix_old(ctx, id) {
+                let off: u32 = 0
+                while off < len {
+                    gc_write_barrier_slot(ctx, id, 2 + off, child_id)
+                    off += 64
+                }
+                gc_write_barrier_slot(ctx, id, 2 + len - 1, child_id)
+            }
+        }
     }
     .Some(id)
 }
@@ -1194,7 +1084,7 @@ pub fn array_set(mut ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32, val: vei
         }
         let baddr = vein.abi.cage_addr(ctx.heap_base, bid)
         raw_write_u64(baddr, 2 + idx.to_u64(), val.bits)
-        record_los_write_barrier(ctx, bid, val)
+        gc_write_barrier_val(ctx, bid, 2 + idx, val)
         array_sync_indirect_dirty(ctx, id, bid)
         return true
     }
@@ -1203,7 +1093,7 @@ pub fn array_set(mut ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32, val: vei
     }
     let addr = vein.abi.cage_addr(ctx.heap_base, id)
     raw_write_u64(addr, 2 + idx.to_u64(), val.bits)
-    record_los_write_barrier(ctx, id, val)
+    gc_write_barrier_val(ctx, id, 2 + idx, val)
     true
 }
 
@@ -1265,8 +1155,15 @@ pub fn alloc_symbol(mut ctx: vein.abi.VmCtx) -> Option<vein.abi.SymbolId> {
 /// Allocates a 24B `ArrayBuffer` wrapper inside the movable cage backed by a non-moving external `SlabRecord` (`R03`).
 pub fn alloc_array_buffer(mut ctx: vein.abi.VmCtx, byte_len: u64) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
     let nursery_bytes = ((ctx.nursery_limit_id - ctx.nursery_from_id).to_u64()) << 3
-    if load_side(ctx).external_slab_bytes >= nursery_bytes {
-        collect_garbage(mut ctx)
+    if load_realm_stats(ctx.runtime_handle).external_slab_bytes >= nursery_bytes {
+        if immix_block_count(ctx) > 0 && (ctx.gc_flags & vein.abi.GC_FLAG_STRESS_MOVE_ALL) == 0 {
+            collect_minor_garbage(mut ctx)
+            if load_realm_stats(ctx.runtime_handle).external_slab_bytes >= nursery_bytes {
+                collect_major_garbage(mut ctx)
+            }
+        } else {
+            collect_garbage(mut ctx)
+        }
     }
 
     let alloc_sz = if byte_len == 0 { 1u64 } else { byte_len }
@@ -1380,6 +1277,7 @@ pub fn alloc_typed_view(
         byte_len,
     )
     raw_write_header(ctx.heap_base, view_id, hdr)
+    gc_write_barrier_obj(ctx, view_id, live_buf_id)
     let addr = vein.abi.cage_addr(ctx.heap_base, view_id)
     raw_write_u64(addr, 2, byte_offset)
     raw_write_u64(addr, 3, vein.abi.pack_u32_pair(byte_len.to_u32(), elem_kind))
@@ -1434,6 +1332,7 @@ pub fn alloc_subarray_view(
         sub_byte_len,
     )
     raw_write_header(ctx.heap_base, sub_id, sub_hdr)
+    gc_write_barrier_obj(ctx, sub_id, vein.abi.ObjId { raw: live_buf_raw })
     let saddr = vein.abi.cage_addr(ctx.heap_base, sub_id)
     raw_write_u64(saddr, 2, total_off)
     raw_write_u64(saddr, 3, vein.abi.pack_u32_pair(sub_byte_len.to_u32(), elem_kind))
@@ -1570,6 +1469,24 @@ pub fn io_submit(mut ctx: vein.abi.VmCtx, target_root: vein.abi.RootIdx) -> Opti
     side.slabs.set_at(slab_idx.to_u64(), move rec)
     store_side(ctx, side)
     .Some(vein.abi.pack_u32_pair(req_idx.to_u32(), gen))
+}
+
+priv fn recycle_slab_slot(mut side: RtSideState, idx: u64, rec: SlabRecord) needs { SysMem, std.Unsafe } {
+    if rec.raw_ptr != 0 {
+        SysMem.c_free(rec.raw_ptr)
+        if side.external_slab_bytes >= rec.byte_len {
+            side.external_slab_bytes -= rec.byte_len
+        }
+    }
+    side.slabs.set_at(idx, move SlabRecord {
+        owner_id: side.free_slab_head,
+        active_io_reqs: 0,
+        raw_ptr: 0,
+        byte_len: 0,
+        detached: 0,
+        alive: 0,
+    })
+    side.free_slab_head = idx.to_u32()
 }
 
 /// Completes or cancels an in-flight `(req_idx, gen)` I/O lease exactly once (`R03`).
