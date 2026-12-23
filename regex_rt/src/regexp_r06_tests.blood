@@ -1,0 +1,757 @@
+namespace vein.verify
+
+priv struct DiffCase {
+    pub pattern: str
+    pub flags: str
+    pub input: str
+    pub start_u16: u32
+    pub global_loop: bool
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let bytes: [u8] = s
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '"' {
+            out.push_str("\\\"")
+            i += 1
+        } else if b == '\\' {
+            out.push_str("\\\\")
+            i += 1
+        } else if b == 0x08 {
+            out.push_str("\\b")
+            i += 1
+        } else if b == 0x0c {
+            out.push_str("\\f")
+            i += 1
+        } else if b == 0x0a {
+            out.push_str("\\n")
+            i += 1
+        } else if b == 0x0d {
+            out.push_str("\\r")
+            i += 1
+        } else if b == 0x09 {
+            out.push_str("\\t")
+            i += 1
+        } else if b < 0x20 {
+            let hex = b"0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 0xf).to_u64()])
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn build_node_oracle_script() -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("const fs = require('fs');\n")
+    s.push_str("const cases = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));\n")
+    s.push_str("const out = [];\n")
+    s.push_str("for (const c of cases) {\n")
+    s.push_str("  let f = c.f;\n")
+    s.push_str("  if (!f.includes('u')) f += 'u';\n")
+    s.push_str("  if (!f.includes('d')) f += 'd';\n")
+    s.push_str("  let re;\n")
+    s.push_str("  try { re = new RegExp(c.p, f); } catch (e) { out.push('ERR:' + e.name); continue; }\n")
+    s.push_str("  if (c.gl) {\n")
+    s.push_str("    let gf = f.includes('g') ? f : (f + 'g');\n")
+    s.push_str("    re = new RegExp(c.p, gf);\n")
+    s.push_str("    re.lastIndex = c.s;\n")
+    s.push_str("    const parts = [];\n")
+    s.push_str("    for (let iter = 0; iter < 64; iter++) {\n")
+    s.push_str("      const m = re.exec(c.i);\n")
+    s.push_str("      if (!m) break;\n")
+    s.push_str("      const row = m.indices.map(x => x ? (x[0] + ':' + x[1]) : 'U').join(',');\n")
+    s.push_str("      parts.push(row + '@' + re.lastIndex);\n")
+    s.push_str("      if (m[0].length === 0) {\n")
+    s.push_str("        const idx = re.lastIndex;\n")
+    s.push_str("        if (idx >= c.i.length) break;\n")
+    s.push_str("        const cp = c.i.codePointAt(idx);\n")
+    s.push_str("        re.lastIndex = idx + (cp > 0xffff ? 2 : 1);\n")
+    s.push_str("      }\n")
+    s.push_str("    }\n")
+    s.push_str("    out.push('G:' + parts.join(';'));\n")
+    s.push_str("  } else {\n")
+    s.push_str("    if (c.s > 0 && !f.includes('g') && !f.includes('y')) {\n")
+    s.push_str("      re = new RegExp(c.p, f + 'g');\n")
+    s.push_str("    }\n")
+    s.push_str("    re.lastIndex = c.s;\n")
+    s.push_str("    const m = re.exec(c.i);\n")
+    s.push_str("    if (!m) { out.push('N'); } else {\n")
+    s.push_str("      const row = m.indices.map(x => x ? (x[0] + ':' + x[1]) : 'U').join(',');\n")
+    s.push_str("      out.push('M:' + row);\n")
+    s.push_str("    }\n")
+    s.push_str("  }\n")
+    s.push_str("}\n")
+    s.push_str("process.stdout.write(out.join('\\n'));\n")
+    std.text.from_utf8_lossy(s.view_of())
+}
+
+priv fn run_node_batch(cases: [DiffCase]) -> Result<Vec<str>, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let tmp = try {
+        std.r#test.TempDir.with_prefix("vein_r06_")?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create temp dir")
+    }
+    let dir = tmp.path()
+    let data_path = std.path.join(dir, "cases.json")
+    let script_path = std.path.join(dir, "oracle.js")
+
+    let json = std.bytes.Bytes.new()
+    json.push_byte('[')
+    for i in 0u64..cases.len() {
+        if i > 0 {
+            json.push_byte(',')
+        }
+        let c = cases[i]
+        json.push_str("{\"p\":")
+        push_json_escaped(mut json, c.pattern)
+        json.push_str(",\"f\":")
+        push_json_escaped(mut json, c.flags)
+        json.push_str(",\"i\":")
+        push_json_escaped(mut json, c.input)
+        json.push_str(",\"s\":")
+        json.push_u64(c.start_u16.to_u64())
+        json.push_str(",\"gl\":")
+        json.push_str(if c.global_loop { "true" } else { "false" })
+        json.push_byte('}')
+    }
+    json.push_byte(']')
+    let json_str = try { json.to_str()? } catch {
+        std.Malformed { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp)
+            return .Err("malformed JSON payload")
+        }
+    }
+
+    let ok_write = try {
+        std.sys.write_text(data_path, json_str)?
+        std.sys.write_text(script_path, build_node_oracle_script())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok_write {
+        std.r#test.TempDir.close_quiet(move tmp)
+        return .Err("failed to write oracle files")
+    }
+
+    let cmd = std.sys.Command {
+        program: "node",
+        args: [script_path, data_path],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.r#test.TempDir.close_quiet(move tmp)
+            return .Err("failed to run node")
+        }
+    }
+    std.r#test.TempDir.close_quiet(move tmp)
+    match res.status {
+        .Code { code } if code == 0 => {
+            let lines: Vec<str> = res.stdout.split("\n")
+            .Ok(lines)
+        }
+        _ => .Err("node oracle failed: ${res.stderr}"),
+    }
+}
+
+priv fn format_vein_array_match(ctx: vein.abi.VmCtx, arr_id: vein.abi.ObjId) -> str needs { std.Unsafe } {
+    let len = vein.rt.array_len(ctx, arr_id)
+    let groups = len / 2
+    let out = std.bytes.Bytes.new()
+    for g in 0u32..groups {
+        if g > 0 {
+            out.push_byte(',')
+        }
+        let lo = vein.rt.array_get(ctx, arr_id, g * 2).as_f64() ?? -1.0
+        let hi = vein.rt.array_get(ctx, arr_id, g * 2 + 1).as_f64() ?? -1.0
+        if lo < 0.0 || hi < 0.0 {
+            out.push_byte('U')
+        } else {
+            out.push_u64(lo.to_u64())
+            out.push_byte(':')
+            out.push_u64(hi.to_u64())
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn eval_vein_case(
+    mut ctx: vein.abi.VmCtx,
+    table_handle: u64,
+    c: DiffCase,
+) -> str needs { vein.rt.SysMem, std.Unsafe } {
+    vein.rt.clear_error(mut ctx)
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 3) else {
+        return "ERR:Frame"
+    }
+    defer vein.rt.frame_leave(mut ctx, base)
+
+    let r_str = vein.abi.RootIdx { raw: base }
+    let r_pat = vein.abi.RootIdx { raw: base + 1 }
+    let r_flg = vein.abi.RootIdx { raw: base + 2 }
+
+    let pat_bytes: [u8] = c.pattern
+    let flg_bytes: [u8] = c.flags
+    let inp_bytes: [u8] = c.input
+
+    let .Some(pat_id) = vein.rt.alloc_usv_string(mut ctx, pat_bytes) else {
+        return "ERR:AllocPat"
+    }
+    vein.rt.root_set(ctx, r_pat, vein.abi.Val.from_obj(pat_id))
+
+    let .Some(flg_id) = vein.rt.alloc_usv_string(mut ctx, flg_bytes) else {
+        return "ERR:AllocFlg"
+    }
+    vein.rt.root_set(ctx, r_flg, vein.abi.Val.from_obj(flg_id))
+
+    let .Some(inp_id) = vein.rt.alloc_usv_string(mut ctx, inp_bytes) else {
+        return "ERR:AllocInp"
+    }
+    vein.rt.root_set(ctx, r_str, vein.abi.Val.from_obj(inp_id))
+
+    let handle = vein.rt.js_regex_compile_rooted(mut ctx, table_handle, r_pat, r_flg)
+    if handle == 0 {
+        let code = ctx.last_err_kind
+        vein.rt.clear_error(mut ctx)
+        if code == vein.rt.ERR_SYNTAX_REGEXP {
+            return "ERR:SyntaxError"
+        }
+        return "ERR:Other"
+    }
+    defer {
+        let _ = vein.rt.js_regex_free(table_handle, handle)
+    }
+
+    if c.global_loop {
+        let out = std.bytes.Bytes.new()
+        out.push_str("G:")
+        let last_idx = c.start_u16
+        let first = true
+        for _ in 0u64..64 {
+            let res_val = vein.rt.js_regex_exec_at_rooted(mut ctx, table_handle, handle, r_str, last_idx)
+            if ctx.exc_has != 0 {
+                vein.rt.clear_error(mut ctx)
+                return "ERR:RangeError"
+            }
+            if res_val == vein.abi.Val.null() {
+                break
+            }
+            let .Some(arr_id) = res_val.as_obj() else {
+                return "ERR:BadVal"
+            }
+            let row = format_vein_array_match(ctx, arr_id)
+            let lo0 = (vein.rt.array_get(ctx, arr_id, 0).as_f64() ?? 0.0).to_u32()
+            let hi0 = (vein.rt.array_get(ctx, arr_id, 1).as_f64() ?? 0.0).to_u32()
+            if !first {
+                out.push_byte(';')
+            }
+            first = false
+            out.push_str(row)
+            out.push_byte('@')
+            out.push_u64(hi0.to_u64())
+            if lo0 == hi0 {
+                let .Some(live_str) = vein.rt.root_get(ctx, r_str).as_obj() else {
+                    return "ERR:LostRoot"
+                }
+                let u16_len = vein.rt.string_utf16_len(ctx, live_str)
+                if hi0 >= u16_len {
+                    break
+                }
+                last_idx = vein.rt.js_advance_string_index_utf16(ctx, live_str, hi0, true)
+            } else {
+                last_idx = hi0
+            }
+        }
+        return try { out.to_str()? } catch { std.Malformed { .. } => "ERR:Utf8" }
+    }
+
+    let res_val = vein.rt.js_regex_exec_at_rooted(mut ctx, table_handle, handle, r_str, c.start_u16)
+    if ctx.exc_has != 0 {
+        vein.rt.clear_error(mut ctx)
+        return "ERR:RangeError"
+    }
+    if res_val == vein.abi.Val.null() {
+        return "N"
+    }
+    let .Some(arr_id) = res_val.as_obj() else {
+        return "ERR:BadVal"
+    }
+    let row = format_vein_array_match(ctx, arr_id)
+    "M:$row"
+}
+
+priv fn build_r06_mandatory_cases() -> Vec<DiffCase> {
+    let cases: Vec<DiffCase> = []
+    cases.push(DiffCase { pattern: ".", flags: "u", input: "\n", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "u", input: "\r", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "u", input: "\u{2028}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "u", input: "\u{2029}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "su", input: "\n", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "su", input: "\r", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "su", input: "\u{2028}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "su", input: "\u{2029}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "su", input: "😀", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "abc$", flags: "u", input: "abc\n", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "abc$", flags: "mu", input: "abc\n", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^x", flags: "mu", input: "a\nx", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^x", flags: "mu", input: "a\rx", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^x", flags: "mu", input: "a\r\nx", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^x", flags: "mu", input: "a\u{2028}x", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^x", flags: "mu", input: "a\u{2029}x", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^", flags: "gmu", input: "a\r\nb\u{2028}c\u{2029}d", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "$", flags: "gmu", input: "a\r\nb\u{2028}c\u{2029}d", start_u16: 0, global_loop: true })
+
+    cases.push(DiffCase { pattern: "\\d", flags: "u", input: "\u{0663}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\D", flags: "u", input: "\u{0663}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[\\d]", flags: "u", input: "\u{0663}7", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\w", flags: "u", input: "汉", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\W", flags: "u", input: "汉", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\w", flags: "iu", input: "é汉", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\w", flags: "u", input: "\u{017F}\u{212A}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\w", flags: "iu", input: "\u{017F}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\w", flags: "iu", input: "\u{212A}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\W", flags: "iu", input: "\u{017F}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\W", flags: "iu", input: "\u{212A}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\b", flags: "u", input: "汉", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\B", flags: "u", input: "汉", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\b", flags: "u", input: "\u{0663}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\b", flags: "u", input: "a_1", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "\\b", flags: "iu", input: "\u{017F}", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "\\b", flags: "iu", input: "\u{212A}", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "\\b", flags: "u", input: "\u{017F}", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "\\s", flags: "u", input: "\u{FEFF}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\s", flags: "u", input: "\u{00A0}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\s", flags: "u", input: "\u{2028}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\s", flags: "u", input: "\u{2029}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\s", flags: "u", input: "\u{3000}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\s", flags: "u", input: "\u{180E}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\S", flags: "u", input: "\u{FEFF}x", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "k", flags: "iu", input: "\u{212A}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "s", flags: "iu", input: "\u{017F}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "σ", flags: "iu", input: "ς", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "ß", flags: "iu", input: "ẞ", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "i", flags: "iu", input: "İ", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "i", flags: "iu", input: "ı", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "(a|(b))\\2c", flags: "u", input: "ac", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a|(b))\\2c", flags: "u", input: "bbc", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a|(b))\\2c", flags: "u", input: "abc", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:(a)|(b))+", flags: "u", input: "ab", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:(a)|(b))+", flags: "u", input: "ba", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:(a)|(b))+\\1\\2", flags: "u", input: "aab", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:(a)|(b))+\\1\\2", flags: "u", input: "abb", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<x>a)|(?<y>b)\\k<x>", flags: "u", input: "b", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<x>a)(?<y>b)\\k<x>\\k<y>", flags: "u", input: "abab", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(\\2a|(b))+", flags: "u", input: "ba", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a\\1)", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(.)\\1", flags: "u", input: "😀😀", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(k)\\1", flags: "iu", input: "k\u{212A}", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<a>x)|(?<a>y)", flags: "u", input: "y", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "[]", flags: "u", input: "abc", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[^]", flags: "u", input: "😀", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[^]", flags: "u", input: "\n", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[\\b]", flags: "u", input: "a\u{0008}b", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\uD83D\\uDE00", flags: "u", input: "😀", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\u{1F600}", flags: "u", input: "😀", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[\\uD83D\\uDE00]", flags: "u", input: "😀", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\cA\\0\\v", flags: "u", input: "\u{0001}\u{0000}\u{000B}", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "\\p{Lu}+", flags: "u", input: "abCDÉef", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\p{Script=Greek}+", flags: "u", input: "123αβγ456", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\p{scx=Greek}+", flags: "u", input: "123αβγ456", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\P{ASCII}+", flags: "u", input: "abc汉😀def", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\p{Lu}", flags: "iu", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\P{Lu}", flags: "iu", input: "A", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[^\\p{Lu}]", flags: "iu", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[^\\P{Lu}]", flags: "iu", input: "0", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\p{Emoji}+", flags: "u", input: "hi😀🚀!", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "(?=.).", flags: "u", input: "😀", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<=(a+)(a+))b", flags: "u", input: "aaab", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<=\\1(a))b", flags: "u", input: "aab", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<=(a)\\1)b", flags: "u", input: "aab", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?<!foo)bar", flags: "u", input: "foobar bazbar", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "(?:)", flags: "gu", input: "a😀b", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "a*", flags: "gu", input: "a😀b", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "(?=)", flags: "gu", input: "a😀b", start_u16: 0, global_loop: true })
+    cases.push(DiffCase { pattern: "(?:)", flags: "gdu", input: "😀x", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:)", flags: "gdu", input: "😀x", start_u16: 1, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:)", flags: "gdu", input: "😀x", start_u16: 3, global_loop: false })
+    cases.push(DiffCase { pattern: "(?:)", flags: "gdu", input: "😀x", start_u16: 4, global_loop: false })
+    cases.push(DiffCase { pattern: ".", flags: "ydu", input: "😀x", start_u16: 1, global_loop: false })
+    cases.push(DiffCase { pattern: "x", flags: "ydu", input: "😀x", start_u16: 1, global_loop: false })
+    cases.push(DiffCase { pattern: "x", flags: "ydu", input: "😀x", start_u16: 2, global_loop: false })
+    cases.push(DiffCase { pattern: "a|ab", flags: "u", input: "ab", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "(|a)*", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a*)*", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a*){2,}", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a*?){2,4}", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "()?", flags: "u", input: "", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(a?){1,2}", flags: "u", input: "b", start_u16: 0, global_loop: false })
+
+    cases.push(DiffCase { pattern: "\\a", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\q", flags: "u", input: "q", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[z-a]", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "a{5,2}", flags: "u", input: "aaa", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\2(a)", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\01", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[\\01]", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[\\1]", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "[\\d-a]", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "a{,3}", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "(?=a)*", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "^+", flags: "u", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\-", flags: "u", input: "-", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\p{Greek}", flags: "u", input: "α", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "\\p{script=greek}", flags: "u", input: "α", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "a", flags: "gg", input: "a", start_u16: 0, global_loop: false })
+    cases.push(DiffCase { pattern: "a", flags: "z", input: "a", start_u16: 0, global_loop: false })
+    cases
+}
+
+priv fn rng_next(mut state: u64) -> u64 {
+    state = state ^ (state << 13)
+    state = state ^ (state >> 7)
+    state = state ^ (state << 17)
+    state
+}
+
+priv fn rng_pick(mut state: u64, bound: u64) -> u64 {
+    rng_next(mut state) % bound
+}
+
+priv fn gen_structured_cases(count: u64) -> Vec<DiffCase> {
+    let atoms: [str; 24] = [
+        "a", "b", "k", "s", "0", ".", "\\d", "\\D", "\\w", "\\W", "\\s", "\\S",
+        "[a-c]", "[^a-c]", "[0-9_]", "[\\w]", "[\\W]", "\\p{Lu}", "\\p{Script=Greek}",
+        "\\P{ASCII}", "😀", "\\u{1F600}", "[^]", "[\\b]",
+    ]
+    let quants: [str; 8] = ["", "", "?", "*", "+", "*?", "+?", "{1,2}"]
+    let inputs: [str; 16] = [
+        "", "a", "ab", "aba", "aaabbb", "a\nb\rc\r\nd", "a\u{2028}b\u{2029}c",
+        "a😀b", "😀😀x", "k\u{212A}s\u{017F}", "汉\u{0663}9_Z", "αβγABC",
+        "\u{FEFF} \t\u{3000}x", "a\u{0008}b", "foobar bazbar", "abc\n",
+    ]
+    let flag_sets: [str; 10] = ["u", "iu", "mu", "su", "imu", "imsu", "gu", "giu", "yu", "gyu"]
+
+    let seed: u64 = 0x5645_494e_0003_0006
+    let cases: Vec<DiffCase> = Vec.with_capacity<DiffCase>(count)
+
+    for i in 0u64..count {
+        let kind = i % 10
+        let flg = flag_sets[rng_pick(mut seed, 10)]
+        let inp = inputs[rng_pick(mut seed, 16)]
+        let u16_len = vein.rt.utf8_bytes_utf16_len(inp)
+        let start_u16 = if u16_len > 0 && rng_pick(mut seed, 3) == 0 {
+            (rng_pick(mut seed, u16_len.to_u64() + 1)).to_u32()
+        } else {
+            0u32
+        }
+        let gl = (flg == "gu" || flg == "giu") && rng_pick(mut seed, 2) == 0
+
+        let pat = if kind == 0 {
+            let a0 = atoms[rng_pick(mut seed, 24)]
+            let q0 = quants[rng_pick(mut seed, 8)]
+            let a1 = atoms[rng_pick(mut seed, 24)]
+            let q1 = quants[rng_pick(mut seed, 8)]
+            "$a0$q0$a1$q1"
+        } else if kind == 1 {
+            let a0 = atoms[rng_pick(mut seed, 24)]
+            let a1 = atoms[rng_pick(mut seed, 24)]
+            let a2 = atoms[rng_pick(mut seed, 24)]
+            "(?:$a0|$a1)$a2"
+        } else if kind == 2 {
+            let a0 = atoms[rng_pick(mut seed, 18)]
+            let a1 = atoms[rng_pick(mut seed, 18)]
+            "($a0|($a1))\\2"
+        } else if kind == 3 {
+            let a0 = atoms[rng_pick(mut seed, 16)]
+            let a1 = atoms[rng_pick(mut seed, 16)]
+            let q = if rng_pick(mut seed, 2) == 0 { "+" } else { "*" }
+            "(?:($a0)|($a1))$q"
+        } else if kind == 4 {
+            let a0 = atoms[rng_pick(mut seed, 16)]
+            let a1 = atoms[rng_pick(mut seed, 16)]
+            let anchor_l = if rng_pick(mut seed, 2) == 0 { "^" } else { "\\b" }
+            let anchor_r = if rng_pick(mut seed, 2) == 0 { "$" } else { "\\B" }
+            "$anchor_l$a0$a1$anchor_r"
+        } else if kind == 5 {
+            let a0 = atoms[rng_pick(mut seed, 16)]
+            let a1 = atoms[rng_pick(mut seed, 16)]
+            let neg = if rng_pick(mut seed, 2) == 0 { "=" } else { "!" }
+            "(?$neg$a0)$a1"
+        } else if kind == 6 {
+            let a0 = atoms[rng_pick(mut seed, 16)]
+            let a1 = atoms[rng_pick(mut seed, 16)]
+            let neg = if rng_pick(mut seed, 2) == 0 { "=" } else { "!" }
+            "(?<$neg$a0)$a1"
+        } else if kind == 7 {
+            let a0 = atoms[rng_pick(mut seed, 16)]
+            let a1 = atoms[rng_pick(mut seed, 16)]
+            "(?<g1>$a0)(?<g2>$a1)\\k<g1>"
+        } else if kind == 8 {
+            let a0 = atoms[rng_pick(mut seed, 16)]
+            let q0 = quants[rng_pick(mut seed, 8)]
+            let q1 = if rng_pick(mut seed, 2) == 0 { "*" } else { "{1,3}" }
+            "($a0$q0)$q1"
+        } else {
+            let a0 = atoms[rng_pick(mut seed, 24)]
+            let a1 = atoms[rng_pick(mut seed, 24)]
+            "($a0)$a1"
+        }
+
+        cases.push(DiffCase {
+            pattern: pat,
+            flags: flg.clone(),
+            input: inp.clone(),
+            start_u16,
+            global_loop: gl,
+        })
+    }
+    cases
+}
+
+test "R06: Dialect rewriter, engine routing, depth guard, and budget exhaustion" {
+    let r_dot = vein.rt.parse_and_rewrite_js_regexp(".", "u")
+    assert r_dot is .Ok(_)
+    if r_dot is .Ok(p) {
+        assert p.features.can_use_pike
+        assert p.rewritten == "[^\\n\\r\\x{2028}\\x{2029}]"
+    }
+
+    let r_dotall = vein.rt.parse_and_rewrite_js_regexp(".", "su")
+    assert r_dotall is .Ok(_)
+    if r_dotall is .Ok(p) {
+        assert p.features.can_use_pike
+        assert p.rewritten == "[\\x{00}-\\x{10FFFF}]"
+    }
+
+    let r_anchors = vein.rt.parse_and_rewrite_js_regexp("^abc$", "u")
+    assert r_anchors is .Ok(_)
+    if r_anchors is .Ok(p) {
+        assert p.features.can_use_pike
+        assert p.rewritten == "\\Aabc\\z"
+    }
+
+    let r_multi = vein.rt.parse_and_rewrite_js_regexp("^abc$", "mu")
+    assert r_multi is .Ok(_)
+    if r_multi is .Ok(p) {
+        assert !p.features.can_use_pike
+        assert p.features.has_multiline_anchor
+    }
+
+    let r_backref = vein.rt.parse_and_rewrite_js_regexp("(a|(b))\\2c", "u")
+    assert r_backref is .Ok(_)
+    if r_backref is .Ok(p) {
+        assert !p.features.can_use_pike
+        assert p.features.has_backref
+        assert p.num_captures == 2
+    }
+
+    let r_pike = vein.rt.compile_js_regexp("([a-z]+)-(\\d+)", "u")
+    assert r_pike is .Ok(_)
+    if r_pike is .Ok(re) {
+        assert re.uses_pike
+        assert re.num_captures == 2
+        let res = vein.rt.exec_js_regexp_at(mut re, b"xx foo-42 yy", 0)
+        assert res is .Match { .. }
+        if res is .Match { groups } {
+            assert groups.len() == 3
+            assert groups[0] == vein.rt.JsCaptureSpanU16 { matched: true, start_u16: 3, end_u16: 9 }
+            assert groups[1] == vein.rt.JsCaptureSpanU16 { matched: true, start_u16: 3, end_u16: 6 }
+            assert groups[2] == vein.rt.JsCaptureSpanU16 { matched: true, start_u16: 7, end_u16: 9 }
+        }
+    }
+
+    let deep_parens = std.bytes.Bytes.with_capacity(10002)
+    for _ in 0u64..5000 {
+        deep_parens.push_byte('(')
+    }
+    deep_parens.push_byte('a')
+    for _ in 0u64..5000 {
+        deep_parens.push_byte(')')
+    }
+    let deep_str = std.text.from_utf8_lossy(deep_parens.view_of())
+    assert vein.rt.parse_and_rewrite_js_regexp(deep_str, "u") is .Err(_)
+
+    let deep_brackets = std.bytes.Bytes.with_capacity(5002)
+    for _ in 0u64..5000 {
+        deep_brackets.push_byte('[')
+    }
+    deep_brackets.push_byte('a')
+    deep_brackets.push_byte(']')
+    let deep_bstr = std.text.from_utf8_lossy(deep_brackets.view_of())
+    assert vein.rt.parse_and_rewrite_js_regexp(deep_bstr, "u") is .Ok(_)
+
+    let unclosed_brackets = std.bytes.Bytes.with_capacity(5001)
+    for _ in 0u64..5000 {
+        unclosed_brackets.push_byte('[')
+    }
+    let unclosed_bstr = std.text.from_utf8_lossy(unclosed_brackets.view_of())
+    assert vein.rt.parse_and_rewrite_js_regexp(unclosed_bstr, "u") is .Err(_)
+
+    let redos = vein.rt.compile_js_regexp("(a+)+b", "u")
+    assert redos is .Ok(_)
+    if redos is .Ok(re) {
+        let res = vein.rt.exec_js_regexp_at(mut re, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac", 0)
+        assert res is .BudgetExceeded
+    }
+}
+
+test "R06: Persistent C-ABI handle table slot reuse and STRESS_MOVE_ALL GC safety" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(4096, 4096, 128, true))
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let tbl = vein.rt.js_regex_table_new()
+        assert tbl != 0
+        defer vein.rt.js_regex_table_free(tbl)
+
+        let h1 = vein.rt.js_regex_compile_str(mut ctx, tbl, "(a|(b))\\2c", "u")
+        let h2 = vein.rt.js_regex_compile_str(mut ctx, tbl, "[a-z]+", "giu")
+        assert h1 == 1
+        assert h2 == 2
+        assert vein.rt.js_regex_table_live_count(tbl) == 2
+        assert vein.rt.js_regex_group_count(tbl, h1) == 2
+        assert vein.rt.js_regex_flags_mask(tbl, h2) == (vein.rt.REGEXP_FLAG_G | vein.rt.REGEXP_FLAG_I | vein.rt.REGEXP_FLAG_U)
+        assert !vein.rt.js_regex_uses_pike(tbl, h1)
+        assert vein.rt.js_regex_uses_pike(tbl, h2)
+
+        assert vein.rt.js_regex_free(tbl, h1)
+        assert !vein.rt.js_regex_free(tbl, h1)
+        assert vein.rt.js_regex_table_live_count(tbl) == 1
+
+        let h3 = vein.rt.js_regex_compile_str(mut ctx, tbl, "(?:(a)|(b))+", "u")
+        assert h3 == h1
+        assert vein.rt.js_regex_table_live_count(tbl) == 2
+
+        let bad = vein.rt.js_regex_compile_str(mut ctx, tbl, "\\a", "u")
+        assert bad == 0
+        assert ctx.exc_has == 1
+        assert ctx.last_err_kind == vein.rt.ERR_SYNTAX_REGEXP
+        vein.rt.clear_error(mut ctx)
+
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 2) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_str = vein.abi.RootIdx { raw: base }
+        let .Some(sid) = vein.rt.alloc_usv_string(mut ctx, b"ab") else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_str, vein.abi.Val.from_obj(sid))
+
+        let res = vein.rt.js_regex_exec_at_rooted(mut ctx, tbl, h3, r_str, 0)
+        assert ctx.exc_has == 0
+        let .Some(arr_id) = res.as_obj() else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, arr_id) == 6
+        assert vein.rt.array_get(ctx, arr_id, 0) == vein.abi.box_f64(0.0)
+        assert vein.rt.array_get(ctx, arr_id, 1) == vein.abi.box_f64(2.0)
+        assert vein.rt.array_get(ctx, arr_id, 2) == vein.abi.box_f64(-1.0)
+        assert vein.rt.array_get(ctx, arr_id, 3) == vein.abi.box_f64(-1.0)
+        assert vein.rt.array_get(ctx, arr_id, 4) == vein.abi.box_f64(1.0)
+        assert vein.rt.array_get(ctx, arr_id, 5) == vein.abi.box_f64(2.0)
+
+        let h_redos = vein.rt.js_regex_compile_str(mut ctx, tbl, "(a+)+b", "u")
+        assert h_redos != 0
+        let .Some(rid) = vein.rt.alloc_usv_string(mut ctx, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_str, vein.abi.Val.from_obj(rid))
+        let r_budget = vein.rt.js_regex_exec_at_rooted(mut ctx, tbl, h_redos, r_str, 0)
+        assert r_budget == vein.abi.Val.undefined()
+        assert ctx.exc_has == 1
+        assert ctx.last_err_kind == vein.rt.ERR_RANGE_REGEXP_BUDGET
+        vein.rt.clear_error(mut ctx)
+
+        let .Some(emoji_id) = vein.rt.alloc_usv_string(mut ctx, b"a\xf0\x9f\x98\x80b") else {
+            assert false
+            return
+        }
+        assert vein.rt.js_advance_string_index_utf16(ctx, emoji_id, 0, true) == 1
+        assert vein.rt.js_advance_string_index_utf16(ctx, emoji_id, 1, true) == 3
+        assert vein.rt.js_advance_string_index_utf16(ctx, emoji_id, 2, true) == 3
+        assert vein.rt.js_advance_string_index_utf16(ctx, emoji_id, 3, true) == 4
+        assert vein.rt.js_advance_string_index_utf16(ctx, emoji_id, 4, true) == 5
+        assert vein.rt.js_advance_string_index_utf16(ctx, emoji_id, 1, false) == 2
+    }
+}
+
+test "R06: Mandatory discriminating suite + 520 structured JS /u differential cases vs Node under STRESS_MOVE_ALL" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let cases = build_r06_mandatory_cases()
+        let extra = gen_structured_cases(520)
+        for i in 0u64..extra.len() {
+            let e = extra[i]
+            cases.push(DiffCase {
+                pattern: e.pattern.clone(),
+                flags: e.flags.clone(),
+                input: e.input.clone(),
+                start_u16: e.start_u16,
+                global_loop: e.global_loop,
+            })
+        }
+        assert cases.len() >= 600
+
+        let node_res = run_node_batch(cases.view_of())
+        let expected = match node_res {
+            .Ok(lines) => lines,
+            .Err(msg) => {
+                dbg(msg)
+                assert false
+                return
+            }
+        }
+        assert expected.len() == cases.len()
+
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(8192, 4096, 128, true))
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let tbl = vein.rt.js_regex_table_new()
+        assert tbl != 0
+        defer vein.rt.js_regex_table_free(tbl)
+
+        let mismatches: u64 = 0
+        for i in 0u64..cases.len() {
+            let got = eval_vein_case(mut ctx, tbl, cases[i])
+            let want = expected[i]
+            if got != want {
+                if mismatches < 10 {
+                    dbg("MISMATCH #$i pat=${cases[i].pattern} flags=${cases[i].flags} start=${cases[i].start_u16} gl=${cases[i].global_loop} got=$got want=$want")
+                }
+                mismatches += 1
+            }
+        }
+        assert mismatches == 0
+        assert vein.rt.js_regex_table_live_count(tbl) == 0
+    }
+}
