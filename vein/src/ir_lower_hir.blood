@@ -2587,6 +2587,25 @@ priv fn mangle_prop_name(name: str) -> str {
     name.clone()
 }
 
+priv fn mangle_private_prop(class_id: ClassId, name: str) -> str {
+    if name.starts_with("#") {
+        let out = std.text.from_utf8_lossy([2u8])
+        out.push("#c${class_id.raw}:")
+        out.push(name)
+        return out
+    }
+    name.clone()
+}
+
+priv fn mangle_member_in_state(st: FnLowerState, name: str) -> str {
+    if name.starts_with("#") {
+        if st.class_ctx is .Some(cc) {
+            return mangle_private_prop(cc.class_id, name)
+        }
+    }
+    mangle_prop_name(name)
+}
+
 @derive(Eq)
 priv enum VarStorage {
     LocalReg { reg: RegId, is_const: bool, is_tdz: bool }
@@ -2691,6 +2710,7 @@ priv struct ProgramLowerer {
     pub mod_metas: Vec<ModMeta>
     pub next_label_id: u32
     pub class_field_counts: std.Map<str, Vec<str>>
+    pub class_ids: std.Map<str, ClassId>
 }
 
 priv struct FnLowerState {
@@ -3795,6 +3815,7 @@ priv fn emit_class_inst_fields_init(
     mut pl: ProgramLowerer,
     mut st: FnLowerState,
     this_reg: RegId,
+    class_id: ClassId,
     fields: Vec<vein.fe.HirClassMember>,
 ) {
     for f in fields {
@@ -3803,7 +3824,12 @@ priv fn emit_class_inst_fields_init(
         } else {
             mb_const_undef(mut pl.prog, mut st.b)
         }
-        let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(f.name))
+        let mangled = if f.kind == .PrivateField {
+            mangle_private_prop(class_id, f.name)
+        } else {
+            mangle_prop_name(f.name)
+        }
+        let rk = mb_const_str(mut pl.prog, mut st.b, mangled)
         mb_emit(mut pl.prog, st.b, .DefineDataProp {
             obj: this_reg,
             key: rk,
@@ -3825,7 +3851,7 @@ priv fn lower_destructure_assign_expr(
         .Ident { name } => fn_write_var(mut pl, mut st, name, val_reg, false),
         .Member { object, prop, .. } => {
             let ro = lower_expr(mut pl, mut st, object)
-            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_member_in_state(st, prop))
             mb_emit(mut pl.prog, st.b, .SetProp { obj: ro, key: rk, val: val_reg })
         }
         .Index { object, index, .. } => {
@@ -4031,8 +4057,10 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
             r_arr
         }
         .ObjectLit { props } => {
+            let r_op = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .GetRealmProto { dst: r_op, kind: .Object })
             let r_obj = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .NewObject { dst: r_obj, proto: .None, sealed_builtin: false })
+            mb_emit(mut pl.prog, st.b, .NewObject { dst: r_obj, proto: .Some(r_op), sealed_builtin: false })
             for pr in props {
                 if pr.is_spread {
                     let r_src = lower_expr(mut pl, mut st, pr.value)
@@ -4124,7 +4152,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 return dst
             }
             let r_obj = lower_expr(mut pl, mut st, object)
-            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_member_in_state(st, prop))
             if optional {
                 let r_dst = mb_const_undef(mut pl.prog, mut st.b)
                 let rn = mb_const_null(mut pl.prog, mut st.b)
@@ -4236,7 +4264,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "Super constructor may only be called once")
                     mb_switch_block(mut st.b, b_sup_ok)
                     mb_emit(mut pl.prog, st.b, .Copy { dst: cc.this_slot_reg, src: r_ret })
-                    emit_class_inst_fields_init(mut pl, mut st, cc.this_slot_reg, cc.inst_fields)
+                    emit_class_inst_fields_init(mut pl, mut st, cc.this_slot_reg, cc.class_id, cc.inst_fields)
                     return cc.this_slot_reg
                 }
                 mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "super() called outside derived constructor")
@@ -4292,11 +4320,11 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                             let b_done = mb_new_block(mut pl.prog, st.b)
                             mb_term(mut pl.prog, mut st.b, .Branch { cond: r_nu, then_block: b_done, else_block: b_go })
                             mb_switch_block(mut st.b, b_go)
-                            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+                            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_member_in_state(st, prop))
                             mb_emit(mut pl.prog, st.b, .GetProp { dst: r_fn, obj: r_this, key: rk })
                             obj_opt_short = .Some((r_dst_opt, b_done))
                         } else {
-                            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+                            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_member_in_state(st, prop))
                             mb_emit(mut pl.prog, st.b, .GetProp { dst: r_fn, obj: r_this, key: rk })
                         }
                     }
@@ -4653,7 +4681,7 @@ priv fn lower_update_expr(
         }
         .Member { object, prop, .. } => {
             let ro = lower_expr(mut pl, mut st, object)
-            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_member_in_state(st, prop))
             let r_old = mb_alloc_reg(mut pl.prog, mut st.b)
             mb_emit(mut pl.prog, st.b, .GetProp { dst: r_old, obj: ro, key: rk })
             let r_num = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -4696,6 +4724,39 @@ priv fn async_reload_reg(mut pl: ProgramLowerer, mut st: FnLowerState, sl_opt: O
     let out = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .EnvLoad { dst: out, env: actx.state_env_reg, depth: 0, slot: sl })
     out
+}
+
+priv fn detect_top_level_builtin_proto_patch(
+    pl: ProgramLowerer,
+    st: FnLowerState,
+    object_eid: vein.fe.ExprId,
+) -> Option<RealmProtoKind> {
+    if st.scopes.len() > 0 {
+        return .None
+    }
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let .Member { object: base_e, prop, optional } = pm.exprs[object_eid.idx.to_u64()] else {
+        return .None
+    }
+    if optional || prop != "prototype" {
+        return .None
+    }
+    let .Ident { name } = pm.exprs[base_e.idx.to_u64()] else {
+        return .None
+    }
+    let mm = pl.mod_metas[st.mod_idx.to_u64()]
+    if mm.esm_slots.contains(name) || mm.imports.contains(name) {
+        return .None
+    }
+    if name == "Object" {
+        .Some(.Object)
+    } else if name == "Array" {
+        .Some(.Array)
+    } else if name == "String" {
+        .Some(.String)
+    } else {
+        .None
+    }
 }
 
 priv fn lower_assign_expr(
@@ -4779,14 +4840,19 @@ priv fn lower_assign_expr(
                 return rv
             }
             let ro = lower_expr(mut pl, mut st, object)
-            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_member_in_state(st, prop))
+            let proto_patch_kind = detect_top_level_builtin_proto_patch(pl, st, object)
             if op == .Assign {
                 let sl_o = async_spill_reg(mut pl, mut st, ro)
                 let sl_k = async_spill_reg(mut pl, mut st, rk)
                 let rv = lower_expr(mut pl, mut st, value)
                 let ro2 = async_reload_reg(mut pl, mut st, sl_o, ro)
                 let rk2 = async_reload_reg(mut pl, mut st, sl_k, rk)
-                mb_emit(mut pl.prog, st.b, .SetProp { obj: ro2, key: rk2, val: rv })
+                if proto_patch_kind is .Some(rpk) {
+                    mb_emit(mut pl.prog, st.b, .PatchRealmProto { kind: rpk, obj: ro2, key: rk2, val: rv })
+                } else {
+                    mb_emit(mut pl.prog, st.b, .SetProp { obj: ro2, key: rk2, val: rv })
+                }
                 return rv
             }
             let r_cur = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -4808,7 +4874,11 @@ priv fn lower_assign_expr(
                 }
                 mb_switch_block(mut st.b, b_rhs)
                 let rv = lower_expr(mut pl, mut st, value)
-                mb_emit(mut pl.prog, st.b, .SetProp { obj: ro, key: rk, val: rv })
+                if proto_patch_kind is .Some(rpk) {
+                    mb_emit(mut pl.prog, st.b, .PatchRealmProto { kind: rpk, obj: ro, key: rk, val: rv })
+                } else {
+                    mb_emit(mut pl.prog, st.b, .SetProp { obj: ro, key: rk, val: rv })
+                }
                 mb_emit(mut pl.prog, st.b, .Copy { dst: r_dst, src: rv })
                 mb_term(mut pl.prog, mut st.b, .Jump { target: b_done })
                 mb_switch_block(mut st.b, b_done)
@@ -4824,7 +4894,11 @@ priv fn lower_assign_expr(
             let mop = map_assign_binop(op) ?? MirBinOp.Add
             let r_res = mb_alloc_reg(mut pl.prog, mut st.b)
             mb_emit(mut pl.prog, st.b, .BinOp { dst: r_res, op: mop, lhs: r_cur2, rhs: rv })
-            mb_emit(mut pl.prog, st.b, .SetProp { obj: ro2, key: rk2, val: r_res })
+            if proto_patch_kind is .Some(rpk) {
+                mb_emit(mut pl.prog, st.b, .PatchRealmProto { kind: rpk, obj: ro2, key: rk2, val: r_res })
+            } else {
+                mb_emit(mut pl.prog, st.b, .SetProp { obj: ro2, key: rk2, val: r_res })
+            }
             r_res
         }
         .Index { object, index, .. } => {
@@ -5144,7 +5218,7 @@ priv fn lower_hir_fn(
 
     if is_base_ctor {
         if f_st.class_ctx is .Some(cc) {
-            emit_class_inst_fields_init(mut pl, mut f_st, cc.this_slot_reg, cc.inst_fields)
+            emit_class_inst_fields_init(mut pl, mut f_st, cc.this_slot_reg, cc.class_id, cc.inst_fields)
         }
     }
 
@@ -5427,6 +5501,13 @@ priv fn lower_class_decl(
     }
     let cname = if cd.name.len() > 0 { cd.name.clone() } else { "<class>" }
     let sealed = !cd.is_dynamic
+    let parent_cid: Option<ClassId> = if cd.super_name is .Some(sn) {
+        pl.class_ids.lookup_str(sn)
+    } else {
+        .None
+    }
+    let has_unknown_super = cd.super_name is .Some(_) && parent_cid is .None
+    let next_class_id = ClassId { raw: pl.prog.classes.len().to_u32() }
     let field_names: Vec<str> = []
     if cd.super_name is .Some(sn) {
         if pl.class_field_counts.lookup_str(sn) is .Some(pfields) {
@@ -5436,7 +5517,11 @@ priv fn lower_class_decl(
     let inst_fields: Vec<vein.fe.HirClassMember> = []
     for m in cd.members {
         if !m.is_static && (m.kind == .Field || m.kind == .PrivateField) {
-            let mn = mangle_prop_name(m.name)
+            let mn = if m.kind == .PrivateField {
+                mangle_private_prop(next_class_id, m.name)
+            } else {
+                mangle_prop_name(m.name)
+            }
             let dup = for ex in field_names { if ex == mn { break true } } else { false }
             if !dup { field_names.push(mn) }
             inst_fields.push(m.clone())
@@ -5448,7 +5533,12 @@ priv fn lower_class_decl(
         pl.class_field_counts.insert(cd.name.clone(), move fc_copy)
     }
     let slot_count = field_names.len().to_u32()
-    let class_id = pl.prog.add_class(cname, .None, sealed, field_names)
+    let class_id = pl.prog.add_class(cname, parent_cid, sealed, field_names)
+    pl.prog.classes[class_id.raw.to_u64()].is_factory = st.scopes.len() > 0
+    pl.prog.classes[class_id.raw.to_u64()].has_unknown_super = has_unknown_super
+    if cd.name.len() > 0 && st.scopes.len() == 0 {
+        pl.class_ids.insert(cd.name.clone(), class_id)
+    }
 
     let super_ctor_opt: Option<RegId> = if cd.super_name is .Some(sn) {
         .Some(fn_read_var(mut pl, mut st, sn, false))
@@ -5559,7 +5649,7 @@ priv fn lower_class_decl(
                 this_reg: .Some(r_ret),
                 in_class_ctor_base: false,
             }
-            emit_class_inst_fields_init(mut pl, mut tmp_st, r_ret, inst_fields)
+            emit_class_inst_fields_init(mut pl, mut tmp_st, r_ret, class_id, inst_fields)
             let b_mk = mb_new_block(mut pl.prog, tmp_st.b)
             let b_ret = mb_new_block(mut pl.prog, tmp_st.b)
             mb_term(mut pl.prog, mut tmp_st.b, .Branch { cond: r_is_outer, then_block: b_mk, else_block: b_ret })
@@ -5584,7 +5674,7 @@ priv fn lower_class_decl(
                 this_reg: .Some(r_inst),
                 in_class_ctor_base: true,
             }
-            emit_class_inst_fields_init(mut pl, mut tmp_st, r_inst, inst_fields)
+            emit_class_inst_fields_init(mut pl, mut tmp_st, r_inst, class_id, inst_fields)
             let b_mk = mb_new_block(mut pl.prog, tmp_st.b)
             let b_ret = mb_new_block(mut pl.prog, tmp_st.b)
             mb_term(mut pl.prog, mut tmp_st.b, .Branch { cond: r_is_outer, then_block: b_mk, else_block: b_ret })
@@ -5597,6 +5687,7 @@ priv fn lower_class_decl(
         }
     }
 
+    pl.prog.classes[class_id.raw.to_u64()].ctor_fn = .Some(ctor_fn_id)
     let r_ctor = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_ctor, fn_id: ctor_fn_id, env: .Some(r_cenv) })
     let r_true_cls = mb_const_bool(mut pl.prog, mut st.b, true)
@@ -5633,6 +5724,13 @@ priv fn lower_class_decl(
                 is_outer_reg: .None,
             }
             let m_fn_id = lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move bm, r_me, mfd, .Some(cc))
+            let mname_sid = pl.prog.intern_str(mangle_prop_name(m.name))
+            pl.prog.classes[class_id.raw.to_u64()].methods.push(MirClassMethod {
+                name: mname_sid,
+                fn_id: m_fn_id,
+                is_accessor: m.kind == .Getter || m.kind == .Setter,
+                is_static: m.is_static,
+            })
             let r_mcls = mb_alloc_reg(mut pl.prog, mut st.b)
             mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_mcls, fn_id: m_fn_id, env: .Some(r_cenv) })
             if m.kind == .Getter {
@@ -5819,7 +5917,7 @@ priv fn lower_hir_fn_with_builder(
 
     if is_base_ctor {
         if f_st.class_ctx is .Some(cc) {
-            emit_class_inst_fields_init(mut pl, mut f_st, cc.this_slot_reg, cc.inst_fields)
+            emit_class_inst_fields_init(mut pl, mut f_st, cc.this_slot_reg, cc.class_id, cc.inst_fields)
         }
     }
 
@@ -7006,6 +7104,7 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
         mod_metas,
         next_label_id: 1,
         class_field_counts: std.Map.new<str, Vec<str>>(),
+        class_ids: std.Map.new<str, ClassId>(),
     }
 
     let hoist_fns: Vec<Option<FnId>> = []

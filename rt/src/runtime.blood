@@ -1154,6 +1154,73 @@ pub fn array_set(mut ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32, val: vei
     true
 }
 
+/// Allocates an immutable UTF-8 `JsString` inside `[2 .. static_end_id)` before `seal_static_region`,
+/// pre-building the 64B UTF-16 checkpoint side-table in static memory for non-ASCII literals `>= 64 B` (§3.5.1).
+/// Returns `.None` without raising an error if the static region is sealed or full.
+pub fn alloc_static_string(mut ctx: vein.abi.VmCtx, utf8: [u8], utf16_len: u32) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    let side = load_side(ctx)
+    if side.static_sealed != 0 {
+        return .None
+    }
+    let byte_len = utf8.len()
+    if byte_len > (std.u32.MAX.to_u64()) || (utf16_len.to_u64()) > byte_len {
+        return .None
+    }
+    let payload_words = (byte_len + 7) >> 3
+    let str_words = 2 + payload_words
+
+    let cps: Vec<u64> = if byte_len >= (UTF8_CHECKPOINT_STRIDE.to_u64()) && byte_len != utf16_len.to_u64() {
+        build_utf16_checkpoints(utf8)
+    } else {
+        []
+    }
+    let cp_words = if cps.len() > 0 { 2 + cps.len() } else { 0u64 }
+    if (side.static_top_id.to_u64()) + str_words + cp_words > (ctx.static_end_id.to_u64()) {
+        return .None
+    }
+
+    let cp_id_raw: u32 = 0
+    if cps.len() > 0 {
+        let cp_id = vein.abi.ObjId { raw: side.static_top_id }
+        side.static_top_id += cp_words.to_u32()
+        let cp_hdr = vein.abi.HeapHeader.make(
+            vein.abi.KIND_STRING,
+            vein.abi.OBJ_FLAG_INIT_DONE | vein.abi.OBJ_FLAG_SEALED_BUILTIN,
+            1,
+            (cps.len() * 8).to_u32(),
+            vein.abi.pack_u32_pair(cps.len().to_u32(), 0),
+        )
+        raw_write_header(ctx.heap_base, cp_id, cp_hdr)
+        let cp_addr = vein.abi.cage_addr(ctx.heap_base, cp_id)
+        for ci in 0u64..cps.len() {
+            raw_write_u64(cp_addr, 2 + ci, cps[ci])
+        }
+        cp_id_raw = cp_id.raw
+    }
+
+    let id = vein.abi.ObjId { raw: side.static_top_id }
+    side.static_top_id += str_words.to_u32()
+    store_side(ctx, side)
+
+    let hdr = vein.abi.HeapHeader.make(
+        vein.abi.KIND_STRING,
+        vein.abi.OBJ_FLAG_INIT_DONE | vein.abi.OBJ_FLAG_SEALED_BUILTIN,
+        0,
+        byte_len.to_u32(),
+        vein.abi.pack_u32_pair(utf16_len, cp_id_raw),
+    )
+    raw_write_header(ctx.heap_base, id, hdr)
+    let addr = vein.abi.cage_addr(ctx.heap_base, id)
+    if payload_words > 0 {
+        raw_write_u64(addr, 1 + payload_words, 0)
+    }
+    let payload_addr = addr + 16
+    for i in 0u64..byte_len {
+        raw_write_u8(payload_addr, i, utf8[i])
+    }
+    .Some(id)
+}
+
 /// Allocates a UTF-8 `JsString` in the cage, storing `byte_len` in the header and `utf16_len` in `meta_word`.
 pub fn alloc_string(mut ctx: vein.abi.VmCtx, utf8: [u8], utf16_len: u32) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
     let byte_len = utf8.len()
