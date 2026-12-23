@@ -1,0 +1,1235 @@
+namespace vein.rt
+
+/// Default HTTP loop IPv4 loopback address (`127.0.0.1` in host byte order).
+pub const HTTP_LOOPBACK_IPV4: u32 = 0x7f00_0001
+
+/// Transport policy for `http_fetch_rooted` (`allow_http`, `allow_private_ips`, `timeout_ms`).
+@derive(Copy, Eq)
+pub struct HttpFetchPolicy {
+    pub allow_http: bool = false
+    pub allow_private_ips: bool = false
+    pub timeout_ms: u64 = 10_000
+}
+
+priv const DEFAULT_COMPRESS_MAX_OUT: u64 = 67_108_864
+priv const DEFAULT_HTTP_MAX_BODY: u64 = 8_388_608
+priv const MAX_JS_TIME_MS: i64 = 8_640_000_000_000_000
+
+priv linear struct ManagedHttpConn {
+    pub fd: std.os.Fd
+}
+
+priv linear struct ManagedHttpServer {
+    pub listener: std.os.Fd
+    pub port: u16
+    pub next_req_id: u64
+    pub conns: Map<u64, u64>
+}
+
+priv fn io_ext_set_js_error(mut ctx: vein.abi.VmCtx, msg: str) needs { SysMem, std.Unsafe } {
+    if ctx.heap_base != 0 {
+        let raw = std.bytes.of_str(msg)
+        if alloc_usv_string(mut ctx, raw.view_of()) is .Some(sid) {
+            set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(sid))
+            return
+        }
+    }
+    set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.undefined())
+}
+
+priv fn io_ext_require_string(
+    mut ctx: vein.abi.VmCtx,
+    root: vein.abi.RootIdx,
+) -> Option<str> needs { SysMem, std.Unsafe } {
+    if ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let .Some(obj_id) = root_get(ctx, root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    if obj_id.raw == 0 || raw_read_header(ctx.heap_base, obj_id).kind() != vein.abi.KIND_STRING {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let bytes = string_copy_utf8(ctx, obj_id)
+    try { .Some(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => {
+            io_ext_set_js_error(mut ctx, "IoError: invalid UTF-8 string")
+            .None
+        }
+    }
+}
+
+priv fn io_ext_extract_bytes_rooted(
+    mut ctx: vein.abi.VmCtx,
+    root: vein.abi.RootIdx,
+) -> Option<Vec<u8>> needs { SysMem, std.Unsafe } {
+    if ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let .Some(obj_id) = root_get(ctx, root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    if obj_id.raw == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() == vein.abi.KIND_STRING {
+        return .Some(string_copy_utf8(ctx, obj_id))
+    }
+    if hdr.kind() == vein.abi.KIND_ARRAY_BUFFER || hdr.kind() == vein.abi.KIND_TYPED_VIEW {
+        let .Some(bytes) = sqlite_extract_js_bytes(ctx, obj_id) else {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            return .None
+        }
+        return .Some(move bytes)
+    }
+    set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+    .None
+}
+
+priv fn io_ext_alloc_u8_view(
+    mut ctx: vein.abi.VmCtx,
+    bytes: [u8],
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+    let r_buf = vein.abi.RootIdx { raw: base }
+    let blen = bytes.len()
+    let .Some(buf_id) = alloc_array_buffer(mut ctx, blen) else {
+        return .None
+    }
+    root_set(ctx, r_buf, vein.abi.Val.from_obj(buf_id))
+    if blen > 0 {
+        let .Some(tbls) = slab_tables_read(ctx) else {
+            return .None
+        }
+        let hdr = raw_read_header(ctx.heap_base, buf_id)
+        let idx = hdr.aux_len().to_u64()
+        if idx >= tbls.slabs.len {
+            return .None
+        }
+        let rec = tbls.slabs.get_at(idx)
+        for i in 0u64..blen {
+            raw_write_u8(rec.raw_ptr, i, bytes[i])
+        }
+    }
+    alloc_typed_view(mut ctx, r_buf, 0, blen, vein.abi.VIEW_ELEM_U8)
+}
+
+priv fn io_ext_set_prop_str(
+    mut ctx: vein.abi.VmCtx,
+    obj_root: vein.abi.RootIdx,
+    key_name: str,
+    val_str: str,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else {
+        return false
+    }
+    defer frame_leave(mut ctx, base)
+    let r_k = vein.abi.RootIdx { raw: base }
+    let r_v = vein.abi.RootIdx { raw: base + 1 }
+    let kb = std.bytes.of_str(key_name)
+    let .Some(kid) = alloc_usv_string(mut ctx, kb.view_of()) else {
+        return false
+    }
+    root_set(ctx, r_k, vein.abi.Val.from_obj(kid))
+    let vb = std.bytes.of_str(val_str)
+    let .Some(vid) = alloc_usv_string(mut ctx, vb.view_of()) else {
+        return false
+    }
+    root_set(ctx, r_v, vein.abi.Val.from_obj(vid))
+    js_prop_set_data_rooted(mut ctx, obj_root, false, r_k, r_v)
+}
+
+priv fn io_ext_set_prop_val(
+    mut ctx: vein.abi.VmCtx,
+    obj_root: vein.abi.RootIdx,
+    key_name: str,
+    val_root: vein.abi.RootIdx,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+        return false
+    }
+    defer frame_leave(mut ctx, base)
+    let r_k = vein.abi.RootIdx { raw: base }
+    let kb = std.bytes.of_str(key_name)
+    let .Some(kid) = alloc_usv_string(mut ctx, kb.view_of()) else {
+        return false
+    }
+    root_set(ctx, r_k, vein.abi.Val.from_obj(kid))
+    js_prop_set_data_rooted(mut ctx, obj_root, false, r_k, val_root)
+}
+
+priv fn io_ext_set_prop_prim(
+    mut ctx: vein.abi.VmCtx,
+    obj_root: vein.abi.RootIdx,
+    key_name: str,
+    v: vein.abi.Val,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+        return false
+    }
+    defer frame_leave(mut ctx, base)
+    let r_v = vein.abi.RootIdx { raw: base }
+    root_set(ctx, r_v, v)
+    io_ext_set_prop_val(mut ctx, obj_root, key_name, r_v)
+}
+
+/// Returns current wall-clock Unix epoch time in milliseconds (`NoGC`).
+pub fn clock_now_ms() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000i64)
+}
+
+/// Returns current monotonic clock reading in nanoseconds (`NoGC`).
+pub fn clock_monotonic_ns() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now()
+}
+
+/// Creates a `std.hot`-cached UTC `time.TimeZone` handle (`NoGC`).
+pub fn tz_utc() -> u64 {
+    match std.hot.try_box_new<time.TimeZone>(move time.TimeZone.utc()) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Creates a `std.hot`-cached fixed-offset `time.TimeZone` handle (`NoGC`).
+pub fn tz_fixed(offset_secs: i32, abbrev: str) -> u64 {
+    match std.hot.try_box_new<time.TimeZone>(move time.TimeZone.fixed(offset_secs, abbrev)) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Creates a `std.hot`-cached fixed-offset `time.TimeZone` handle from a rooted `KIND_STRING` abbrev (`MayGC`).
+pub fn tz_fixed_rooted(
+    mut ctx: vein.abi.VmCtx,
+    offset_secs: i32,
+    abbrev_root: vein.abi.RootIdx,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let .Some(abbrev) = io_ext_require_string(mut ctx, abbrev_root) else {
+        return 0
+    }
+    tz_fixed(offset_secs, abbrev)
+}
+
+/// Parses RFC 8536 / 9636 TZif bytes into a `std.hot`-cached `time.TimeZone` handle (`NoGC`).
+pub fn tz_parse_tzif(bytes: [u8]) -> u64 {
+    let parsed: Option<time.TimeZone> = try { .Some(time.TimeZone.parse(bytes)?) } catch {
+        time.TzError { .. } => .None,
+    }
+    let .Some(tz) = move parsed else {
+        return 0
+    }
+    match std.hot.try_box_new<time.TimeZone>(move tz) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Parses TZif bytes from a rooted `ArrayBuffer` or `TypedView` into a `time.TimeZone` handle (`MayGC`).
+pub fn tz_parse_tzif_rooted(
+    mut ctx: vein.abi.VmCtx,
+    bytes_root: vein.abi.RootIdx,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let .Some(bytes) = io_ext_extract_bytes_rooted(mut ctx, bytes_root) else {
+        return 0
+    }
+    let h = tz_parse_tzif(bytes.view_of())
+    if h == 0 {
+        io_ext_set_js_error(mut ctx, "TimeError: invalid TZif payload")
+    }
+    h
+}
+
+/// Loads a named IANA time zone from system zoneinfo into a `std.hot`-cached `time.TimeZone` handle (`NoGC`).
+pub fn tz_load_system(zone_name: str) -> u64 needs { std.sys.Fs } {
+    let loaded: Option<time.TimeZone> = try { .Some(time.load_system(zone_name)?) } catch {
+        time.TzError { .. } => .None,
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(tz) = move loaded else {
+        return 0
+    }
+    match std.hot.try_box_new<time.TimeZone>(move tz) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Loads a named IANA time zone from a rooted `KIND_STRING` (`MayGC`).
+pub fn tz_load_system_rooted(
+    mut ctx: vein.abi.VmCtx,
+    zone_root: vein.abi.RootIdx,
+) -> u64 needs { std.sys.Fs, SysMem, std.Unsafe } {
+    let .Some(name) = io_ext_require_string(mut ctx, zone_root) else {
+        return 0
+    }
+    let h = tz_load_system(name)
+    if h == 0 {
+        io_ext_set_js_error(mut ctx, "TimeError: failed to load system timezone")
+    }
+    h
+}
+
+/// Frees a `std.hot`-cached `time.TimeZone` handle (`NoGC`).
+pub fn tz_free(tz_handle: u64) -> bool {
+    if tz_handle == 0 {
+        return false
+    }
+    std.hot.try_box_drop<time.TimeZone>(tz_handle)
+}
+
+/// Returns the UTC offset in seconds for `tz_handle` at `unix_secs`, or `i64.MIN` on invalid handle (`NoGC`).
+pub fn tz_offset_at(tz_handle: u64, unix_secs: i64) -> i64 {
+    if tz_handle == 0 {
+        return std.i64.MIN
+    }
+    std.hot.try_with_box<time.TimeZone, i64>(tz_handle, |tz| tz.offset_at(unix_secs).offset_secs.to_i64())
+        ?? std.i64.MIN
+}
+
+priv fn push_2digits(mut s: str, v: u64) {
+    let d0 = (48u64 + ((v / 10u64) % 10u64)).to_u8()
+    let d1 = (48u64 + (v % 10u64)).to_u8()
+    let b: [u8; 2] = [d0, d1]
+    if (try std.text.from_utf8_slice(b)) is .Ok(part) {
+        s.push(part)
+    }
+}
+
+priv fn push_3digits(mut s: str, v: u64) {
+    let d0 = (48u64 + ((v / 100u64) % 10u64)).to_u8()
+    let d1 = (48u64 + ((v / 10u64) % 10u64)).to_u8()
+    let d2 = (48u64 + (v % 10u64)).to_u8()
+    let b: [u8; 3] = [d0, d1, d2]
+    if (try std.text.from_utf8_slice(b)) is .Ok(part) {
+        s.push(part)
+    }
+}
+
+priv fn push_4digits(mut s: str, v: u64) {
+    let d0 = (48u64 + ((v / 1000u64) % 10u64)).to_u8()
+    let d1 = (48u64 + ((v / 100u64) % 10u64)).to_u8()
+    let d2 = (48u64 + ((v / 10u64) % 10u64)).to_u8()
+    let d3 = (48u64 + (v % 10u64)).to_u8()
+    let b: [u8; 4] = [d0, d1, d2, d3]
+    if (try std.text.from_utf8_slice(b)) is .Ok(part) {
+        s.push(part)
+    }
+}
+
+priv fn push_6digits(mut s: str, v: u64) {
+    let d0 = (48u64 + ((v / 100000u64) % 10u64)).to_u8()
+    let d1 = (48u64 + ((v / 10000u64) % 10u64)).to_u8()
+    let d2 = (48u64 + ((v / 1000u64) % 10u64)).to_u8()
+    let d3 = (48u64 + ((v / 100u64) % 10u64)).to_u8()
+    let d4 = (48u64 + ((v / 10u64) % 10u64)).to_u8()
+    let d5 = (48u64 + (v % 10u64)).to_u8()
+    let b: [u8; 6] = [d0, d1, d2, d3, d4, d5]
+    if (try std.text.from_utf8_slice(b)) is .Ok(part) {
+        s.push(part)
+    }
+}
+
+/// Formats `unix_ms` in `tz_handle` as ISO-8601 `YYYY-MM-DDTHH:MM:SS.sss(Z|±HH:MM)` (`MayGC`).
+pub fn tz_format_iso_at(
+    mut ctx: vein.abi.VmCtx,
+    tz_handle: u64,
+    unix_ms: i64,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if tz_handle == 0 || ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    if unix_ms < -MAX_JS_TIME_MS || unix_ms > MAX_JS_TIME_MS {
+        io_ext_set_js_error(mut ctx, "RangeError: Invalid time value")
+        return .None
+    }
+    let formatted = std.hot.try_with_box<time.TimeZone, str>(tz_handle, |tz| {
+        let unix_secs = std.i64.div_floor(unix_ms, 1000i64)
+        let ms_rem = (unix_ms - unix_secs * 1000i64).to_u64()
+        let info = tz.offset_at(unix_secs)
+        let off = info.offset_secs.to_i64()
+        let local_secs = unix_secs + off
+        let days = std.i64.div_floor(local_secs, 86_400i64)
+        let sec_of_day = (local_secs - days * 86_400i64).to_u64()
+        let date = std.time.civil_from_days(days)
+        let hour = sec_of_day / 3600u64
+        let minute = (sec_of_day % 3600u64) / 60u64
+        let second = sec_of_day % 60u64
+        let out: str = ""
+        if date.year < 0 {
+            out.push("-")
+            push_6digits(mut out, (-date.year).to_u64())
+        } else if date.year > 9999 {
+            out.push("+")
+            push_6digits(mut out, date.year.to_u64())
+        } else {
+            push_4digits(mut out, date.year.to_u64())
+        }
+        out.push("-")
+        push_2digits(mut out, date.month.to_u64())
+        out.push("-")
+        push_2digits(mut out, date.day.to_u64())
+        out.push("T")
+        push_2digits(mut out, hour)
+        out.push(":")
+        push_2digits(mut out, minute)
+        out.push(":")
+        push_2digits(mut out, second)
+        out.push(".")
+        push_3digits(mut out, ms_rem)
+        if off == 0 {
+            out.push("Z")
+        } else {
+            let abs_off = if off < 0 {
+                out.push("-")
+                (-off).to_u64()
+            } else {
+                out.push("+")
+                off.to_u64()
+            }
+            let hh = abs_off / 3600u64
+            let mm = (abs_off % 3600u64) / 60u64
+            push_2digits(mut out, hh)
+            out.push(":")
+            push_2digits(mut out, mm)
+        }
+        out
+    })
+    let .Some(iso) = formatted else {
+        io_ext_set_js_error(mut ctx, "TimeError: invalid timezone handle")
+        return .None
+    }
+    let raw = std.bytes.of_str(iso)
+    alloc_usv_string(mut ctx, raw.view_of())
+}
+
+/// Resolves wall-clock `local_unix_secs` in `tz_handle`, returning a rooted `SHAPE_DYN_OBJECT`
+/// `{ kind: "unique"|"ambiguous"|"gap", offsetSecs, laterOffsetSecs?, gapSecs? }` (`MayGC`).
+pub fn tz_resolve_local_rooted(
+    mut ctx: vein.abi.VmCtx,
+    tz_handle: u64,
+    local_unix_secs: i64,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if tz_handle == 0 || ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let res_opt = std.hot.try_with_box<time.TimeZone, time.LocalResolve>(tz_handle, |tz| {
+        tz.resolve_local(local_unix_secs)
+    })
+    let .Some(resolved) = res_opt else {
+        io_ext_set_js_error(mut ctx, "TimeError: invalid timezone handle")
+        return .None
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let .Some(oid) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_obj, vein.abi.Val.from_obj(oid))
+    match resolved {
+        .Unique(info) => {
+            if !io_ext_set_prop_str(mut ctx, r_obj, "kind", "unique") { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "offsetSecs", vein.abi.box_f64(info.offset_secs.to_f64())) { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "isDst", vein.abi.Val.bool_val(info.is_dst)) { return .None }
+            if !io_ext_set_prop_str(mut ctx, r_obj, "abbrev", info.abbrev) { return .None }
+        }
+        .Ambiguous { earlier, later } => {
+            if !io_ext_set_prop_str(mut ctx, r_obj, "kind", "ambiguous") { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "offsetSecs", vein.abi.box_f64(earlier.offset_secs.to_f64())) { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "laterOffsetSecs", vein.abi.box_f64(later.offset_secs.to_f64())) { return .None }
+            if !io_ext_set_prop_str(mut ctx, r_obj, "abbrev", earlier.abbrev) { return .None }
+        }
+        .Gap { before, after, gap_secs } => {
+            if !io_ext_set_prop_str(mut ctx, r_obj, "kind", "gap") { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "offsetSecs", vein.abi.box_f64(before.offset_secs.to_f64())) { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "afterOffsetSecs", vein.abi.box_f64(after.offset_secs.to_f64())) { return .None }
+            if !io_ext_set_prop_prim(mut ctx, r_obj, "gapSecs", vein.abi.box_f64(gap_secs.to_f64())) { return .None }
+        }
+    }
+    root_get(ctx, r_obj).as_obj()
+}
+
+/// Compresses a rooted `KIND_STRING` / `ArrayBuffer` / `TypedView` with RFC 1950 zlib framing (`MayGC`).
+pub fn zlib_compress_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    let out = std.compress.deflate.deflate_zlib(raw.view_of())
+    io_ext_alloc_u8_view(mut ctx, out.view_of())
+}
+
+/// Decompresses a rooted RFC 1950 zlib payload into a `Uint8Array` view (`MayGC`).
+pub fn zlib_decompress_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    let opts = std.compress.deflate.Options.default()
+    let dec: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate_zlib(raw.view_of(), opts)?) } catch {
+        e => {
+            let _ = e
+            .None
+        }
+    }
+    let .Some(out) = move dec else {
+        io_ext_set_js_error(mut ctx, "ZlibError: inflate_zlib failed")
+        return .None
+    }
+    io_ext_alloc_u8_view(mut ctx, out.view_of())
+}
+
+/// Compresses a rooted payload with raw RFC 1951 DEFLATE (`MayGC`).
+pub fn deflate_raw_compress_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    let out = std.compress.deflate.deflate(raw.view_of())
+    io_ext_alloc_u8_view(mut ctx, out.view_of())
+}
+
+/// Decompresses a rooted raw RFC 1951 DEFLATE payload into a `Uint8Array` view (`MayGC`).
+pub fn deflate_raw_decompress_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    let opts = std.compress.deflate.Options.default()
+    let dec: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate(raw.view_of(), opts)?) } catch {
+        e => {
+            let _ = e
+            .None
+        }
+    }
+    let .Some(out) = move dec else {
+        io_ext_set_js_error(mut ctx, "ZlibError: inflate raw failed")
+        return .None
+    }
+    io_ext_alloc_u8_view(mut ctx, out.view_of())
+}
+
+/// Compresses a rooted payload with RFC 1952 gzip framing (`MayGC`).
+pub fn gzip_compress_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    let out = std.compress.gzip.compress(raw.view_of())
+    io_ext_alloc_u8_view(mut ctx, out.view_of())
+}
+
+/// Decompresses a rooted RFC 1952 gzip payload into a `Uint8Array` view (`MayGC`).
+pub fn gzip_decompress_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    let dec: Option<Vec<u8>> = try {
+        .Some(std.compress.gzip.decompress(raw.view_of(), DEFAULT_COMPRESS_MAX_OUT)?)
+    } catch {
+        e => {
+            let _ = e
+            .None
+        }
+    }
+    let .Some(out) = move dec else {
+        io_ext_set_js_error(mut ctx, "ZlibError: gunzip failed")
+        return .None
+    }
+    io_ext_alloc_u8_view(mut ctx, out.view_of())
+}
+
+/// Copies a rooted `ArrayBuffer` or `TypedView` into a UTF-8 `KIND_STRING` (`MayGC`).
+pub fn bytes_to_utf8_string_rooted(
+    mut ctx: vein.abi.VmCtx,
+    input_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(raw) = io_ext_extract_bytes_rooted(mut ctx, input_root) else {
+        return .None
+    }
+    alloc_usv_string(mut ctx, raw.view_of())
+}
+
+priv fn parse_http_method_str(s: str) -> Option<http.Method> {
+    let u = std.text.upper(s.trim())
+    if u == "GET" { return .Some(http.Method.Get) }
+    if u == "POST" { return .Some(http.Method.Post) }
+    if u == "PUT" { return .Some(http.Method.Put) }
+    if u == "PATCH" { return .Some(http.Method.Patch) }
+    if u == "DELETE" { return .Some(http.Method.Delete) }
+    if u == "HEAD" { return .Some(http.Method.Head) }
+    if u == "OPTIONS" { return .Some(http.Method.Options) }
+    .None
+}
+
+priv fn build_client_request_rooted(
+    mut ctx: vein.abi.VmCtx,
+    method_root: vein.abi.RootIdx,
+    url_root: vein.abi.RootIdx,
+    content_type_root: Option<vein.abi.RootIdx>,
+    body_root: Option<vein.abi.RootIdx>,
+    timeout_ms: u64,
+) -> Option<http.ClientRequest> needs { SysMem, std.Unsafe } {
+    let .Some(method_str) = io_ext_require_string(mut ctx, method_root) else {
+        return .None
+    }
+    let .Some(method) = parse_http_method_str(method_str) else {
+        io_ext_set_js_error(mut ctx, "HttpError: unsupported HTTP method")
+        return .None
+    }
+    let .Some(url) = io_ext_require_string(mut ctx, url_root) else {
+        return .None
+    }
+    let req = http.ClientRequest.new(method, url)
+    if timeout_ms > 0 {
+        req = req.with_timeout(http.ClientTimeout {
+            connect_ms: timeout_ms,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+    }
+    if content_type_root is .Some(ct_root) {
+        let ctv = root_get(ctx, ct_root)
+        if ctv.bits != vein.abi.VAL_UNDEFINED_BITS && ctv.bits != vein.abi.VAL_NULL_BITS {
+            let .Some(ct) = io_ext_require_string(mut ctx, ct_root) else {
+                return .None
+            }
+            if ct.len() > 0 {
+                let with_hdr: Option<http.ClientRequest> = try { .Some(req.with_header("Content-Type", ct)?) } catch {
+                    e => {
+                        let _ = e
+                        .None
+                    }
+                }
+                let .Some(next_req) = move with_hdr else {
+                    io_ext_set_js_error(mut ctx, "HttpError: invalid Content-Type header")
+                    return .None
+                }
+                req = move next_req
+            }
+        }
+    }
+    if body_root is .Some(b_root) {
+        let bv = root_get(ctx, b_root)
+        if bv.bits != vein.abi.VAL_UNDEFINED_BITS && bv.bits != vein.abi.VAL_NULL_BITS {
+            let .Some(bytes) = io_ext_extract_bytes_rooted(mut ctx, b_root) else {
+                return .None
+            }
+            if bytes.len() > 0 {
+                req = req.with_bytes_body(move bytes)
+            }
+        }
+    }
+    .Some(move req)
+}
+
+priv fn materialize_client_response(
+    mut ctx: vein.abi.VmCtx,
+    resp: http.ClientResponse,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let r_hdrs = vein.abi.RootIdx { raw: base + 1 }
+    let r_tmp = vein.abi.RootIdx { raw: base + 2 }
+
+    let .Some(obj_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_obj, vein.abi.Val.from_obj(obj_id))
+
+    let .Some(hdrs_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_hdrs, vein.abi.Val.from_obj(hdrs_id))
+
+    let entries = resp.headers.entries()
+    for i in 0u64..entries.len() {
+        let lname = std.text.lower(entries[i].name)
+        let val_opt: Option<str> = try { .Some(std.text.from_utf8_slice(entries[i].value.view_of())?) } catch {
+            std.Malformed { .. } => .None,
+        }
+        if val_opt is .Some(val_str) {
+            if !io_ext_set_prop_str(mut ctx, r_hdrs, lname, val_str) {
+                return .None
+            }
+        }
+    }
+
+    if !io_ext_set_prop_prim(mut ctx, r_obj, "status", vein.abi.box_f64(resp.status.to_f64())) { return .None }
+    if !io_ext_set_prop_prim(mut ctx, r_obj, "ok", vein.abi.Val.bool_val(resp.is_ok())) { return .None }
+    if !io_ext_set_prop_val(mut ctx, r_obj, "headers", r_hdrs) { return .None }
+
+    let .Some(body_str_id) = alloc_usv_string(mut ctx, resp.body.view_of()) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_str_id))
+    if !io_ext_set_prop_val(mut ctx, r_obj, "body", r_tmp) { return .None }
+
+    let .Some(body_view_id) = io_ext_alloc_u8_view(mut ctx, resp.body.view_of()) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_view_id))
+    if !io_ext_set_prop_val(mut ctx, r_obj, "bodyBytes", r_tmp) { return .None }
+
+    root_get(ctx, r_obj).as_obj()
+}
+
+/// Executes an outbound HTTP/1.1 request using the active `http.Client` service layer (live `ClientFetch` or `Client.Stub`)
+/// and materializes `{ status, ok, headers, body, bodyBytes }` as a rooted `SHAPE_DYN_OBJECT` (`MayGC`, `T1`).
+pub fn http_fetch_with_client_rooted(
+    mut ctx: vein.abi.VmCtx,
+    method_root: vein.abi.RootIdx,
+    url_root: vein.abi.RootIdx,
+    content_type_root: Option<vein.abi.RootIdx>,
+    body_root: Option<vein.abi.RootIdx>,
+    timeout_ms: u64,
+) -> Option<vein.abi.ObjId> needs { http.Client, SysMem, std.Unsafe } {
+    let .Some(req) = build_client_request_rooted(
+        mut ctx,
+        method_root,
+        url_root,
+        content_type_root,
+        body_root,
+        timeout_ms,
+    ) else {
+        return .None
+    }
+    let res: Result<http.ClientResponse, http.ClientError> = try { http.Client.execute(req)? }
+    match move res {
+        .Ok(resp) => materialize_client_response(mut ctx, resp),
+        .Err(_) => {
+            io_ext_set_js_error(mut ctx, "HttpError: client fetch failed")
+            .None
+        }
+    }
+}
+
+/// Executes a live outbound HTTP/1.1 request via `http.ClientFetch` using `policy` (`MayGC`, `T1`).
+pub fn http_fetch_rooted(
+    mut ctx: vein.abi.VmCtx,
+    method_root: vein.abi.RootIdx,
+    url_root: vein.abi.RootIdx,
+    content_type_root: Option<vein.abi.RootIdx>,
+    body_root: Option<vein.abi.RootIdx>,
+    policy: HttpFetchPolicy,
+) -> Option<vein.abi.ObjId> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, SysMem, std.Unsafe
+} {
+    let cfg = http.ClientFetchConfig {
+        allow_http: policy.allow_http,
+        allow_private_ips: policy.allow_private_ips,
+    }
+    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        http_fetch_with_client_rooted(
+            mut ctx,
+            method_root,
+            url_root,
+            content_type_root,
+            body_root,
+            policy.timeout_ms,
+        )
+    }
+}
+
+priv fn close_managed_conn(move conn: ManagedHttpConn) needs { std.sys.Net } {
+    let ManagedHttpConn { fd } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_managed_server(move srv: ManagedHttpServer) needs { std.sys.Net } {
+    let ManagedHttpServer { listener, port: _, next_req_id: _, conns } = move srv
+    let keys = conns.keys_view()
+    for i in 0u64..keys.len() {
+        if conns.lookup(keys[i]) is .Some(conn_h) {
+            if std.hot.try_box_into_inner<ManagedHttpConn>(conn_h) is .Some(mc) {
+                close_managed_conn(move mc)
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Binds a non-reentrant HTTP/1.1 TCP server on `addr_ipv4:port` (`port == 0` assigns an ephemeral port) (`NoGC`).
+pub fn http_server_bind(addr_ipv4: u32, port: u16) -> u64 needs { std.sys.Net } {
+    let ip = if addr_ipv4 == 0 { HTTP_LOOPBACK_IPV4 } else { addr_ipv4 }
+    let bound: Option<(std.os.Fd, u16)> = try {
+        let lfd = http.listen_on(ip, port)?
+        errdefer std.sys.Net.close_quiet(move lfd)
+        std.sys.Net.set_nonblocking(lfd, true)?
+        let resolved_port = std.sys.Net.local_port(lfd)?
+        .Some((move lfd, resolved_port))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some((listener, resolved_port)) = move bound else {
+        return 0
+    }
+    let srv = ManagedHttpServer {
+        listener: move listener,
+        port: resolved_port,
+        next_req_id: 1,
+        conns: Map.new<u64, u64>(),
+    }
+    match std.hot.try_box_new<ManagedHttpServer>(move srv) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            close_managed_server(move rejected)
+            0
+        }
+    }
+}
+
+/// Returns the resolved bound TCP port of `srv_handle`, or `0` on invalid handle (`NoGC`).
+pub fn http_server_port(srv_handle: u64) -> u16 needs { std.sys.Net } {
+    if srv_handle == 0 {
+        return 0
+    }
+    let .Some(srv) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        return 0
+    }
+    let p = srv.port
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+        close_managed_server(move orphan)
+    }
+    p
+}
+
+/// Closes `srv_handle`, closing its listening socket and all pending accepted client connections (`NoGC`).
+pub fn http_server_close(srv_handle: u64) -> bool needs { std.sys.Net } {
+    if srv_handle == 0 {
+        return false
+    }
+    let .Some(srv) = std.hot.try_box_into_inner<ManagedHttpServer>(srv_handle) else {
+        return false
+    }
+    close_managed_server(move srv)
+    true
+}
+
+priv fn poll_single_fd_ready(fd: std.os.Fd, interest: std.sys.Interest, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer {
+            let closed: bool = try {
+                std.sys.Poll.close(mut poller)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let bfd = std.os.Fd.borrow(fd)
+        std.sys.Poll.register_fd(mut poller, bfd, std.sys.Token { raw: 1 }, interest)?
+        let evs: Vec<std.sys.PollEvent> = []
+        let n = std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ms * 1_000_000u64))?
+        n > 0
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv struct ParsedHttpRequestData {
+    pub method: str
+    pub target: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+priv fn parse_raw_header_lines(rx: [u8], span: std.bytes.Span) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let start = span.off.to_u64()
+    let end = start + span.len.to_u64()
+    if end > rx.len() || start >= end {
+        return out
+    }
+    let at = start
+    while at < end {
+        let le = http.line_end_of(rx, at, end)
+        if le <= at {
+            break
+        }
+        let colon = at
+        while colon < le && rx[colon] != 58u8 {
+            colon += 1
+        }
+        if colon > at && colon < le {
+            let name_res: Option<str> = try { .Some(http.text(rx, at, colon)?) } catch { std.Malformed { .. } => .None }
+            let val_res: Option<str> = try { .Some(http.text(rx, colon + 1, le)?) } catch { std.Malformed { .. } => .None }
+            if name_res is .Some(n_raw) && val_res is .Some(v_raw) {
+                out.push((std.text.lower(n_raw.trim()), v_raw.trim()))
+            }
+        }
+        at = if le + 2 <= end && rx[le] == 13u8 && rx[le + 1] == 10u8 { le + 2 } else { le + 1 }
+    }
+    out
+}
+
+priv fn read_http_request_from_fd(
+    fd: std.os.Fd,
+    timeout_ms: u64,
+) -> Option<ParsedHttpRequestData> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let last_scan: u64 = 0
+    let deadline_ns = std.sys.Clock.now() + (if timeout_ms == 0 { 1000u64 } else { timeout_ms }) * 1_000_000u64
+    let head_done = false
+    let parsed_head: Option<http.RequestHead> = .None
+    let head_end: u64 = 0
+    let chunk_dec = http.ChunkedDecoder.new()
+    let chunk_cursor: u64 = 0
+    let chunk_body = std.bytes.Bytes.new()
+
+    while true {
+        if !head_done {
+            match http.next_head(rx.view_of(), mut last_scan, http.ConnLimits { max_body: DEFAULT_HTTP_MAX_BODY }) {
+                .More => (),
+                .Refused { .. } => return .None,
+                .Whole { head, end } => {
+                    head_done = true
+                    parsed_head = .Some(head)
+                    head_end = end
+                    chunk_cursor = end
+                }
+            }
+        }
+        if head_done {
+            let .Some(head) = parsed_head else {
+                return .None
+            }
+            if head.chunked {
+                let rv = rx.view_of()
+                if chunk_cursor < rv.len() {
+                    let fed_ok: Option<u64> = try {
+                        .Some(chunk_dec.feed_bounded(rv[chunk_cursor..rv.len()], mut chunk_body, DEFAULT_HTTP_MAX_BODY)?)
+                    } catch {
+                        http.BadReply { .. } => .None,
+                        http.BodyTooLarge { .. } => .None,
+                    }
+                    let .Some(used) = fed_ok else {
+                        return .None
+                    }
+                    chunk_cursor += used
+                }
+                if chunk_dec.is_done() {
+                    let rv2 = rx.view_of()
+                    let body_vec = Vec.with_capacity_u8(chunk_body.len())
+                    body_vec.push_bytes(chunk_body.view_of())
+                    return .Some(ParsedHttpRequestData {
+                        method: http.method_name(head.method),
+                        target: http.target(rv2, head),
+                        path: http.path(rv2, head),
+                        query: http.query_text(rv2, head),
+                        headers: parse_raw_header_lines(rv2, head.headers),
+                        body: move body_vec,
+                    })
+                }
+            } else {
+                if head.content_length > DEFAULT_HTTP_MAX_BODY {
+                    return .None
+                }
+                let rv = rx.view_of()
+                if rv.len() >= head_end + head.content_length {
+                    let body_vec = Vec.with_capacity_u8(head.content_length)
+                    if head.content_length > 0 {
+                        body_vec.push_bytes(rv[head_end..head_end + head.content_length])
+                    }
+                    return .Some(ParsedHttpRequestData {
+                        method: http.method_name(head.method),
+                        target: http.target(rv, head),
+                        path: http.path(rv, head),
+                        query: http.query_text(rv, head),
+                        headers: parse_raw_header_lines(rv, head.headers),
+                        body: move body_vec,
+                    })
+                }
+            }
+        }
+
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut rx, 16384)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .Some(std.u64.MAX)
+                } else {
+                    .None
+                }
+            }
+        }
+        match got {
+            .None => return .None,
+            .Some(n) => {
+                if n == 0 {
+                    return .None
+                }
+                if n == std.u64.MAX {
+                    let now_ns = std.sys.Clock.now()
+                    if now_ns >= deadline_ns {
+                        return .None
+                    }
+                    let rem_ms = ((deadline_ns - now_ns) / 1_000_000u64) + 1u64
+                    if !poll_single_fd_ready(fd, std.sys.Interest.of(.Readable), rem_ms) {
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn materialize_http_request_obj(
+    mut ctx: vein.abi.VmCtx,
+    r_obj: vein.abi.RootIdx,
+    r_hdrs: vein.abi.RootIdx,
+    r_tmp: vein.abi.RootIdx,
+    req_id: u64,
+    parsed: ParsedHttpRequestData,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(obj_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_obj, vein.abi.Val.from_obj(obj_id))
+
+    let .Some(hdrs_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_hdrs, vein.abi.Val.from_obj(hdrs_id))
+
+    for i in 0u64..parsed.headers.len() {
+        if !io_ext_set_prop_str(mut ctx, r_hdrs, parsed.headers[i].0, parsed.headers[i].1) {
+            return .None
+        }
+    }
+
+    if !io_ext_set_prop_prim(mut ctx, r_obj, "reqId", vein.abi.box_f64(req_id.to_f64())) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "method", parsed.method) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "path", parsed.path) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "query", parsed.query) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "target", parsed.target) { return .None }
+    if !io_ext_set_prop_val(mut ctx, r_obj, "headers", r_hdrs) { return .None }
+
+    let .Some(body_sid) = alloc_usv_string(mut ctx, parsed.body.view_of()) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_sid))
+    if !io_ext_set_prop_val(mut ctx, r_obj, "body", r_tmp) { return .None }
+
+    let .Some(body_vid) = io_ext_alloc_u8_view(mut ctx, parsed.body.view_of()) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_vid))
+    if !io_ext_set_prop_val(mut ctx, r_obj, "bodyBytes", r_tmp) { return .None }
+
+    root_get(ctx, r_obj).as_obj()
+}
+
+/// Accepts one inbound HTTP/1.1 request without calling back into JS (`MayGC`, `T1`), returning a rooted
+/// `SHAPE_DYN_OBJECT` `{ reqId, method, path, query, target, headers, body, bodyBytes }`, or `.None` on timeout.
+pub fn http_server_accept_request_rooted(
+    mut ctx: vein.abi.VmCtx,
+    srv_handle: u64,
+    timeout_ms: u64,
+) -> Option<vein.abi.ObjId> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SysMem, std.Unsafe } {
+    if srv_handle == 0 || ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let r_hdrs = vein.abi.RootIdx { raw: base + 1 }
+    let r_tmp = vein.abi.RootIdx { raw: base + 2 }
+
+    let .Some(srv) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        io_ext_set_js_error(mut ctx, "HttpError: invalid server handle")
+        return .None
+    }
+
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept_nonblocking(srv.listener)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock && timeout_ms > 0 {
+                if poll_single_fd_ready(srv.listener, std.sys.Interest.of(.Readable), timeout_ms) {
+                    try { .Some(std.sys.Net.accept_nonblocking(srv.listener)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+
+    let .Some(conn_fd) = move accepted else {
+        if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+            close_managed_server(move orphan)
+        }
+        return .None
+    }
+
+    let req_opt = read_http_request_from_fd(conn_fd, if timeout_ms == 0 { 2000u64 } else { timeout_ms })
+    let .Some(parsed) = move req_opt else {
+        std.sys.Net.close_quiet(move conn_fd)
+        if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+            close_managed_server(move orphan)
+        }
+        return .None
+    }
+
+    let req_id = srv.next_req_id
+    srv.next_req_id += 1
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+        std.sys.Net.close_quiet(move conn_fd)
+        close_managed_server(move orphan)
+        return .None
+    }
+
+    let obj_opt = materialize_http_request_obj(mut ctx, r_obj, r_hdrs, r_tmp, req_id, parsed)
+    let .Some(final_obj) = obj_opt else {
+        std.sys.Net.close_quiet(move conn_fd)
+        return .None
+    }
+
+    let conn_hot = match std.hot.try_box_new<ManagedHttpConn>(move ManagedHttpConn { fd: move conn_fd }) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            close_managed_conn(move rejected)
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+            return .None
+        }
+    }
+    let .Some(srv2) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        if std.hot.try_box_into_inner<ManagedHttpConn>(conn_hot) is .Some(mc) {
+            close_managed_conn(move mc)
+        }
+        return .None
+    }
+    srv2.conns.insert(req_id, conn_hot)
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv2) is .Some(orphan) {
+        close_managed_server(move orphan)
+        return .None
+    }
+    .Some(final_obj)
+}
+
+priv fn write_all_nonblocking(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let sent: u64 = 0
+    let total = tx.len()
+    while sent < total {
+        let step: Option<u64> = try {
+            .Some(std.sys.Net.send_from(fd, tx, sent)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    .Some(std.u64.MAX)
+                } else {
+                    .None
+                }
+            }
+        }
+        match step {
+            .None => return false,
+            .Some(n) => {
+                if n == std.u64.MAX {
+                    if !poll_single_fd_ready(fd, std.sys.Interest.of(.Writable), 5000u64) {
+                        return false
+                    }
+                } else if n == 0 {
+                    return false
+                } else {
+                    sent += n
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Writes an HTTP/1.1 response for accepted `req_id` and closes its connection (`NoGC`, `T1`).
+/// Accepts `KIND_STRING`, `KIND_ARRAY_BUFFER`, or `KIND_TYPED_VIEW` for `body_root`.
+pub fn http_server_respond_rooted(
+    mut ctx: vein.abi.VmCtx,
+    srv_handle: u64,
+    req_id: u64,
+    status: u16,
+    content_type_root: vein.abi.RootIdx,
+    body_root: vein.abi.RootIdx,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, SysMem, std.Unsafe } {
+    if srv_handle == 0 || req_id == 0 {
+        return false
+    }
+    let .Some(ct) = io_ext_require_string(mut ctx, content_type_root) else {
+        return false
+    }
+    let .Some(body_bytes) = io_ext_extract_bytes_rooted(mut ctx, body_root) else {
+        return false
+    }
+
+    let .Some(srv) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        return false
+    }
+    let conn_hot_opt = srv.conns.remove(req_id)
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+        close_managed_server(move orphan)
+    }
+    let .Some(conn_hot) = conn_hot_opt else {
+        return false
+    }
+    let .Some(mc) = std.hot.try_box_into_inner<ManagedHttpConn>(conn_hot) else {
+        return false
+    }
+    let ManagedHttpConn { fd } = move mc
+    let date = http.date_header(std.sys.Clock.wall())
+    let tx = std.bytes.Bytes.with_capacity(body_bytes.len() + 256)
+    http.write_bytes_response(mut tx, status, ct, body_bytes.view_of(), date, true)
+    let ok = write_all_nonblocking(fd, tx)
+    let shut_ok: bool = try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = shut_ok
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
