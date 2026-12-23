@@ -26,6 +26,8 @@ priv struct PreludeUsage {
     pub needs_regexp: bool
     pub needs_process: bool
     pub needs_timers: bool
+    pub ta_kinds: u32
+    pub math_ext: u32
 }
 
 priv fn new_prelude_usage() -> PreludeUsage {
@@ -54,6 +56,8 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_regexp: false,
         needs_process: false,
         needs_timers: false,
+        ta_kinds: 0,
+        math_ext: 0,
     }
 }
 
@@ -79,6 +83,35 @@ priv fn enable_all_prelude(mut u: PreludeUsage) {
     u.needs_promise_proto = true
     u.needs_error_proto = true
     u.needs_eval_fn = true
+    enable_typed_arrays(mut u, TA_ALL_BITS)
+    u.math_ext = std.u32.MAX
+}
+
+priv fn enable_typed_arrays(mut u: PreludeUsage, kinds: u32) {
+    u.ta_kinds = u.ta_kinds | kinds | TA_BUFFER_BIT
+    u.needs_object_proto = true
+    u.needs_array_proto = true
+    u.needs_error_proto = true
+}
+
+priv fn math_ext_table() -> Vec<(str, MirMathOp)> {
+    [
+        ("sin", .Sin), ("cos", .Cos), ("tan", .Tan), ("asin", .Asin), ("acos", .Acos), ("atan", .Atan),
+        ("exp", .Exp), ("log", .Log), ("log2", .Log2), ("log10", .Log10), ("cbrt", .Cbrt),
+        ("sinh", .Sinh), ("cosh", .Cosh), ("tanh", .Tanh), ("fround", .Fround),
+        ("atan2", .Atan2), ("hypot", .Hypot),
+    ]
+}
+
+priv fn math_ext_bit(name: str) -> u32 {
+    let bit: u32 = 1
+    for (mname, _) in math_ext_table() {
+        if mname == name {
+            return bit
+        }
+        bit = bit << 1
+    }
+    0
 }
 
 priv fn is_array_method_name(name: str) -> bool {
@@ -143,12 +176,16 @@ priv fn scan_ident_usage(mut u: PreludeUsage, name: str) {
     }
     else if name == "globalThis" { enable_all_prelude(mut u) }
     else if name == "eval" || name == "Function" { u.needs_eval_fn = true }
+    else if name == "ArrayBuffer" { enable_typed_arrays(mut u, TA_BUFFER_BIT) }
+    else if vein.abi.view_elem_from_ctor_name(name) is .Some(kind) { enable_typed_arrays(mut u, ta_kind_bit(kind)) }
 }
 
 priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
     let u = new_prelude_usage()
     let console_ident_count: u64 = 0
     let console_direct_log_count: u64 = 0
+    let math_ident_count: u64 = 0
+    let math_direct_count: u64 = 0
     for lm in linked.modules {
         let pm = lm.module
         for e in pm.exprs {
@@ -160,6 +197,7 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
                 }
                 .Ident { name } => {
                     if name == "console" { console_ident_count += 1 }
+                    if name == "Math" { math_ident_count += 1 }
                     scan_ident_usage(mut u, name)
                 }
                 .Call { callee, args, optional } => {
@@ -173,7 +211,11 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
                         }
                     }
                 }
-                .Member { prop, .. } => {
+                .Member { object, prop, .. } => {
+                    if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "Math" {
+                        math_direct_count += 1
+                        u.math_ext = u.math_ext | math_ext_bit(prop)
+                    }
                     if prop == "parse" { u.needs_json_parse = true }
                     if prop == "stringify" { u.needs_json_stringify = true }
                     if is_array_method_name(prop) { u.needs_array_proto = true }
@@ -254,6 +296,7 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
         }
     }
     if console_ident_count > console_direct_log_count { u.needs_console = true }
+    if math_ident_count > math_direct_count { u.math_ext = std.u32.MAX }
     if u.needs_error { u.needs_error_proto = true }
     if u.needs_promise { u.needs_promise_proto = true }
     if u.needs_array { u.needs_array_proto = true }
@@ -418,7 +461,9 @@ priv fn emit_math_unary_fn(mut prog: MirProgram, name: str, op: MirMathOp) -> Fn
     let p0 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
     let arg0 = match op {
-        .Abs | .Floor | .Ceil | .Round | .Trunc | .Sqrt | .Sign | .Clz32 | .IsNaN | .IsFinite => {
+        .Abs | .Floor | .Ceil | .Round | .Trunc | .Sqrt | .Sign | .Clz32 | .IsNaN | .IsFinite
+        | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Exp | .Log | .Log2 | .Log10
+        | .Cbrt | .Sinh | .Cosh | .Tanh | .Fround => {
             let n0 = mb_alloc_reg(mut prog, mut b)
             mb_emit(mut prog, b, .MathOp { dst: n0, op: .ToNumber, args: [p0] })
             n0
@@ -1449,6 +1494,7 @@ priv fn emit_arr_from_fn(mut prog: MirProgram) -> FnId {
     mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
     let r_out = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .NewArray { dst: r_out, elems: [] })
+    let r_one = mb_const_f64(mut prog, mut b, 1.0)
     let r_has_map = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .IsCallable { dst: r_has_map, val: p1 })
     let r_sym = mb_const_sym(mut prog, mut b, 1)
@@ -1468,7 +1514,6 @@ priv fn emit_arr_from_fn(mut prog: MirProgram) -> FnId {
     let r_kdone = mb_const_str(mut prog, mut b, "done")
     let r_kval = mb_const_str(mut prog, mut b, "value")
     let r_idx = mb_const_f64(mut prog, mut b, 0.0)
-    let r_one = mb_const_f64(mut prog, mut b, 1.0)
     let ru = mb_const_undef(mut prog, mut b)
     let b_icond = mb_new_block(mut prog, b)
     let b_ibody = mb_new_block(mut prog, b)
@@ -2264,6 +2309,7 @@ priv struct PreludeTable {
     pub init_fn: FnId
     pub global_slots: std.Map<str, u32>
     pub drain_timers_fn: Option<FnId>
+    pub embed_timer_fn: Option<FnId>
 }
 
 priv fn add_prelude_slot(
@@ -2280,7 +2326,7 @@ priv fn add_prelude_slot(
     idx
 }
 
-priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTable {
+priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool) -> PreludeTable {
     let names: Vec<str> = []
     let slot_map = std.Map.new<str, u32>()
     let b = mb_new(mut prog, "vein:prelude:init", 0)
@@ -2623,6 +2669,19 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         mb_def_method(mut prog, mut b, rm, "imul", emit_math_binary_fn(mut prog, "Math.imul", .Imul))
         mb_def_method(mut prog, mut b, rm, "min", emit_math_varargs_fn(mut prog, "Math.min", .Min))
         mb_def_method(mut prog, mut b, rm, "max", emit_math_varargs_fn(mut prog, "Math.max", .Max))
+        for (mname, mop) in math_ext_table() {
+            if (u.math_ext & math_ext_bit(mname)) == 0 {
+                continue
+            }
+            let f_m = if mop == .Hypot {
+                emit_math_hypot_fn(mut prog)
+            } else if mop == .Atan2 {
+                emit_math_binary_fn(mut prog, "Math.atan2", mop)
+            } else {
+                emit_math_unary_fn(mut prog, "Math.$mname", mop)
+            }
+            mb_def_method(mut prog, mut b, rm, mname, f_m)
+        }
         let r_pi_c = mb_const_f64(mut prog, mut b, 3.141592653589793)
         let r_e_c = mb_const_f64(mut prog, mut b, 2.718281828459045)
         mb_def_const_prop(mut prog, mut b, rm, "PI", r_pi_c, false)
@@ -2762,6 +2821,11 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         global_regs.push(("process", rproc))
     }
 
+    if u.ta_kinds != 0 {
+        emit_typed_array_globals(mut prog, mut b, u.ta_kinds, r_obj_proto, mut names, mut slot_map, mut global_regs)
+    }
+
+    let embed_timer_fn: Option<FnId> = .None
     let drain_timers_fn: Option<FnId> = if u.needs_timers {
         let st_sl = add_prelude_slot(mut names, mut slot_map, "__vein_timers_state")
         let r_st = mb_alloc_reg(mut prog, mut b)
@@ -2787,7 +2851,12 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl_ct, val: r_ct_cl })
         global_regs.push(("clearTimeout", r_ct_cl))
 
-        .Some(emit_drain_timers_fn(mut prog, p_mod, st_sl))
+        if embed {
+            embed_timer_fn = .Some(emit_embed_timer_step_fn(mut prog, p_mod, st_sl))
+            .None
+        } else {
+            .Some(emit_drain_timers_fn(mut prog, p_mod, st_sl))
+        }
     } else {
         .None
     }
@@ -2813,6 +2882,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         init_fn: b.fn_id,
         global_slots: slot_map,
         drain_timers_fn,
+        embed_timer_fn,
     }
 }
 
@@ -2949,6 +3019,7 @@ priv struct ProgramLowerer {
     pub next_label_id: u32
     pub class_field_counts: std.Map<str, Vec<str>>
     pub class_ids: std.Map<str, ClassId>
+    pub host_slots: Vec<HostSlot>
 }
 
 priv struct FnLowerState {
@@ -3068,6 +3139,9 @@ priv fn collect_hoisted_vars_and_fns(
             .Block { stmts: bs } => {
                 for b in bs { work.push(b) }
             }
+            .DeclList { decls } => {
+                for d in decls { work.push(d) }
+            }
             .IfStmt { then_branch, else_branch, .. } => {
                 work.push(then_branch)
                 if else_branch is .Some(eb) { work.push(eb) }
@@ -3107,27 +3181,34 @@ priv fn collect_hoisted_vars_and_fns(
     (var_names, fn_decls)
 }
 
+priv fn push_lexical_decl_names(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId, mut out: Vec<(str, bool)>) {
+    match pm.stmts[sid.idx.to_u64()] {
+        .VarDecl { kind, name, pattern, .. } => {
+            if kind == .Let || kind == .Const {
+                let names: Vec<str> = []
+                collect_var_decl_names(pm, name, pattern, mut names)
+                for nm in names { out.push((nm.clone(), kind == .Const)) }
+            }
+        }
+        .DeclList { decls } => {
+            for d in decls { push_lexical_decl_names(pm, d, mut out) }
+        }
+        _ => {}
+    }
+}
+
 priv fn collect_block_lexicals(
     pm: vein.fe.ParsedModule,
     stmts: Vec<vein.fe.StmtId>,
 ) -> Vec<(str, bool)> {
     let out: Vec<(str, bool)> = []
     for sid in stmts {
-        match pm.stmts[sid.idx.to_u64()] {
-            .VarDecl { kind, name, pattern, .. } => {
-                if kind == .Let || kind == .Const {
-                    let is_c = kind == .Const
-                    let names: Vec<str> = []
-                    collect_var_decl_names(pm, name, pattern, mut names)
-                    for nm in names { out.push((nm.clone(), is_c)) }
-                }
+        if pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } {
+            if pm.decls[decl.idx.to_u64()] is .Class { decl: cd } && cd.name.len() > 0 {
+                out.push((cd.name.clone(), false))
             }
-            .DeclStmt { decl } => {
-                if pm.decls[decl.idx.to_u64()] is .Class { decl: cd } && cd.name.len() > 0 {
-                    out.push((cd.name.clone(), false))
-                }
-            }
-            _ => {}
+        } else {
+            push_lexical_decl_names(pm, sid, mut out)
         }
     }
     out
@@ -3194,6 +3275,7 @@ priv fn collect_idents_in_expr_tree(
             let sid = try { swork.pop()? } catch { std.NotFound { .. } => break }
             match pm.stmts[sid.idx.to_u64()] {
                 .Block { stmts } => { for s in stmts { swork.push(s) } }
+                .DeclList { decls } => { for s in decls { swork.push(s) } }
                 .ExprStmt { expr } => ework.push(expr),
                 .VarDecl { init, .. } => { if init is .Some(ie) { ework.push(ie) } }
                 .IfStmt { cond, then_branch, else_branch } => {
@@ -3289,6 +3371,7 @@ priv fn collect_captured_by_nested(
             let sid = try { swork.pop()? } catch { std.NotFound { .. } => break }
             match pm.stmts[sid.idx.to_u64()] {
                 .Block { stmts: bs } => { for s in bs { swork.push(s) } }
+                .DeclList { decls } => { for s in decls { swork.push(s) } }
                 .ExprStmt { expr } => ework.push(expr),
                 .VarDecl { init, .. } => { if init is .Some(ie) { ework.push(ie) } }
                 .IfStmt { cond, then_branch, else_branch } => {
@@ -3356,6 +3439,7 @@ priv fn collect_idents_in_stmts(pm: vein.fe.ParsedModule, stmts: Vec<vein.fe.Stm
         let sid = try { swork.pop()? } catch { std.NotFound { .. } => break }
         match pm.stmts[sid.idx.to_u64()] {
             .Block { stmts: bs } => { for s in bs { swork.push(s) } }
+            .DeclList { decls } => { for s in decls { swork.push(s) } }
             .ExprStmt { expr } => collect_idents_in_expr_tree(pm, expr, mut set),
             .VarDecl { init, .. } => { if init is .Some(ie) { collect_idents_in_expr_tree(pm, ie, mut set) } }
             .IfStmt { cond, then_branch, else_branch } => {
@@ -3449,6 +3533,7 @@ priv fn fn_body_has_await(pm: vein.fe.ParsedModule, stmts: Vec<vein.fe.StmtId>) 
             let sid = try { swork.pop()? } catch { std.NotFound { .. } => break }
             match pm.stmts[sid.idx.to_u64()] {
                 .Block { stmts: bs } => { for s in bs { swork.push(s) } }
+                .DeclList { decls } => { for s in decls { swork.push(s) } }
                 .ExprStmt { expr } => ework.push(expr),
                 .VarDecl { init, .. } => { if init is .Some(ie) { ework.push(ie) } }
                 .IfStmt { cond, then_branch, else_branch } => {
@@ -4506,6 +4591,21 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "super() called outside derived constructor")
                 return mb_const_undef(mut pl.prog, mut st.b)
             }
+            if pl.host_slots.len() > 0 && !optional && !has_spread_arg(pm, args)
+                && pm.exprs[callee.idx.to_u64()] is .Ident { name: cname }
+                && fn_lookup_var(pl, st, cname) is .Some(.EsmSlot { mod_id: h_mid, slot: h_sl, .. })
+            {
+                for h in pl.host_slots {
+                    if h.mod_id == h_mid && h.slot == h_sl && h.argc == args.len() {
+                        let host_idx = h.host_idx
+                        let hregs: Vec<RegId> = []
+                        for a in args { hregs.push(lower_expr(mut pl, mut st, a)) }
+                        let r_hd = mb_alloc_reg(mut pl.prog, mut st.b)
+                        mb_emit(mut pl.prog, st.b, .HostCall { dst: r_hd, host_idx, args: move hregs })
+                        return r_hd
+                    }
+                }
+            }
             if !optional && !has_spread_arg(pm, args) {
                 if pm.exprs[callee.idx.to_u64()] is .Member { object, prop, optional: m_opt } {
                     if !m_opt && prop == "log" {
@@ -5280,6 +5380,9 @@ priv fn lower_hir_fn(
 ) -> FnId {
     let pm = pl.linked.modules[mod_idx.to_u64()].module
     let fn_name = if fd.name.len() > 0 { fd.name.clone() } else { "<anon>" }
+    if fd.host_idx is .Some(hi) {
+        return emit_host_fn(mut pl.prog, fd, hi)
+    }
     let has_await = fd.is_async && fn_body_has_await(pm, fd.body)
 
     if has_await {
@@ -6569,6 +6672,7 @@ priv fn lower_stmt(
     match pm.stmts[sid.idx.to_u64()] {
         .Empty => {}
         .Block { stmts } => lower_block_stmts(mut pl, mut st, stmts, in_async),
+        .DeclList { decls } => { for d in decls { lower_stmt(mut pl, mut st, d, in_async) } }
         .ExprStmt { expr } => {
             let _ = lower_expr(mut pl, mut st, expr)
         }
@@ -6895,13 +6999,7 @@ priv fn lower_for_stmt(
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     let init_lex: Vec<(str, bool)> = []
     if init is .Some(ins) {
-        if pm.stmts[ins.idx.to_u64()] is .VarDecl { kind, name, pattern, .. } {
-            if kind == .Let || kind == .Const {
-                let ns: Vec<str> = []
-                collect_var_decl_names(pm, name, pattern, mut ns)
-                for nm in ns { init_lex.push((nm.clone(), kind == .Const)) }
-            }
-        }
+        push_lexical_decl_names(pm, ins, mut init_lex)
     }
     let body_cap = collect_captured_by_nested(pm, [body])
     let per_iter_capture = for (ln, _) in init_lex { if body_cap.contains_str(ln) { break true } } else { false }
@@ -7237,13 +7335,24 @@ priv fn collect_all_export_names(
 /// Lowers a linked multi-module frontend `LinkedProgram` into an executable `MirProgram`
 /// with reachability-tree-shaken `vein:prelude`, ESM live bindings/TDZ, and lazy CJS factories (`R04–R10`).
 pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirProgram, str> {
+    lower_program(move linked, .None)
+}
+
+priv fn lower_program(
+    move linked: vein.fe.LinkedProgram,
+    boundary: Option<vein.fe.EmbedBoundary>,
+) -> Result<MirProgram, str> {
+    let is_embed = boundary.is_some()
     let prog = MirProgram.new()
     let em_idx = linked.entry_mod_id.to_u64()
     if em_idx < linked.modules.len() {
         prog.entry_script_path = linked.modules[em_idx].path.clone()
     }
     let usage = scan_prelude_usage(linked)
-    let prelude = emit_prelude_module(mut prog, usage)
+    if boundary is .Some(bd) {
+        enable_typed_arrays(mut usage, embed_view_kinds(bd))
+    }
+    let prelude = emit_prelude_module(mut prog, usage, is_embed)
     prog.prelude_fn_end = prog.functions.len()
 
     let has_builtin_io_mod = false
@@ -7295,6 +7404,7 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
                         slot_names.push(fd.name.clone())
                         slots.insert(fd.name.clone(), sl)
                     }
+                    if fd.host_idx.is_some() { let _ = consts.insert(fd.name.clone()) }
                 }
             }
             for (ln, is_c) in top_lex {
@@ -7358,6 +7468,7 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
         }
     }
 
+    let host_slots: Vec<HostSlot> = if is_embed { collect_host_slots(linked, mod_metas) } else { [] }
     let pl = ProgramLowerer {
         linked,
         prog,
@@ -7366,6 +7477,7 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
         next_label_id: 1,
         class_field_counts: std.Map.new<str, Vec<str>>(),
         class_ids: std.Map.new<str, ClassId>(),
+        host_slots,
     }
 
     let hoist_fns: Vec<Option<FnId>> = []
@@ -7710,6 +7822,26 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
     pl.prog.uses_io_ext = usage.needs_timers || has_builtin_io_mod
 
     let entry_idx = pl.linked.entry_mod_id.to_u64()
+    let any_tla = for fl in is_tla_mods { if fl { break true } } else { false }
+    if boundary is .Some(bd) {
+        for mi in 0u64..is_tla_mods.len() {
+            if is_tla_mods[mi] {
+                return .Err("${pl.linked.modules[mi].path}: --staticlib does not support top-level await; initialize synchronously")
+            }
+        }
+        let .Some(hfid) = hoist_fns[entry_idx] else {
+            return .Err("--staticlib requires an ES module entry")
+        }
+        let exports = match resolve_embed_exports(pl.prog, pl.mod_metas[entry_idx], hfid, bd) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        pl.prog.embed = .Some(EmbedProgram {
+            callbacks: bd.callbacks.clone(),
+            exports,
+            timer_step_fn: pl.prelude.embed_timer_fn,
+        })
+    }
     let entry_has_tla = if entry_idx < is_tla_mods.len() { is_tla_mods[entry_idx] } else { false }
     let prelude_empty = pl.prelude.global_slots.len() == 0
         && pl.prog.functions[pl.prelude.init_fn.raw.to_u64()].blocks.len() == 1
@@ -7733,7 +7865,6 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
         }
     }
 
-    let any_tla = for fl in is_tla_mods { if fl { break true } } else { false }
 
     let b_entry = mb_new(mut pl.prog, "vein:entry", 0)
     let r_u = mb_const_undef(mut pl.prog, mut b_entry)
@@ -7771,7 +7902,9 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
                 mb_emit(mut pl.prog, b_entry, .Call { dst: r_ig, callee: r_bc, this_arg: r_u, args: [] })
             }
         }
-        mb_emit(mut pl.prog, b_entry, .DrainMicrotasks)
+        if !is_embed {
+            mb_emit(mut pl.prog, b_entry, .DrainMicrotasks)
+        }
         if pl.prelude.drain_timers_fn is .Some(dt_fn) {
             let r_dtc = mb_alloc_reg(mut pl.prog, mut b_entry)
             mb_emit(mut pl.prog, b_entry, .MakeClosure { dst: r_dtc, fn_id: dt_fn, env: .None })

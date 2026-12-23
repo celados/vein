@@ -5,6 +5,8 @@ description: >
   以 100% 纯 Blood（零 Rust、零手写 C 业务运行时）从第一性原理构建高性能现代 TypeScript/JavaScript
   AOT 编译器与精确移动式运行时；经两轮本机实证探针、全局帕累托取舍收敛与两轮 GPT Astra 对抗压测闭环（F01–F20, R01–R12），
   定稿为 ~3 万行级高内聚正交架构与四层 Oracle Harness 执行蓝图。
+summary: Vein 的架构契约、语义取舍、四层 Oracle 与里程碑准出门槛。
+read_when: 修改 ABI、GC、IR、发射器、嵌入边界或语义契约之前。
 status: accepted # draft | pressure-tested | accepted | superseded
 version: 2.1
 generated: { by: antigravity/gemini-4-carbon, at: 2026-12-23T14:36:00+08:00 }
@@ -108,7 +110,7 @@ flowchart TB
    - 编译期静态检查从每个 `@export` 可达的完整 Blood 调用图，严禁任何 `MayCallJS`；
    - **`NoGC` 导出**允许接收短时只读字节视图，**严禁返回任何 Blood 线程 scratch/arena 内部地址**（导出返回会回退 scratch，见 [`cdylib_embed.blood`](/Users/dio/workspace/.scratch/blood/compiler/llvm/ffi/cdylib_embed.blood#L6-L14)）；
    - **`MayGC` 导出**一律仅接收 `*mut VmCtx` 与 **根槽索引 `RootIdx(u32)`**（严禁传入指向可移动 GC 堆内的裸切片后触发回收）；跨调用存活的编译态 `Pike`/`PcreMatcher` 与 `bsqlite` 句柄均由 `VmCtx` 持久句柄表独立持有（注：`pkg/bsqlite` 参数接收 `OwnedVal`，边界做一次确定性 UTF-8 拷入，不虚标端到端零拷贝）。
-3. **单点 Trap 立即熔断**：每次受保护导出返回后的首条逻辑先读 `blood_last_trap_code()`；一旦非零，输出诊断并以退出码 `101` 立即终止（`_Exit(101)`，嵌入式置 Isolate `Poisoned`），早于任何异常标志检查、返回值使用或根重载。
+3. **单点 Trap 立即熔断**：每次受保护导出返回后的首条逻辑先读 `blood_last_trap_code()`；一旦非零，输出诊断并以退出码 `101` 立即终止（`_Exit(101)`，独立程序与嵌入宿主一致），早于任何异常标志检查、返回值使用或根重载。
 
 ### 3.2 封闭单数值 NaN-Boxing（闭合 `F01, F02`，262,144 样本实测 0 误差）
 
@@ -174,7 +176,15 @@ flowchart TB
    - **外部不移动 `SlabTable` 取代堆内侵入式弱链表**：`VmCtx` 维护笼外 `Vec<SlabRecord { owner_id: ObjId, raw_ptr: u64, byte_len: u64, active_io_reqs: u32 }>`。每次 GC 在完成全部强可达闭包与 `WeakMap` ephemeron 不动点之后、复用旧空间之前，线性扫一遍 `SlabTable`：① 若 `owner_id` 在本轮收集区且已转发，更新为转发后新 `ObjId`；② 若在收集区未存活且 `active_io_reqs == 0`，释放 `raw_ptr` 并回收记录（Minor GC 自然保留老年代未收集 `owner_id`）；`transfer` 时原子清空旧记录所有权防双释放；
    - **逐请求 I/O 保活**：实际向内核/底层库提交缓冲借用的异步操作按独立 `(req_id, gen)` 登记强根槽并递增 `active_io_reqs`（`Poller` 仅监听 fd 就绪本身不持指针；异步写可移动 `JsString` 时拷入独立 I/O 稳定缓冲），仅在收到该请求最终完成或底层确认取消后精确递减释放一次；`active_io_reqs > 0` 期间执行 `detach/transfer` 或使区间失效的 `resize` 直接抛 `TypeError`。
 
-### 3.7 面向 Blood 语言特性的 Agent 低摩擦约束（闭合 `R12`）
+### 3.7 宿主嵌入、数值快路径与自适应 Nursery 预算
+
+1. **嵌入边界**：`vein build --staticlib` 产出自包含归档和 C 头文件，边界类型只有数值、布尔、`u32` 句柄和 9 种数值视图。C 胶水层负责线程、重入和参数检查，`rt/` 仍不同步调用用户 JS。用户契约见 [embedding.md](./embedding.md)。
+2. **Realm 热读内联**：字面量串、ESM 绑定、闭包环境和 IC 值的读取直接用 LLVM IR 完成，不经过受保护导出。槽号常量只在 `vein.abi` 定义一份，`rt/` 与 `emit/` 共用。写入对象引用仍走带写屏障的导出。
+3. **推测区间**：一段直线数值代码编译两份。快份把守卫合并后使用未装箱的 SSA 值，任一守卫失败就从首条未生效的指令恢复到通用份，因此副作用不会重复也不会丢失。
+4. **寄存器压缩**：块内临时寄存器在发射前重新编号，缩小精确根帧。MIR VM 执行压缩前的程序，所以 VM 与 AOT 的差分同时检验这一步。
+5. **Nursery 预算**：独立程序用整个半区触发 Minor GC。嵌入模式从 1 MiB 起步，按有分配的宿主调用的平均分配量减半、保持或加倍（阈值 4,096 与 8,192 字节），并把 `ArrayBuffer` 外部字节计入预算。
+
+### 3.8 面向 Blood 语言特性的 Agent 低摩擦约束（闭合 `R12`）
 
 1. **全仓 `≤ 6` 顶层扁平命名空间**（`vein.abi`, `vein.fe`, `vein.ir`, `vein.emit`, `vein.rt`, `vein.verify`），规避 Blood 无 `import` 别名下的全限定名猜测摩擦；全程采用 `Vec` + `u32` ID 数据导向结构与显式工作栈迭代。
 2. **动态调用栈回溯（`Error.stack`）**：采用 `VmCtx` 内轻量显式影子调用点栈（非内联调用进出写 `u32 call_site_id`，内联展开通过编译期静态内联链还原完整虚拟帧，异步 `await` 挂起帧携带恢复点链），静态映射表按常规 CLI `< 8 KiB` 设计，大型程序自动多段扩展、**绝不静默截断**。
@@ -214,4 +224,5 @@ flowchart TB
 | **M1：并行前端、模块链接、UTF-8/JSON、`vein:prelude` 与差分闭环** | 单文件 Pratt Parser + 回溯类型识别器 + `ExportManifest` 链接检查 + 静态 CJS 惰性 factory 包装 → 五态 Completion MIR → **MIR VM** + **全依赖 IR 缓存后端**；落地 UTF-8 半代理对游标/码元序比较、`std.json.Cursor` `next_doc` 构建器、自举 `vein:prelude.ts`（高阶控制流/`toJSON`/迭代器/thenable）及 **L2 独立 Realm 批量四路差分 Harness** | R07–R10 全部判别用例（半代理对 `slice`、`"\uD83D\uDE00"` < `"\uE000"`、`1e400` JSON、循环/条件/抛错 CJS、`TS1484` 链接拒绝、`toJSON` getter & 迭代关闭顺序）与 2,000 例随机程序四路对拍 100% 一致；`hello` PIE `< 250 KB`，冷启距 C 基线 `< 0.5 ms` |
 | **M2：封存 `class` 三分离特化、Receiver 写权限与 GenImmix 升级** | 封闭世界 CHA/vtable + **封存 `class`（`Cohen Display + INIT_DONE == 1`、逐步 `TDZ_UNINIT` 初始化、动态尾部隔离）** + Receiver/Holder 写权限与 `proto_epoch` + `PROT_READ` 快照与按序发布补丁表；**升级为 Nursery + Immix + 512B Card Table + `los_dirty_set`，接通生产 L1 `Track-Generational`** | R04–R05 构造早逃逸/抛错残留/替代返回对象、普通 `{}` 遮蔽写内置原型方法、篡改封存目标 Fail-Loud 100% 通过；L1 生产分代轨杀死全部写屏障/跨卡/扩容/连续 Minor 变异；核心计算基准快于 Node 24 **≥ 1.5×**，RSS `< 0.5× Node 24` |
 | **M3：JS 正则方言重写直连 `pkg/regex`、异步 I/O 与验兵报告** | JS 正则方言重写层 + `pkg/regex`（`pike_unicode` + 带 `unset_backref_matches_empty` 的 `PcreMatcher` + 单步 `AdvanceStringIndex`）；基于 `Poller` 的事件循环；收编 `pkg/bsqlite`、`pkg/http`、`pkg/time`、`std.compress` | R06 全部 `/u` 判别集（四种换行符、`\d\w\s`、未参与组反向引用、空匹配推进）与异步取消交错压测 100% 通过；编译运行真实 TS CLI 与 HTTP+SQLite 服务并实测检验 28 库封存兼容性；交付《Vein 性能与 Blood 语言 Agent 长程开发实测报告》 |
-| **M4（可选插件）：纯 Blood 零 LLVM 开发后端** | 基于 [`pkg/binfmt`](/Users/dio/workspace/.scratch/blood/pkg/binfmt/README.md) 实现 LIR 直出 Mach-O 64 (`codesign`) / ELF64 快速开发后端 | 冷构建达亚秒级，100% 通过 L0–L2 门禁 |
+| **M4：宿主嵌入与 ThreeRT Circuit 验兵** | `--staticlib` 归档与头文件、`declare function` 回调、9 种 `TypedArray`、生命周期与 `step`、自适应 nursery 预算 | 5 组真实 C11 / Rust 宿主在普通 GC 与 `VEIN_GC_STRESS=1` 下全部通过；`circuit.ts` 60 帧与 JSC、tsn 的最大误差 `<= 1e-5`；`doctor` PIE 仍 `< 80 KB` |
+| **M5（可选插件）：纯 Blood 零 LLVM 开发后端** | 基于 [`pkg/binfmt`](/Users/dio/workspace/.scratch/blood/pkg/binfmt/README.md) 实现 LIR 直出 Mach-O 64 (`codesign`) / ELF64 快速开发后端 | 冷构建达亚秒级，100% 通过 L0–L2 门禁 |

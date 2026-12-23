@@ -1,0 +1,445 @@
+namespace vein.ir
+
+priv struct VmBuffer {
+    pub bytes: Vec<u8>
+    pub detached: bool
+}
+
+@derive(Copy)
+priv struct VmView {
+    pub buf_id: vein.abi.ObjId
+    pub buf: u64
+    pub kind: u32
+    pub offset: u64
+    pub len: u64
+}
+
+priv const VM_TA_MAX_BYTES: u64 = 0x7fff_ffff
+
+priv fn vm_alloc_buffer(mut vm: MirVm, move bytes: Vec<u8>) -> vein.abi.ObjId {
+    let idx = vm.buffers.len()
+    vm.buffers.push(VmBuffer { bytes: move bytes, detached: false })
+    push_heap_ref(mut vm, .Buffer(idx))
+}
+
+priv fn vm_alloc_view(mut vm: MirVm, buf_id: vein.abi.ObjId, kind: u32, offset: u64, len: u64) -> vein.abi.ObjId {
+    let buf: u64 = if get_heap_ref(vm, buf_id) is .Some(.Buffer(b)) { b } else { 0 }
+    let idx = vm.views.len()
+    vm.views.push(VmView { buf_id, buf, kind, offset, len })
+    push_heap_ref(mut vm, .View(idx))
+}
+
+priv fn vm_view_live_len(vm: MirVm, vi: u64) -> u64 {
+    let v = vm.views[vi]
+    if vm.buffers[v.buf].detached { 0 } else { v.len }
+}
+
+priv fn vm_view_bytes(vm: MirVm, vi: u64) -> Vec<u8> {
+    let v = vm.views[vi]
+    let out: Vec<u8> = []
+    let n = vm_view_live_len(vm, vi) * vein.abi.view_elem_size(v.kind)
+    for i in 0u64..n {
+        out.push(vm.buffers[v.buf].bytes[v.offset + i])
+    }
+    out
+}
+
+priv fn vm_view_get(vm: MirVm, vi: u64, idx: u64) -> f64 {
+    let v = vm.views[vi]
+    let width = vein.abi.view_elem_size(v.kind)
+    let raw: u64 = 0
+    for k in 0u64..width {
+        raw = raw | (vm.buffers[v.buf].bytes[v.offset + idx * width + k].to_u64() << (k * 8))
+    }
+    let bits = width * 8
+    let signed_of: f64 = if bits < 64 && (raw >> (bits - 1)) == 1 {
+        raw.to_f64() - (1u64 << bits).to_f64()
+    } else {
+        raw.to_f64()
+    }
+    let name = vein.abi.view_elem_ctor_name(v.kind)
+    if name == "Float64Array" {
+        std.f64.from_bits(raw)
+    } else if name == "Float32Array" {
+        std.f32.from_bits(raw.to_u32()).to_f64()
+    } else if name.starts_with("Int") {
+        signed_of
+    } else {
+        raw.to_f64()
+    }
+}
+
+priv fn vm_view_set(mut vm: MirVm, vi: u64, idx: u64, x: f64) {
+    let v = vm.views[vi]
+    let width = vein.abi.view_elem_size(v.kind)
+    let name = vein.abi.view_elem_ctor_name(v.kind)
+    let raw: u64 = if name == "Float64Array" {
+        x.to_bits()
+    } else if name == "Float32Array" {
+        x.to_f32().to_bits().to_u64()
+    } else if name == "Uint8ClampedArray" {
+        if x.is_nan() || x <= 0.0 {
+            0
+        } else if x >= 255.0 {
+            255
+        } else {
+            let lo = x.floor()
+            let frac = x - lo
+            let li = lo.to_u64()
+            if frac > 0.5 || (frac == 0.5 && (li & 1) == 1) { li + 1 } else { li }
+        }
+    } else {
+        to_uint32_js(x).to_u64()
+    }
+    for k in 0u64..width {
+        vm.buffers[v.buf].bytes[v.offset + idx * width + k] = ((raw >> (k * 8)) & 0xff).to_u8()
+    }
+}
+
+priv fn vm_is_canonical_numeric(key: str) -> bool {
+    if key == "-0" || key == "NaN" || key == "Infinity" || key == "-Infinity" {
+        return true
+    }
+    if key.len() == 0 {
+        return false
+    }
+    let b0 = key.byte(0)
+    if b0 != 0x2d && (b0 < 0x30 || b0 > 0x39) {
+        return false
+    }
+    let f = js_parse_float(key)
+    !f.is_nan() && js_num_to_str(f) == key
+}
+
+priv fn vm_ta_prim_number(vm: MirVm, v: vein.abi.Val) -> Option<f64> {
+    if v.as_symbol() is .Some(_) || is_object_val(vm, v) {
+        return .None
+    }
+    .Some(val_to_number(vm, v))
+}
+
+priv fn vm_view_set_by_key(mut vm: MirVm, vi: u64, key: str, val: vein.abi.Val) -> Result<(), str> {
+    let idx_opt = parse_array_index(key)
+    if idx_opt is .None && !vm_is_canonical_numeric(key) {
+        return .Err("Cannot add a named property to a typed array")
+    }
+    let .Some(x) = vm_ta_prim_number(vm, val) else {
+        return .Err("Cannot convert object to a typed array element")
+    }
+    if idx_opt is .Some(idx) && idx < vm_view_live_len(vm, vi) {
+        vm_view_set(mut vm, vi, idx, x)
+    }
+    .Ok(())
+}
+
+priv fn vm_view_own_data(vm: MirVm, vi: u64, key: str) -> Option<(vein.abi.Val, bool)> {
+    let v = vm.views[vi]
+    let live = !vm.buffers[v.buf].detached
+    let n = vm_view_live_len(vm, vi)
+    if key == "length" {
+        return .Some((vein.abi.box_f64(n.to_f64()), false))
+    }
+    if key == "byteLength" {
+        return .Some((vein.abi.box_f64((n * vein.abi.view_elem_size(v.kind)).to_f64()), false))
+    }
+    if key == "byteOffset" {
+        return .Some((vein.abi.box_f64(if live { v.offset.to_f64() } else { 0.0 }), false))
+    }
+    if key == "buffer" {
+        return .Some((vein.abi.Val.from_obj(v.buf_id), false))
+    }
+    if parse_array_index(key) is .Some(idx) && idx < n {
+        return .Some((vein.abi.box_f64(vm_view_get(vm, vi, idx)), true))
+    }
+    .None
+}
+
+priv fn vm_ta_index(vm: MirVm, v: vein.abi.Val) -> Option<u64> {
+    if v.bits == vein.abi.VAL_UNDEFINED_BITS {
+        return .Some(0)
+    }
+    let x = vm_ta_prim_number(vm, v) ?? 0.0
+    if x.is_nan() {
+        return .Some(0)
+    }
+    let t = x.trunc()
+    if t < 0.0 || t > VM_TA_MAX_BYTES.to_f64() { .None } else { .Some(t.to_u64()) }
+}
+
+priv fn vm_ta_relative(vm: MirVm, v: vein.abi.Val, len: u64, dflt: u64) -> u64 {
+    if v.bits == vein.abi.VAL_UNDEFINED_BITS {
+        return dflt
+    }
+    let x = vm_ta_prim_number(vm, v) ?? 0.0
+    let t = if x.is_nan() { 0.0 } else { x.trunc() }
+    let pos = if t < 0.0 { t + len.to_f64() } else { t }
+    if pos < 0.0 {
+        0
+    } else if pos > len.to_f64() {
+        len
+    } else {
+        pos.to_u64()
+    }
+}
+
+priv fn vm_ta_zeros(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(0)
+    }
+    out
+}
+
+priv fn vm_ta_err(mut vm: MirVm, kind: MirErrorKind, msg: str) -> Option<vein.abi.Val> {
+    .Some(alloc_error_val(mut vm, kind, msg.clone()))
+}
+
+priv fn vm_ta_fresh_view(mut vm: MirVm, kind: u32, n: u64) -> Option<vein.abi.ObjId> {
+    if n > (VM_TA_MAX_BYTES / vein.abi.view_elem_size(kind)) {
+        return .None
+    }
+    let bid = vm_alloc_buffer(mut vm, vm_ta_zeros(n * vein.abi.view_elem_size(kind)))
+    .Some(vm_alloc_view(mut vm, bid, kind, 0, n))
+}
+
+priv fn vm_ta_source(vm: MirVm, v: vein.abi.Val) -> Result<Vec<f64>, bool> {
+    let .Some(oid) = v.as_obj() else { return .Err(false) }
+    match get_heap_ref(vm, oid) {
+        .Some(.View(vi)) => {
+            let out: Vec<f64> = []
+            for i in 0u64..vm_view_live_len(vm, vi) {
+                out.push(vm_view_get(vm, vi, i))
+            }
+            .Ok(out)
+        }
+        .Some(.Arr(ai)) => {
+            let out: Vec<f64> = []
+            for el in vm.arrs[ai].elems {
+                let .Some(x) = vm_ta_prim_number(vm, el) else { return .Err(true) }
+                out.push(x)
+            }
+            .Ok(out)
+        }
+        _ => .Err(false),
+    }
+}
+
+priv fn vm_exec_ta_op(mut vm: MirVm, dst: RegId, op: MirTaOp, args: Vec<RegId>) -> Option<vein.abi.Val> {
+    let av: Vec<vein.abi.Val> = []
+    for r in args {
+        av.push(frame_read_reg(vm, r))
+    }
+    while av.len() < 4 {
+        av.push(vein.abi.Val.undefined())
+    }
+    let self_ref: Option<HeapRef> = if av[0].as_obj() is .Some(oid) { get_heap_ref(vm, oid) } else { .None }
+    match op {
+        .BufferNew => {
+            let .Some(n) = vm_ta_index(vm, av[0]) else {
+                return vm_ta_err(mut vm, .RangeError, "Array buffer allocation failed")
+            }
+            let bid = vm_alloc_buffer(mut vm, vm_ta_zeros(n))
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(bid))
+            .None
+        }
+        .IsView => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(self_ref is .Some(.View(_))))
+            .None
+        }
+        .ViewNew => vm_exec_view_new(mut vm, dst, av),
+        .Detached => {
+            let .Some(.Buffer(bi)) = self_ref else { return vm_ta_err(mut vm, .TypeError, "Receiver is not an ArrayBuffer") }
+            let d = vm.buffers[bi].detached
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(d))
+            .None
+        }
+        .Transfer | .BufferSlice => {
+            let .Some(.Buffer(bi)) = self_ref else { return vm_ta_err(mut vm, .TypeError, "Receiver is not an ArrayBuffer") }
+            if vm.buffers[bi].detached {
+                return vm_ta_err(mut vm, .TypeError, "Cannot perform the operation on a detached ArrayBuffer")
+            }
+            let cur = vm.buffers[bi].bytes.len()
+            let st: u64 = if op == .BufferSlice { vm_ta_relative(vm, av[1], cur, 0) } else { 0 }
+            let n: u64 = if op == .BufferSlice {
+                let en = vm_ta_relative(vm, av[2], cur, cur)
+                if en > st { en - st } else { 0 }
+            } else if av[1].bits == vein.abi.VAL_UNDEFINED_BITS {
+                cur
+            } else if vm_ta_index(vm, av[1]) is .Some(w) {
+                w
+            } else {
+                return vm_ta_err(mut vm, .RangeError, "Invalid array buffer length")
+            }
+            let next = vm_ta_zeros(n)
+            for i in 0u64..n {
+                if st + i < cur { next[i] = vm.buffers[bi].bytes[st + i] }
+            }
+            if op == .Transfer {
+                vm.buffers[bi].bytes = []
+                vm.buffers[bi].detached = true
+            }
+            let bid = vm_alloc_buffer(mut vm, move next)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(bid))
+            .None
+        }
+        .Subarray | .Set | .Fill | .Slice => {
+            let .Some(.View(vi)) = self_ref else { return vm_ta_err(mut vm, .TypeError, "Receiver is not a typed array") }
+            vm_exec_view_method(mut vm, dst, op, vi, av)
+        }
+    }
+}
+
+priv fn vm_exec_view_new(mut vm: MirVm, dst: RegId, av: Vec<vein.abi.Val>) -> Option<vein.abi.Val> {
+    let kind = (av[0].as_f64() ?? 1.0).to_u32()
+    let src = av[1]
+    let width = vein.abi.view_elem_size(kind)
+    let name = vein.abi.view_elem_ctor_name(kind)
+    if !is_object_val(vm, src) {
+        if src.as_symbol() is .Some(_) {
+            return vm_ta_err(mut vm, .TypeError, "Cannot convert a Symbol value to a number")
+        }
+        if vm_ta_index(vm, src) is .Some(n) && vm_ta_fresh_view(mut vm, kind, n) is .Some(vid) {
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
+            return .None
+        }
+        return vm_ta_err(mut vm, .RangeError, "Invalid typed array length")
+    }
+    let src_id = src.as_obj() ?? vein.abi.ObjId.null()
+    if get_heap_ref(vm, src_id) is .Some(.Buffer(bi)) {
+        let .Some(off) = vm_ta_index(vm, av[2]) else {
+            return vm_ta_err(mut vm, .RangeError, "Start offset is outside the bounds of the buffer")
+        }
+        if off % width != 0 {
+            return vm_ta_err(mut vm, .RangeError, "start offset of $name should be a multiple of $width")
+        }
+        let explicit = av[3].bits != vein.abi.VAL_UNDEFINED_BITS
+        let .Some(want) = vm_ta_index(vm, av[3]) else {
+            return vm_ta_err(mut vm, .RangeError, "Invalid typed array length")
+        }
+        if vm.buffers[bi].detached {
+            return vm_ta_err(mut vm, .TypeError, "Cannot construct a typed array on a detached ArrayBuffer")
+        }
+        let total = vm.buffers[bi].bytes.len()
+        if explicit {
+            if off + want * width > total {
+                return vm_ta_err(mut vm, .RangeError, "Invalid typed array length: $want")
+            }
+        } else if total % width != 0 {
+            return vm_ta_err(mut vm, .RangeError, "byte length of $name should be a multiple of $width")
+        } else if off > total {
+            return vm_ta_err(mut vm, .RangeError, "Start offset $off is outside the bounds of the buffer")
+        }
+        let n: u64 = if explicit { want } else { (total - off) / width }
+        let vid = vm_alloc_view(mut vm, src_id, kind, off, n)
+        frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
+        return .None
+    }
+    if get_heap_ref(vm, src_id) is .Some(.View(si)) && vm.buffers[vm.views[si].buf].detached {
+        return vm_ta_err(mut vm, .TypeError, "Cannot construct a typed array from a detached ArrayBuffer")
+    }
+    match vm_ta_source(vm, src) {
+        .Ok(xs) => {
+            let .Some(vid) = vm_ta_fresh_view(mut vm, kind, xs.len()) else {
+                return vm_ta_err(mut vm, .RangeError, "Invalid typed array length")
+            }
+            let vi = vm.views.len() - 1
+            for i in 0u64..xs.len() {
+                vm_view_set(mut vm, vi, i, xs[i])
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
+            .None
+        }
+        .Err(bad_elem) => {
+            if bad_elem {
+                return vm_ta_err(mut vm, .TypeError, "Cannot convert object to a typed array element")
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.null())
+            .None
+        }
+    }
+}
+
+priv fn vm_exec_view_method(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirTaOp,
+    vi: u64,
+    av: Vec<vein.abi.Val>,
+) -> Option<vein.abi.Val> {
+    let v = vm.views[vi]
+    let live = !vm.buffers[v.buf].detached
+    let n = vm_view_live_len(vm, vi)
+    match op {
+        .Subarray => {
+            let st = vm_ta_relative(vm, av[1], n, 0)
+            let en = vm_ta_relative(vm, av[2], n, n)
+            if !live {
+                return vm_ta_err(mut vm, .TypeError, "Cannot create a subarray of a detached ArrayBuffer")
+            }
+            let vid = vm_alloc_view(mut vm, v.buf_id, v.kind, v.offset + st * vein.abi.view_elem_size(v.kind), if en > st { en - st } else { 0 })
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
+        }
+        .Fill => {
+            let .Some(x) = vm_ta_prim_number(vm, av[1]) else {
+                return vm_ta_err(mut vm, .TypeError, "Cannot convert object to a typed array element")
+            }
+            if !live {
+                return vm_ta_err(mut vm, .TypeError, "Cannot fill a typed array on a detached ArrayBuffer")
+            }
+            let i = vm_ta_relative(vm, av[2], n, 0)
+            let en = vm_ta_relative(vm, av[3], n, n)
+            while i < en {
+                vm_view_set(mut vm, vi, i, x)
+                i += 1
+            }
+            frame_write_reg(mut vm, dst, av[0])
+        }
+        .Slice => {
+            if !live {
+                return vm_ta_err(mut vm, .TypeError, "Cannot operate on a typed array over a detached ArrayBuffer")
+            }
+            let st = vm_ta_relative(vm, av[1], n, 0)
+            let en = vm_ta_relative(vm, av[2], n, n)
+            let cnt: u64 = if en > st { en - st } else { 0 }
+            let bid = vm_alloc_buffer(mut vm, vm_ta_zeros(cnt * vein.abi.view_elem_size(v.kind)))
+            let vid = vm_alloc_view(mut vm, bid, v.kind, 0, cnt)
+            let ni = vm.views.len() - 1
+            for i in 0u64..cnt {
+                vm_view_set(mut vm, ni, i, vm_view_get(vm, vi, st + i))
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
+        }
+        _ => {
+            if !live {
+                return vm_ta_err(mut vm, .TypeError, "Cannot operate on a typed array over a detached ArrayBuffer")
+            }
+            let .Some(at) = vm_ta_index(vm, av[2]) else {
+                return vm_ta_err(mut vm, .RangeError, "offset is out of bounds")
+            }
+            if av[1].as_obj() is .Some(sid) && get_heap_ref(vm, sid) is .Some(.View(si)) && vm.buffers[vm.views[si].buf].detached {
+                return vm_ta_err(mut vm, .TypeError, "Cannot read a typed array over a detached ArrayBuffer")
+            }
+            if av[1].as_obj() is .Some(sid) && get_heap_ref(vm, sid) is .Some(.Arr(ai)) && at + vm.arrs[ai].elems.len() > n {
+                return vm_ta_err(mut vm, .RangeError, "offset is out of bounds")
+            }
+            match vm_ta_source(vm, av[1]) {
+                .Ok(xs) => {
+                    if at + xs.len() > n {
+                        return vm_ta_err(mut vm, .RangeError, "offset is out of bounds")
+                    }
+                    for i in 0u64..xs.len() {
+                        vm_view_set(mut vm, vi, at + i, xs[i])
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                }
+                .Err(bad_elem) => {
+                    if bad_elem {
+                        return vm_ta_err(mut vm, .TypeError, "Cannot convert object to a typed array element")
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.null())
+                }
+            }
+        }
+    }
+    .None
+}
