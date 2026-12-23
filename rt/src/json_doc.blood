@@ -1,0 +1,739 @@
+namespace vein.rt
+
+/// Maximum permitted JSON container nesting depth before throwing `RangeError` (`R08`).
+pub const MAX_JSON_DEPTH: u64 = 512
+
+/// Runtime syntax error code stored in `VmCtx.last_err_kind` on invalid JSON input (`R08`).
+pub const ERR_SYNTAX_JSON: u32 = 7
+
+/// `HeapHeader.shape_id` tag marking a JSON object `KIND_RECORD` (`slot 0 = keys_arr`, `slot 1 = vals_arr`).
+pub const SHAPE_JSON_OBJECT: u16 = 0x4a53
+
+priv const JSON_SLOT_KEYS: u32 = 0
+priv const JSON_SLOT_VALS: u32 = 1
+
+@derive(Copy, Eq)
+priv struct JsonContainerFrame {
+    pub is_object: bool
+    pub stack_slot: u32
+    pub count: u32
+    pub cap: u32
+}
+
+@derive(Copy)
+priv struct JsonRoots {
+    pub stack: vein.abi.RootIdx
+    pub tmp0: vein.abi.RootIdx
+    pub tmp1: vein.abi.RootIdx
+    pub tmp2: vein.abi.RootIdx
+}
+
+/// True iff `id` is a JSON object `KIND_RECORD` (`slot 0 = keys array`, `slot 1 = values array`).
+pub fn is_json_object(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    if id.raw == 0 {
+        return false
+    }
+    let hdr = raw_read_header(ctx.heap_base, id)
+    hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_JSON_OBJECT && hdr.aux_len() == 2
+}
+
+/// Returns the `KIND_ARRAY` of own string keys in first-seen source order for a JSON object (`NoGC`).
+pub fn json_object_keys_array(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    if !is_json_object(ctx, obj_id) {
+        return .None
+    }
+    record_get_slot(ctx, obj_id, JSON_SLOT_KEYS).as_obj()
+}
+
+/// Returns the `KIND_ARRAY` of own property values aligned 1-to-1 with `json_object_keys_array` (`NoGC`).
+pub fn json_object_vals_array(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    if !is_json_object(ctx, obj_id) {
+        return .None
+    }
+    record_get_slot(ctx, obj_id, JSON_SLOT_VALS).as_obj()
+}
+
+/// Returns the number of unique own properties in a parsed JSON object (`NoGC`).
+pub fn json_object_len(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
+    let .Some(keys_id) = json_object_keys_array(ctx, obj_id) else {
+        return 0
+    }
+    array_len(ctx, keys_id)
+}
+
+/// Returns the `idx`-th key `ObjId` (`KIND_STRING`) in source order (`NoGC`).
+pub fn json_object_key_at(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, idx: u32) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    let .Some(keys_id) = json_object_keys_array(ctx, obj_id) else {
+        return .None
+    }
+    if idx >= array_len(ctx, keys_id) {
+        return .None
+    }
+    array_get(ctx, keys_id, idx).as_obj()
+}
+
+/// Returns the `idx`-th property value in source order (`NoGC`).
+pub fn json_object_val_at(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, idx: u32) -> vein.abi.Val needs { std.Unsafe } {
+    let .Some(vals_id) = json_object_vals_array(ctx, obj_id) else {
+        return vein.abi.Val.undefined()
+    }
+    array_get(ctx, vals_id, idx)
+}
+
+/// Looks up an own property on a parsed JSON object by UTF-8 key bytes (`NoGC`).
+pub fn json_object_get_bytes(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_utf8: [u8]) -> Option<vein.abi.Val> needs { std.Unsafe } {
+    let .Some(keys_id) = json_object_keys_array(ctx, obj_id) else {
+        return .None
+    }
+    let .Some(vals_id) = json_object_vals_array(ctx, obj_id) else {
+        return .None
+    }
+    let n = array_len(ctx, keys_id)
+    for i in 0u32..n {
+        if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals_bytes(ctx, kid, key_utf8) {
+            return .Some(array_get(ctx, vals_id, i))
+        }
+    }
+    .None
+}
+
+priv fn ensure_gc_stack_cap(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    needed_slot: u32,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(cur_id) = root_get(ctx, roots.stack).as_obj() else {
+        return false
+    }
+    let cur_cap = array_len(ctx, cur_id)
+    if needed_slot < cur_cap {
+        return true
+    }
+    let next_cap = if cur_cap == 0 { 64u32 } else { cur_cap * 2 }
+    while next_cap <= needed_slot {
+        next_cap *= 2
+    }
+    let .Some(new_id) = alloc_array(mut ctx, next_cap, vein.abi.Val.undefined()) else {
+        return false
+    }
+    let .Some(live_old_id) = root_get(ctx, roots.stack).as_obj() else {
+        return false
+    }
+    for i in 0u32..cur_cap {
+        let v = array_get(ctx, live_old_id, i)
+        let _ = array_set(mut ctx, new_id, i, v)
+    }
+    root_set(ctx, roots.stack, vein.abi.Val.from_obj(new_id))
+    true
+}
+
+priv fn gc_stack_get(ctx: vein.abi.VmCtx, roots: JsonRoots, slot: u32) -> vein.abi.Val needs { std.Unsafe } {
+    let .Some(stack_id) = root_get(ctx, roots.stack).as_obj() else {
+        return vein.abi.Val.undefined()
+    }
+    array_get(ctx, stack_id, slot)
+}
+
+priv fn gc_stack_set(mut ctx: vein.abi.VmCtx, roots: JsonRoots, slot: u32, val: vein.abi.Val) needs { std.Unsafe } {
+    if root_get(ctx, roots.stack).as_obj() is .Some(stack_id) {
+        let _ = array_set(mut ctx, stack_id, slot, val)
+    }
+}
+
+priv fn resize_stack_array(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    stack_slot: u32,
+    copy_len: u32,
+    new_cap: u32,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(new_id) = alloc_array(mut ctx, new_cap, vein.abi.Val.undefined()) else {
+        return false
+    }
+    if copy_len > 0 {
+        let .Some(old_id) = gc_stack_get(ctx, roots, stack_slot).as_obj() else {
+            return false
+        }
+        for i in 0u32..copy_len {
+            let v = array_get(ctx, old_id, i)
+            let _ = array_set(mut ctx, new_id, i, v)
+        }
+    }
+    gc_stack_set(mut ctx, roots, stack_slot, vein.abi.Val.from_obj(new_id))
+    true
+}
+
+priv fn attach_val_to_frame(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    mut frames: Vec<JsonContainerFrame>,
+) -> bool needs { SysMem, std.Unsafe } {
+    let top_idx = frames.len() - 1
+    let f = frames[top_idx]
+    if !f.is_object {
+        if f.count == f.cap {
+            let next_cap = if f.cap == 0 { 4u32 } else { f.cap * 2 }
+            if !resize_stack_array(mut ctx, roots, f.stack_slot, f.count, next_cap) {
+                return false
+            }
+            f.cap = next_cap
+        }
+        let .Some(arr_id) = gc_stack_get(ctx, roots, f.stack_slot).as_obj() else {
+            return false
+        }
+        let val = root_get(ctx, roots.tmp0)
+        let _ = array_set(mut ctx, arr_id, f.count, val)
+        f.count += 1
+        frames[top_idx] = f
+        return true
+    }
+
+    let keys_slot = f.stack_slot
+    let vals_slot = f.stack_slot + 1
+    let key_slot = f.stack_slot + 2
+
+    if f.count > 0 {
+        let .Some(keys_id) = gc_stack_get(ctx, roots, keys_slot).as_obj() else {
+            return false
+        }
+        let .Some(vals_id) = gc_stack_get(ctx, roots, vals_slot).as_obj() else {
+            return false
+        }
+        let .Some(key_id) = gc_stack_get(ctx, roots, key_slot).as_obj() else {
+            return false
+        }
+        for i in 0u32..f.count {
+            if array_get(ctx, keys_id, i).as_obj() is .Some(existing_key) && string_equals(ctx, existing_key, key_id) {
+                let val = root_get(ctx, roots.tmp0)
+                let _ = array_set(mut ctx, vals_id, i, val)
+                gc_stack_set(mut ctx, roots, key_slot, vein.abi.Val.undefined())
+                return true
+            }
+        }
+    }
+
+    if f.count == f.cap {
+        let next_cap = if f.cap == 0 { 4u32 } else { f.cap * 2 }
+        if !resize_stack_array(mut ctx, roots, keys_slot, f.count, next_cap) {
+            return false
+        }
+        if !resize_stack_array(mut ctx, roots, vals_slot, f.count, next_cap) {
+            return false
+        }
+        f.cap = next_cap
+    }
+    let .Some(keys_id) = gc_stack_get(ctx, roots, keys_slot).as_obj() else {
+        return false
+    }
+    let .Some(vals_id) = gc_stack_get(ctx, roots, vals_slot).as_obj() else {
+        return false
+    }
+    let key_val = gc_stack_get(ctx, roots, key_slot)
+    let val = root_get(ctx, roots.tmp0)
+    let _ = array_set(mut ctx, keys_id, f.count, key_val)
+    let _ = array_set(mut ctx, vals_id, f.count, val)
+    gc_stack_set(mut ctx, roots, key_slot, vein.abi.Val.undefined())
+    f.count += 1
+    frames[top_idx] = f
+    true
+}
+
+priv fn finalize_top_frame(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    mut frames: Vec<JsonContainerFrame>,
+) -> bool needs { SysMem, std.Unsafe } {
+    let top_idx = frames.len() - 1
+    let f = frames[top_idx]
+    frames.truncate(top_idx)
+
+    if !f.is_object {
+        if f.count != f.cap || f.cap == 0 {
+            if !resize_stack_array(mut ctx, roots, f.stack_slot, f.count, f.count) {
+                return false
+            }
+        }
+        let arr_val = gc_stack_get(ctx, roots, f.stack_slot)
+        root_set(ctx, roots.tmp0, arr_val)
+        gc_stack_set(mut ctx, roots, f.stack_slot, vein.abi.Val.undefined())
+        return true
+    }
+
+    let keys_slot = f.stack_slot
+    let vals_slot = f.stack_slot + 1
+    let key_slot = f.stack_slot + 2
+    if f.count != f.cap || f.cap == 0 {
+        if !resize_stack_array(mut ctx, roots, keys_slot, f.count, f.count) {
+            return false
+        }
+        if !resize_stack_array(mut ctx, roots, vals_slot, f.count, f.count) {
+            return false
+        }
+    }
+    root_set(ctx, roots.tmp1, gc_stack_get(ctx, roots, keys_slot))
+    root_set(ctx, roots.tmp2, gc_stack_get(ctx, roots, vals_slot))
+    gc_stack_set(mut ctx, roots, keys_slot, vein.abi.Val.undefined())
+    gc_stack_set(mut ctx, roots, vals_slot, vein.abi.Val.undefined())
+    gc_stack_set(mut ctx, roots, key_slot, vein.abi.Val.undefined())
+
+    let .Some(rec_id) = alloc_record(mut ctx, SHAPE_JSON_OBJECT, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+        return false
+    }
+    let keys_val = root_get(ctx, roots.tmp1)
+    let vals_val = root_get(ctx, roots.tmp2)
+    let _ = record_set_slot(mut ctx, rec_id, JSON_SLOT_KEYS, keys_val)
+    let _ = record_set_slot(mut ctx, rec_id, JSON_SLOT_VALS, vals_val)
+    root_set(ctx, roots.tmp1, vein.abi.Val.undefined())
+    root_set(ctx, roots.tmp2, vein.abi.Val.undefined())
+    root_set(ctx, roots.tmp0, vein.abi.Val.from_obj(rec_id))
+    true
+}
+
+priv fn push_container_frame(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    mut frames: Vec<JsonContainerFrame>,
+    is_object: bool,
+) -> bool needs { SysMem, std.Unsafe } {
+    let next_slot: u32 = if frames.len() == 0 {
+        0
+    } else {
+        let prev = frames[frames.len() - 1]
+        prev.stack_slot + (if prev.is_object { 3u32 } else { 1u32 })
+    }
+    let slots_needed: u32 = if is_object { 3 } else { 1 }
+    if !ensure_gc_stack_cap(mut ctx, roots, next_slot + slots_needed) {
+        return false
+    }
+    for i in 0u32..slots_needed {
+        gc_stack_set(mut ctx, roots, next_slot + i, vein.abi.Val.undefined())
+    }
+    frames.push(JsonContainerFrame {
+        is_object,
+        stack_slot: next_slot,
+        count: 0,
+        cap: 0,
+    })
+    true
+}
+
+priv fn box_json_number_raw(raw: [u8]) -> Option<vein.abi.Val> {
+    let v = try { std.num.parse_f64_bytes(raw)? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    .Some(vein.abi.box_f64(v))
+}
+
+priv fn is_depth_bad(err: std.json.Bad) -> bool {
+    let exp: [u8] = err.expected
+    let prefix = b"at most "
+    if exp.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if exp[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_from_pull(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    mut pull: std.json.Pull,
+) -> Option<vein.abi.Val> needs { SysMem, std.Unsafe } {
+    let frames: Vec<JsonContainerFrame> = []
+    let scratch = std.bytes.Bytes.new()
+    let expect_value = true
+
+    loop {
+        if expect_value {
+            let kind = try { pull.peek_kind()? } catch {
+                e => {
+                    let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                    set_error(mut ctx, code, vein.abi.Val.undefined())
+                    return .None
+                },
+            }
+            match kind {
+                .Null => {
+                    let ok = try { pull.read_null()?; true } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            false
+                        },
+                    }
+                    if !ok {
+                        return .None
+                    }
+                    root_set(ctx, roots.tmp0, vein.abi.Val.null())
+                    expect_value = false
+                }
+                .Bool => {
+                    let b = try { pull.read_bool()? } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            return .None
+                        },
+                    }
+                    root_set(ctx, roots.tmp0, vein.abi.Val.bool_val(b))
+                    expect_value = false
+                }
+                .Number => {
+                    let raw = try { pull.read_raw()? } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            return .None
+                        },
+                    }
+                    let .Some(num_val) = box_json_number_raw(raw) else {
+                        set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
+                        return .None
+                    }
+                    root_set(ctx, roots.tmp0, num_val)
+                    expect_value = false
+                }
+                .Str => {
+                    let sbytes = try { pull.read_str_bytes(mut scratch)? } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            return .None
+                        },
+                    }
+                    let .Some(sid) = alloc_usv_string(mut ctx, sbytes) else {
+                        return .None
+                    }
+                    root_set(ctx, roots.tmp0, vein.abi.Val.from_obj(sid))
+                    expect_value = false
+                }
+                .Array => {
+                    if frames.len() >= MAX_JSON_DEPTH {
+                        set_error(mut ctx, vein.abi.ERR_RANGE_STACK, vein.abi.Val.undefined())
+                        return .None
+                    }
+                    let ok = try { pull.enter_array()?; true } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            false
+                        },
+                    }
+                    if !ok {
+                        return .None
+                    }
+                    if !push_container_frame(mut ctx, roots, mut frames, false) {
+                        return .None
+                    }
+                    let next_k = try { pull.next_elem_kind()? } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            return .None
+                        },
+                    }
+                    if next_k is .Some(_) {
+                        expect_value = true
+                    } else {
+                        if !finalize_top_frame(mut ctx, roots, mut frames) {
+                            return .None
+                        }
+                        expect_value = false
+                    }
+                }
+                .Object => {
+                    if frames.len() >= MAX_JSON_DEPTH {
+                        set_error(mut ctx, vein.abi.ERR_RANGE_STACK, vein.abi.Val.undefined())
+                        return .None
+                    }
+                    let ok = try { pull.enter_object()?; true } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            false
+                        },
+                    }
+                    if !ok {
+                        return .None
+                    }
+                    if !push_container_frame(mut ctx, roots, mut frames, true) {
+                        return .None
+                    }
+                    let next_key = try { pull.next_field_key_bytes(mut scratch)? } catch {
+                        e => {
+                            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                            set_error(mut ctx, code, vein.abi.Val.undefined())
+                            return .None
+                        },
+                    }
+                    if next_key is .Some(kbytes) {
+                        let .Some(kid) = alloc_usv_string(mut ctx, kbytes) else {
+                            return .None
+                        }
+                        let top = frames[frames.len() - 1]
+                        gc_stack_set(mut ctx, roots, top.stack_slot + 2, vein.abi.Val.from_obj(kid))
+                        expect_value = true
+                    } else {
+                        if !finalize_top_frame(mut ctx, roots, mut frames) {
+                            return .None
+                        }
+                        expect_value = false
+                    }
+                }
+            }
+            continue
+        }
+
+        if frames.len() == 0 {
+            return .Some(root_get(ctx, roots.tmp0))
+        }
+        if !attach_val_to_frame(mut ctx, roots, mut frames) {
+            return .None
+        }
+        let top = frames[frames.len() - 1]
+        if !top.is_object {
+            let next_k = try { pull.next_elem_kind()? } catch {
+                e => {
+                    let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                    set_error(mut ctx, code, vein.abi.Val.undefined())
+                    return .None
+                },
+            }
+            if next_k is .Some(_) {
+                expect_value = true
+            } else {
+                if !finalize_top_frame(mut ctx, roots, mut frames) {
+                    return .None
+                }
+                expect_value = false
+            }
+        } else {
+            let next_key = try { pull.next_field_key_bytes(mut scratch)? } catch {
+                e => {
+                    let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+                    set_error(mut ctx, code, vein.abi.Val.undefined())
+                    return .None
+                },
+            }
+            if next_key is .Some(kbytes) {
+                let .Some(kid) = alloc_usv_string(mut ctx, kbytes) else {
+                    return .None
+                }
+                let live_top = frames[frames.len() - 1]
+                gc_stack_set(mut ctx, roots, live_top.stack_slot + 2, vein.abi.Val.from_obj(kid))
+                expect_value = true
+            } else {
+                if !finalize_top_frame(mut ctx, roots, mut frames) {
+                    return .None
+                }
+                expect_value = false
+            }
+        }
+    }
+}
+
+priv fn build_from_deep_doc(
+    mut ctx: vein.abi.VmCtx,
+    roots: JsonRoots,
+    src: [u8],
+) -> Option<vein.abi.Val> needs { SysMem, std.Unsafe } {
+    let doc = try {
+        std.json.Doc.parse_bytes_with(
+            src,
+            std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Replace },
+        )?
+    } catch {
+        e => {
+            let code = if is_depth_bad(e) { vein.abi.ERR_RANGE_STACK } else { ERR_SYNTAX_JSON }
+            set_error(mut ctx, code, vein.abi.Val.undefined())
+            return .None
+        },
+    }
+
+    let frames: Vec<JsonContainerFrame> = []
+    let elem_iters: Vec<std.json.DocElems> = []
+    let field_iters: Vec<std.json.DocFields> = []
+    let node_stack: Vec<std.json.DocNode> = []
+
+    let cur_node = doc.root()
+    let expect_value = true
+
+    loop {
+        if expect_value {
+            match cur_node.kind() {
+                .Null => {
+                    root_set(ctx, roots.tmp0, vein.abi.Val.null())
+                    expect_value = false
+                }
+                .Bool => {
+                    let b = cur_node.as_bool() ?? false
+                    root_set(ctx, roots.tmp0, vein.abi.Val.bool_val(b))
+                    expect_value = false
+                }
+                .Number => {
+                    let .Some(num_val) = box_json_number_raw(cur_node.raw_bytes()) else {
+                        set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
+                        return .None
+                    }
+                    root_set(ctx, roots.tmp0, num_val)
+                    expect_value = false
+                }
+                .Str => {
+                    let sbytes = cur_node.as_str_bytes() ?? b""
+                    let .Some(sid) = alloc_usv_string(mut ctx, sbytes) else {
+                        return .None
+                    }
+                    root_set(ctx, roots.tmp0, vein.abi.Val.from_obj(sid))
+                    expect_value = false
+                }
+                .Array => {
+                    if !push_container_frame(mut ctx, roots, mut frames, false) {
+                        return .None
+                    }
+                    let it = cur_node.elems()
+                    if it.next(cur_node) is .Some(first_elem) {
+                        node_stack.push(cur_node)
+                        elem_iters.push(it)
+                        cur_node = first_elem
+                        expect_value = true
+                    } else {
+                        if !finalize_top_frame(mut ctx, roots, mut frames) {
+                            return .None
+                        }
+                        expect_value = false
+                    }
+                }
+                .Object => {
+                    if !push_container_frame(mut ctx, roots, mut frames, true) {
+                        return .None
+                    }
+                    let it = cur_node.fields()
+                    if it.next(cur_node) is .Some(first_field) {
+                        let .Some(kid) = alloc_usv_string(mut ctx, first_field.key()) else {
+                            return .None
+                        }
+                        let top = frames[frames.len() - 1]
+                        gc_stack_set(mut ctx, roots, top.stack_slot + 2, vein.abi.Val.from_obj(kid))
+                        node_stack.push(cur_node)
+                        field_iters.push(it)
+                        cur_node = first_field.value
+                        expect_value = true
+                    } else {
+                        if !finalize_top_frame(mut ctx, roots, mut frames) {
+                            return .None
+                        }
+                        expect_value = false
+                    }
+                }
+            }
+            continue
+        }
+
+        if frames.len() == 0 {
+            return .Some(root_get(ctx, roots.tmp0))
+        }
+        if !attach_val_to_frame(mut ctx, roots, mut frames) {
+            return .None
+        }
+        let top = frames[frames.len() - 1]
+        let owner = node_stack[node_stack.len() - 1]
+        if !top.is_object {
+            let ei = elem_iters.len() - 1
+            let it = elem_iters[ei]
+            if it.next(owner) is .Some(next_elem) {
+                elem_iters[ei] = it
+                cur_node = next_elem
+                expect_value = true
+            } else {
+                elem_iters.truncate(ei)
+                node_stack.truncate(node_stack.len() - 1)
+                if !finalize_top_frame(mut ctx, roots, mut frames) {
+                    return .None
+                }
+                expect_value = false
+            }
+        } else {
+            let fi = field_iters.len() - 1
+            let it = field_iters[fi]
+            if it.next(owner) is .Some(next_field) {
+                field_iters[fi] = it
+                let .Some(kid) = alloc_usv_string(mut ctx, next_field.key()) else {
+                    return .None
+                }
+                let live_top = frames[frames.len() - 1]
+                gc_stack_set(mut ctx, roots, live_top.stack_slot + 2, vein.abi.Val.from_obj(kid))
+                cur_node = next_field.value
+                expect_value = true
+            } else {
+                field_iters.truncate(fi)
+                node_stack.truncate(node_stack.len() - 1)
+                if !finalize_top_frame(mut ctx, roots, mut frames) {
+                    return .None
+                }
+                expect_value = false
+            }
+        }
+    }
+}
+
+/// Parses one strict RFC 8259 / ES JSON document from UTF-8 bytes into the Vein heap (`MayGC`, `R08`).
+///
+/// Uses `std.json.Cursor.next_doc` + `at_end()` on the fast path (`depth <= std.json.MAX_DEPTH`)
+/// and falls back to `std.json.Doc` for valid nesting depths `129..=MAX_JSON_DEPTH (512)`.
+/// Sets `ERR_RANGE_STACK` on nesting `> 512` and `ERR_SYNTAX_JSON` on trailing tokens or syntax errors.
+pub fn parse_json_utf8(mut ctx: vein.abi.VmCtx, src: [u8]) -> Option<vein.abi.Val> needs { SysMem, std.Unsafe } {
+    let .Some((frame_base, _)) = frame_enter(mut ctx, 4) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, frame_base)
+
+    let roots = JsonRoots {
+        stack: vein.abi.RootIdx { raw: frame_base },
+        tmp0: vein.abi.RootIdx { raw: frame_base + 1 },
+        tmp1: vein.abi.RootIdx { raw: frame_base + 2 },
+        tmp2: vein.abi.RootIdx { raw: frame_base + 3 },
+    }
+    let .Some(init_stack) = alloc_array(mut ctx, 64, vein.abi.Val.undefined()) else {
+        return .None
+    }
+    root_set(ctx, roots.stack, vein.abi.Val.from_obj(init_stack))
+
+    let cursor = std.json.Cursor.new(src)
+    let has_doc = try { cursor.next_doc()? is .Some(_) } catch {
+        e => {
+            if is_depth_bad(e) {
+                return build_from_deep_doc(mut ctx, roots, src)
+            }
+            set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
+            return .None
+        },
+    }
+    if !has_doc || !cursor.at_end() {
+        set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
+        return .None
+    }
+    let pull = std.json.Pull.with_surrogates(src[0..cursor.offset()], .Replace)
+    build_from_pull(mut ctx, roots, mut pull)
+}
+
+/// Parses a heap `KIND_STRING` rooted at `str_root` as a single JSON document (`MayGC`, `R08`).
+pub fn parse_json_string_root(
+    mut ctx: vein.abi.VmCtx,
+    str_root: vein.abi.RootIdx,
+) -> Option<vein.abi.Val> needs { SysMem, std.Unsafe } {
+    let .Some(str_id) = root_get(ctx, str_root).as_obj() else {
+        set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, str_id)
+    if hdr.kind() != vein.abi.KIND_STRING {
+        set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
+        return .None
+    }
+    let src_copy = string_copy_utf8(ctx, str_id)
+    parse_json_utf8(mut ctx, src_copy.view_of())
+}
