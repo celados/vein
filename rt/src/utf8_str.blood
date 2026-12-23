@@ -319,6 +319,29 @@ pub fn normalize_usv_bytes(raw: [u8]) -> Option<(Vec<u8>, u32)> {
     .Some((out, u16_len.to_u32()))
 }
 
+/// Allocates a USV-normalized `KIND_STRING` inside the `PROT_READ` static region before sealing,
+/// falling back to the movable nursery if the static region is already sealed or full (§3.5.1).
+pub fn alloc_static_usv_string(mut ctx: vein.abi.VmCtx, raw: [u8]) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if raw.len() > (std.u32.MAX.to_u64()) {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
+    if check_valid_usv_utf8(raw) is .Some(utf16_len) {
+        if alloc_static_string(mut ctx, raw, utf16_len) is .Some(id) {
+            return .Some(id)
+        }
+        return alloc_string(mut ctx, raw, utf16_len)
+    }
+    let .Some((cleaned, utf16_len)) = normalize_usv_bytes(raw) else {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .None
+    }
+    if alloc_static_string(mut ctx, cleaned.view_of(), utf16_len) is .Some(id) {
+        return .Some(id)
+    }
+    alloc_string(mut ctx, cleaned.view_of(), utf16_len)
+}
+
 /// Allocates a USV-normalized `KIND_STRING` in the cage from raw UTF-8 / WTF-8 bytes (`MayGC`, `R07`).
 pub fn alloc_usv_string(mut ctx: vein.abi.VmCtx, raw: [u8]) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
     if raw.len() > (std.u32.MAX.to_u64()) {
@@ -510,6 +533,33 @@ pub fn string_locate_utf16(
     let target_u16 = u16_idx.to_u64()
     let pos: u64 = 0
     let cur_u16: u64 = 0
+    let cp_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if cp_raw != 0 && cp_raw < ctx.static_end_id {
+        let cp_id = vein.abi.ObjId { raw: cp_raw }
+        let cp_hdr = raw_read_header(ctx.heap_base, cp_id)
+        if cp_hdr.kind() == vein.abi.KIND_STRING && cp_hdr.shape_id() == 1 {
+            let cp_len = vein.abi.unpack_lo_u32(cp_hdr.meta_word).to_u64()
+            if cp_len > 0 {
+                let cp_addr = vein.abi.cage_addr(ctx.heap_base, cp_id)
+                let lo: u64 = 0
+                let hi: u64 = cp_len
+                while lo + 1 < hi {
+                    let mid = lo + ((hi - lo) >> 1)
+                    let entry = raw_read_u64(cp_addr, 2 + mid)
+                    if checkpoint_utf16_units(entry) <= u16_idx {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                let best = raw_read_u64(cp_addr, 2 + lo)
+                if checkpoint_utf16_units(best) <= u16_idx {
+                    cur_u16 = checkpoint_utf16_units(best).to_u64()
+                    pos = checkpoint_byte_start(best).to_u64()
+                }
+            }
+        }
+    }
     while pos < n {
         if (pos & 7) == 0 && pos + 8 <= n && (target_u16 - cur_u16) >= 8 {
             let word = raw_read_u64(payload_addr, pos >> 3)

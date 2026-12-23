@@ -228,6 +228,14 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                     .IsCallable { .. } => f.uses_type_checks = true,
                     .SetRealmProto { .. } => f.uses_realm_proto = true,
                     .GetRealmProto { .. } => f.uses_realm_proto = true,
+                    .PatchRealmProto { .. } => {
+                        f.uses_prop_set = true
+                        f.uses_realm_proto = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                        f.uses_realm = true
+                    }
                     .NewArray { .. } => f.uses_arrays = true,
                     .ArrayPush { .. } => f.uses_arrays = true,
                     .ArrayGet { .. } => f.uses_arrays = true,
@@ -612,7 +620,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
     out.push("\n")
     out.push("define internal ptr @vein_obj_ptr(ptr %ctx, i32 %obj_id) alwaysinline nounwind {\n")
     out.push("  %hb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 0\n")
-    out.push("  %hb = load i64, ptr %hb_ptr, align 8\n")
+    out.push("  %hb = load i64, ptr %hb_ptr, align 8, !tbaa !6\n")
     out.push("  %id64 = zext i32 %obj_id to i64\n")
     out.push("  %off = shl nuw i64 %id64, 3\n")
     out.push("  %addr = add i64 %hb, %off\n")
@@ -621,20 +629,20 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
     out.push("}\n\n")
     out.push("define internal i64 @vein_root_load(ptr %ctx, i32 %slot) alwaysinline nounwind {\n")
     out.push("  %rb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 12\n")
-    out.push("  %rb = load i64, ptr %rb_ptr, align 8\n")
+    out.push("  %rb = load i64, ptr %rb_ptr, align 8, !tbaa !6\n")
     out.push("  %bp = inttoptr i64 %rb to ptr\n")
     out.push("  %s64 = zext i32 %slot to i64\n")
     out.push("  %ep = getelementptr inbounds i64, ptr %bp, i64 %s64\n")
-    out.push("  %v = load i64, ptr %ep, align 8\n")
+    out.push("  %v = load i64, ptr %ep, align 8, !tbaa !11\n")
     out.push("  ret i64 %v\n")
     out.push("}\n\n")
     out.push("define internal void @vein_root_store(ptr %ctx, i32 %slot, i64 %val) alwaysinline nounwind {\n")
     out.push("  %rb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 12\n")
-    out.push("  %rb = load i64, ptr %rb_ptr, align 8\n")
+    out.push("  %rb = load i64, ptr %rb_ptr, align 8, !tbaa !6\n")
     out.push("  %bp = inttoptr i64 %rb to ptr\n")
     out.push("  %s64 = zext i32 %slot to i64\n")
     out.push("  %ep = getelementptr inbounds i64, ptr %bp, i64 %s64\n")
-    out.push("  store i64 %val, ptr %ep, align 8\n")
+    out.push("  store i64 %val, ptr %ep, align 8, !tbaa !11\n")
     out.push("  ret void\n")
     out.push("}\n\n")
     out.push("define internal %Comp @vein_make_comp(i32 %k, i32 %l, i64 %v) alwaysinline nounwind {\n")
@@ -658,6 +666,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
     out.push("  call void @_Exit(i32 101)\n")
     out.push("  unreachable\n")
     out.push("}\n\n")
+    out.push(emit_m2_preamble_helpers(f, "", M2EmitOpts { external_linkage: false, inline_hot: !emit_both_init }))
     out
 }
 
@@ -1714,6 +1723,7 @@ priv fn emit_aot_helpers(
         out.push("\n")
     }
 
+    out.push(emit_m2_ic_slow_helper(f, pfx, external_linkage))
     out
 }
 
@@ -1929,1316 +1939,6 @@ priv fn emit_build_args_array(
     "%aslot_$id"
 }
 
-priv fn emit_mir_fn(
-    prog: vein.ir.MirProgram,
-    fn_idx: u64,
-    pfx: str,
-    external_linkage: bool,
-    f_feat: AotFeatures,
-) -> Result<str, EmitError> {
-    let func = prog.functions[fn_idx]
-    let link = if external_linkage { "define" } else { "define internal" }
-    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
-    let null_s = u64_llvm_i64(vein.abi.VAL_NULL_BITS)
-    let true_s = u64_llvm_i64(vein.abi.VAL_TRUE_BITS)
-    let false_s = u64_llvm_i64(vein.abi.VAL_FALSE_BITS)
-    let hole_s = u64_llvm_i64(vein.abi.VAL_ARRAY_HOLE_BITS)
-    let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
-    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
-
-    let try_sites: Vec<TrySiteInfo> = []
-    let lbl_sites: Vec<LabelSiteInfo> = []
-    for blk in func.blocks {
-        for inst in blk.insts {
-            match inst {
-                .PushTry { catch_block, catch_reg, finally_block, after_block } => {
-                    let tid = try_sites.len().to_u32()
-                    try_sites.push(TrySiteInfo {
-                        try_id: tid,
-                        catch_block,
-                        catch_reg,
-                        finally_block,
-                        after_block,
-                    })
-                }
-                .PushLabel { label, break_block, continue_block } => {
-                    let lid = lbl_sites.len().to_u32()
-                    lbl_sites.push(LabelSiteInfo {
-                        lbl_id: lid,
-                        label_num: label,
-                        break_block,
-                        continue_block,
-                    })
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let has_ctrl = try_sites.len() > 0 || lbl_sites.len() > 0
-    let reg_base: u32 = 0
-    let sc0_off: u32 = func.reg_count
-    let sc1_off: u32 = func.reg_count + 1
-    let sc2_off: u32 = func.reg_count + 2
-    let sc_unwind_off: u32 = func.reg_count + 3
-    let saved_val_base: u32 = func.reg_count + 4
-    let total_roots: u32 = saved_val_base + try_sites.len().to_u32()
-
-    let fb = IrFnBuilder.new("${pfx}fn_$fn_idx", total_roots)
-    fb.push_line("entry:")
-    if has_ctrl {
-        match fb.emit_checked_alloca("%ctrl_sp", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        match fb.emit_checked_alloca("%ctrl_cap", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        match fb.emit_checked_alloca("%ctrl_ptr", "ptr", 8, 8) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        match fb.emit_checked_alloca("%ctrl_inline", "[16 x [4 x i32]]", 4, 256) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        match fb.emit_checked_alloca("%cur_kind", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        match fb.emit_checked_alloca("%cur_lbl", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
-        fb.push_line("  store i32 0, ptr %ctrl_sp, align 4")
-        fb.push_line("  store i32 16, ptr %ctrl_cap, align 4")
-        fb.push_line("  store ptr %ctrl_inline, ptr %ctrl_ptr, align 8")
-    }
-
-    fb.push_line("  %fp_ptr = call ptr @llvm.frameaddress.p0(i32 0)")
-    fb.push_line("  %fp_addr = ptrtoint ptr %fp_ptr to i64")
-    fb.push_line("  %slim_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 15")
-    fb.push_line("  %slim = load i64, ptr %slim_ptr, align 8")
-    fb.push_line("  %slim_on = icmp ne i64 %slim, 0")
-    fb.push_line("  %fp_low = icmp ult i64 %fp_addr, %slim")
-    fb.push_line("  %stack_ovf = and i1 %slim_on, %fp_low")
-    fb.push_line("  br i1 %stack_ovf, label %on_stack_ovf, label %check_roots")
-
-    fb.push_line("on_stack_ovf:")
-    fb.emit_rt_call(.None, "call void @vein_rt_throw_stack_overflow(ptr %ctx)", .None)
-    if f_feat.uses_realm {
-        fb.push_line("  %so_e = call i64 @${pfx}take_exc(ptr %ctx)")
-    } else {
-        fb.push_line("  %so_ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
-        fb.push_line("  store i32 0, ptr %so_ep, align 4")
-        fb.push_line("  %so_vp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 19")
-        fb.push_line("  %so_e = load i64, ptr %so_vp, align 8")
-    }
-    fb.push_line("  %so_c = call %Comp @vein_make_comp(i32 2, i32 0, i64 %so_e)")
-    fb.push_line("  ret %Comp %so_c")
-
-    fb.push_line("check_roots:")
-    fb.push_line("  %rtop_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 13")
-    fb.push_line("  %rcap_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 14")
-    fb.push_line("  %frame_base = load i32, ptr %rtop_ptr, align 4")
-    fb.push_line("  %rcap = load i32, ptr %rcap_ptr, align 4")
-    fb.push_line("  %avail = sub i32 %rcap, %frame_base")
-    fb.push_line("  %roots_ovf = icmp ugt i32 $total_roots, %avail")
-    fb.push_line("  br i1 %roots_ovf, label %on_roots_ovf, label %init_roots")
-
-    fb.push_line("on_roots_ovf:")
-    fb.push_line("  %fb64 = zext i32 %frame_base to i64")
-    fb.push_line("  %need64 = add i64 %fb64, $total_roots")
-    fb.push_line("  %need_hi = icmp ugt i64 %need64, 16777216")
-    fb.push_line("  br i1 %need_hi, label %on_roots_oom, label %try_grow_roots")
-    fb.push_line("try_grow_roots:")
-    fb.push_line("  %need32 = trunc i64 %need64 to i32")
-    fb.emit_rt_call(.Some("%grew_r"), "call i32 @vein_rt_grow_roots(ptr %ctx, i32 %need32)", .None)
-    fb.push_line("  %grew_ok = icmp ne i32 %grew_r, 0")
-    fb.push_line("  br i1 %grew_ok, label %init_roots, label %on_roots_oom")
-    fb.push_line("on_roots_oom:")
-    fb.emit_rt_call(.None, "call void @vein_rt_throw_root_oom(ptr %ctx)", .None)
-    if f_feat.uses_realm {
-        fb.push_line("  %ro_e = call i64 @${pfx}take_exc(ptr %ctx)")
-    } else {
-        fb.push_line("  %ro_ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
-        fb.push_line("  store i32 0, ptr %ro_ep, align 4")
-        fb.push_line("  %ro_vp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 19")
-        fb.push_line("  %ro_e = load i64, ptr %ro_vp, align 8")
-    }
-    fb.push_line("  %ro_c = call %Comp @vein_make_comp(i32 2, i32 0, i64 %ro_e)")
-    fb.push_line("  ret %Comp %ro_c")
-
-    fb.push_line("init_roots:")
-    fb.push_line("  %frame_end = add i32 %frame_base, $total_roots")
-    fb.push_line("  store i32 %frame_end, ptr %rtop_ptr, align 4")
-    fb.push_line("  br label %init_loop")
-    fb.push_line("init_loop:")
-    fb.push_line("  %init_i = phi i32 [ 0, %init_roots ], [ %init_next, %init_loop ]")
-    fb.push_line("  %init_sl = add i32 %frame_base, %init_i")
-    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %init_sl, i64 $undef_s)")
-    fb.push_line("  %init_next = add i32 %init_i, 1")
-    fb.push_line("  %init_more = icmp ult i32 %init_next, $total_roots")
-    fb.push_line("  br i1 %init_more, label %init_loop, label %bb_${func.entry_block.raw}")
-
-    let try_cursor: u32 = 0
-    let lbl_cursor: u32 = 0
-    let _ = reg_base
-    let dlog_globals: str = ""
-
-    for bi in 0u64..func.blocks.len() {
-        let blk = func.blocks[bi]
-        fb.push_line("bb_${blk.id.raw}:")
-        let ii: u64 = 0
-        while ii < blk.insts.len() {
-            if f_feat.allow_direct_log {
-                if is_direct_literal_log_at(func, bi, ii) is .Some(sid) {
-                    let s_val = if sid.to_u64() < prog.strings.len() { prog.strings[sid.to_u64()] } else { "" }
-                    let sb: [u8] = s_val
-                    let esc = escape_llvm_bytes(sb)
-                    let total_len = sb.len() + 1
-                    let gname = "@${pfx}dlog_${fn_idx}_${bi}_${ii}"
-                    dlog_globals.push("$gname = private unnamed_addr constant [$total_len x i8] c\"${esc}\\0A\"\n")
-                    let iid_dl = fb.next_id
-                    fb.next_id = iid_dl + 1
-                    fb.push_line("  %dlw_$iid_dl = call i64 @write(i32 1, ptr $gname, i64 $total_len)")
-                    ii += 2
-                    continue
-                }
-            }
-            let inst = blk.insts[ii]
-            ii += 1
-            let iid = fb.next_id
-            fb.next_id = iid + 1
-            match inst {
-                .ConstF64 { dst, bits } => {
-                    let b_s = u64_llvm_i64(vein.abi.box_f64_bits(bits).bits)
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $b_s)")
-                }
-                .ConstBool { dst, val } => {
-                    let b_s = if val { true_s } else { false_s }
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $b_s)")
-                }
-                .ConstNull { dst } => {
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $null_s)")
-                }
-                .ConstUndefined { dst } => {
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $undef_s)")
-                }
-                .ConstStr { dst, str_id } => {
-                    fb.emit_rt_call(.Some("%sv_$iid"), "call i64 @vein_rt_aot_get_str(ptr %ctx, i32 ${str_id.raw})", .None)
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 %sv_$iid)")
-                }
-                .ConstArrayHole { dst } => {
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $hole_s)")
-                }
-                .ConstTdzUninit { dst } => {
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $tdz_s)")
-                }
-                .ConstSymbol { dst, sym_id } => {
-                    let sym_bits = (vein.abi.TAG_SYMBOL << 48) | sym_id.to_u64()
-                    let s_s = u64_llvm_i64(sym_bits)
-                    fb.push_line("  %d_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %d_$iid, i64 $s_s)")
-                }
-                .CheckTdz { val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%tdz_ok_$iid"), "call i32 @vein_rt_aot_check_tdz(ptr %ctx, i64 %vv_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .Copy { dst, src } => {
-                    fb.push_line("  %sr_$iid = add i32 %frame_base, ${src.raw}")
-                    fb.push_line("  %sv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %sr_$iid)")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %sv_$iid)")
-                }
-                .BinOp { dst, op, lhs, rhs } => {
-                    let op_n = binop_ordinal(op)
-                    fb.push_line("  %lr_$iid = add i32 %frame_base, ${lhs.raw}")
-                    fb.push_line("  %rr_$iid = add i32 %frame_base, ${rhs.raw}")
-                    fb.push_line("  %bc_$iid = call %Comp @${pfx}binop(ptr %ctx, i32 $op_n, i32 %lr_$iid, i32 %rr_$iid)")
-                    let bv = emit_fn_check_comp_throw(mut fb, "%bc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $bv)")
-                }
-                .UnaryOp { dst, op, src } => {
-                    fb.push_line("  %sr_$iid = add i32 %frame_base, ${src.raw}")
-                    if op == .TypeOf {
-                        fb.emit_rt_call(.Some("%uv_$iid"), "call i64 @vein_rt_aot_typeof(ptr %ctx, i32 %sr_$iid)", .None)
-                        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %uv_$iid)")
-                    } else {
-                        let op_n = unaryop_ordinal(op)
-                        fb.push_line("  %uc_$iid = call %Comp @${pfx}unaryop(ptr %ctx, i32 $op_n, i32 %sr_$iid)")
-                        let uv = emit_fn_check_comp_throw(mut fb, "%uc_$iid", has_ctrl, sc_unwind_off)
-                        fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $uv)")
-                    }
-                }
-                .LoadParam { dst, index } => {
-                    let idx_bits = u64_llvm_i64(vein.abi.box_f64(index.to_f64()).bits)
-                    fb.push_line("  %ab_$iid = call i64 @vein_root_load(ptr %ctx, i32 %args_root)")
-                    fb.emit_rt_call(.Some("%pv_$iid"), "call i64 @vein_rt_aot_array_get(ptr %ctx, i64 %ab_$iid, i64 $idx_bits)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %pv_$iid)")
-                }
-                .LoadParamCount { dst } => {
-                    fb.push_line("  %ab_$iid = call i64 @vein_root_load(ptr %ctx, i32 %args_root)")
-                    fb.emit_rt_call(.Some("%ln_$iid"), "call i64 @vein_rt_aot_array_len(ptr %ctx, i64 %ab_$iid)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ln_$iid)")
-                }
-                .LoadRestParams { dst, start_idx } => {
-                    fb.emit_rt_call(.Some("%ra_$iid"), "call i64 @vein_rt_aot_array_slice_from(ptr %ctx, i32 %args_root, i32 $start_idx)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ra_$iid)")
-                }
-                .LoadThis { dst } => {
-                    fb.push_line("  %tv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %this_root)")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %tv_$iid)")
-                }
-                .LoadCalleeEnv { dst } => {
-                    fb.push_line("  %cv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %callee_root)")
-                    fb.push_line("  %ctag_$iid = lshr i64 %cv_$iid, 48")
-                    fb.push_line("  %ciso_$iid = icmp eq i64 %ctag_$iid, $tag_obj_s")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  br i1 %ciso_$iid, label %ce_load_$iid, label %ce_undef_$iid")
-                    fb.push_line("ce_load_$iid:")
-                    fb.push_line("  %coid_$iid = trunc i64 %cv_$iid to i32")
-                    fb.emit_rt_call(.Some("%ev_$iid"), "call i64 @vein_rt_js_closure_env(ptr %ctx, i32 %coid_$iid)", .None)
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ev_$iid)")
-                    fb.push_line("  br label %ce_done_$iid")
-                    fb.push_line("ce_undef_$iid:")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $undef_s)")
-                    fb.push_line("  br label %ce_done_$iid")
-                    fb.push_line("ce_done_$iid:")
-                }
-                .MakeEnv { dst, parent, slot_count } => {
-                    let (hp, pr_str) = if parent is .Some(pr) {
-                        fb.push_line("  %pr_$iid = add i32 %frame_base, ${pr.raw}")
-                        (1i32, "%pr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.emit_rt_call(.Some("%ev_$iid"), "call i64 @vein_rt_js_alloc_env(ptr %ctx, i32 $hp, i32 $pr_str, i32 $slot_count)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ev_$iid)")
-                }
-                .EnvLoad { dst, env, depth, slot } => {
-                    fb.push_line("  %er_$iid = add i32 %frame_base, ${env.raw}")
-                    fb.push_line("  %eb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %er_$iid)")
-                    fb.push_line("  %eoid_$iid = trunc i64 %eb_$iid to i32")
-                    fb.emit_rt_call(.Some("%lv_$iid"), "call i64 @vein_rt_js_env_load(ptr %ctx, i32 %eoid_$iid, i32 $depth, i32 $slot)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %lv_$iid)")
-                }
-                .EnvStore { env, depth, slot, val } => {
-                    fb.push_line("  %er_$iid = add i32 %frame_base, ${env.raw}")
-                    fb.push_line("  %eb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %er_$iid)")
-                    fb.push_line("  %eoid_$iid = trunc i64 %eb_$iid to i32")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%es_$iid"), "call i32 @vein_rt_js_env_store(ptr %ctx, i32 %eoid_$iid, i32 $depth, i32 $slot, i64 %vb_$iid)", .None)
-                }
-                .MakeClosure { dst, fn_id, env } => {
-                    let (he, er_str) = if env is .Some(er) {
-                        fb.push_line("  %er_$iid = add i32 %frame_base, ${er.raw}")
-                        (1i32, "%er_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.emit_rt_call(.Some("%cv_$iid"), "call i64 @vein_rt_js_alloc_closure(ptr %ctx, i32 ${fn_id.raw}, i32 $he, i32 $er_str)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %cv_$iid)")
-                }
-                .NewObject { dst, proto, sealed_builtin } => {
-                    let (hp, pr_str) = if proto is .Some(pr) {
-                        fb.push_line("  %pr_$iid = add i32 %frame_base, ${pr.raw}")
-                        (1i32, "%pr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    let sb = if sealed_builtin { 1i32 } else { 0i32 }
-                    fb.emit_rt_call(.Some("%ov_$iid"), "call i64 @vein_rt_aot_new_object(ptr %ctx, i32 $hp, i32 $pr_str, i32 $sb)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ov_$iid)")
-                }
-                .NewClassInstance { dst, class_id, sealed, slot_count, proto } => {
-                    let (hp, pr_str) = if proto is .Some(pr) {
-                        fb.push_line("  %pr_$iid = add i32 %frame_base, ${pr.raw}")
-                        (1i32, "%pr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    let sl = if sealed { 1i32 } else { 0i32 }
-                    fb.emit_rt_call(
-                        .Some("%ov_$iid"),
-                        "call i64 @vein_rt_aot_new_class_inst(ptr %ctx, i32 ${class_id.raw}, i32 $sl, i32 $slot_count, i32 $hp, i32 $pr_str)",
-                        .None,
-                    )
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ov_$iid)")
-                }
-                .MarkInitDone { obj } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %ob_$iid = call i64 @vein_root_load(ptr %ctx, i32 %or_$iid)")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_mark_init_done(ptr %ctx, i64 %ob_$iid)", .None)
-                }
-                .SealObject { obj, sealed_builtin, sealed_class } => {
-                    let sb = if sealed_builtin { 1i32 } else { 0i32 }
-                    let sc = if sealed_class { 1i32 } else { 0i32 }
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_seal_object(ptr %ctx, i32 %or_$iid, i32 $sb, i32 $sc)", .None)
-                }
-                .GetSlot { dst, obj, slot } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %ob_$iid = call i64 @vein_root_load(ptr %ctx, i32 %or_$iid)")
-                    fb.push_line("  %oid_$iid = trunc i64 %ob_$iid to i32")
-                    fb.emit_rt_call(.Some("%sv_$iid"), "call i64 @vein_rt_record_get_slot(ptr %ctx, i32 %oid_$iid, i32 $slot)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %sv_$iid)")
-                }
-                .SetSlot { obj, slot, val } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %ob_$iid = call i64 @vein_root_load(ptr %ctx, i32 %or_$iid)")
-                    fb.push_line("  %oid_$iid = trunc i64 %ob_$iid to i32")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%sr_$iid"), "call i32 @vein_rt_record_set_slot(ptr %ctx, i32 %oid_$iid, i32 $slot, i64 %vb_$iid)", .None)
-                }
-                .GetProp { dst, obj, key } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %gc_$iid = call %Comp @${pfx}get_prop(ptr %ctx, i32 %or_$iid, i32 %kr_$iid, i32 %or_$iid)")
-                    let gv = emit_fn_check_comp_throw(mut fb, "%gc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $gv)")
-                }
-                .GetPropReceiver { dst, target, key, receiver } => {
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${target.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %rr_$iid = add i32 %frame_base, ${receiver.raw}")
-                    fb.push_line("  %gc_$iid = call %Comp @${pfx}get_prop(ptr %ctx, i32 %tr_$iid, i32 %kr_$iid, i32 %rr_$iid)")
-                    let gv = emit_fn_check_comp_throw(mut fb, "%gc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $gv)")
-                }
-                .SetProp { obj, key, val } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %sc_$iid = call %Comp @${pfx}set_prop(ptr %ctx, i32 %or_$iid, i32 %kr_$iid, i32 %vr_$iid)")
-                    let _ = emit_fn_check_comp_throw(mut fb, "%sc_$iid", has_ctrl, sc_unwind_off)
-                }
-                .SetPropReceiver { dst, target, key, val, receiver } => {
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${target.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %rr_$iid = add i32 %frame_base, ${receiver.raw}")
-                    fb.push_line("  %sc_$iid = call %Comp @${pfx}set_prop_recv(ptr %ctx, i32 %tr_$iid, i32 %kr_$iid, i32 %vr_$iid, i32 %rr_$iid)")
-                    let sv = emit_fn_check_comp_throw(mut fb, "%sc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $sv)")
-                }
-                .DefineDataProp { obj, key, val, writable, allow_sealed_setup } => {
-                    let wr = if writable { 1i32 } else { 0i32 }
-                    let asu = if allow_sealed_setup { 1i32 } else { 0i32 }
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.emit_rt_call(.Some("%dd_$iid"), "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $wr, i32 1, i32 $asu)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .DefineAccessor { obj, key, getter, setter, allow_sealed_setup } => {
-                    let (hg, gr_s) = if getter is .Some(gr) {
-                        fb.push_line("  %gr_$iid = add i32 %frame_base, ${gr.raw}")
-                        (1i32, "%gr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    let (hs, sr_s) = if setter is .Some(sr) {
-                        fb.push_line("  %sr_$iid = add i32 %frame_base, ${sr.raw}")
-                        (1i32, "%sr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    let asu = if allow_sealed_setup { 1i32 } else { 0i32 }
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
-                    fb.emit_rt_call(
-                        .Some("%da_$iid"),
-                        "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 1, i32 $asu)",
-                        .None,
-                    )
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .DefinePropDesc { obj, key, val, getter, setter, is_accessor, writable, configurable } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
-                    if is_accessor {
-                        let (hg, gr_s) = if getter is .Some(gr) {
-                            fb.push_line("  %gr_$iid = add i32 %frame_base, ${gr.raw}")
-                            (1i32, "%gr_$iid")
-                        } else {
-                            (0i32, "0")
-                        }
-                        let (hs, sr_s) = if setter is .Some(sr) {
-                            fb.push_line("  %sr_$iid = add i32 %frame_base, ${sr.raw}")
-                            (1i32, "%sr_$iid")
-                        } else {
-                            (0i32, "0")
-                        }
-                        fb.emit_rt_call(
-                            .Some("%dad_$iid"),
-                            "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 $configurable, i32 0)",
-                            .None,
-                        )
-                    } else {
-                        fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                        fb.emit_rt_call(
-                            .Some("%ddd_$iid"),
-                            "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $writable, i32 $configurable, i32 0)",
-                            .None,
-                        )
-                    }
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .DeleteProp { dst, obj, key } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
-                    fb.emit_rt_call(.Some("%dl_$iid"), "call i32 @vein_rt_aot_delete_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dlb_$iid = icmp ne i32 %dl_$iid, 0")
-                    fb.push_line("  %dlv_$iid = select i1 %dlb_$iid, i64 $true_s, i64 $false_s")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %dlv_$iid)")
-                }
-                .SetPrototypeOf { obj, proto } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %pr_$iid = add i32 %frame_base, ${proto.raw}")
-                    fb.emit_rt_call(.Some("%sp_$iid"), "call i32 @vein_rt_aot_set_proto(ptr %ctx, i32 %or_$iid, i32 %pr_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .GetPrototypeOf { dst, obj } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.emit_rt_call(.Some("%gp_$iid"), "call i64 @vein_rt_aot_get_proto(ptr %ctx, i32 %or_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %gp_$iid)")
-                }
-                .HasOwn { dst, obj, key } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
-                    fb.emit_rt_call(.Some("%ho_$iid"), "call i32 @vein_rt_aot_has_own(ptr %ctx, i32 %or_$iid, i32 %ks_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %hob_$iid = icmp ne i32 %ho_$iid, 0")
-                    fb.push_line("  %hov_$iid = select i1 %hob_$iid, i64 $true_s, i64 $false_s")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %hov_$iid)")
-                }
-                .OwnKeys { dst, obj } => {
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.emit_rt_call(.Some("%ok_$iid"), "call i64 @vein_rt_aot_own_keys(ptr %ctx, i32 %or_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ok_$iid)")
-                }
-                .IsArray { dst, val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%ia_$iid"), "call i32 @vein_rt_aot_is_array(ptr %ctx, i64 %vb_$iid)", .None)
-                    fb.push_line("  %iab_$iid = icmp ne i32 %ia_$iid, 0")
-                    fb.push_line("  %iav_$iid = select i1 %iab_$iid, i64 $true_s, i64 $false_s")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %iav_$iid)")
-                }
-                .IsObject { dst, val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%io_$iid"), "call i32 @vein_rt_aot_is_object(ptr %ctx, i64 %vb_$iid)", .None)
-                    fb.push_line("  %iob_$iid = icmp ne i32 %io_$iid, 0")
-                    fb.push_line("  %iov_$iid = select i1 %iob_$iid, i64 $true_s, i64 $false_s")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %iov_$iid)")
-                }
-                .IsCallable { dst, val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%ic_$iid"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %vb_$iid)", .None)
-                    fb.push_line("  %icb_$iid = icmp ne i32 %ic_$iid, 0")
-                    fb.push_line("  %icv_$iid = select i1 %icb_$iid, i64 $true_s, i64 $false_s")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %icv_$iid)")
-                }
-                .SetRealmProto { kind, proto } => {
-                    let k_ord = realm_proto_ordinal(kind)
-                    fb.push_line("  %pr_$iid = add i32 %frame_base, ${proto.raw}")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_set_realm_proto(ptr %ctx, i32 $k_ord, i32 %pr_$iid)", .None)
-                }
-                .GetRealmProto { dst, kind } => {
-                    let k_ord = realm_proto_ordinal(kind)
-                    fb.emit_rt_call(.Some("%rp_$iid"), "call i64 @vein_rt_aot_get_realm_proto(ptr %ctx, i32 $k_ord)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %rp_$iid)")
-                }
-                .NewArray { dst, elems } => {
-                    let aslot = emit_build_args_array(mut fb, elems, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %av_$iid = call i64 @vein_root_load(ptr %ctx, i32 $aslot)")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %av_$iid)")
-                }
-                .ArrayPush { arr, val } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${arr.raw}")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.emit_rt_call(.Some("%na_$iid"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %ar_$iid, i32 %vr_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ar_$iid, i64 %na_$iid)")
-                }
-                .ArrayGet { dst, arr, idx } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${arr.raw}")
-                    fb.push_line("  %ab_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ar_$iid)")
-                    fb.push_line("  %ir_$iid = add i32 %frame_base, ${idx.raw}")
-                    fb.push_line("  %ib_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ir_$iid)")
-                    fb.emit_rt_call(.Some("%gv_$iid"), "call i64 @vein_rt_aot_array_get(ptr %ctx, i64 %ab_$iid, i64 %ib_$iid)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %gv_$iid)")
-                }
-                .ArrayGetRaw { dst, arr, idx } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${arr.raw}")
-                    fb.push_line("  %ab_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ar_$iid)")
-                    fb.push_line("  %ir_$iid = add i32 %frame_base, ${idx.raw}")
-                    fb.push_line("  %ib_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ir_$iid)")
-                    fb.emit_rt_call(.Some("%gv_$iid"), "call i64 @vein_rt_aot_array_get_raw(ptr %ctx, i64 %ab_$iid, i64 %ib_$iid)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %gv_$iid)")
-                }
-                .ArraySet { arr, idx, val } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${arr.raw}")
-                    fb.push_line("  %ir_$iid = add i32 %frame_base, ${idx.raw}")
-                    fb.push_line("  %ib_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ir_$iid)")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.emit_rt_call(.Some("%as_$iid"), "call i64 @vein_rt_aot_array_set(ptr %ctx, i32 %ar_$iid, i64 %ib_$iid, i32 %vr_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .ArrayLen { dst, arr } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${arr.raw}")
-                    fb.push_line("  %ab_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ar_$iid)")
-                    fb.emit_rt_call(.Some("%al_$iid"), "call i64 @vein_rt_aot_array_len(ptr %ctx, i64 %ab_$iid)", .None)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %al_$iid)")
-                }
-                .ArraySetLen { arr, new_len } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${arr.raw}")
-                    fb.push_line("  %nr_$iid = add i32 %frame_base, ${new_len.raw}")
-                    fb.push_line("  %nb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %nr_$iid)")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_array_set_len(ptr %ctx, i32 %ar_$iid, i64 %nb_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .Call { dst, callee, this_arg, args } => {
-                    let aslot = emit_build_args_array(mut fb, args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${callee.raw}")
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${this_arg.raw}")
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %cr_$iid, i32 %tr_$iid, i32 $aslot)")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $rv)")
-                }
-                .CallSpread { dst, callee, this_arg, args_arr } => {
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${callee.raw}")
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${this_arg.raw}")
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${args_arr.raw}")
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %cr_$iid, i32 %tr_$iid, i32 %ar_$iid)")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $rv)")
-                }
-                .Construct { dst, ctor, class_id, proto, args } => {
-                    let aslot = emit_build_args_array(mut fb, args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                    let (hp, pr_s) = if proto is .Some(pr) {
-                        fb.push_line("  %pr_$iid = add i32 %frame_base, ${pr.raw}")
-                        (1i32, "%pr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.push_line("  %inst_sl_$iid = add i32 %frame_base, $sc1_off")
-                    if class_id is .Some(cid) {
-                        let cdef = prog.classes[cid.raw.to_u64()]
-                        let sl = if cdef.sealed { 1i32 } else { 0i32 }
-                        let sc = cdef.slot_names.len().to_u32()
-                        fb.emit_rt_call(.Some("%inst_$iid"), "call i64 @vein_rt_aot_new_class_inst(ptr %ctx, i32 ${cid.raw}, i32 $sl, i32 $sc, i32 $hp, i32 $pr_s)", .None)
-                    } else {
-                        fb.emit_rt_call(.Some("%inst_$iid"), "call i64 @vein_rt_aot_new_object(ptr %ctx, i32 $hp, i32 $pr_s, i32 0)", .None)
-                    }
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %inst_sl_$iid, i64 %inst_$iid)")
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${ctor.raw}")
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %cr_$iid, i32 %inst_sl_$iid, i32 $aslot)")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.emit_rt_call(.Some("%iso_$iid"), "call i32 @vein_rt_aot_is_object(ptr %ctx, i64 $rv)", .None)
-                    fb.push_line("  %isob_$iid = icmp ne i32 %iso_$iid, 0")
-                    fb.push_line("  %orig_$iid = call i64 @vein_root_load(ptr %ctx, i32 %inst_sl_$iid)")
-                    fb.push_line("  %fin_$iid = select i1 %isob_$iid, i64 $rv, i64 %orig_$iid")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %fin_$iid)")
-                }
-                .ConstructSpread { dst, ctor, class_id, proto, args_arr } => {
-                    let (hp, pr_s) = if proto is .Some(pr) {
-                        fb.push_line("  %pr_$iid = add i32 %frame_base, ${pr.raw}")
-                        (1i32, "%pr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.push_line("  %inst_sl_$iid = add i32 %frame_base, $sc1_off")
-                    if class_id is .Some(cid) {
-                        let cdef = prog.classes[cid.raw.to_u64()]
-                        let sl = if cdef.sealed { 1i32 } else { 0i32 }
-                        let sc = cdef.slot_names.len().to_u32()
-                        fb.emit_rt_call(.Some("%inst_$iid"), "call i64 @vein_rt_aot_new_class_inst(ptr %ctx, i32 ${cid.raw}, i32 $sl, i32 $sc, i32 $hp, i32 $pr_s)", .None)
-                    } else {
-                        fb.emit_rt_call(.Some("%inst_$iid"), "call i64 @vein_rt_aot_new_object(ptr %ctx, i32 $hp, i32 $pr_s, i32 0)", .None)
-                    }
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %inst_sl_$iid, i64 %inst_$iid)")
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${ctor.raw}")
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${args_arr.raw}")
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %cr_$iid, i32 %inst_sl_$iid, i32 %ar_$iid)")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.emit_rt_call(.Some("%iso_$iid"), "call i32 @vein_rt_aot_is_object(ptr %ctx, i64 $rv)", .None)
-                    fb.push_line("  %isob_$iid = icmp ne i32 %iso_$iid, 0")
-                    fb.push_line("  %orig_$iid = call i64 @vein_root_load(ptr %ctx, i32 %inst_sl_$iid)")
-                    fb.push_line("  %fin_$iid = select i1 %isob_$iid, i64 $rv, i64 %orig_$iid")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %fin_$iid)")
-                }
-                .ConstructWithThis { dst, ctor, this_obj, args } => {
-                    let aslot = emit_build_args_array(mut fb, args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${ctor.raw}")
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${this_obj.raw}")
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %cr_$iid, i32 %tr_$iid, i32 $aslot)")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.emit_rt_call(.Some("%iso_$iid"), "call i32 @vein_rt_aot_is_object(ptr %ctx, i64 $rv)", .None)
-                    fb.push_line("  %isob_$iid = icmp ne i32 %iso_$iid, 0")
-                    fb.push_line("  %orig_$iid = call i64 @vein_root_load(ptr %ctx, i32 %tr_$iid)")
-                    fb.push_line("  %fin_$iid = select i1 %isob_$iid, i64 $rv, i64 %orig_$iid")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %fin_$iid)")
-                }
-                .ConstructWithThisSpread { dst, ctor, this_obj, args_arr } => {
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${ctor.raw}")
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${this_obj.raw}")
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${args_arr.raw}")
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %cr_$iid, i32 %tr_$iid, i32 %ar_$iid)")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.emit_rt_call(.Some("%iso_$iid"), "call i32 @vein_rt_aot_is_object(ptr %ctx, i64 $rv)", .None)
-                    fb.push_line("  %isob_$iid = icmp ne i32 %iso_$iid, 0")
-                    fb.push_line("  %orig_$iid = call i64 @vein_root_load(ptr %ctx, i32 %tr_$iid)")
-                    fb.push_line("  %fin_$iid = select i1 %isob_$iid, i64 $rv, i64 %orig_$iid")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %fin_$iid)")
-                }
-                .EsmGetBinding { dst, mod_id, slot } => {
-                    fb.emit_rt_call(.Some("%ev_$iid"), "call i64 @vein_rt_aot_esm_get(ptr %ctx, i32 ${mod_id.raw}, i32 $slot)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ev_$iid)")
-                }
-                .EsmSetBinding { mod_id, slot, val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_esm_set(ptr %ctx, i32 ${mod_id.raw}, i32 $slot, i64 %vb_$iid)", .None)
-                }
-                .CjsRequire { dst, mod_id } => {
-                    fb.push_line("  %cc_$iid = call %Comp @${pfx}cjs_require(ptr %ctx, i32 ${mod_id.raw})")
-                    let rv = emit_fn_check_comp_throw(mut fb, "%cc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $rv)")
-                }
-                .IteratorClose { iter, active_comp } => {
-                    let act_th = if active_comp.kind is .Throw { 1i32 } else { 0i32 }
-                    fb.push_line("  %ir_$iid = add i32 %frame_base, ${iter.raw}")
-                    fb.push_line("  %ic_$iid = call %Comp @${pfx}iter_close(ptr %ctx, i32 %ir_$iid, i32 $act_th)")
-                    let _ = emit_fn_check_comp_throw(mut fb, "%ic_$iid", has_ctrl, sc_unwind_off)
-                }
-                .EnqueueJob { callee, this_arg, args } => {
-                    let aslot = emit_build_args_array(mut fb, args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %cr_$iid = add i32 %frame_base, ${callee.raw}")
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${this_arg.raw}")
-                    fb.emit_rt_call(.Some("%ej_$iid"), "call i32 @vein_rt_aot_enqueue_job(ptr %ctx, i32 %cr_$iid, i32 %tr_$iid, i32 $aslot)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .PromiseNew { dst } => {
-                    fb.emit_rt_call(.Some("%pv_$iid"), "call i64 @vein_rt_aot_promise_new(ptr %ctx)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %pv_$iid)")
-                }
-                .PromiseResolve { dst, val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %vb_$iid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$iid)")
-                    fb.emit_rt_call(.Some("%isp_$iid"), "call i32 @vein_rt_aot_promise_is_promise(ptr %ctx, i64 %vb_$iid)", .None)
-                    fb.push_line("  %ispb_$iid = icmp ne i32 %isp_$iid, 0")
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  br i1 %ispb_$iid, label %pr_same_$iid, label %pr_new_$iid")
-                    fb.push_line("pr_same_$iid:")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %vb_$iid)")
-                    fb.push_line("  br label %pr_done_$iid")
-                    fb.push_line("pr_new_$iid:")
-                    fb.emit_rt_call(.Some("%np_$iid"), "call i64 @vein_rt_aot_promise_new(ptr %ctx)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %np_$iid)")
-                    fb.push_line("  %prc_$iid = call %Comp @${pfx}promise_resolve(ptr %ctx, i32 %dr_$iid, i32 %vr_$iid)")
-                    fb.push_line("  br label %pr_done_$iid")
-                    fb.push_line("pr_done_$iid:")
-                }
-                .PromiseReject { dst, reason } => {
-                    fb.push_line("  %rr_$iid = add i32 %frame_base, ${reason.raw}")
-                    fb.emit_rt_call(.Some("%pv_$iid"), "call i64 @vein_rt_aot_promise_reject_new(ptr %ctx, i32 %rr_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %pv_$iid)")
-                }
-                .PromiseResolveExisting { promise, val } => {
-                    fb.push_line("  %pr_$iid = add i32 %frame_base, ${promise.raw}")
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %prc_$iid = call %Comp @${pfx}promise_resolve(ptr %ctx, i32 %pr_$iid, i32 %vr_$iid)")
-                }
-                .PromiseRejectExisting { promise, reason } => {
-                    fb.push_line("  %pr_$iid = add i32 %frame_base, ${promise.raw}")
-                    fb.push_line("  %rr_$iid = add i32 %frame_base, ${reason.raw}")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_existing(ptr %ctx, i32 %pr_$iid, i32 %rr_$iid)", .None)
-                }
-                .PromiseMakeResolvers { dst_resolve, dst_reject, promise } => {
-                    fb.push_line("  %pr_$iid = add i32 %frame_base, ${promise.raw}")
-                    fb.push_line("  %resr_$iid = add i32 %frame_base, ${dst_resolve.raw}")
-                    fb.push_line("  %rejr_$iid = add i32 %frame_base, ${dst_reject.raw}")
-                    fb.emit_rt_call(.Some("%gid_$iid"), "call i32 @vein_rt_aot_promise_make_resolvers(ptr %ctx, i32 %pr_$iid, i32 %resr_$iid, i32 %rejr_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                }
-                .PromiseThen { dst, promise, on_fulfilled, on_rejected } => {
-                    let (hof, of_s) = if on_fulfilled is .Some(r) {
-                        fb.push_line("  %ofr_$iid = add i32 %frame_base, ${r.raw}")
-                        (1i32, "%ofr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    let (hor, or_s) = if on_rejected is .Some(r) {
-                        fb.push_line("  %orr_$iid = add i32 %frame_base, ${r.raw}")
-                        (1i32, "%orr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.push_line("  %pr_$iid = add i32 %frame_base, ${promise.raw}")
-                    fb.emit_rt_call(.Some("%pt_$iid"), "call i64 @vein_rt_aot_promise_then(ptr %ctx, i32 %pr_$iid, i32 $hof, i32 $of_s, i32 $hor, i32 $or_s)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %pt_$iid)")
-                }
-                .DrainMicrotasks => {
-                    if f_feat.uses_promises {
-                        fb.push_line("  %dm_$iid = call %Comp @${pfx}drain_microtasks(ptr %ctx)")
-                        let _ = emit_fn_check_comp_throw(mut fb, "%dm_$iid", has_ctrl, sc_unwind_off)
-                    }
-                }
-                .JsonParse { dst, text, reviver } => {
-                    let (hr, rr_s) = if reviver is .Some(r) {
-                        fb.push_line("  %rr_$iid = add i32 %frame_base, ${r.raw}")
-                        (1i32, "%rr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.push_line("  %tr_$iid = add i32 %frame_base, ${text.raw}")
-                    fb.push_line("  %jc_$iid = call %Comp @${pfx}json_parse(ptr %ctx, i32 %tr_$iid, i32 $hr, i32 $rr_s)")
-                    let jv = emit_fn_check_comp_throw(mut fb, "%jc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $jv)")
-                }
-                .JsonStringify { dst, val, replacer, space } => {
-                    let (hr, rr_s) = if replacer is .Some(r) {
-                        fb.push_line("  %rr_$iid = add i32 %frame_base, ${r.raw}")
-                        (1i32, "%rr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    let (hs, sr_s) = if space is .Some(r) {
-                        fb.push_line("  %sr_$iid = add i32 %frame_base, ${r.raw}")
-                        (1i32, "%sr_$iid")
-                    } else {
-                        (0i32, "0")
-                    }
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.push_line("  %jc_$iid = call %Comp @${pfx}json_stringify(ptr %ctx, i32 %vr_$iid, i32 $hr, i32 $rr_s, i32 $hs, i32 $sr_s)")
-                    let jv = emit_fn_check_comp_throw(mut fb, "%jc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 $jv)")
-                }
-                .StrOp { dst, op, args } => {
-                    let op_n = strop_ordinal(op)
-                    let eff_args = args
-                    if op == .ToStr && eff_args.len() > 0 {
-                        let a0 = eff_args[0]
-                        fb.push_line("  %tsr_$iid = add i32 %frame_base, ${a0.raw}")
-                        fb.push_line("  %tsc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %tsr_$iid, i32 2)")
-                        let tsv = emit_fn_check_comp_throw(mut fb, "%tsc_$iid", has_ctrl, sc_unwind_off)
-                        fb.push_line("  %ts1_$iid = add i32 %frame_base, $sc1_off")
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ts1_$iid, i64 $tsv)")
-                        fb.push_line("  %tsa0_$iid = add i32 %frame_base, $sc0_off")
-                        fb.emit_rt_call(.Some("%tsar0_$iid"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 1)", .None)
-                        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %tsa0_$iid, i64 %tsar0_$iid)")
-                        fb.emit_rt_call(.Some("%tsar1_$iid"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %tsa0_$iid, i32 %ts1_$iid)", .None)
-                        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %tsa0_$iid, i64 %tsar1_$iid)")
-                        fb.emit_rt_call(.Some("%sv_$iid"), "call i64 @vein_rt_aot_str_op(ptr %ctx, i32 $op_n, i32 %tsa0_$iid)", .None)
-                    } else {
-                        let aslot = emit_build_args_array(mut fb, eff_args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                        fb.emit_rt_call(.Some("%sv_$iid"), "call i64 @vein_rt_aot_str_op(ptr %ctx, i32 $op_n, i32 $aslot)", .None)
-                    }
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %sv_$iid)")
-                }
-                .MathOp { dst, op, args } => {
-                    let op_n = mathop_ordinal(op)
-                    let eff_args = args
-                    if op == .ToNumber && eff_args.len() > 0 {
-                        let a0 = eff_args[0]
-                        fb.push_line("  %tnr_$iid = add i32 %frame_base, ${a0.raw}")
-                        fb.push_line("  %tnc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %tnr_$iid, i32 1)")
-                        let tnv = emit_fn_check_comp_throw(mut fb, "%tnc_$iid", has_ctrl, sc_unwind_off)
-                        fb.push_line("  %tn1_$iid = add i32 %frame_base, $sc1_off")
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %tn1_$iid, i64 $tnv)")
-                        fb.push_line("  %tna0_$iid = add i32 %frame_base, $sc0_off")
-                        fb.emit_rt_call(.Some("%tnar0_$iid"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 1)", .None)
-                        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %tna0_$iid, i64 %tnar0_$iid)")
-                        fb.emit_rt_call(.Some("%tnar1_$iid"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %tna0_$iid, i32 %tn1_$iid)", .None)
-                        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %tna0_$iid, i64 %tnar1_$iid)")
-                        fb.emit_rt_call(.Some("%mv_$iid"), "call i64 @vein_rt_aot_math_op(ptr %ctx, i32 $op_n, i32 %tna0_$iid)", .None)
-                    } else {
-                        let aslot = emit_build_args_array(mut fb, eff_args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                        fb.emit_rt_call(.Some("%mv_$iid"), "call i64 @vein_rt_aot_math_op(ptr %ctx, i32 $op_n, i32 $aslot)", .None)
-                    }
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %mv_$iid)")
-                }
-                .SymbolNew { dst } => {
-                    fb.emit_rt_call(.Some("%sy_$iid"), "call i64 @vein_rt_aot_symbol_new(ptr %ctx)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %sy_$iid)")
-                }
-                .MakeError { dst, kind, msg } => {
-                    let ek = err_kind_ordinal(kind)
-                    fb.push_line("  %mr_$iid = add i32 %frame_base, ${msg.raw}")
-                    fb.emit_rt_call(.Some("%ev_$iid"), "call i64 @vein_rt_aot_make_error(ptr %ctx, i32 $ek, i32 %mr_$iid)", .None)
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    fb.push_line("  %dr_$iid = add i32 %frame_base, ${dst.raw}")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %dr_$iid, i64 %ev_$iid)")
-                }
-                .Log { val } => {
-                    fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                    fb.emit_rt_call(.Some("%ls_$iid"), "call i64 @vein_rt_aot_log(ptr %ctx, i32 %vr_$iid)", .None)
-                    fb.push_line("  call void @${pfx}write_str(ptr %ctx, i64 %ls_$iid)")
-                }
-                .LogArgs { args_arr } => {
-                    fb.push_line("  %ar_$iid = add i32 %frame_base, ${args_arr.raw}")
-                    fb.emit_rt_call(.Some("%ls_$iid"), "call i64 @vein_rt_aot_log_args(ptr %ctx, i32 %ar_$iid)", .None)
-                    fb.push_line("  call void @${pfx}write_str(ptr %ctx, i64 %ls_$iid)")
-                }
-                .PushLabel { .. } => {
-                    let lid = lbl_cursor
-                    lbl_cursor += 1
-                    let neg_tag: i32 = -1i32 - lid.to_i32()
-                    fb.push_line("  %sp_$iid = load i32, ptr %ctrl_sp, align 4")
-                    fb.push_line("  call void @${pfx}ctrl_ensure_cap(ptr %ctrl_ptr, ptr %ctrl_cap, ptr %ctrl_inline, i32 %sp_$iid)")
-                    fb.push_line("  %cp_$iid = load ptr, ptr %ctrl_ptr, align 8")
-                    fb.push_line("  %tp_$iid = getelementptr inbounds [4 x i32], ptr %cp_$iid, i32 %sp_$iid, i32 0")
-                    fb.push_line("  store i32 $neg_tag, ptr %tp_$iid, align 4")
-                    fb.push_line("  %spn_$iid = add i32 %sp_$iid, 1")
-                    fb.push_line("  store i32 %spn_$iid, ptr %ctrl_sp, align 4")
-                }
-                .PopLabel { label } => {
-                    fb.push_line("  br label %pop_l_$iid")
-                    fb.push_line("pop_l_$iid:")
-                    fb.push_line("  %sp_$iid = load i32, ptr %ctrl_sp, align 4")
-                    fb.push_line("  %nz_$iid = icmp ugt i32 %sp_$iid, 0")
-                    fb.push_line("  br i1 %nz_$iid, label %pop_chk_$iid, label %pop_done_$iid")
-                    fb.push_line("pop_chk_$iid:")
-                    fb.push_line("  %top_$iid = sub i32 %sp_$iid, 1")
-                    fb.push_line("  %cp_$iid = load ptr, ptr %ctrl_ptr, align 8")
-                    fb.push_line("  %tp_$iid = getelementptr inbounds [4 x i32], ptr %cp_$iid, i32 %top_$iid, i32 0")
-                    fb.push_line("  %tg_$iid = load i32, ptr %tp_$iid, align 4")
-                    let sw_pop: str = "  switch i32 %tg_$iid, label %pop_done_$iid ["
-                    for ls in lbl_sites {
-                        if ls.label_num == label {
-                            let nt: i32 = -1i32 - ls.lbl_id.to_i32()
-                            sw_pop.push(" i32 $nt, label %pop_hit_$iid")
-                        }
-                    }
-                    sw_pop.push(" ]")
-                    fb.push_line(move sw_pop)
-                    fb.push_line("pop_hit_$iid:")
-                    fb.push_line("  store i32 %top_$iid, ptr %ctrl_sp, align 4")
-                    fb.push_line("  br label %pop_done_$iid")
-                    fb.push_line("pop_done_$iid:")
-                }
-                .PushTry { .. } => {
-                    let tid = try_cursor
-                    try_cursor += 1
-                    fb.push_line("  %sp_$iid = load i32, ptr %ctrl_sp, align 4")
-                    fb.push_line("  call void @${pfx}ctrl_ensure_cap(ptr %ctrl_ptr, ptr %ctrl_cap, ptr %ctrl_inline, i32 %sp_$iid)")
-                    fb.push_line("  %cp_$iid = load ptr, ptr %ctrl_ptr, align 8")
-                    fb.push_line("  %tp_$iid = getelementptr inbounds [4 x i32], ptr %cp_$iid, i32 %sp_$iid, i32 0")
-                    fb.push_line("  store i32 $tid, ptr %tp_$iid, align 4")
-                    fb.push_line("  %pp_$iid = getelementptr inbounds [4 x i32], ptr %cp_$iid, i32 %sp_$iid, i32 1")
-                    fb.push_line("  store i32 0, ptr %pp_$iid, align 4")
-                    fb.push_line("  %spn_$iid = add i32 %sp_$iid, 1")
-                    fb.push_line("  store i32 %spn_$iid, ptr %ctrl_sp, align 4")
-                }
-            }
-        }
-
-        let tid = fb.next_id
-        fb.next_id = tid + 1
-        match blk.term {
-            .Jump { target } => {
-                fb.push_line("  br label %bb_${target.raw}")
-            }
-            .Branch { cond, then_block, else_block } => {
-                fb.push_line("  %cr_$tid = add i32 %frame_base, ${cond.raw}")
-                fb.push_line("  %cb_$tid = call i64 @vein_root_load(ptr %ctx, i32 %cr_$tid)")
-                fb.emit_rt_call(.Some("%tb_$tid"), "call i32 @vein_rt_js_to_boolean(ptr %ctx, i64 %cb_$tid)", .None)
-                fb.push_line("  %cond_$tid = icmp ne i32 %tb_$tid, 0")
-                fb.push_line("  br i1 %cond_$tid, label %bb_${then_block.raw}, label %bb_${else_block.raw}")
-            }
-            .Complete { comp } => {
-                let (ck_i, cl_i): (i32, u32) = match comp.kind {
-                    .Normal => (0i32, 0u32),
-                    .Return => (1i32, 0u32),
-                    .Throw => (2i32, 0u32),
-                    .Break { label } => (3i32, label),
-                    .Continue { label } => (4i32, label),
-                }
-                fb.push_line("  %vr_$tid = add i32 %frame_base, ${comp.val_reg.raw}")
-                fb.push_line("  %vv_$tid = call i64 @vein_root_load(ptr %ctx, i32 %vr_$tid)")
-                if has_ctrl && ck_i != 0 {
-                    fb.push_line("  store i32 $ck_i, ptr %cur_kind, align 4")
-                    fb.push_line("  store i32 $cl_i, ptr %cur_lbl, align 4")
-                    fb.push_line("  %uw_$tid = add i32 %frame_base, $sc_unwind_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %uw_$tid, i64 %vv_$tid)")
-                    fb.push_line("  br label %unwind_loop")
-                } else if has_ctrl {
-                    fb.push_line("  store i32 0, ptr %cur_kind, align 4")
-                    fb.push_line("  store i32 0, ptr %cur_lbl, align 4")
-                    fb.push_line("  %uw_$tid = add i32 %frame_base, $sc_unwind_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %uw_$tid, i64 %vv_$tid)")
-                    fb.push_line("  br label %uw_exit_frame")
-                } else {
-                    fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
-                    fb.push_line("  %rc_$tid = call %Comp @vein_make_comp(i32 $ck_i, i32 $cl_i, i64 %vv_$tid)")
-                    fb.push_line("  ret %Comp %rc_$tid")
-                }
-            }
-            .LeaveTry => {
-                if has_ctrl {
-                    fb.push_line("  br label %leave_try_dispatch")
-                } else {
-                    fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
-                    fb.push_line("  %lt_c_$tid = call %Comp @vein_make_comp(i32 0, i32 0, i64 $undef_s)")
-                    fb.push_line("  ret %Comp %lt_c_$tid")
-                }
-            }
-            .LeaveCatch => {
-                if has_ctrl {
-                    fb.push_line("  br label %leave_catch_dispatch")
-                } else {
-                    fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
-                    fb.push_line("  %lc_c_$tid = call %Comp @vein_make_comp(i32 0, i32 0, i64 $undef_s)")
-                    fb.push_line("  ret %Comp %lc_c_$tid")
-                }
-            }
-            .FinallyEnd => {
-                if has_ctrl {
-                    fb.push_line("  br label %finally_end_dispatch")
-                } else {
-                    fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
-                    fb.push_line("  %fe_c_$tid = call %Comp @vein_make_comp(i32 0, i32 0, i64 $undef_s)")
-                    fb.push_line("  ret %Comp %fe_c_$tid")
-                }
-            }
-        }
-    }
-
-    if has_ctrl {
-        let _ = sc2_off
-        fb.push_line("leave_try_dispatch:")
-        fb.push_line("  %lt_sp = load i32, ptr %ctrl_sp, align 4")
-        fb.push_line("  %lt_nz = icmp ugt i32 %lt_sp, 0")
-        fb.push_line("  br i1 %lt_nz, label %lt_chk, label %frame_exit_undef")
-        fb.push_line("lt_chk:")
-        fb.push_line("  %lt_top = sub i32 %lt_sp, 1")
-        fb.push_line("  %lt_cp = load ptr, ptr %ctrl_ptr, align 8")
-        fb.push_line("  %lt_tp = getelementptr inbounds [4 x i32], ptr %lt_cp, i32 %lt_top, i32 0")
-        fb.push_line("  %lt_tg = load i32, ptr %lt_tp, align 4")
-        fb.push_line("  %lt_is_try = icmp sge i32 %lt_tg, 0")
-        fb.push_line("  br i1 %lt_is_try, label %lt_ph, label %lt_pop")
-        fb.push_line("lt_ph:")
-        fb.push_line("  %lt_pp = getelementptr inbounds [4 x i32], ptr %lt_cp, i32 %lt_top, i32 1")
-        fb.push_line("  %lt_p = load i32, ptr %lt_pp, align 4")
-        fb.push_line("  %lt_in = icmp eq i32 %lt_p, 0")
-        fb.push_line("  br i1 %lt_in, label %lt_hit, label %lt_pop")
-        fb.push_line("lt_pop:")
-        fb.push_line("  store i32 %lt_top, ptr %ctrl_sp, align 4")
-        fb.push_line("  br label %leave_try_dispatch")
-        fb.push_line("lt_hit:")
-        let lt_sw: str = "  switch i32 %lt_tg, label %frame_exit_undef ["
-        for ts in try_sites {
-            lt_sw.push(" i32 ${ts.try_id}, label %lt_case_${ts.try_id}")
-        }
-        lt_sw.push(" ]")
-        fb.push_line(move lt_sw)
-        for ts in try_sites {
-            fb.push_line("lt_case_${ts.try_id}:")
-            if ts.finally_block is .Some(fb_id) {
-                fb.push_line("  store i32 2, ptr %lt_pp, align 4")
-                fb.push_line("  %lt_sk_${ts.try_id} = getelementptr inbounds [4 x i32], ptr %lt_cp, i32 %lt_top, i32 2")
-                fb.push_line("  store i32 0, ptr %lt_sk_${ts.try_id}, align 4")
-                fb.push_line("  br label %bb_${fb_id.raw}")
-            } else {
-                fb.push_line("  store i32 %lt_top, ptr %ctrl_sp, align 4")
-                fb.push_line("  br label %bb_${ts.after_block.raw}")
-            }
-        }
-
-        fb.push_line("leave_catch_dispatch:")
-        fb.push_line("  %lc_sp = load i32, ptr %ctrl_sp, align 4")
-        fb.push_line("  %lc_nz = icmp ugt i32 %lc_sp, 0")
-        fb.push_line("  br i1 %lc_nz, label %lc_chk, label %frame_exit_undef")
-        fb.push_line("lc_chk:")
-        fb.push_line("  %lc_top = sub i32 %lc_sp, 1")
-        fb.push_line("  %lc_cp = load ptr, ptr %ctrl_ptr, align 8")
-        fb.push_line("  %lc_tp = getelementptr inbounds [4 x i32], ptr %lc_cp, i32 %lc_top, i32 0")
-        fb.push_line("  %lc_tg = load i32, ptr %lc_tp, align 4")
-        fb.push_line("  %lc_is_try = icmp sge i32 %lc_tg, 0")
-        fb.push_line("  br i1 %lc_is_try, label %lc_ph, label %lc_pop")
-        fb.push_line("lc_ph:")
-        fb.push_line("  %lc_pp = getelementptr inbounds [4 x i32], ptr %lc_cp, i32 %lc_top, i32 1")
-        fb.push_line("  %lc_p = load i32, ptr %lc_pp, align 4")
-        fb.push_line("  %lc_in = icmp eq i32 %lc_p, 1")
-        fb.push_line("  br i1 %lc_in, label %lc_hit, label %lc_pop")
-        fb.push_line("lc_pop:")
-        fb.push_line("  store i32 %lc_top, ptr %ctrl_sp, align 4")
-        fb.push_line("  br label %leave_catch_dispatch")
-        fb.push_line("lc_hit:")
-        let lc_sw: str = "  switch i32 %lc_tg, label %frame_exit_undef ["
-        for ts in try_sites {
-            lc_sw.push(" i32 ${ts.try_id}, label %lc_case_${ts.try_id}")
-        }
-        lc_sw.push(" ]")
-        fb.push_line(move lc_sw)
-        for ts in try_sites {
-            fb.push_line("lc_case_${ts.try_id}:")
-            if ts.finally_block is .Some(fb_id) {
-                fb.push_line("  store i32 2, ptr %lc_pp, align 4")
-                fb.push_line("  %lc_sk_${ts.try_id} = getelementptr inbounds [4 x i32], ptr %lc_cp, i32 %lc_top, i32 2")
-                fb.push_line("  store i32 0, ptr %lc_sk_${ts.try_id}, align 4")
-                fb.push_line("  br label %bb_${fb_id.raw}")
-            } else {
-                fb.push_line("  store i32 %lc_top, ptr %ctrl_sp, align 4")
-                fb.push_line("  br label %bb_${ts.after_block.raw}")
-            }
-        }
-
-        fb.push_line("finally_end_dispatch:")
-        fb.push_line("  %fe_sp = load i32, ptr %ctrl_sp, align 4")
-        fb.push_line("  %fe_nz = icmp ugt i32 %fe_sp, 0")
-        fb.push_line("  br i1 %fe_nz, label %fe_chk, label %frame_exit_undef")
-        fb.push_line("fe_chk:")
-        fb.push_line("  %fe_top = sub i32 %fe_sp, 1")
-        fb.push_line("  %fe_cp = load ptr, ptr %ctrl_ptr, align 8")
-        fb.push_line("  %fe_tp = getelementptr inbounds [4 x i32], ptr %fe_cp, i32 %fe_top, i32 0")
-        fb.push_line("  %fe_tg = load i32, ptr %fe_tp, align 4")
-        fb.push_line("  %fe_is_try = icmp sge i32 %fe_tg, 0")
-        fb.push_line("  br i1 %fe_is_try, label %fe_ph, label %fe_pop")
-        fb.push_line("fe_ph:")
-        fb.push_line("  %fe_pp = getelementptr inbounds [4 x i32], ptr %fe_cp, i32 %fe_top, i32 1")
-        fb.push_line("  %fe_p = load i32, ptr %fe_pp, align 4")
-        fb.push_line("  %fe_in = icmp eq i32 %fe_p, 2")
-        fb.push_line("  br i1 %fe_in, label %fe_hit, label %fe_pop")
-        fb.push_line("fe_pop:")
-        fb.push_line("  store i32 %fe_top, ptr %ctrl_sp, align 4")
-        fb.push_line("  br label %finally_end_dispatch")
-        fb.push_line("fe_hit:")
-        fb.push_line("  store i32 %fe_top, ptr %ctrl_sp, align 4")
-        fb.push_line("  %fe_skp = getelementptr inbounds [4 x i32], ptr %fe_cp, i32 %fe_top, i32 2")
-        fb.push_line("  %fe_sk = load i32, ptr %fe_skp, align 4")
-        fb.push_line("  %fe_slp = getelementptr inbounds [4 x i32], ptr %fe_cp, i32 %fe_top, i32 3")
-        fb.push_line("  %fe_sl = load i32, ptr %fe_slp, align 4")
-        fb.push_line("  %fe_norm = icmp eq i32 %fe_sk, 0")
-        fb.push_line("  br i1 %fe_norm, label %fe_go_after, label %fe_resume_abrupt")
-        fb.push_line("fe_go_after:")
-        let fe_sw: str = "  switch i32 %fe_tg, label %frame_exit_undef ["
-        for ts in try_sites {
-            fe_sw.push(" i32 ${ts.try_id}, label %bb_${ts.after_block.raw}")
-        }
-        fe_sw.push(" ]")
-        fb.push_line(move fe_sw)
-        fb.push_line("fe_resume_abrupt:")
-        fb.push_line("  %fe_sv_off = add i32 $saved_val_base, %fe_tg")
-        fb.push_line("  %fe_sv_sl = add i32 %frame_base, %fe_sv_off")
-        fb.push_line("  %fe_sv = call i64 @vein_root_load(ptr %ctx, i32 %fe_sv_sl)")
-        fb.push_line("  store i32 %fe_sk, ptr %cur_kind, align 4")
-        fb.push_line("  store i32 %fe_sl, ptr %cur_lbl, align 4")
-        fb.push_line("  %fe_uw = add i32 %frame_base, $sc_unwind_off")
-        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %fe_uw, i64 %fe_sv)")
-        fb.push_line("  br label %unwind_loop")
-
-        fb.push_line("unwind_loop:")
-        fb.push_line("  %uw_sp = load i32, ptr %ctrl_sp, align 4")
-        fb.push_line("  %uw_nz = icmp ugt i32 %uw_sp, 0")
-        fb.push_line("  br i1 %uw_nz, label %uw_chk, label %uw_exit_frame")
-        fb.push_line("uw_chk:")
-        fb.push_line("  %uw_top = sub i32 %uw_sp, 1")
-        fb.push_line("  %uw_cp = load ptr, ptr %ctrl_ptr, align 8")
-        fb.push_line("  %uw_tp = getelementptr inbounds [4 x i32], ptr %uw_cp, i32 %uw_top, i32 0")
-        fb.push_line("  %uw_tg = load i32, ptr %uw_tp, align 4")
-        fb.push_line("  %uw_k = load i32, ptr %cur_kind, align 4")
-        fb.push_line("  %uw_l = load i32, ptr %cur_lbl, align 4")
-        fb.push_line("  %uw_is_try = icmp sge i32 %uw_tg, 0")
-        fb.push_line("  br i1 %uw_is_try, label %uw_try, label %uw_label")
-
-        fb.push_line("uw_label:")
-        fb.push_line("  %uw_is_brk = icmp eq i32 %uw_k, 3")
-        fb.push_line("  %uw_is_cnt = icmp eq i32 %uw_k, 4")
-        fb.push_line("  %uw_is_bc = or i1 %uw_is_brk, %uw_is_cnt")
-        fb.push_line("  br i1 %uw_is_bc, label %uw_lbl_sw, label %uw_pop")
-        fb.push_line("uw_lbl_sw:")
-        let uw_lsw: str = "  switch i32 %uw_tg, label %uw_pop ["
-        for ls in lbl_sites {
-            let nt: i32 = -1i32 - ls.lbl_id.to_i32()
-            uw_lsw.push(" i32 $nt, label %uw_lcase_${ls.lbl_id}")
-        }
-        uw_lsw.push(" ]")
-        fb.push_line(move uw_lsw)
-        for ls in lbl_sites {
-            fb.push_line("uw_lcase_${ls.lbl_id}:")
-            fb.push_line("  %uw_lm_${ls.lbl_id} = icmp eq i32 %uw_l, ${ls.label_num}")
-            fb.push_line("  br i1 %uw_lm_${ls.lbl_id}, label %uw_lhit_${ls.lbl_id}, label %uw_pop")
-            fb.push_line("uw_lhit_${ls.lbl_id}:")
-            let cont_blk = ls.continue_block ?? ls.break_block
-            fb.push_line("  br i1 %uw_is_brk, label %uw_lbrk_${ls.lbl_id}, label %bb_${cont_blk.raw}")
-            fb.push_line("uw_lbrk_${ls.lbl_id}:")
-            fb.push_line("  store i32 %uw_top, ptr %ctrl_sp, align 4")
-            fb.push_line("  br label %bb_${ls.break_block.raw}")
-        }
-
-        fb.push_line("uw_try:")
-        fb.push_line("  %uw_pp = getelementptr inbounds [4 x i32], ptr %uw_cp, i32 %uw_top, i32 1")
-        fb.push_line("  %uw_p = load i32, ptr %uw_pp, align 4")
-        fb.push_line("  %uw_in_fin = icmp eq i32 %uw_p, 2")
-        fb.push_line("  br i1 %uw_in_fin, label %uw_pop, label %uw_try_sw")
-        fb.push_line("uw_try_sw:")
-        let uw_tsw: str = "  switch i32 %uw_tg, label %uw_pop ["
-        for ts in try_sites {
-            uw_tsw.push(" i32 ${ts.try_id}, label %uw_tcase_${ts.try_id}")
-        }
-        uw_tsw.push(" ]")
-        fb.push_line(move uw_tsw)
-        for ts in try_sites {
-            fb.push_line("uw_tcase_${ts.try_id}:")
-            if ts.catch_block is .Some(cb_id) {
-                fb.push_line("  %uw_th_${ts.try_id} = icmp eq i32 %uw_k, 2")
-                fb.push_line("  %uw_it_${ts.try_id} = icmp eq i32 %uw_p, 0")
-                fb.push_line("  %uw_go_c_${ts.try_id} = and i1 %uw_th_${ts.try_id}, %uw_it_${ts.try_id}")
-                fb.push_line("  br i1 %uw_go_c_${ts.try_id}, label %uw_catch_${ts.try_id}, label %uw_tfin_${ts.try_id}")
-                fb.push_line("uw_catch_${ts.try_id}:")
-                fb.push_line("  store i32 1, ptr %uw_pp, align 4")
-                fb.push_line("  %uw_vsl_${ts.try_id} = add i32 %frame_base, $sc_unwind_off")
-                fb.push_line("  %uw_cv_${ts.try_id} = call i64 @vein_root_load(ptr %ctx, i32 %uw_vsl_${ts.try_id})")
-                fb.push_line("  %uw_cr_${ts.try_id} = add i32 %frame_base, ${ts.catch_reg.raw}")
-                fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %uw_cr_${ts.try_id}, i64 %uw_cv_${ts.try_id})")
-                fb.push_line("  br label %bb_${cb_id.raw}")
-                fb.push_line("uw_tfin_${ts.try_id}:")
-            }
-            if ts.finally_block is .Some(fb_id) {
-                fb.push_line("  store i32 2, ptr %uw_pp, align 4")
-                fb.push_line("  %uw_skp_${ts.try_id} = getelementptr inbounds [4 x i32], ptr %uw_cp, i32 %uw_top, i32 2")
-                fb.push_line("  store i32 %uw_k, ptr %uw_skp_${ts.try_id}, align 4")
-                fb.push_line("  %uw_slp_${ts.try_id} = getelementptr inbounds [4 x i32], ptr %uw_cp, i32 %uw_top, i32 3")
-                fb.push_line("  store i32 %uw_l, ptr %uw_slp_${ts.try_id}, align 4")
-                fb.push_line("  %uw_fvsl_${ts.try_id} = add i32 %frame_base, $sc_unwind_off")
-                fb.push_line("  %uw_fv_${ts.try_id} = call i64 @vein_root_load(ptr %ctx, i32 %uw_fvsl_${ts.try_id})")
-                let sv_off = saved_val_base + ts.try_id
-                fb.push_line("  %uw_sv_${ts.try_id} = add i32 %frame_base, $sv_off")
-                fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %uw_sv_${ts.try_id}, i64 %uw_fv_${ts.try_id})")
-                fb.push_line("  br label %bb_${fb_id.raw}")
-            } else {
-                fb.push_line("  br label %uw_pop")
-            }
-        }
-
-        fb.push_line("uw_pop:")
-        fb.push_line("  store i32 %uw_top, ptr %ctrl_sp, align 4")
-        fb.push_line("  br label %unwind_loop")
-
-        fb.push_line("uw_exit_frame:")
-        fb.push_line("  %uw_cp_end = load ptr, ptr %ctrl_ptr, align 8")
-        fb.push_line("  %uw_heap = icmp ne ptr %uw_cp_end, %ctrl_inline")
-        fb.push_line("  br i1 %uw_heap, label %uw_do_free, label %uw_after_free")
-        fb.push_line("uw_do_free:")
-        fb.push_line("  call void @free(ptr %uw_cp_end)")
-        fb.push_line("  br label %uw_after_free")
-        fb.push_line("uw_after_free:")
-        fb.push_line("  %uw_ek = load i32, ptr %cur_kind, align 4")
-        fb.push_line("  %uw_el = load i32, ptr %cur_lbl, align 4")
-        fb.push_line("  %uw_evsl = add i32 %frame_base, $sc_unwind_off")
-        fb.push_line("  %uw_ev = call i64 @vein_root_load(ptr %ctx, i32 %uw_evsl)")
-        fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
-        fb.push_line("  %uw_ec = call %Comp @vein_make_comp(i32 %uw_ek, i32 %uw_el, i64 %uw_ev)")
-        fb.push_line("  ret %Comp %uw_ec")
-
-        fb.push_line("frame_exit_undef:")
-        fb.push_line("  %fx_cp_end = load ptr, ptr %ctrl_ptr, align 8")
-        fb.push_line("  %fx_heap = icmp ne ptr %fx_cp_end, %ctrl_inline")
-        fb.push_line("  br i1 %fx_heap, label %fx_do_free, label %fx_after_free")
-        fb.push_line("fx_do_free:")
-        fb.push_line("  call void @free(ptr %fx_cp_end)")
-        fb.push_line("  br label %fx_after_free")
-        fb.push_line("fx_after_free:")
-        fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
-        fb.push_line("  %fx_c = call %Comp @vein_make_comp(i32 0, i32 0, i64 $undef_s)")
-        fb.push_line("  ret %Comp %fx_c")
-    }
-
-    let fn_ir = fb.finish("$link %Comp @${pfx}fn_$fn_idx(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root) noinline")
-    if dlog_globals.len() > 0 {
-        dlog_globals.push(fn_ir)
-        .Ok(dlog_globals)
-    } else {
-        .Ok(fn_ir)
-    }
-}
-
 priv fn emit_string_globals(prog: vein.ir.MirProgram, pfx: str) -> str {
     let out: str = ""
     for si in 0u64..prog.strings.len() {
@@ -3262,6 +1962,7 @@ priv fn emit_run_program_fn(
     pfx: str,
     l2_mode: bool,
     external_linkage: bool,
+    ic_count: u32,
 ) -> str {
     let link = if external_linkage { "define" } else { "define internal" }
     let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
@@ -3272,6 +1973,10 @@ priv fn emit_run_program_fn(
 
     let b = IrFnBuilder.new("${pfx}run_program", 3)
     b.push_line("entry:")
+    if ic_count > 0 {
+        let ic_bytes = (ic_count.to_u64()) * 32u64
+        b.push_line("  call void @llvm.memset.p0.i64(ptr align 8 @${pfx}ic_table, i8 0, i64 $ic_bytes, i1 false)")
+    }
     b.push_line("  %fp_p = call ptr @llvm.frameaddress.p0(i32 0)")
     b.push_line("  %fp_a = ptrtoint ptr %fp_p to i64")
     b.push_line("  %has_room = icmp ugt i64 %fp_a, 1048576")
@@ -3299,6 +2004,7 @@ priv fn emit_run_program_fn(
                 b.emit_rt_call(.Some("%sr_$si"), "call i64 @vein_rt_aot_realm_reg_str(ptr %ctx, i32 $si, i64 0, i64 0)", .None)
             }
         }
+        b.emit_rt_call(.Some("%seal_s"), "call i32 @vein_rt_aot_seal_static(ptr %ctx)", .None)
 
         if f.uses_classes {
             for ci in 0u64..prog.classes.len() {
@@ -3415,7 +2121,7 @@ pub struct AotEmitOptions {
     pub gc_stress: bool
 }
 
-/// Emits complete reachability-gated LLVM IR for a single `MirProgram` (`F03, R01, T1`).
+/// Emits complete reachability-gated LLVM IR for a single `MirProgram` (`F03, R01, T1, R04, R05`).
 pub fn emit_aot_program_ll(
     prog: vein.ir.MirProgram,
     opts: AotEmitOptions,
@@ -3424,21 +2130,25 @@ pub fn emit_aot_program_ll(
     let gc_stress = opts.gc_stress
     let f = default_features(l2_mode, gc_stress)
     scan_program_features(prog, mut f)
+    let spec = vein.ir.analyze_program_spec(prog)
+    let (ic_total, ic_sites) = compute_program_ic_sites(prog, spec)
     let pfx = "vein_aot_"
     let out = emit_aot_preamble(f, gc_stress, true)
     if f.uses_realm {
         out.push(emit_string_globals(prog, pfx))
     }
+    out.push(emit_m2_program_tables(prog, spec, pfx, ic_total, false))
+    out.push(emit_m2_class_guard_fn(spec, pfx, true))
     out.push(emit_aot_helpers(prog, f, pfx, false))
     for fi in 0u64..prog.functions.len() {
-        let fn_ir = match emit_mir_fn(prog, fi, pfx, false, f) {
+        let fn_ir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: false, inline_hot: true }) {
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
         out.push(fn_ir)
         out.push("\n")
     }
-    out.push(emit_run_program_fn(prog, f, pfx, l2_mode, false))
+    out.push(emit_run_program_fn(prog, f, pfx, l2_mode, false, ic_total))
     out.push("\n")
     out.push(emit_main_wrapper(pfx, gc_stress))
     .Ok(out)
@@ -3460,17 +2170,21 @@ pub fn emit_aot_batch_dual_ll(
         let pfx = "vein_c${ci}_"
         let cf = default_features(true, true)
         scan_program_features(p, mut cf)
+        let spec = vein.ir.analyze_program_spec(p)
+        let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
         out.push(emit_string_globals(p, pfx))
+        out.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
+        out.push(emit_m2_class_guard_fn(spec, pfx, false))
         out.push(emit_aot_helpers(p, cf, pfx, false))
         for fi in 0u64..p.functions.len() {
-            let fn_ir = match emit_mir_fn(p, fi, pfx, false, cf) {
+            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts { external_linkage: false, inline_hot: false }) {
                 .Ok(s) => s,
                 .Err(e) => return .Err(e),
             }
             out.push(fn_ir)
             out.push("\n")
         }
-        out.push(emit_run_program_fn(p, cf, pfx, true, false))
+        out.push(emit_run_program_fn(p, cf, pfx, true, false, ic_total))
         out.push("\n")
     }
 
@@ -3506,17 +2220,21 @@ pub fn emit_aot_batch_ll(
         let pfx = "vein_c${ci}_"
         let cf = default_features(true, gc_stress)
         scan_program_features(p, mut cf)
+        let spec = vein.ir.analyze_program_spec(p)
+        let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
         out.push(emit_string_globals(p, pfx))
+        out.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
+        out.push(emit_m2_class_guard_fn(spec, pfx, false))
         out.push(emit_aot_helpers(p, cf, pfx, false))
         for fi in 0u64..p.functions.len() {
-            let fn_ir = match emit_mir_fn(p, fi, pfx, false, cf) {
+            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts { external_linkage: false, inline_hot: false }) {
                 .Ok(s) => s,
                 .Err(e) => return .Err(e),
             }
             out.push(fn_ir)
             out.push("\n")
         }
-        out.push(emit_run_program_fn(p, cf, pfx, true, false))
+        out.push(emit_run_program_fn(p, cf, pfx, true, false, ic_total))
         out.push("\n")
     }
 
@@ -3710,11 +2428,18 @@ priv fn partition_fn_units(prog: vein.ir.MirProgram) -> Vec<Vec<u64>> {
         }
     }
     if start < n_fns {
-        let tail: Vec<u64> = []
-        for fi in start..n_fns {
-            tail.push(fi)
+        if units.len() > 0 {
+            let last_u = units.len() - 1
+            for fi in start..n_fns {
+                units[last_u].push(fi)
+            }
+        } else {
+            let tail: Vec<u64> = []
+            for fi in start..n_fns {
+                tail.push(fi)
+            }
+            units.push(move tail)
         }
-        units.push(move tail)
     }
     units
 }
@@ -3722,7 +2447,7 @@ priv fn partition_fn_units(prog: vein.ir.MirProgram) -> Vec<Vec<u64>> {
 priv fn compile_ll_to_obj(ll_path: str, obj_path: str) -> Result<(), str> needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: "clang",
-        args: ["-O2", "-c", "-Wno-override-module", ll_path.clone(), "-o", obj_path.clone()],
+        args: ["-O3", "-c", "-Wno-override-module", ll_path.clone(), "-o", obj_path.clone()],
         cwd: "",
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
@@ -3758,9 +2483,9 @@ pub fn build_aot_cached(
 
     let clang_fp = query_clang_fingerprint()
     let target_fp = if std.os.target() is .MacOs { "macos-arm64" } else { "linux" }
-    let cache_ver = "vein-m1d-aot-v2"
+    let cache_ver = "vein-m2b-aot-v3"
     let abi_fp = blake3_hex_of_strs([vein.abi.c_types_header()])
-    let compile_flags_fp = "opt=-O2|l2=${cfg.l2_mode}|stress=${cfg.gc_stress}|strip=${cfg.strip_pie}"
+    let compile_flags_fp = "opt=-O3|l2=${cfg.l2_mode}|stress=${cfg.gc_stress}|strip=${cfg.strip_pie}"
     let rt_hash = match blake3_hex_of_file(cfg.rt_staticlib_path) {
         .Ok(h) => h,
         .Err(e) => return .Err(e),
@@ -3768,6 +2493,8 @@ pub fn build_aot_cached(
 
     let f = default_features(cfg.l2_mode, cfg.gc_stress)
     scan_program_features(prog, mut f)
+    let spec = vein.ir.analyze_program_spec(prog)
+    let (ic_total, ic_sites) = compute_program_ic_sites(prog, spec)
     let pfx = "vein_aot_"
 
     let full_ll = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: cfg.l2_mode, gc_stress: cfg.gc_stress }) {
@@ -3783,10 +2510,18 @@ pub fn build_aot_cached(
     }
     for fi in 0u64..prog.functions.len() {
         glue_ll.push("declare %Comp @${pfx}fn_$fi(ptr, i32, i32, i32)\n")
+        if spec.fn_specs[fi].can_fast_args {
+            let pc = prog.functions[fi].param_count
+            let fsig: str = "declare %Comp @${pfx}fast_$fi(ptr, i64"
+            for _ in 0u32..pc { fsig.push(", i64") }
+            fsig.push(")\n")
+            glue_ll.push(fsig)
+        }
     }
     glue_ll.push("\n")
+    glue_ll.push(emit_m2_program_tables(prog, spec, pfx, ic_total, true))
     glue_ll.push(emit_aot_helpers(prog, f, pfx, true))
-    glue_ll.push(emit_run_program_fn(prog, f, pfx, cfg.l2_mode, true))
+    glue_ll.push(emit_run_program_fn(prog, f, pfx, cfg.l2_mode, true, ic_total))
     glue_ll.push("\n")
     glue_ll.push(emit_main_wrapper(pfx, cfg.gc_stress))
     unit_lls.push(move glue_ll)
@@ -3795,8 +2530,10 @@ pub fn build_aot_cached(
     for fn_list in fn_units {
         let u_ll = emit_aot_preamble(f, cfg.gc_stress, false)
         u_ll.push(emit_unit_helper_decls(f, pfx))
+        u_ll.push(emit_m2_unit_decls(prog, spec, f, pfx, ic_total, fn_list))
+        u_ll.push(emit_m2_class_guard_fn(spec, pfx, true))
         for fi in fn_list {
-            let fir = match emit_mir_fn(prog, fi, pfx, true, f) {
+            let fir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: true, inline_hot: true }) {
                 .Ok(s) => s,
                 .Err(e) => return .Err("LLVM IR emission error in fn $fi: $e"),
             }

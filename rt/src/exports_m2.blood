@@ -1,0 +1,333 @@
+namespace vein.rt
+
+priv const IC_MODE_NONE: u64 = 0
+priv const IC_MODE_SEALED_SLOT: u64 = 1
+priv const IC_MODE_DYN_OWN: u64 = 2
+priv const IC_MODE_NEG_EPOCH: u64 = 3
+priv const IC_MODE_PROTO_EPOCH: u64 = 4
+
+priv fn aot_lookup_realm_patch(
+    ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    key_id: vein.abi.ObjId,
+) -> vein.abi.PropDesc needs { std.Unsafe } {
+    let .Some(protos_id) = aot_realm_get(ctx, REALM_PATCH_PROTOS).as_obj() else {
+        return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+    }
+    let .Some(keys_id) = aot_realm_get(ctx, REALM_PATCH_KEYS).as_obj() else {
+        return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+    }
+    let .Some(vals_id) = aot_realm_get(ctx, REALM_PATCH_VALS).as_obj() else {
+        return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+    }
+    let n = array_len(ctx, protos_id)
+    let i = n
+    while i > 0 {
+        i -= 1
+        if array_get(ctx, protos_id, i).as_obj() is .Some(pid) && pid == obj_id {
+            if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
+                let v = array_get(ctx, vals_id, i)
+                if v.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                    return vein.abi.PropDesc {
+                        kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+                        payload_val: v.bits,
+                    }
+                }
+            }
+        }
+    }
+    vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+}
+
+priv fn aot_collect_realm_patch_keys(
+    ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    mut out_keys: Vec<str>,
+) needs { std.Unsafe } {
+    let .Some(protos_id) = aot_realm_get(ctx, REALM_PATCH_PROTOS).as_obj() else { return }
+    let .Some(keys_id) = aot_realm_get(ctx, REALM_PATCH_KEYS).as_obj() else { return }
+    let .Some(vals_id) = aot_realm_get(ctx, REALM_PATCH_VALS).as_obj() else { return }
+    let n = array_len(ctx, protos_id)
+    for i in 0u32..n {
+        if array_get(ctx, protos_id, i).as_obj() is .Some(pid) && pid == obj_id {
+            if array_get(ctx, vals_id, i).bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && !aot_is_hidden_key_str(ctx, kid) {
+                    let kb = string_copy_utf8(ctx, kid)
+                    let ks = std.text.from_utf8_lossy(kb.view_of())
+                    let dup = for ex in out_keys { if ex == ks { break true } } else { false }
+                    if !dup {
+                        out_keys.push(move ks)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Hardware-protects the Realm static snapshot `[0 .. static_end_id)` as `PROT_READ` (`NoGC`, §3.3.3).
+@export("vein_rt_aot_seal_static")
+pub fn rt_aot_seal_static(mut ctx: vein.abi.VmCtx) -> i32 {
+    provide { std.Unsafe, SysMem } {
+        if seal_static_region(mut ctx) { 1 } else { 0 }
+    }
+}
+
+/// Publishes a source-ordered top-level built-in prototype patch into the GC-rooted Realm patch table
+/// and increments `ctx.proto_epoch` (`MayGC`, §3.3.3 / `R05`).
+/// Returns `1` on patch publication, `2` if `obj_root_raw` is not the expected built-in prototype
+/// (caller falls back to regular `SetProp`), or `0` on allocation failure.
+@export("vein_rt_aot_patch_realm_proto")
+pub fn rt_aot_patch_realm_proto(
+    mut ctx: vein.abi.VmCtx,
+    kind: u32,
+    obj_root_raw: u32,
+    key_root_raw: u32,
+    val_root_raw: u32,
+) -> i32 {
+    provide { std.Unsafe, SysMem } {
+        let r_obj = vein.abi.RootIdx { raw: obj_root_raw }
+        let r_val = vein.abi.RootIdx { raw: val_root_raw }
+        let .Some(oid) = root_get(ctx, r_obj).as_obj() else { return 2 }
+        let .Some(expected_proto) = aot_realm_proto(ctx, kind) else { return 2 }
+        if oid != expected_proto {
+            return 2
+        }
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else { return 0 }
+        defer frame_leave(mut ctx, base)
+        let r_key = vein.abi.RootIdx { raw: base }
+        let .Some(kid) = aot_prop_key_str_obj(mut ctx, vein.abi.RootIdx { raw: key_root_raw }) else { return 0 }
+        root_set(ctx, r_key, vein.abi.Val.from_obj(kid))
+        let .Some(live_oid) = root_get(ctx, r_obj).as_obj() else { return 0 }
+        let .Some(live_kid) = root_get(ctx, r_key).as_obj() else { return 0 }
+
+        if aot_realm_get(ctx, REALM_PATCH_PROTOS).as_obj() is .Some(protos_id)
+            && aot_realm_get(ctx, REALM_PATCH_KEYS).as_obj() is .Some(keys_id)
+            && aot_realm_get(ctx, REALM_PATCH_VALS).as_obj() is .Some(vals_id)
+        {
+            let n = array_len(ctx, protos_id)
+            for i in 0u32..n {
+                if array_get(ctx, protos_id, i).as_obj() is .Some(pid) && pid == live_oid {
+                    if array_get(ctx, keys_id, i).as_obj() is .Some(ek) && string_equals(ctx, ek, live_kid) {
+                        let _ = array_set(mut ctx, vals_id, i, root_get(ctx, r_val))
+                        ctx.proto_epoch = (ctx.proto_epoch + 1) | ARR_PROTO_TAINT_BIT
+                        return 1
+                    }
+                }
+            }
+        }
+
+        if !aot_realm_push_arr(mut ctx, REALM_PATCH_PROTOS, r_obj) { return 0 }
+        if !aot_realm_push_arr(mut ctx, REALM_PATCH_KEYS, r_key) { return 0 }
+        if !aot_realm_push_arr(mut ctx, REALM_PATCH_VALS, r_val) { return 0 }
+        ctx.proto_epoch = (ctx.proto_epoch + 1) | ARR_PROTO_TAINT_BIT
+        1
+    }
+}
+
+/// Fires the generational write barrier and indirect backing dirty-bit sync for inline `KIND_ARRAY` fast stores (`NoGC`, `R02`).
+@export("vein_rt_m2_array_wb")
+pub fn rt_m2_array_wb(
+    ctx: vein.abi.VmCtx,
+    outer_raw: u32,
+    target_raw: u32,
+    slot_word_off: u32,
+    val_bits: u64,
+) {
+    provide { std.Unsafe } {
+        let tid = vein.abi.ObjId { raw: target_raw }
+        gc_write_barrier_val(ctx, tid, slot_word_off, vein.abi.Val { bits: val_bits })
+        if outer_raw != target_raw && outer_raw != 0 {
+            array_sync_indirect_dirty(ctx, vein.abi.ObjId { raw: outer_raw }, tid)
+        }
+    }
+}
+
+priv fn ic_store_realm_val(
+    mut ctx: vein.abi.VmCtx,
+    site_id: u32,
+    val_bits: u64,
+) -> Option<u64> needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return .None }
+    defer frame_leave(mut ctx, base)
+    let r_arr = vein.abi.RootIdx { raw: base }
+    let r_val = vein.abi.RootIdx { raw: base + 1 }
+    root_set(ctx, r_arr, aot_realm_get(ctx, REALM_IC_VALS))
+    root_set(ctx, r_val, vein.abi.Val { bits: val_bits })
+    if !aot_ensure_array_len_rooted(mut ctx, r_arr, site_id + 1) {
+        return .None
+    }
+    aot_realm_set(mut ctx, REALM_IC_VALS, root_get(ctx, r_arr))
+    let live_val = root_get(ctx, r_val)
+    if root_get(ctx, r_arr).as_obj() is .Some(aid) {
+        let _ = array_set(mut ctx, aid, site_id, live_val)
+        return .Some(live_val.bits)
+    }
+    .None
+}
+
+/// Monomorphic `GetProp` inline-cache miss handler (`MayGC`, `R05`).
+/// Populates the 32-byte per-site IC cell (`[4 x i64]` at `ic_ptr`) for sealed class own slots,
+/// dynamic own data slots, or `ctx.proto_epoch`-guarded prototype/negative hits without storing
+/// movable `ObjId` pointers in non-GC globals.
+@export("vein_rt_m2_ic_get_prop")
+pub fn rt_m2_ic_get_prop(
+    mut ctx: vein.abi.VmCtx,
+    target_root_raw: u32,
+    key_root_raw: u32,
+    ic_ptr: u64,
+    ic_site_id: u32,
+) -> vein.abi.PropDesc {
+    provide { std.Unsafe, SysMem } {
+        let desc = rt_aot_prop_get_step(mut ctx, target_root_raw, key_root_raw)
+        if ic_ptr != 0 {
+            raw_write_u64(ic_ptr, 0, IC_MODE_NONE)
+        }
+        if ctx.exc_has != 0 || ic_ptr == 0 {
+            return desc
+        }
+        let dk = desc.kind_and_flags & 0xff
+        if dk == vein.abi.PROP_ACCESSOR {
+            return desc
+        }
+        let .Some(oid) = root_get(ctx, vein.abi.RootIdx { raw: target_root_raw }).as_obj() else {
+            return desc
+        }
+        if oid.raw == 0 {
+            return desc
+        }
+        let .Some(kid) = root_get(ctx, vein.abi.RootIdx { raw: key_root_raw }).as_obj() else {
+            return desc
+        }
+        if kid.raw == 0 || kid.raw >= ctx.static_end_id {
+            return desc
+        }
+        let khdr = raw_read_header(ctx.heap_base, kid)
+        if khdr.kind() != vein.abi.KIND_STRING {
+            return desc
+        }
+
+        let hdr = raw_read_header(ctx.heap_base, oid)
+        let kind = hdr.kind()
+        let sh = hdr.shape_id()
+
+        if kind == vein.abi.KIND_RECORD && sh >= SHAPE_CLASS_INST_BASE {
+            let init_sealed = vein.abi.OBJ_FLAG_INIT_DONE | vein.abi.OBJ_FLAG_SEALED_CLASS
+            if (hdr.flags() & init_sealed) == init_sealed {
+                let class_id = (sh - SHAPE_CLASS_INST_BASE).to_u32()
+                if aot_class_find_slot(ctx, class_id, kid) is .Some(si) {
+                    if record_get_slot(ctx, oid, si).bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                        let tag_expect: u64 = (sh.to_u64() << 16) | 0x0502u64
+                        raw_write_u64(ic_ptr, 0, IC_MODE_SEALED_SLOT | (tag_expect << 8))
+                        raw_write_u64(ic_ptr, 1, si.to_u64())
+                        raw_write_u64(ic_ptr, 2, 0)
+                        raw_write_u64(ic_ptr, 3, 0)
+                        return desc
+                    }
+                }
+            }
+        }
+
+        if kind == vein.abi.KIND_RECORD && sh == SHAPE_DYN_OBJECT {
+            let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+            if ext_raw != 0 {
+                let tbl_id = vein.abi.ObjId { raw: ext_raw }
+                let thdr = raw_read_header(ctx.heap_base, tbl_id)
+                if thdr.kind() == vein.abi.KIND_RECORD && thdr.shape_id() == SHAPE_DYN_TABLE && thdr.aux_len() >= 5 {
+                    if record_get_slot(ctx, tbl_id, 0).as_obj() is .Some(keys_id)
+                        && record_get_slot(ctx, tbl_id, 2).as_obj() is .Some(kinds_id)
+                    {
+                        let n = array_len(ctx, keys_id)
+                        for i in 0u32..n {
+                            if array_get(ctx, keys_id, i).as_obj() is .Some(ek) && ek == kid {
+                                let kv_val = array_get(ctx, kinds_id, i)
+                                let kf = (kv_val.as_f64() ?? 0.0).to_u64()
+                                if (kf & 0xff) == vein.abi.PROP_DATA {
+                                    raw_write_u64(ic_ptr, 0, IC_MODE_DYN_OWN)
+                                    raw_write_u64(ic_ptr, 1, i.to_u64())
+                                    raw_write_u64(ic_ptr, 2, vein.abi.Val.from_obj(kid).bits)
+                                    raw_write_u64(ic_ptr, 3, kv_val.bits)
+                                    return desc
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let is_plain_no_ext = kind == vein.abi.KIND_RECORD
+            && (sh == SHAPE_DYN_OBJECT || sh >= SHAPE_CLASS_INST_BASE)
+            && vein.abi.unpack_hi_u32(hdr.meta_word) == 0
+            && (sh < SHAPE_CLASS_INST_BASE || (hdr.flags() & vein.abi.OBJ_FLAG_INIT_DONE) != 0)
+        let has_custom_arr_proto = if aot_realm_get(ctx, REALM_ARR_PROTO_OBJS).as_obj() is .Some(ap_id) {
+            array_len(ctx, ap_id) > 0
+        } else {
+            false
+        }
+        let is_plain_arr = if kind == vein.abi.KIND_ARRAY && !has_custom_arr_proto {
+            if string_equals_bytes(ctx, kid, b"length") {
+                false
+            } else {
+                let kbytes = string_copy_utf8(ctx, kid)
+                let kstr = std.text.from_utf8_lossy(kbytes.view_of())
+                aot_parse_array_index(kstr) is .None
+            }
+        } else {
+            false
+        }
+        if is_plain_no_ext || is_plain_arr {
+            let tag_key: u64 = if is_plain_arr {
+                (vein.abi.KIND_ARRAY.to_u64() << 1)
+            } else {
+                (sh.to_u64() << 16) | (vein.abi.KIND_RECORD.to_u64() << 1) | ((hdr.flags() & vein.abi.OBJ_FLAG_INIT_DONE).to_u64() << 8)
+            }
+            let proto_raw: u64 = if is_plain_arr { 0 } else { vein.abi.unpack_lo_u32(hdr.meta_word).to_u64() }
+            let epoch_key: u64 = if is_plain_arr || proto_raw == 0 {
+                ctx.proto_epoch
+            } else {
+                (ctx.proto_epoch & 0xffff_ffff) | ((ctx.gc_count & 0xffff_ffff) << 32)
+            }
+            if dk == vein.abi.PROP_ABSENT {
+                let arr_bit: u64 = if is_plain_arr { 1u64 << 5 } else { 0u64 }
+                raw_write_u64(ic_ptr, 0, IC_MODE_NEG_EPOCH | arr_bit | (tag_key << 8))
+                raw_write_u64(ic_ptr, 1, proto_raw)
+                raw_write_u64(ic_ptr, 2, epoch_key)
+                raw_write_u64(ic_ptr, 3, vein.abi.VAL_UNDEFINED_BITS)
+            } else if dk == vein.abi.PROP_DATA && (is_plain_arr || proto_raw != 0) {
+                let arr_bit: u64 = if is_plain_arr { 1u64 << 5 } else { 0u64 }
+                let is_static_or_prim = if (vein.abi.Val { bits: desc.payload_val }).as_obj() is .Some(vid) {
+                    vid.raw == 0 || vid.raw < ctx.static_end_id
+                } else {
+                    true
+                }
+                if is_static_or_prim {
+                    raw_write_u64(ic_ptr, 0, IC_MODE_PROTO_EPOCH | arr_bit | (tag_key << 8))
+                    raw_write_u64(ic_ptr, 1, proto_raw)
+                    raw_write_u64(ic_ptr, 2, epoch_key)
+                    raw_write_u64(ic_ptr, 3, desc.payload_val)
+                } else if ic_store_realm_val(mut ctx, ic_site_id, desc.payload_val) is .Some(live_val_bits) {
+                    raw_write_u64(ic_ptr, 0, IC_MODE_PROTO_EPOCH | (1u64 << 4) | arr_bit | (tag_key << 8))
+                    raw_write_u64(ic_ptr, 1, proto_raw)
+                    raw_write_u64(ic_ptr, 2, epoch_key)
+                    raw_write_u64(ic_ptr, 3, ic_site_id.to_u64())
+                    return vein.abi.PropDesc {
+                        kind_and_flags: desc.kind_and_flags,
+                        payload_val: live_val_bits,
+                    }
+                }
+            }
+        }
+        desc
+    }
+}
+
+/// Loads a GC-rooted cached prototype value for `IC_MODE_PROTO_EPOCH` (`NoGC`).
+@export("vein_rt_m2_ic_load_val")
+pub fn rt_m2_ic_load_val(ctx: vein.abi.VmCtx, ic_site_id: u32) -> u64 {
+    provide { std.Unsafe } {
+        if aot_realm_get(ctx, REALM_IC_VALS).as_obj() is .Some(aid) {
+            return array_get(ctx, aid, ic_site_id).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
