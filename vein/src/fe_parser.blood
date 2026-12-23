@@ -13,10 +13,37 @@ priv struct FullCheckpoint {
     stmts_len: u64
     decls_len: u64
     patterns_len: u64
-    static_requires_len: u64
-    uses_cjs_exports: bool
-    scopes_len: u64
+    scope_nodes_len: u64
+    cur_scope: u32
     fn_scopes_len: u64
+    binding_events_len: u64
+    pending_checks_len: u64
+    cover_inits_len: u64
+    rest_trailing_comma_len: u64
+}
+
+priv struct ScopeNode {
+    parent: Option<u32>
+    bindings: std.Set<str>
+}
+
+priv enum PendingScopeCheckKind {
+    RequireCall { expr_id: ExprId, static_spec: Option<str>, line: u32, col: u32 }
+    NewFunction { line: u32, col: u32 }
+    CjsRef { ident_name: str }
+}
+
+priv struct PendingScopeCheck {
+    scope_id: u32
+    kind: PendingScopeCheckKind
+}
+
+@derive(Copy)
+priv struct CoverInitEntry {
+    expr_id: ExprId
+    line: u32
+    col: u32
+    consumed: bool
 }
 
 priv struct PendingLocalExport {
@@ -54,8 +81,13 @@ priv struct Parser {
     local_value_names: std.Set<str>
     pending_local_exports: Vec<PendingLocalExport>
     pending_default_ident_export: Option<str>
-    scopes: Vec<std.Set<str>>
-    fn_scope_stack: Vec<u64>
+    scope_nodes: Vec<ScopeNode>
+    cur_scope: u32
+    fn_scope_stack: Vec<u32>
+    binding_events: Vec<(u32, str)>
+    pending_scope_checks: Vec<PendingScopeCheck>
+    cover_inits: Vec<CoverInitEntry>
+    rest_trailing_comma_exprs: Vec<u32>
 }
 
 priv const MAX_PARSE_DEPTH: u32 = 512
@@ -81,10 +113,13 @@ priv fn save_full_cp(p: Parser) -> FullCheckpoint {
         stmts_len: p.mod_out.stmts.len(),
         decls_len: p.mod_out.decls.len(),
         patterns_len: p.mod_out.patterns.len(),
-        static_requires_len: p.mod_out.manifest.static_requires.len(),
-        uses_cjs_exports: p.mod_out.manifest.uses_cjs_exports,
-        scopes_len: p.scopes.len(),
+        scope_nodes_len: p.scope_nodes.len(),
+        cur_scope: p.cur_scope,
         fn_scopes_len: p.fn_scope_stack.len(),
+        binding_events_len: p.binding_events.len(),
+        pending_checks_len: p.pending_scope_checks.len(),
+        cover_inits_len: p.cover_inits.len(),
+        rest_trailing_comma_len: p.rest_trailing_comma_exprs.len(),
     }
 }
 
@@ -94,25 +129,36 @@ priv fn restore_full_cp(mut p: Parser, fcp: FullCheckpoint) {
     p.mod_out.stmts.truncate(fcp.stmts_len)
     p.mod_out.decls.truncate(fcp.decls_len)
     p.mod_out.patterns.truncate(fcp.patterns_len)
-    p.mod_out.manifest.static_requires.truncate(fcp.static_requires_len)
-    p.mod_out.manifest.uses_cjs_exports = fcp.uses_cjs_exports
-    p.scopes.truncate(fcp.scopes_len)
+    p.scope_nodes.truncate(fcp.scope_nodes_len)
+    p.cur_scope = fcp.cur_scope
     p.fn_scope_stack.truncate(fcp.fn_scopes_len)
+    p.binding_events.truncate(fcp.binding_events_len)
+    p.pending_scope_checks.truncate(fcp.pending_checks_len)
+    p.cover_inits.truncate(fcp.cover_inits_len)
+    p.rest_trailing_comma_exprs.truncate(fcp.rest_trailing_comma_len)
 }
 
 priv fn push_scope(mut p: Parser) {
-    p.scopes.push(std.Set.new<str>())
+    let sid = p.scope_nodes.len().to_u32()
+    p.scope_nodes.push(ScopeNode {
+        parent: .Some(p.cur_scope),
+        bindings: std.Set.new<str>(),
+    })
+    p.cur_scope = sid
 }
 
 priv fn pop_scope(mut p: Parser) {
-    if p.scopes.len() > 1 {
-        p.scopes.truncate(p.scopes.len() - 1)
+    let idx = p.cur_scope.to_u64()
+    if idx < p.scope_nodes.len() {
+        if p.scope_nodes[idx].parent is .Some(parent_id) {
+            p.cur_scope = parent_id
+        }
     }
 }
 
 priv fn push_fn_scope(mut p: Parser) {
     push_scope(mut p)
-    p.fn_scope_stack.push(p.scopes.len() - 1)
+    p.fn_scope_stack.push(p.cur_scope)
 }
 
 priv fn pop_fn_scope(mut p: Parser) {
@@ -123,41 +169,70 @@ priv fn pop_fn_scope(mut p: Parser) {
 }
 
 priv fn bind_lexical(mut p: Parser, name: str) {
-    if p.scopes.len() > 0 && name.len() > 0 {
-        let idx = p.scopes.len() - 1
-        let _ = p.scopes[idx].insert(name.clone())
+    if name.len() > 0 {
+        p.binding_events.push((p.cur_scope, name.clone()))
     }
 }
 
 priv fn bind_var(mut p: Parser, name: str) {
     if p.fn_scope_stack.len() > 0 && name.len() > 0 {
         let sidx = p.fn_scope_stack[p.fn_scope_stack.len() - 1]
-        if sidx < p.scopes.len() {
-            let _ = p.scopes[sidx].insert(name.clone())
+        p.binding_events.push((sidx, name.clone()))
+    }
+}
+
+priv fn is_bound_in_scope_at(p: Parser, scope_id: u32, name: str) -> bool {
+    let cur: Option<u32> = .Some(scope_id)
+    loop {
+        match cur {
+            .None => return false,
+            .Some(sid) => {
+                let idx = sid.to_u64()
+                if idx >= p.scope_nodes.len() {
+                    return false
+                }
+                if p.scope_nodes[idx].bindings.contains_str(name) {
+                    return true
+                }
+                cur = p.scope_nodes[idx].parent
+            }
         }
     }
 }
 
-priv fn is_bound_in_scope(p: Parser, name: str) -> bool {
-    let i = p.scopes.len()
+priv fn mark_cover_init_consumed(mut p: Parser, expr_id: ExprId) {
+    let i = 0u64
     loop {
-        if i == 0 {
-            return false
+        if i >= p.cover_inits.len() {
+            return
         }
-        i = i - 1
-        if p.scopes[i].contains_str(name) {
+        if p.cover_inits[i].expr_id == expr_id {
+            p.cover_inits[i].consumed = true
+        }
+        i = i + 1
+    }
+}
+
+priv fn has_rest_trailing_comma(p: Parser, expr_id: ExprId) -> bool {
+    for idx in p.rest_trailing_comma_exprs {
+        if idx == expr_id.idx {
             return true
         }
     }
+    false
 }
 
 priv fn record_esm_dep(mut p: Parser, spec: str) {
     p.mod_out.manifest.ordered_esm_deps.push(spec.clone())
 }
 
-priv fn add_value_export(mut p: Parser, name: str) {
-    p.mod_out.manifest.value_exports.push(name.clone())
-    if name == "default" {
+priv fn add_value_export(mut p: Parser, exported_name: str, local_origin_name: str) {
+    p.mod_out.manifest.value_exports.push(exported_name.clone())
+    p.mod_out.manifest.value_export_origins.push(ValueExportOrigin {
+        exported_name: exported_name.clone(),
+        local_origin_name: local_origin_name.clone(),
+    })
+    if exported_name == "default" {
         p.mod_out.manifest.has_default_value_export = true
     }
 }
@@ -838,7 +913,7 @@ priv fn skip_postfix_type(mut p: Parser) -> bool {
         return false
     }
     loop {
-        if peek_kind(p) == .LBracket {
+        if peek_kind(p) == .LBracket && !peek_line_before(p) {
             let _ = advance(mut p)
             if peek_kind(p) == .RBracket {
                 let _ = advance(mut p)
@@ -1115,16 +1190,25 @@ priv fn note_cjs_exports_if_target(mut p: Parser, target: ExprId) {
         .Member { object, prop, .. } => {
             match p.mod_out.exprs[object.idx.to_u64()] {
                 .Ident { name } => {
-                    if name == "module" && prop == "exports" && !is_bound_in_scope(p, "module") {
-                        p.mod_out.manifest.uses_cjs_exports = true
-                    } else if name == "exports" && !is_bound_in_scope(p, "exports") {
-                        p.mod_out.manifest.uses_cjs_exports = true
+                    if name == "module" && prop == "exports" {
+                        p.pending_scope_checks.push(PendingScopeCheck {
+                            scope_id: p.cur_scope,
+                            kind: .CjsRef { ident_name: "module" },
+                        })
+                    } else if name == "exports" {
+                        p.pending_scope_checks.push(PendingScopeCheck {
+                            scope_id: p.cur_scope,
+                            kind: .CjsRef { ident_name: "exports" },
+                        })
                     }
                 }
                 .Member { object: inner_obj, prop: inner_prop, .. } => {
                     if p.mod_out.exprs[inner_obj.idx.to_u64()] is .Ident { name } {
-                        if name == "module" && inner_prop == "exports" && !is_bound_in_scope(p, "module") {
-                            p.mod_out.manifest.uses_cjs_exports = true
+                        if name == "module" && inner_prop == "exports" {
+                            p.pending_scope_checks.push(PendingScopeCheck {
+                                scope_id: p.cur_scope,
+                                kind: .CjsRef { ident_name: "module" },
+                            })
                         }
                     }
                 }
@@ -1133,8 +1217,11 @@ priv fn note_cjs_exports_if_target(mut p: Parser, target: ExprId) {
         }
         .Index { object, .. } => {
             if p.mod_out.exprs[object.idx.to_u64()] is .Ident { name } {
-                if name == "exports" && !is_bound_in_scope(p, "exports") {
-                    p.mod_out.manifest.uses_cjs_exports = true
+                if name == "exports" {
+                    p.pending_scope_checks.push(PendingScopeCheck {
+                        scope_id: p.cur_scope,
+                        kind: .CjsRef { ident_name: "exports" },
+                    })
                 }
             }
         }
@@ -1143,7 +1230,7 @@ priv fn note_cjs_exports_if_target(mut p: Parser, target: ExprId) {
 }
 
 priv fn validate_assign_target(
-    p: Parser,
+    mut p: Parser,
     target: ExprId,
     allow_destructure: bool,
     line: u32,
@@ -1155,29 +1242,152 @@ priv fn validate_assign_target(
     }
     match p.mod_out.exprs[target.idx.to_u64()] {
         .Ident { name } => check_strict_binding(p, name, line, col),
-        .ObjectLit { props } if allow_destructure => {
-            for prop in props {
-                let next_allow = !prop.is_spread
-                if validate_assign_target(p, prop.value, next_allow, line, col, depth + 1) is .Err(e) {
-                    return .Err(e)
-                }
+        .Member { optional, .. } => {
+            if optional {
+                return .Err(make_diag(
+                    .ParseError,
+                    p.file,
+                    line,
+                    col,
+                    "optional chaining expression cannot be an assignment target",
+                    "remove `?.` from the left-hand side of assignment",
+                ))
             }
             .Ok(())
         }
-        .ArrayLit { elems, .. } if allow_destructure => {
-            for elem in elems {
-                if elem is .Some(eid) {
-                    if validate_assign_target(p, eid, true, line, col, depth + 1) is .Err(e) {
+        .Index { optional, .. } => {
+            if optional {
+                return .Err(make_diag(
+                    .ParseError,
+                    p.file,
+                    line,
+                    col,
+                    "optional chaining index expression cannot be an assignment target",
+                    "remove `?.` from the left-hand side of assignment",
+                ))
+            }
+            .Ok(())
+        }
+        .ObjectLit { props } if allow_destructure => {
+            if has_rest_trailing_comma(p, target) {
+                return .Err(make_diag(
+                    .ParseError,
+                    p.file,
+                    line,
+                    col,
+                    "rest element in object destructuring assignment cannot be followed by a comma or property",
+                    "place `...rest` as the final element with no trailing comma",
+                ))
+            }
+            let i = 0u64
+            loop {
+                if i >= props.len() {
+                    return .Ok(())
+                }
+                let prop = props[i]
+                if prop.is_spread {
+                    if i + 1 < props.len() {
+                        return .Err(make_diag(
+                            .ParseError,
+                            p.file,
+                            line,
+                            col,
+                            "rest element must be the last property in object destructuring assignment",
+                            "move `...rest` to the end of the destructuring target",
+                        ))
+                    }
+                    if validate_assign_target(mut p, prop.value, false, line, col, depth + 1) is .Err(e) {
+                        return .Err(e)
+                    }
+                } else {
+                    if prop.kind != .Init {
+                        return .Err(make_diag(
+                            .ParseError,
+                            p.file,
+                            line,
+                            col,
+                            "method or accessor property is not valid in a destructuring assignment target",
+                            "use `key: target` or shorthand identifier property",
+                        ))
+                    }
+                    if validate_assign_target(mut p, prop.value, true, line, col, depth + 1) is .Err(e) {
                         return .Err(e)
                     }
                 }
+                i = i + 1
             }
-            .Ok(())
         }
-        .Assign { op, target: inner, .. } if allow_destructure && op == .Assign => {
-            validate_assign_target(p, inner, true, line, col, depth + 1)
+        .ArrayLit { elems, spreads } if allow_destructure => {
+            if has_rest_trailing_comma(p, target) {
+                return .Err(make_diag(
+                    .ParseError,
+                    p.file,
+                    line,
+                    col,
+                    "rest element in array destructuring assignment cannot be followed by a comma or element",
+                    "place `...rest` as the final element with no trailing comma",
+                ))
+            }
+            let i = 0u64
+            loop {
+                if i >= elems.len() {
+                    return .Ok(())
+                }
+                let is_sp = i < spreads.len() && spreads[i]
+                if is_sp {
+                    if i + 1 < elems.len() {
+                        return .Err(make_diag(
+                            .ParseError,
+                            p.file,
+                            line,
+                            col,
+                            "rest element must be the last element in array destructuring assignment",
+                            "move `...rest` to the end of the destructuring target",
+                        ))
+                    }
+                    let .Some(eid) = elems[i] else {
+                        return .Err(make_diag(
+                            .ParseError,
+                            p.file,
+                            line,
+                            col,
+                            "expected assignment target after `...`",
+                            "provide a variable or pattern after `...`",
+                        ))
+                    }
+                    if p.mod_out.exprs[eid.idx.to_u64()] is .Assign { .. } {
+                        return .Err(make_diag(
+                            .ParseError,
+                            p.file,
+                            line,
+                            col,
+                            "rest element may not have a default initializer",
+                            "remove `= ...` from the rest element",
+                        ))
+                    }
+                    if validate_assign_target(mut p, eid, true, line, col, depth + 1) is .Err(e) {
+                        return .Err(e)
+                    }
+                } else if elems[i] is .Some(eid) {
+                    if validate_assign_target(mut p, eid, true, line, col, depth + 1) is .Err(e) {
+                        return .Err(e)
+                    }
+                }
+                i = i + 1
+            }
         }
-        _ => .Ok(()),
+        .Assign { op, target: inner, .. } if allow_destructure && depth > 0 && op == .Assign => {
+            mark_cover_init_consumed(mut p, target)
+            validate_assign_target(mut p, inner, true, line, col, depth + 1)
+        }
+        _ => .Err(make_diag(
+            .ParseError,
+            p.file,
+            line,
+            col,
+            "invalid left-hand side in assignment",
+            "assign to a variable, member expression, or valid destructuring pattern",
+        )),
     }
 }
 
@@ -1235,7 +1445,7 @@ priv fn parse_assign_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
         let op_line = peek_line(p)
         let op_col = peek_col(p)
         let _ = advance(mut p)
-        if validate_assign_target(p, lhs, op == .Assign, op_line, op_col, 0) is .Err(e) {
+        if validate_assign_target(mut p, lhs, op == .Assign, op_line, op_col, 0) is .Err(e) {
             return .Err(e)
         }
         note_cjs_exports_if_target(mut p, lhs)
@@ -1642,51 +1852,38 @@ priv fn lower_call_expr(
         .Ident { name } => .Some(name.clone()),
         _ => .None,
     }
-    if callee_ident is .Some(name) {
-        if name == "eval" {
-            return .Err(make_diag(
-                .EvalUnsupported,
-                p.file,
-                call_line,
-                call_col,
-                "direct `eval(...)` call is forbidden under T5",
-                "remove dynamic eval() call; Vein enforces static lexical scoping",
-            ))
-        }
-        if name == "require" && !is_bound_in_scope(p, "require") {
-            let lit_spec: Option<str> = if args.len() == 1 {
-                match p.mod_out.exprs[args[0].idx.to_u64()] {
-                    .StringLit { value } => .Some(value.clone()),
-                    _ => .None,
-                }
-            } else {
-                .None
-            }
-            if lit_spec is .Some(value) {
-                let expr_id = push_expr(mut p, .StaticRequire {
-                    specifier: value.clone(),
-                    line: call_line,
-                    col: call_col,
-                })
-                p.mod_out.manifest.static_requires.push(StaticRequireSite {
-                    expr_id,
-                    specifier: value,
-                    line: call_line,
-                    col: call_col,
-                })
-                return .Ok(expr_id)
-            }
-            return .Err(make_diag(
-                .DynamicRequireUnsupported,
-                p.file,
-                call_line,
-                call_col,
-                "dynamic `require(expr)` is forbidden under T5",
-                "pass a single static string literal such as require(\"./mod\")",
-            ))
-        }
+    if callee_ident is .Some(name) && name == "eval" {
+        return .Err(make_diag(
+            .EvalUnsupported,
+            p.file,
+            call_line,
+            call_col,
+            "direct `eval(...)` call is forbidden under T5",
+            "remove dynamic eval() call; Vein enforces static lexical scoping",
+        ))
     }
-    .Ok(push_expr(mut p, .Call { callee, args, optional }))
+    let is_require = callee_ident is .Some(name) && name == "require"
+    let lit_spec: Option<str> = if is_require && args.len() == 1 {
+        match p.mod_out.exprs[args[0].idx.to_u64()] {
+            .StringLit { value } => .Some(value.clone()),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let expr_id = push_expr(mut p, .Call { callee, args, optional })
+    if is_require {
+        p.pending_scope_checks.push(PendingScopeCheck {
+            scope_id: p.cur_scope,
+            kind: .RequireCall {
+                expr_id,
+                static_spec: lit_spec,
+                line: call_line,
+                col: call_col,
+            },
+        })
+    }
+    .Ok(expr_id)
 }
 
 priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
@@ -1871,15 +2068,14 @@ priv fn parse_new_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     } else {
         []
     }
-    if p.mod_out.exprs[callee.idx.to_u64()] is .Ident { name } && name == "Function" && !is_bound_in_scope(p, "Function") {
-        return .Err(make_diag(
-            .NewFunctionUnsupported,
-            p.file,
-            new_tok.line,
-            new_tok.col,
-            "direct `new Function(...)` constructor is forbidden under T5",
-            "replace dynamic `new Function(...)` with static function declarations",
-        ))
+    if p.mod_out.exprs[callee.idx.to_u64()] is .Ident { name } && name == "Function" {
+        p.pending_scope_checks.push(PendingScopeCheck {
+            scope_id: p.cur_scope,
+            kind: .NewFunction {
+                line: new_tok.line,
+                col: new_tok.col,
+            },
+        })
     }
     .Ok(push_expr(mut p, .NewExpr { callee, args }))
 }
@@ -1916,10 +2112,15 @@ priv fn parse_array_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     let _ = advance(mut p)
     let elems: Vec<Option<ExprId>> = []
     let spreads: Vec<bool> = []
+    let saw_comma_after_spread = false
     loop {
         if peek_kind(p) == .RBracket {
             let _ = advance(mut p)
-            return .Ok(push_expr(mut p, .ArrayLit { elems, spreads }))
+            let eid = push_expr(mut p, .ArrayLit { elems, spreads })
+            if saw_comma_after_spread {
+                p.rest_trailing_comma_exprs.push(eid.idx)
+            }
+            return .Ok(eid)
         }
         if peek_kind(p) == .Comma {
             let _ = advance(mut p)
@@ -1939,6 +2140,9 @@ priv fn parse_array_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
         elems.push(.Some(elem))
         spreads.push(is_spread)
         if peek_kind(p) == .Comma {
+            if is_spread {
+                saw_comma_after_spread = true
+            }
             let _ = advance(mut p)
             continue
         }
@@ -1946,19 +2150,30 @@ priv fn parse_array_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             .Ok(t) => t,
             .Err(e) => return .Err(e),
         }
-        return .Ok(push_expr(mut p, .ArrayLit { elems, spreads }))
+        let eid = push_expr(mut p, .ArrayLit { elems, spreads })
+        if saw_comma_after_spread {
+            p.rest_trailing_comma_exprs.push(eid.idx)
+        }
+        return .Ok(eid)
     }
 }
 
 priv fn parse_obj_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     let _ = advance(mut p)
     let props: Vec<HirObjProp> = []
+    let saw_comma_after_spread = false
     loop {
         if peek_kind(p) == .RBrace {
             let _ = advance(mut p)
-            return .Ok(push_expr(mut p, .ObjectLit { props }))
+            let eid = push_expr(mut p, .ObjectLit { props })
+            if saw_comma_after_spread {
+                p.rest_trailing_comma_exprs.push(eid.idx)
+            }
+            return .Ok(eid)
         }
+        let is_spread = false
         if peek_kind(p) == .Ellipsis {
+            is_spread = true
             let _ = advance(mut p)
             let arg = match parse_assign_expr(mut p) {
                 .Ok(e) => e,
@@ -1978,6 +2193,9 @@ priv fn parse_obj_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             props.push(prop)
         }
         if peek_kind(p) == .Comma {
+            if is_spread {
+                saw_comma_after_spread = true
+            }
             let _ = advance(mut p)
             continue
         }
@@ -1985,7 +2203,11 @@ priv fn parse_obj_lit(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             .Ok(t) => t,
             .Err(e) => return .Err(e),
         }
-        return .Ok(push_expr(mut p, .ObjectLit { props }))
+        let eid = push_expr(mut p, .ObjectLit { props })
+        if saw_comma_after_spread {
+            p.rest_trailing_comma_exprs.push(eid.idx)
+        }
+        return .Ok(eid)
     }
 }
 
@@ -2005,6 +2227,7 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
         }
     }
 
+    let key_is_ident = peek_kind(p) == .Ident
     let key = if peek_kind(p) == .LBracket {
         let _ = advance(mut p)
         let kexpr = match parse_assign_expr(mut p) {
@@ -2084,6 +2307,9 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
 
     match key {
         .Ident { name } => {
+            if !key_is_ident {
+                return .Err(parse_err(p, "expected `:` after property key `$name`", "add `: <value>` for non-identifier property keys"))
+            }
             let id_val = push_expr(mut p, .Ident { name: name.clone() })
             if peek_kind(p) == .Eq {
                 let eq_line = peek_line(p)
@@ -2097,6 +2323,12 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
                     .Err(e) => return .Err(e),
                 }
                 let assign_val = push_expr(mut p, .Assign { op: .Assign, target: id_val, value: def_val })
+                p.cover_inits.push(CoverInitEntry {
+                    expr_id: assign_val,
+                    line: eq_line,
+                    col: eq_col,
+                    consumed: false,
+                })
                 return .Ok(HirObjProp { key, kind: .Init, value: assign_val, is_spread: false })
             }
             .Ok(HirObjProp { key, kind: .Init, value: id_val, is_spread: false })
@@ -2513,6 +2745,9 @@ priv fn parse_param_list(mut p: Parser) -> Result<Vec<HirParam>, FeDiagnostic> {
             }
         }
         let default_val: Option<ExprId> = if peek_kind(p) == .Eq {
+            if is_rest {
+                return .Err(parse_err(p, "rest parameter may not have a default initializer", "remove `= ...` from the rest parameter"))
+            }
             let _ = advance(mut p)
             let e = match parse_assign_expr(mut p) {
                 .Ok(v) => v,
@@ -2530,6 +2765,13 @@ priv fn parse_param_list(mut p: Parser) -> Result<Vec<HirParam>, FeDiagnostic> {
                 default_val,
                 is_rest,
             })
+        }
+        if is_rest {
+            let _ = match expect_kind(mut p, .RParen, "`)` after rest parameter") {
+                .Ok(t) => t,
+                .Err(e) => return .Err(e),
+            }
+            return .Ok(params)
         }
         if peek_kind(p) == .Comma {
             let _ = advance(mut p)
@@ -2590,7 +2832,7 @@ priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Resu
         ""
     }
     if require_name && name.len() > 0 {
-        bind_lexical(mut p, name)
+        bind_var(mut p, name)
     }
     if p.is_ts && peek_kind(p) == .Lt {
         if !try_skip_type_params(mut p) {
@@ -2665,7 +2907,7 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
         ""
     }
     if require_name && name.len() > 0 {
-        bind_lexical(mut p, name)
+        bind_var(mut p, name)
     }
     if p.is_ts && peek_kind(p) == .Lt {
         let _ = try_skip_type_params(mut p)
@@ -2700,11 +2942,37 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
+    let has_expr_name_scope = !require_name && name.len() > 0
+    if has_expr_name_scope {
+        push_scope(mut p)
+        bind_lexical(mut p, name)
+    }
+    let members_res = parse_class_body_members(mut p)
+    if has_expr_name_scope {
+        pop_scope(mut p)
+    }
+    let members = match members_res {
+        .Ok(ms) => ms,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(push_decl(mut p, .Class {
+        decl: HirClassDecl {
+            name,
+            super_name,
+            is_dynamic,
+            members,
+            line: cls_tok.line,
+            col: cls_tok.col,
+        },
+    }))
+}
+
+priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, FeDiagnostic> {
     let members: Vec<HirClassMember> = []
     loop {
         if peek_kind(p) == .RBrace {
             let _ = advance(mut p)
-            break
+            return .Ok(members)
         }
         if peek_kind(p) == .Eof {
             return .Err(parse_err(p, "unterminated class body", "add closing `}`"))
@@ -2896,16 +3164,6 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
             }
         }
     }
-    .Ok(push_decl(mut p, .Class {
-        decl: HirClassDecl {
-            name,
-            super_name,
-            is_dynamic,
-            members,
-            line: cls_tok.line,
-            col: cls_tok.col,
-        },
-    }))
 }
 
 priv fn parse_var_decl_list(
@@ -2965,6 +3223,20 @@ priv fn parse_var_decl_list(
             }
             .Some(e)
         } else {
+            if pattern is .Some(_) {
+                return .Err(parse_err(
+                    p,
+                    "destructuring declaration must have an initializer",
+                    "add `= <expr>` to initialize the destructuring binding",
+                ))
+            }
+            if kind == .Const {
+                return .Err(parse_err(
+                    p,
+                    "`const` declaration must have an initializer",
+                    "add `= <expr>` or use `let` instead of `const`",
+                ))
+            }
             .None
         }
         for bn in bound_names {
@@ -2972,7 +3244,7 @@ priv fn parse_var_decl_list(
                 let _ = p.local_value_names.insert(bn.clone())
             }
             if exported {
-                add_value_export(mut p, bn)
+                add_value_export(mut p, bn, bn)
             }
         }
         out.push(push_stmt(mut p, .VarDecl { kind, name, pattern, type_hint, init }))
@@ -3270,11 +3542,13 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
                 .Ok(id) => id,
                 .Err(e) => return .Err(e),
             }
+            let def_origin = "*default*"
             if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } && decl.name.len() > 0 {
-                bind_lexical(mut p, decl.name)
+                bind_var(mut p, decl.name)
                 let _ = p.local_value_names.insert(decl.name.clone())
+                def_origin = decl.name.clone()
             }
-            add_value_export(mut p, "default")
+            add_value_export(mut p, "default", def_origin)
             return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
         }
         if is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction {
@@ -3283,11 +3557,13 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
                 .Ok(id) => id,
                 .Err(e) => return .Err(e),
             }
+            let def_origin = "*default*"
             if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } && decl.name.len() > 0 {
-                bind_lexical(mut p, decl.name)
+                bind_var(mut p, decl.name)
                 let _ = p.local_value_names.insert(decl.name.clone())
+                def_origin = decl.name.clone()
             }
-            add_value_export(mut p, "default")
+            add_value_export(mut p, "default", def_origin)
             return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
         }
         if p.is_ts && is_contextual(p, "abstract") && peek_kind_at(p, 1) == .KwClass {
@@ -3296,11 +3572,13 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
                 .Ok(id) => id,
                 .Err(e) => return .Err(e),
             }
+            let def_origin = "*default*"
             if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } && decl.name.len() > 0 {
                 bind_lexical(mut p, decl.name)
                 let _ = p.local_value_names.insert(decl.name.clone())
+                def_origin = decl.name.clone()
             }
-            add_value_export(mut p, "default")
+            add_value_export(mut p, "default", def_origin)
             return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
         }
         if peek_kind(p) == .KwClass {
@@ -3308,11 +3586,13 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
                 .Ok(id) => id,
                 .Err(e) => return .Err(e),
             }
+            let def_origin = "*default*"
             if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } && decl.name.len() > 0 {
                 bind_lexical(mut p, decl.name)
                 let _ = p.local_value_names.insert(decl.name.clone())
+                def_origin = decl.name.clone()
             }
-            add_value_export(mut p, "default")
+            add_value_export(mut p, "default", def_origin)
             return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
         }
         let expr = match parse_assign_expr(mut p) {
@@ -3325,7 +3605,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
         if p.mod_out.exprs[expr.idx.to_u64()] is .Ident { name } {
             p.pending_default_ident_export = .Some(name.clone())
         } else {
-            add_value_export(mut p, "default")
+            add_value_export(mut p, "default", "*default*")
         }
         return .Ok(.Some(push_stmt(mut p, .ExportDefaultExpr { expr })))
     }
@@ -3381,7 +3661,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
         record_esm_dep(mut p, spec)
         match ns_alias {
             .Some(alias) => {
-                add_value_export(mut p, alias)
+                add_value_export(mut p, alias, alias)
                 p.mod_out.manifest.side_effect_imports.push(spec)
             }
             .None => {
@@ -3526,7 +3806,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
         }
         if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } {
             let _ = p.local_value_names.insert(decl.name.clone())
-            add_value_export(mut p, decl.name)
+            add_value_export(mut p, decl.name, decl.name)
         }
         return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
     }
@@ -3538,7 +3818,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
         }
         if p.mod_out.decls[d.idx.to_u64()] is .Func { decl } {
             let _ = p.local_value_names.insert(decl.name.clone())
-            add_value_export(mut p, decl.name)
+            add_value_export(mut p, decl.name, decl.name)
         }
         return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
     }
@@ -3550,7 +3830,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
         }
         if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } {
             let _ = p.local_value_names.insert(decl.name.clone())
-            add_value_export(mut p, decl.name)
+            add_value_export(mut p, decl.name, decl.name)
         }
         return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
     }
@@ -3561,7 +3841,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
         }
         if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } {
             let _ = p.local_value_names.insert(decl.name.clone())
-            add_value_export(mut p, decl.name)
+            add_value_export(mut p, decl.name, decl.name)
         }
         return .Ok(.Some(push_stmt(mut p, .DeclStmt { decl: d })))
     }
@@ -3797,7 +4077,7 @@ priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
         let is_var = vk == .Var
         if peek_kind(p) == .Ident {
             let btok = advance(mut p)
-            if is_contextual(p, "of") {
+            if is_contextual(p, "of") || peek_kind(p) == .KwIn {
                 if check_strict_binding(p, btok.text, btok.line, btok.col) is .Err(e) {
                     return .Err(e)
                 }
@@ -3820,7 +4100,8 @@ priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
         } else if peek_kind(p) == .LBrace || peek_kind(p) == .LBracket {
             let bound_names: Vec<str> = []
             let pat_res = parse_binding_pattern(mut p, mut bound_names, is_var)
-            if pat_res is .Ok(pid) && is_contextual(p, "of") {
+            let is_for_iter = is_contextual(p, "of") || peek_kind(p) == .KwIn
+            if pat_res is .Ok(pid) && is_for_iter {
                 let _ = advance(mut p)
                 let iterable = match parse_expr(mut p) {
                     .Ok(e) => e,
@@ -3836,7 +4117,7 @@ priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
                 }
                 return .Ok(push_stmt(mut p, .ForOfStmt { kind: vk, binding: "_destructured", pattern: .Some(pid), iterable, body }))
             }
-            if pat_res is .Err(e) && is_contextual(p, "of") {
+            if pat_res is .Err(e) && is_for_iter {
                 return .Err(e)
             }
         }
@@ -3923,6 +4204,13 @@ priv fn parse_switch_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
+    push_scope(mut p)
+    let res = parse_switch_cases(mut p, disc)
+    pop_scope(mut p)
+    res
+}
+
+priv fn parse_switch_cases(mut p: Parser, disc: ExprId) -> Result<StmtId, FeDiagnostic> {
     let cases: Vec<HirSwitchCase> = []
     loop {
         if peek_kind(p) == .RBrace {
@@ -4355,6 +4643,78 @@ priv fn parse_stmt_inner(mut p: Parser, allow_module_items: bool) -> Result<Opti
     .Ok(.Some(push_stmt(mut p, .ExprStmt { expr })))
 }
 
+priv fn finalize_scope_checks(mut p: Parser) -> Result<(), FeDiagnostic> {
+    for entry in p.cover_inits {
+        if !entry.consumed {
+            return .Err(make_diag(
+                .ParseError,
+                p.file,
+                entry.line,
+                entry.col,
+                "invalid shorthand property initializer in object literal",
+                "use `:` for object properties (`{ x: 3 }`) or wrap in a destructuring assignment (`({ x = 3 } = obj)`)",
+            ))
+        }
+    }
+    for (sid, bname) in p.binding_events {
+        let idx = sid.to_u64()
+        if idx < p.scope_nodes.len() {
+            let _ = p.scope_nodes[idx].bindings.insert(bname.clone())
+        }
+    }
+    for chk in p.pending_scope_checks {
+        match chk.kind {
+            .RequireCall { expr_id, static_spec, line, col } => {
+                if !is_bound_in_scope_at(p, chk.scope_id, "require") {
+                    match static_spec {
+                        .Some(spec) => {
+                            p.mod_out.exprs[expr_id.idx.to_u64()] = HirExpr.StaticRequire {
+                                specifier: spec.clone(),
+                                line,
+                                col,
+                            }
+                            p.mod_out.manifest.static_requires.push(StaticRequireSite {
+                                expr_id,
+                                specifier: spec.clone(),
+                                line,
+                                col,
+                            })
+                        }
+                        .None => {
+                            return .Err(make_diag(
+                                .DynamicRequireUnsupported,
+                                p.file,
+                                line,
+                                col,
+                                "dynamic `require(expr)` is forbidden under T5",
+                                "pass a single static string literal such as require(\"./mod\")",
+                            ))
+                        }
+                    }
+                }
+            }
+            .NewFunction { line, col } => {
+                if !is_bound_in_scope_at(p, chk.scope_id, "Function") {
+                    return .Err(make_diag(
+                        .NewFunctionUnsupported,
+                        p.file,
+                        line,
+                        col,
+                        "direct `new Function(...)` constructor is forbidden under T5",
+                        "replace dynamic `new Function(...)` with static function declarations",
+                    ))
+                }
+            }
+            .CjsRef { ident_name } => {
+                if !is_bound_in_scope_at(p, chk.scope_id, ident_name) {
+                    p.mod_out.manifest.uses_cjs_exports = true
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
 /// Parses a single TypeScript/JavaScript source file into a flat HIR module and `ExportManifest`.
 pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic> {
     let is_ts = is_ts_path(path)
@@ -4376,23 +4736,31 @@ pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic
         local_value_names: std.Set.new<str>(),
         pending_local_exports: [],
         pending_default_ident_export: .None,
-        scopes: [std.Set.new<str>()],
-        fn_scope_stack: [0u64],
+        scope_nodes: [ScopeNode { parent: .None, bindings: std.Set.new<str>() }],
+        cur_scope: 0u32,
+        fn_scope_stack: [0u32],
+        binding_events: [],
+        pending_scope_checks: [],
+        cover_inits: [],
+        rest_trailing_comma_exprs: [],
     }
     loop {
         if peek_kind(p) == .Eof {
+            if finalize_scope_checks(mut p) is .Err(e) {
+                return .Err(e)
+            }
             for item in p.pending_local_exports {
                 if item.is_type_only || !p.local_value_names.contains_str(item.local_name) {
                     p.mod_out.manifest.type_only_exports.push(item.exported_name.clone())
                 } else {
-                    add_value_export(mut p, item.exported_name)
+                    add_value_export(mut p, item.exported_name, item.local_name)
                 }
             }
             if p.pending_default_ident_export is .Some(def_name) {
                 if p.local_type_names.contains_str(def_name) && !p.local_value_names.contains_str(def_name) {
                     p.mod_out.manifest.type_only_exports.push("default")
                 } else {
-                    add_value_export(mut p, "default")
+                    add_value_export(mut p, "default", "*default*")
                 }
             }
             return .Ok(p.mod_out)

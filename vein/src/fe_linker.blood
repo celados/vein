@@ -280,21 +280,7 @@ priv fn eval_exports_condition(val: JsonVal, is_esm_import: bool, depth: u32) ->
         .Obj { entries } => {
             let primary = if is_esm_import { "import" } else { "require" }
             for (k, v) in entries {
-                if k == primary {
-                    if eval_exports_condition(v, is_esm_import, depth + 1) is .Some(s) {
-                        return .Some(s)
-                    }
-                }
-            }
-            for (k, v) in entries {
-                if k == "node" {
-                    if eval_exports_condition(v, is_esm_import, depth + 1) is .Some(s) {
-                        return .Some(s)
-                    }
-                }
-            }
-            for (k, v) in entries {
-                if k == "default" {
+                if k == primary || k == "node" || k == "default" {
                     if eval_exports_condition(v, is_esm_import, depth + 1) is .Some(s) {
                         return .Some(s)
                     }
@@ -600,8 +586,47 @@ priv fn vec_contains_u32(xs: Vec<u32>, target: u32) -> bool {
     false
 }
 
-priv fn is_inherently_esm(path: str, mf: ExportManifest) -> bool {
-    path.ends_with(".mjs") || path.ends_with(".mts") || mf.has_esm_syntax
+priv fn pkg_json_type_is_module(pkg_json: str) -> bool {
+    let .Some(root) = parse_json(pkg_json) else {
+        return false
+    }
+    let .Obj { entries } = root else {
+        return false
+    }
+    for (k, v) in entries {
+        if k == "type" {
+            return v is .Str { v: t } && t == "module"
+        }
+    }
+    false
+}
+
+priv fn nearest_pkg_is_esm_in_memory(mod_path: str, norm_pkgs: std.Map<str, str>) -> bool {
+    let cur_dir = dir_of_path(mod_path)
+    loop {
+        let pj_path = if cur_dir == "" {
+            "package.json"
+        } else {
+            join_mod_path(cur_dir, "package.json")
+        }
+        if norm_pkgs.lookup_str(pj_path) is .Some(json_src) {
+            return pkg_json_type_is_module(json_src)
+        }
+        if cur_dir == "" || cur_dir == "/" {
+            return false
+        }
+        cur_dir = dir_of_path(cur_dir)
+    }
+}
+
+priv fn is_inherently_esm(path: str, mf: ExportManifest, norm_pkgs: std.Map<str, str>) -> bool {
+    if path.ends_with(".mjs") || path.ends_with(".mts") || mf.has_esm_syntax {
+        return true
+    }
+    if path.ends_with(".js") {
+        return nearest_pkg_is_esm_in_memory(path, norm_pkgs)
+    }
+    false
 }
 
 priv fn resolve_export(
@@ -635,6 +660,21 @@ priv fn resolve_export_inner(
         return .Found { origin_mod_id: mod_id, origin_name: sym.clone() }
     }
     let mf = lm.module.manifest
+
+    for ve in mf.value_export_origins {
+        if ve.exported_name == sym {
+            for imp in mf.value_imports {
+                if !imp.is_namespace && imp.local_name == ve.local_origin_name {
+                    let ekey = "$mod_id:${imp.specifier}"
+                    if edge_map.lookup_str(ekey) is .Some(tmid) {
+                        let lookup_sym = if imp.is_default { "default" } else { imp.imported_name.clone() }
+                        return resolve_export(modules, edge_map, tmid, lookup_sym, mut active_path)
+                    }
+                }
+            }
+            return .Found { origin_mod_id: mod_id, origin_name: ve.local_origin_name.clone() }
+        }
+    }
 
     if vec_contains_str(mf.value_exports, sym) || (sym == "default" && mf.has_default_value_export) {
         return .Found { origin_mod_id: mod_id, origin_name: sym.clone() }
@@ -897,7 +937,7 @@ pub fn link_modules_in_memory_with_packages(
             }
         }
 
-        let init_kind = if is_inherently_esm(cur_key, lowered_pm.manifest) {
+        let init_kind = if is_inherently_esm(cur_key, lowered_pm.manifest, norm_pkgs) {
             ModuleKind.Esm
         } else if lowered_pm.manifest.uses_cjs_exports || cur_key.ends_with(".cjs") {
             ModuleKind.Cjs
@@ -919,7 +959,7 @@ pub fn link_modules_in_memory_with_packages(
         if mi >= modules.len() {
             break
         }
-        if required_mod_ids.contains(modules[mi].mod_id) && !is_inherently_esm(modules[mi].path, modules[mi].module.manifest) {
+        if required_mod_ids.contains(modules[mi].mod_id) && !is_inherently_esm(modules[mi].path, modules[mi].module.manifest, norm_pkgs) {
             modules[mi].kind = ModuleKind.Cjs
         }
         mi = mi + 1
@@ -977,6 +1017,50 @@ pub fn link_modules_in_memory_with_packages(
                         req.col,
                         "module `${req.specifier}` has no runtime value export named `${req.imported_name}`",
                         hint,
+                    ))
+                }
+            }
+        }
+        for re in lm.module.manifest.named_reexports {
+            if re.is_type_only {
+                continue
+            }
+            let ekey = "${lm.mod_id}:${re.specifier}"
+            let tid = match edge_map.lookup_str(ekey) {
+                .Some(id) => id,
+                .None => continue,
+            }
+            let active_path: Vec<str> = []
+            match resolve_export(modules, edge_map, tid, re.local_name, mut active_path) {
+                .Found { .. } => {}
+                .Ambiguous => {
+                    return .Err(make_diag(
+                        .AmbiguousReexport,
+                        lm.path,
+                        re.line,
+                        re.col,
+                        "ambiguous re-export of `${re.local_name}` in `${re.specifier}`",
+                        "explicitly re-export `${re.local_name}` in `${re.specifier}` to resolve the ambiguity",
+                    ))
+                }
+                .TypeOnly => {
+                    return .Err(make_diag(
+                        .Ts1484TypeOnlyImport,
+                        lm.path,
+                        re.line,
+                        re.col,
+                        "`${re.local_name}` is a type and must be re-exported using a type-only export",
+                        "rewrite as `export type { ${re.local_name} } from \"${re.specifier}\"`",
+                    ))
+                }
+                .NotFound => {
+                    return .Err(make_diag(
+                        .Ts1484TypeOnlyImport,
+                        lm.path,
+                        re.line,
+                        re.col,
+                        "module `${re.specifier}` has no runtime value export named `${re.local_name}`",
+                        "rewrite as `export type { ${re.local_name} } from \"${re.specifier}\"`",
                     ))
                 }
             }
@@ -1122,6 +1206,33 @@ priv fn resolve_disk_spec(
     }
 }
 
+priv fn collect_nearest_pkg_json_disk(mod_path: str, mut pkg_jsons: std.Map<str, str>) needs { std.sys.Fs } {
+    if !mod_path.ends_with(".js") {
+        return
+    }
+    let cur_dir = dir_of_path(mod_path)
+    loop {
+        let pj_path = if cur_dir == "" {
+            "package.json"
+        } else {
+            join_mod_path(cur_dir, "package.json")
+        }
+        if pkg_jsons.lookup_str(pj_path) is .Some(_) {
+            return
+        }
+        if is_regular_file(pj_path) {
+            if read_disk_file_utf8(pj_path) is .Ok(txt) {
+                pkg_jsons.insert(pj_path, txt)
+            }
+            return
+        }
+        if cur_dir == "" || cur_dir == "/" {
+            return
+        }
+        cur_dir = dir_of_path(cur_dir)
+    }
+}
+
 /// Loads `entry_path` and its transitive module graph from disk, parses each discovery wave in
 /// parallel via `parse_modules_parallel`, and runs lightweight `ExportManifest`/CJS linking.
 pub fn check_entry_file(entry_path: str) -> Result<LinkedProgram, FeDiagnostic> needs { std.sys.Fs, std.tasks.Tasks } {
@@ -1138,6 +1249,7 @@ pub fn check_entry_file(entry_path: str) -> Result<LinkedProgram, FeDiagnostic> 
         }
         let batch_sources: Vec<(str, str)> = []
         for path in frontier {
+            collect_nearest_pkg_json_disk(path, mut pkg_jsons)
             let src = match read_disk_file_utf8(path) {
                 .Ok(s) => s,
                 .Err(e) => return .Err(e),

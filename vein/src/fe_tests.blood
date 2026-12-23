@@ -822,3 +822,412 @@ test "FE regression B5/B6/M7/M8/M9/M10/M11: source-order ESM, CJS isolation, two
         assert res is .Ok(prog) && prog.modules.len() == 4 && prog.esm_eval_order.len() == 3 && prog.cjs_factories.len() == 1
     }
 }
+
+test "FE round2 B1/M1: switch lexical scope isolation and two-phase forward scope resolution" {
+    let b1_req_src = r#"
+switch (k) {
+    case 1:
+        const require = (x: string) => x;
+        require(dyn);
+        break;
+}
+const real = require("./real.cjs");
+"#
+    let .Ok(b1_pm) = vein.fe.parse_module("b1_req.ts", b1_req_src) else {
+        assert false
+        return
+    }
+    assert b1_pm.manifest.static_requires.len() == 1 && b1_pm.manifest.static_requires[0].specifier == "./real.cjs"
+
+    let b1_fn_src = r#"
+switch (k) {
+    case 1:
+        const Function = class {};
+        new Function();
+        break;
+}
+const bad = new Function("return 1");
+"#
+    assert vein.fe.parse_module("b1_fn.ts", b1_fn_src) is .Err(d) && d.code == .NewFunctionUnsupported
+
+    let b1_exp_src = r#"
+switch (k) {
+    case 1:
+        const exports = { a: 1 };
+        exports.a = 2;
+        break;
+}
+"#
+    let .Ok(b1_exp_pm) = vein.fe.parse_module("b1_exp.ts", b1_exp_src) else {
+        assert false
+        return
+    }
+    assert !b1_exp_pm.manifest.uses_cjs_exports
+
+    let b1_exp_leak_src = r#"
+switch (k) {
+    case 1:
+        const exports = { a: 1 };
+        exports.a = 2;
+        break;
+}
+exports.b = 3;
+"#
+    let .Ok(b1_leak_pm) = vein.fe.parse_module("b1_leak.ts", b1_exp_leak_src) else {
+        assert false
+        return
+    }
+    assert b1_leak_pm.manifest.uses_cjs_exports
+
+    let b1_disc_src = r#"
+switch (require("./disc.cjs")) {
+    case 1:
+        const require = (x: string) => x;
+        break;
+}
+"#
+    let .Ok(b1_disc_pm) = vein.fe.parse_module("b1_disc.ts", b1_disc_src) else {
+        assert false
+        return
+    }
+    assert b1_disc_pm.manifest.static_requires.len() == 1 && b1_disc_pm.manifest.static_requires[0].specifier == "./disc.cjs"
+
+    let m1_hoist_fn = r#"
+export function f(s: string) {
+    return require(s);
+    function require(x: string) { return x; }
+}
+"#
+    let .Ok(m1_fn_pm) = vein.fe.parse_module("m1_hoist.ts", m1_hoist_fn) else {
+        assert false
+        return
+    }
+    assert m1_fn_pm.manifest.static_requires.len() == 0
+
+    let m1_hoist_newfn = r#"
+export function f() {
+    return new Function();
+    function Function() {}
+}
+"#
+    assert vein.fe.parse_module("m1_newfn.ts", m1_hoist_newfn) is .Ok(_)
+
+    let m1_post_import = r#"
+export function f(s: string) {
+    return require(s);
+}
+export function g() {
+    return new Function();
+}
+import { require, Function } from "./shims";
+"#
+    let .Ok(m1_imp_pm) = vein.fe.parse_module("m1_imp.ts", m1_post_import) else {
+        assert false
+        return
+    }
+    assert m1_imp_pm.manifest.static_requires.len() == 0
+
+    let m1_closure_const = r#"
+export function f(s: string) {
+    const g = () => require(s) + exports.tag;
+    const require = (x: string) => x;
+    const exports = { tag: "ok" };
+    return g();
+}
+"#
+    let .Ok(m1_cls_pm) = vein.fe.parse_module("m1_cls.ts", m1_closure_const) else {
+        assert false
+        return
+    }
+    assert m1_cls_pm.manifest.static_requires.len() == 0 && !m1_cls_pm.manifest.uses_cjs_exports
+
+    let m1_var_hoist = r#"
+export function f(s: string) {
+    const out = require(s);
+    if (true) {
+        var require = (x: string) => x;
+    }
+    return out;
+}
+"#
+    let .Ok(m1_var_pm) = vein.fe.parse_module("m1_var.ts", m1_var_hoist) else {
+        assert false
+        return
+    }
+    assert m1_var_pm.manifest.static_requires.len() == 0
+}
+
+test "FE round2 B2/M2/M6: postfix type newline gate, cover grammar, and fn/class expr division" {
+    let b2_src1 = "declare const k: number\n[obj.prop];\n"
+    let .Ok(b2_pm1) = vein.fe.parse_module("b2_1.ts", b2_src1) else {
+        assert false
+        return
+    }
+    assert b2_pm1.top_stmts.len() == 1
+    let .ExprStmt { expr: b2_e1 } = b2_pm1.stmts[b2_pm1.top_stmts[0].idx.to_u64()] else { assert false; return }
+    assert b2_pm1.exprs[b2_e1.idx.to_u64()] is .ArrayLit { .. }
+
+    let b2_src2 = "declare const k: number\n[require(\"./pkg.cjs\")];\n"
+    let .Ok(b2_pm2) = vein.fe.parse_module("b2_2.ts", b2_src2) else {
+        assert false
+        return
+    }
+    assert b2_pm2.manifest.static_requires.len() == 1 && b2_pm2.manifest.static_requires[0].specifier == "./pkg.cjs"
+
+    let b2_src3 = "let k: number\n[a] = [1];\n"
+    let .Ok(b2_pm3) = vein.fe.parse_module("b2_3.ts", b2_src3) else {
+        assert false
+        return
+    }
+    assert b2_pm3.top_stmts.len() == 2
+    assert b2_pm3.stmts[b2_pm3.top_stmts[0].idx.to_u64()] is .VarDecl { name, type_hint, .. } && name == "k" && type_hint == .Number
+    let .ExprStmt { expr: b2_e3 } = b2_pm3.stmts[b2_pm3.top_stmts[1].idx.to_u64()] else { assert false; return }
+    assert b2_pm3.exprs[b2_e3.idx.to_u64()] is .Assign { op: .Assign, .. }
+
+    assert vein.fe.parse_module("m2_c1.ts", "const { x };\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_c2.ts", "let { x };\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_c3.ts", "var { x };\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_c4.ts", "const [x];\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_c5.ts", "const x;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_ok_for.ts", "for (const { x } of xs) {}\nfor (let { y } in obj) {}\nfor (const k in obj) {}\n") is .Ok(_)
+
+    assert vein.fe.parse_module("m2_cov1.ts", "const v = { x = 3 };\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_cov2.ts", "const v = ({ x = 3 });\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_cov3.ts", "({ a = { x = 3 } } = o);\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_cov_ok.ts", "({ x = 3 } = o);\n([{ y = 4 }] = xs);\n") is .Ok(_)
+
+    assert vein.fe.parse_module("m2_r1.ts", "[...rest, a] = xs;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_r2.ts", "[...rest,] = xs;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_r3.ts", "const [...rest, a] = xs;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_r4.ts", "({ ...rest, a } = o);\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_r5.ts", "const { ...rest, a } = o;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_r6.ts", "function f(...rest, a) {}\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_r_ok.ts", "[...rest] = xs;\nconst arr = [...rest, a];\nconst obj = { ...rest, a };\n") is .Ok(_)
+
+    assert vein.fe.parse_module("m2_lv1.ts", "({ x: 1 } = o);\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_lv2.ts", "[1] = xs;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_lv3.ts", "({ x: a + b } = o);\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_lv4.ts", "1 = 2;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_lv5.ts", "a?.b = 1;\n") is .Err(d) && d.code == .ParseError
+    assert vein.fe.parse_module("m2_lv_ok.ts", "({ x: obj.prop, y: arr[0] } = o);\n[obj.a, arr[1]] = xs;\n") is .Ok(_)
+
+    let m6_src = r#"
+const v1 = function() {} / 2;
+const v2 = (function() {}) / 2;
+const v3 = (function() {} / 2);
+const v4 = async function named() {} / 2;
+const v5 = class {} / 2;
+const v6 = class C extends Base { m() {} } / 2;
+const v7 = cond ? function() {} : /re/g;
+function declFn() {}
+/re1/.test(s);
+class DeclCls {}
+/re2/i.test(s);
+"#
+    let .Ok(m6_pm) = vein.fe.parse_module("m6.ts", m6_src) else {
+        assert false
+        return
+    }
+    let .VarDecl { init: .Some(v1_e), .. } = m6_pm.stmts[m6_pm.top_stmts[0].idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v1_e.idx.to_u64()] is .Binary { op: .Div, .. }
+
+    let .VarDecl { init: .Some(v2_e), .. } = m6_pm.stmts[m6_pm.top_stmts[1].idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v2_e.idx.to_u64()] is .Binary { op: .Div, .. }
+
+    let .VarDecl { init: .Some(v3_e), .. } = m6_pm.stmts[m6_pm.top_stmts[2].idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v3_e.idx.to_u64()] is .Binary { op: .Div, .. }
+
+    let .VarDecl { init: .Some(v4_e), .. } = m6_pm.stmts[m6_pm.top_stmts[3].idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v4_e.idx.to_u64()] is .Binary { op: .Div, .. }
+
+    let .VarDecl { init: .Some(v5_e), .. } = m6_pm.stmts[m6_pm.top_stmts[4].idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v5_e.idx.to_u64()] is .Binary { op: .Div, .. }
+
+    let .VarDecl { init: .Some(v6_e), .. } = m6_pm.stmts[m6_pm.top_stmts[5].idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v6_e.idx.to_u64()] is .Binary { op: .Div, .. }
+
+    let .VarDecl { init: .Some(v7_e), .. } = m6_pm.stmts[m6_pm.top_stmts[6].idx.to_u64()] else { assert false; return }
+    let .Ternary { else_expr: v7_else, .. } = m6_pm.exprs[v7_e.idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[v7_else.idx.to_u64()] == .RegexLit { pattern: "re", flags: "g" }
+
+    let .ExprStmt { expr: re1_stmt } = m6_pm.stmts[m6_pm.top_stmts[8].idx.to_u64()] else { assert false; return }
+    let .Call { callee: re1_call, .. } = m6_pm.exprs[re1_stmt.idx.to_u64()] else { assert false; return }
+    let .Member { object: re1_obj, .. } = m6_pm.exprs[re1_call.idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[re1_obj.idx.to_u64()] == .RegexLit { pattern: "re1", flags: "" }
+
+    let .ExprStmt { expr: re2_stmt } = m6_pm.stmts[m6_pm.top_stmts[10].idx.to_u64()] else { assert false; return }
+    let .Call { callee: re2_call, .. } = m6_pm.exprs[re2_stmt.idx.to_u64()] else { assert false; return }
+    let .Member { object: re2_obj, .. } = m6_pm.exprs[re2_call.idx.to_u64()] else { assert false; return }
+    assert m6_pm.exprs[re2_obj.idx.to_u64()] == .RegexLit { pattern: "re2", flags: "i" }
+}
+
+test "FE round2 B3/M3/M4/M5: package type=module ESM, alias diamond dedup, named reexport check, exports order" {
+    let .Ok(b3_map) = parse_map_mem([
+        ("entry.ts", "import { missing } from \"empty\";\nif (false) { require(\"empty\"); }\nexport const out = missing;\n"),
+        ("node_modules/empty/index.js", ""),
+    ]) else {
+        assert false
+        return
+    }
+    let b3_pkgs = std.Map.new<str, str>()
+    b3_pkgs.insert("node_modules/empty/package.json", r#"{"name":"empty","type":"module","main":"./index.js"}"#)
+    assert vein.fe.link_modules_in_memory_with_packages("entry.ts", b3_map, b3_pkgs) is .Err(d) && d.code == .Ts1484TypeOnlyImport
+
+    let .Ok(b3_cjs_map) = parse_map_mem([
+        ("entry.ts", "import { anything } from \"cjs_empty\";\nif (false) { require(\"cjs_empty\"); }\nexport const out = anything;\n"),
+        ("node_modules/cjs_empty/index.js", ""),
+    ]) else {
+        assert false
+        return
+    }
+    let b3_cjs_pkgs = std.Map.new<str, str>()
+    b3_cjs_pkgs.insert("node_modules/cjs_empty/package.json", r#"{"name":"cjs_empty","type":"commonjs","main":"./index.js"}"#)
+    assert vein.fe.link_modules_in_memory_with_packages("entry.ts", b3_cjs_map, b3_cjs_pkgs) is .Ok(_)
+
+    let .Ok(m3_ok_map) = parse_map_mem([
+        ("entry.ts", "import { z } from \"./barrel\";\nexport const out = z;\n"),
+        ("barrel.ts", "export * from \"./left\";\nexport * from \"./right\";\n"),
+        ("left.ts", "export { a as z } from \"./leaf\";\n"),
+        ("right.ts", "export { b as z } from \"./leaf\";\n"),
+        ("leaf.ts", "const x = 1;\nexport { x as a, x as b };\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", m3_ok_map) is .Ok(_)
+
+    let .Ok(m3_bad_map) = parse_map_mem([
+        ("entry.ts", "import { z } from \"./barrel\";\nexport const out = z;\n"),
+        ("barrel.ts", "export * from \"./left\";\nexport * from \"./right\";\n"),
+        ("left.ts", "export { a as z } from \"./leaf\";\n"),
+        ("right.ts", "export { b as z } from \"./leaf\";\n"),
+        ("leaf.ts", "const x = 1;\nconst y = 2;\nexport { x as a, y as b };\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", m3_bad_map) is .Err(d) && d.code == .AmbiguousReexport
+
+    let .Ok(m4_type_map) = parse_map_mem([
+        ("entry.ts", "import \"./bad\";\n"),
+        ("bad.ts", "export { Only as Dst } from \"./m\";\n"),
+        ("m.ts", "export interface Only { id: number; }\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", m4_type_map) is .Err(d) && d.code == .Ts1484TypeOnlyImport && d.file == "bad.ts"
+
+    let .Ok(m4_missing_map) = parse_map_mem([
+        ("entry.ts", "import \"./bad\";\n"),
+        ("bad.ts", "export { Missing as Dst } from \"./m\";\n"),
+        ("m.ts", "export const real = 1;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", m4_missing_map) is .Err(d) && d.code == .Ts1484TypeOnlyImport && d.file == "bad.ts"
+
+    let .Ok(m4_ambig_map) = parse_map_mem([
+        ("entry.ts", "import \"./bad\";\n"),
+        ("bad.ts", "export { clash as Dst } from \"./barrel\";\n"),
+        ("barrel.ts", "export * from \"./a\";\nexport * from \"./b\";\n"),
+        ("a.ts", "export const clash = 1;\n"),
+        ("b.ts", "export const clash = 2;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", m4_ambig_map) is .Err(d) && d.code == .AmbiguousReexport && d.file == "bad.ts"
+
+    let .Ok(m4_inline_ok_map) = parse_map_mem([
+        ("entry.ts", "import \"./good\";\n"),
+        ("good.ts", "export { type Only as Dst } from \"./m\";\n"),
+        ("m.ts", "export interface Only { id: number; }\n"),
+    ]) else {
+        assert false
+        return
+    }
+    assert vein.fe.link_modules_in_memory("entry.ts", m4_inline_ok_map) is .Ok(_)
+
+    let .Ok(m5_node_first_ok) = parse_map_mem([
+        ("entry.ts", "import { fromNode } from \"ord_pkg\";\nexport const out = fromNode;\n"),
+        ("node_modules/ord_pkg/node.js", "export const fromNode = 1;\n"),
+        ("node_modules/ord_pkg/imp.js", "export const fromImp = 2;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    let m5_pkgs = std.Map.new<str, str>()
+    m5_pkgs.insert("node_modules/ord_pkg/package.json", r#"{"name":"ord_pkg","exports":{".":{"node":"./node.js","import":"./imp.js"}}}"#)
+    assert vein.fe.link_modules_in_memory_with_packages("entry.ts", m5_node_first_ok, m5_pkgs) is .Ok(_)
+
+    let .Ok(m5_node_first_miss) = parse_map_mem([
+        ("entry.ts", "import { fromImp } from \"ord_pkg\";\nexport const out = fromImp;\n"),
+        ("node_modules/ord_pkg/node.js", "export const fromNode = 1;\n"),
+        ("node_modules/ord_pkg/imp.js", "export const fromImp = 2;\n"),
+    ]) else {
+        assert false
+        return
+    }
+    let m5_pkgs2 = std.Map.new<str, str>()
+    m5_pkgs2.insert("node_modules/ord_pkg/package.json", r#"{"name":"ord_pkg","exports":{".":{"node":"./node.js","import":"./imp.js"}}}"#)
+    assert vein.fe.link_modules_in_memory_with_packages("entry.ts", m5_node_first_miss, m5_pkgs2) is .Err(d) && d.code == .Ts1484TypeOnlyImport
+
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = try {
+            std.r#test.TempDir.with_prefix("vein_fe_r2_disk_")?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let dir = tmp.path()
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let nm_dir = std.path.join(dir, "node_modules")
+        let empty_dir = std.path.join(nm_dir, "empty_esm")
+        let ord_dir = std.path.join(nm_dir, "ord_disk")
+        let created = try {
+            std.sys.Fs.create_dir(nm_dir)?
+            std.sys.Fs.create_dir(empty_dir)?
+            std.sys.Fs.create_dir(ord_dir)?
+            std.sys.write_text(
+                std.path.join(empty_dir, "package.json"),
+                r#"{"name":"empty_esm","type":"module","main":"./index.js"}"#,
+            )?
+            std.sys.write_text(
+                std.path.join(empty_dir, "index.js"),
+                "",
+            )?
+            std.sys.write_text(
+                std.path.join(dir, "entry_b3.ts"),
+                "import { missing } from \"empty_esm\";\nif (false) { require(\"empty_esm\"); }\nexport const x = missing;\n",
+            )?
+            std.sys.write_text(
+                std.path.join(ord_dir, "package.json"),
+                r#"{"name":"ord_disk","exports":{".":{"node":"./node.js","import":"./imp.js"}}}"#,
+            )?
+            std.sys.write_text(
+                std.path.join(ord_dir, "node.js"),
+                "export const fromNode = 10;\n",
+            )?
+            std.sys.write_text(
+                std.path.join(ord_dir, "imp.js"),
+                "export const fromImp = 20;\n",
+            )?
+            std.sys.write_text(
+                std.path.join(dir, "entry_m5.ts"),
+                "import { fromNode } from \"ord_disk\";\nexport const out = fromNode;\n",
+            )?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert created
+
+        assert vein.fe.check_entry_file(std.path.join(dir, "entry_b3.ts")) is .Err(d) && d.code == .Ts1484TypeOnlyImport
+        assert vein.fe.check_entry_file(std.path.join(dir, "entry_m5.ts")) is .Ok(_)
+    }
+}

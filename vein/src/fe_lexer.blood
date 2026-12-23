@@ -138,7 +138,16 @@ priv enum ParenCtx {
 priv enum BraceCtx {
     Block
     ObjectExpr
+    ExprBody
     TemplateExpr
+}
+
+@derive(Copy, Eq)
+priv struct PendingExprBody {
+    is_fn: bool
+    saw_params: bool
+    paren_depth: u64
+    brace_depth: u64
 }
 
 priv struct LexState {
@@ -156,10 +165,12 @@ priv struct LexState {
     prev_text: str
     prev_was_prop_dot: bool
     after_for_kw: bool
+    prev_async_was_expr: bool
     pending_ternary: u32
     last_colon_was_expr: bool
     paren_stack: Vec<ParenCtx>
     brace_stack: Vec<BraceCtx>
+    pending_expr_bodies: Vec<PendingExprBody>
 }
 
 priv fn is_ascii_alpha(b: u8) -> bool {
@@ -361,6 +372,10 @@ priv fn is_object_brace_context(st: LexState, prev_kind: TokenKind, prev_text: s
     }
 }
 
+priv fn is_expr_prefix_context(st: LexState, prev_kind: TokenKind, prev_text: str) -> bool {
+    is_object_brace_context(st, prev_kind, prev_text) || prev_kind == .Arrow
+}
+
 priv fn emit_tok(
     mut st: LexState,
     mut out: Vec<Token>,
@@ -377,6 +392,7 @@ priv fn emit_tok(
     let was_prev_text = st.prev_text.clone()
     let was_prop_dot = st.prev_was_prop_dot
     let was_after_for = st.after_for_kw
+    let was_async_expr = st.prev_async_was_expr
 
     out.push(Token {
         kind,
@@ -390,6 +406,26 @@ priv fn emit_tok(
     })
     st.line_before = false
     st.dynamic_before = false
+
+    let is_expr_pos = !was_prop_dot && is_expr_prefix_context(st, was_prev_kind, was_prev_text)
+    if kind == .KwFunction && !was_prop_dot {
+        let after_expr_async = was_async_expr && !was_line_before && was_prev_kind == .Ident && was_prev_text == "async"
+        if is_expr_pos || after_expr_async {
+            st.pending_expr_bodies.push(PendingExprBody {
+                is_fn: true,
+                saw_params: false,
+                paren_depth: st.paren_stack.len(),
+                brace_depth: st.brace_stack.len(),
+            })
+        }
+    } else if kind == .KwClass && is_expr_pos {
+        st.pending_expr_bodies.push(PendingExprBody {
+            is_fn: false,
+            saw_params: true,
+            paren_depth: st.paren_stack.len(),
+            brace_depth: st.brace_stack.len(),
+        })
+    }
 
     let next_allows_regex = if kind == .LParen {
         let pctx = if !was_prop_dot && (was_prev_kind == .KwIf || was_prev_kind == .KwWhile || was_prev_kind == .KwFor || was_prev_kind == .KwWith) {
@@ -405,9 +441,42 @@ priv fn emit_tok(
         true
     } else if kind == .RParen {
         let pctx = try { st.paren_stack.pop()? } catch { std.NotFound {} => ParenCtx.Expr }
+        let cur_pdepth = st.paren_stack.len()
+        let cur_bdepth = st.brace_stack.len()
+        loop {
+            if st.pending_expr_bodies.len() == 0 {
+                break
+            }
+            let top_idx = st.pending_expr_bodies.len() - 1
+            let top = st.pending_expr_bodies[top_idx]
+            if top.paren_depth > cur_pdepth {
+                st.pending_expr_bodies.truncate(top_idx)
+                continue
+            }
+            if top.is_fn && !top.saw_params && top.paren_depth == cur_pdepth && top.brace_depth == cur_bdepth {
+                st.pending_expr_bodies[top_idx].saw_params = true
+            }
+            break
+        }
         pctx == .StmtHeader || pctx == .BlockHeader
     } else if kind == .LBrace {
-        let bctx = if is_object_brace_context(st, was_prev_kind, was_prev_text) {
+        let cur_pdepth = st.paren_stack.len()
+        let cur_bdepth = st.brace_stack.len()
+        let is_expr_body = if st.pending_expr_bodies.len() > 0 {
+            let top_idx = st.pending_expr_bodies.len() - 1
+            let top = st.pending_expr_bodies[top_idx]
+            if top.saw_params && top.paren_depth == cur_pdepth && top.brace_depth == cur_bdepth && (!top.is_fn || was_prev_kind != .Colon) && (top.is_fn || was_prev_kind != .KwExtends) {
+                st.pending_expr_bodies.truncate(top_idx)
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        let bctx = if is_expr_body {
+            BraceCtx.ExprBody
+        } else if is_object_brace_context(st, was_prev_kind, was_prev_text) {
             BraceCtx.ObjectExpr
         } else {
             BraceCtx.Block
@@ -416,10 +485,22 @@ priv fn emit_tok(
         true
     } else if kind == .RBrace {
         let bctx = try { st.brace_stack.pop()? } catch { std.NotFound {} => BraceCtx.Block }
+        let cur_bdepth = st.brace_stack.len()
+        loop {
+            if st.pending_expr_bodies.len() == 0 {
+                break
+            }
+            let top_idx = st.pending_expr_bodies.len() - 1
+            if st.pending_expr_bodies[top_idx].brace_depth > cur_bdepth {
+                st.pending_expr_bodies.truncate(top_idx)
+                continue
+            }
+            break
+        }
         if bctx == .Block {
             st.pending_ternary = 0
         }
-        bctx != .ObjectExpr
+        bctx == .Block
     } else if kind == .Bang {
         if st.is_ts && !was_line_before && !was_allowing_regex {
             false
@@ -445,10 +526,25 @@ priv fn emit_tok(
     } else if kind == .Semicolon {
         st.pending_ternary = 0
         st.last_colon_was_expr = false
+        let cur_pdepth = st.paren_stack.len()
+        let cur_bdepth = st.brace_stack.len()
+        loop {
+            if st.pending_expr_bodies.len() == 0 {
+                break
+            }
+            let top_idx = st.pending_expr_bodies.len() - 1
+            let top = st.pending_expr_bodies[top_idx]
+            if top.paren_depth == cur_pdepth && top.brace_depth == cur_bdepth {
+                st.pending_expr_bodies.truncate(top_idx)
+                continue
+            }
+            break
+        }
     } else {
         st.last_colon_was_expr = false
     }
 
+    st.prev_async_was_expr = kind == .Ident && text == "async" && is_expr_pos
     st.after_for_kw = kind == .KwFor && !was_prop_dot
     st.prev_was_prop_dot = kind == .Dot || kind == .QuestionDot
     st.prev_kind = kind
@@ -1225,10 +1321,12 @@ pub fn lex_source_with_mode(file: str, src: str, is_ts: bool) -> Result<Vec<Toke
         prev_text: "",
         prev_was_prop_dot: false,
         after_for_kw: false,
+        prev_async_was_expr: false,
         pending_ternary: 0,
         last_colon_was_expr: false,
         paren_stack: [],
         brace_stack: [],
+        pending_expr_bodies: [],
     }
     let out: Vec<Token> = []
 
