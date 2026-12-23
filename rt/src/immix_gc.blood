@@ -1,0 +1,1074 @@
+namespace vein.rt
+
+/// 32 KiB Immix block size in bytes (`docs/proposal.md` §3.6.2).
+pub const IMMIX_BLOCK_BYTES: u64 = 32768
+
+/// 32 KiB Immix block size in 8-byte words (`4096 = 1 << 12`).
+pub const IMMIX_BLOCK_WORDS: u64 = 4096
+
+/// 128 B Immix line size in bytes.
+pub const IMMIX_LINE_BYTES: u64 = 128
+
+/// 128 B Immix line size in 8-byte words (`16 = 1 << 4`).
+pub const IMMIX_LINE_WORDS: u64 = 16
+
+/// Number of 128 B lines per 32 KiB Immix block.
+pub const IMMIX_LINES_PER_BLOCK: u64 = 256
+
+/// 512 B card size in bytes (`64` 8-byte words).
+pub const CARD_BYTES: u64 = 512
+
+/// 512 B card size in 8-byte words (`64 = 1 << 6`).
+pub const CARD_WORDS: u64 = 64
+
+/// Number of 512 B cards per 32 KiB Immix block.
+pub const CARDS_PER_BLOCK: u64 = 64
+
+/// Sentinel `first_obj_offset` indicating no live object starts in a 128 B Immix line.
+pub const IMMIX_FIRST_OBJ_NONE: u16 = 0xffff
+
+/// Poison byte written to swept dead Immix lines when `GC_FLAG_POISON_FREE` is enabled.
+pub const POISON_IMMIX_BYTE: i32 = 0xdc
+
+/// `HeapHeader.flags` bit 5 marking a Nursery survivor that promotes to Immix Old-Space on the next Minor GC.
+pub const OBJ_FLAG_NURSERY_AGED: u8 = 32
+
+/// Immix block state: completely empty and available for fresh bump allocation or defragmentation target.
+pub const IMMIX_BLK_FREE: u8 = 0
+
+/// Immix block state: contains marked lines and at least one unmarked free line hole.
+pub const IMMIX_BLK_RECYCLABLE: u8 = 1
+
+/// Immix block state: currently active or contains zero free line holes.
+pub const IMMIX_BLK_UNAVAILABLE: u8 = 2
+
+/// Immix block state: selected for opportunistic defragmentation evacuation during Major GC.
+pub const IMMIX_BLK_EVAC_CANDIDATE: u8 = 3
+
+/// Fault mask bit 0: omit 512 B card mark for slot word offset `>= 64` (L1 mutation calibration).
+pub const GEN_FAULT_OMIT_CARD_SLOT64: u32 = 1
+
+/// Fault mask bit 1: omit write barrier on `ARRAY_SHAPE_INDIRECT` backing-array pointer updates (L1 mutation calibration).
+pub const GEN_FAULT_OMIT_INDIRECT_BACKING_WB: u32 = 2
+
+/// Fault mask bit 2: unconditionally clear dirty card on Minor GC even when survivor remains young (L1 mutation calibration).
+pub const GEN_FAULT_CLEAR_SURVIVOR_CARD: u32 = 4
+
+/// Fault mask bit 3: omit `los_dirty_set` write barrier for `>= 8 KiB` LOS objects (L1 mutation calibration).
+pub const GEN_FAULT_OMIT_LOS_DIRTY_WB: u32 = 8
+
+/// Fault mask bit 4: erroneously sweep uncollected Immix Old-Space `SlabRecord` during Minor GC (L1 mutation calibration).
+pub const GEN_FAULT_SWEEP_OLD_SLAB_MINOR: u32 = 16
+
+/// Fault mask bit 5: omit write barrier on header `meta_word` (`proto_id` / `ext_overflow_id`) updates (L1 mutation calibration).
+pub const GEN_FAULT_OMIT_META_HEADER_WB: u32 = 32
+
+priv const OFF_LOS_DIRTY_TBL: u64 = 192
+priv const OFF_GEN_SLOTS: u64 = 216
+
+priv const SLOT_META_BASE: u64 = 0
+priv const SLOT_META_BYTES: u64 = 1
+priv const SLOT_IMMIX_BOUNDS: u64 = 2
+priv const SLOT_ALLOC_CUR: u64 = 3
+priv const SLOT_ALLOC_LIM: u64 = 4
+priv const SLOT_EVAC_CUR: u64 = 5
+priv const SLOT_DIRTY_LEN: u64 = 6
+priv const SLOT_MINOR_COUNT: u64 = 7
+priv const SLOT_MAJOR_COUNT: u64 = 8
+priv const SLOT_PROMOTED: u64 = 9
+priv const SLOT_DEFRAG_EVAC: u64 = 10
+priv const SLOT_LAST_CARDS: u64 = 11
+priv const SLOT_LAST_LOS: u64 = 12
+priv const SLOT_FLAGS: u64 = 13
+priv const SLOT_LAST_CLEAN_LOS: u64 = 14
+
+priv const NONE32: u32 = std.u32.MAX
+priv const FIRST_OBJ_NONE_U8: u8 = 0xff
+
+@overflow(wrap)
+priv fn immix_record_alloc(
+    base: u64,
+    nb: u64,
+    blk: u32,
+    word_off: u32,
+    words: u32,
+    is_major_mark: bool,
+) needs { std.Unsafe } {
+    let lbase = base + (nb * 8) + (blk.to_u64() << 8)
+    let l0 = word_off >> 4
+    let l1 = (word_off + words - 1) >> 4
+    for l in l0..=l1 {
+        raw_write_u8(lbase, l.to_u64(), 1)
+    }
+    let bits_base = base + (nb * (if is_major_mark { 1032u64 } else { 520u64 }))
+    let bslot = (blk.to_u64() << 6) + (word_off >> 6).to_u64()
+    raw_write_u64(bits_base, bslot, raw_read_u64(bits_base, bslot) | (1u64 << (word_off & 63).to_u64()))
+    if !is_major_mark {
+        let fbase = base + (nb * 264) + (blk.to_u64() << 8)
+        let cur_f = raw_read_u8(fbase, l0.to_u64())
+        let lo_off = (word_off & 15).to_u8()
+        if lo_off < cur_f {
+            raw_write_u8(fbase, l0.to_u64(), lo_off)
+        }
+        let bm = raw_read_u64(base, blk.to_u64())
+        raw_write_u64(base, blk.to_u64(), (bm & 0x0000_ffff_ffff_ffff) | ((((bm >> 48) + 1) & 0xffff) << 48))
+    }
+}
+
+@overflow(wrap)
+priv fn mark_immix_word_dirty(h: u64, word_id: u32) needs { std.Unsafe } {
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let start_id = (bounds & 0xffff_ffff).to_u32()
+    let nb = bounds >> 32
+    if nb == 0 || word_id < start_id || word_id >= (start_id + (nb.to_u32() << 12)) {
+        return
+    }
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+    let cidx = (word_id - start_id) >> 6
+    let ct = base + (nb * 1544)
+    if raw_read_u8(ct, cidx.to_u64()) == 0 {
+        raw_write_u8(ct, cidx.to_u64(), 1)
+        let dlen = raw_read_u64(gs, SLOT_DIRTY_LEN)
+        if dlen < (nb << 6) {
+            raw_write_u64(base + (nb * 1608), dlen, cidx.to_u64())
+            raw_write_u64(gs, SLOT_DIRTY_LEN, dlen + 1)
+        }
+    }
+}
+
+/// Unified generational write barrier (`NoGC`) recording 512 B Immix dirty cards and `los_dirty_set` entries.
+@overflow(wrap)
+pub fn gc_write_barrier_slot(
+    ctx: vein.abi.VmCtx,
+    holder_id: vein.abi.ObjId,
+    slot_word_offset: u32,
+    child_id: vein.abi.ObjId,
+) needs { std.Unsafe } {
+    if holder_id.raw == 0 || child_id.raw == 0 || !is_in_from_space(ctx, child_id) {
+        return
+    }
+    if holder_id.raw < ctx.static_end_id || is_in_from_space(ctx, holder_id) {
+        return
+    }
+    let h = ctx.runtime_handle
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let start_id = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    let fault = (raw_read_u64(gs, SLOT_FLAGS) >> 32).to_u32()
+    if nb > 0 && holder_id.raw >= start_id && holder_id.raw < (start_id + (nb << 12)) {
+        if fault != 0 {
+            if (fault & GEN_FAULT_OMIT_CARD_SLOT64) != 0 && slot_word_offset >= 64 {
+                return
+            }
+            if (fault & GEN_FAULT_OMIT_META_HEADER_WB) != 0 && slot_word_offset == 0 {
+                return
+            }
+        }
+        mark_immix_word_dirty(h, holder_id.raw + slot_word_offset)
+        return
+    }
+    if is_in_los(ctx, holder_id) {
+        if (fault & GEN_FAULT_OMIT_LOS_DIRTY_WB) != 0 {
+            return
+        }
+        let hdr = raw_read_header(ctx.heap_base, holder_id)
+        if (hdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) == 0 {
+            raw_write_header(ctx.heap_base, holder_id, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_LOS_DIRTY))
+            let ptr = raw_read_u64(h, 24)
+            let len = raw_read_u64(h, 25)
+            let cap = raw_read_u64(h, 26)
+            if len < cap {
+                let w = raw_read_u64(ptr, len >> 1)
+                let nw = if (len & 1) == 0 { (w & 0xffff_ffff_0000_0000) | holder_id.raw.to_u64() } else { (w & 0xffff_ffff) | (holder_id.raw.to_u64() << 32) }
+                raw_write_u64(ptr, len >> 1, nw)
+                raw_write_u64(h, 25, len + 1)
+            }
+        }
+    }
+}
+
+/// Unified generational write barrier for a `Val` payload store at `holder_id + slot_word_offset` (`NoGC`).
+pub fn gc_write_barrier_val(
+    ctx: vein.abi.VmCtx,
+    holder_id: vein.abi.ObjId,
+    slot_word_offset: u32,
+    val: vein.abi.Val,
+) needs { std.Unsafe } {
+    if val.as_obj() is .Some(child_id) {
+        gc_write_barrier_slot(ctx, holder_id, slot_word_offset, child_id)
+    }
+}
+
+/// Unified generational write barrier for header edge updates (`meta_word`, `TYPED_VIEW.buffer_id`) (`NoGC`).
+pub fn gc_write_barrier_obj(
+    ctx: vein.abi.VmCtx,
+    holder_id: vein.abi.ObjId,
+    child_id: vein.abi.ObjId,
+) needs { std.Unsafe } {
+    gc_write_barrier_slot(ctx, holder_id, 0, child_id)
+}
+
+/// Write barrier specifically for `ARRAY_SHAPE_INDIRECT` backing-array pointer updates at slot 0 (`NoGC`).
+pub fn gc_write_barrier_indirect_backing(
+    ctx: vein.abi.VmCtx,
+    outer_id: vein.abi.ObjId,
+    backing_id: vein.abi.ObjId,
+) needs { std.Unsafe } {
+    if ((raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_FLAGS) >> 32).to_u32() & GEN_FAULT_OMIT_INDIRECT_BACKING_WB) != 0 {
+        return
+    }
+    gc_write_barrier_slot(ctx, outer_id, 2, backing_id)
+}
+
+@overflow(wrap)
+priv fn immix_has_alloc_space(h: u64) -> bool needs { std.Unsafe } {
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let nb = (bounds >> 32).to_u32()
+    if nb == 0 {
+        return false
+    }
+    let cv = raw_read_u64(gs, SLOT_ALLOC_CUR)
+    if (cv & 0xffff_ffff).to_u32() != NONE32 {
+        return true
+    }
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+    for b in 0u32..nb {
+        let st = (raw_read_u64(base, b.to_u64()) & 0xff).to_u8()
+        if st == IMMIX_BLK_FREE || st == IMMIX_BLK_RECYCLABLE {
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn immix_alloc_words(h: u64, words: u64, is_major: bool) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let start_id = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    if nb == 0 || words == 0 || words >= vein.abi.LOS_THRESHOLD_WORDS {
+        return .None
+    }
+    let nb64 = nb.to_u64()
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+    let w32 = words.to_u32()
+
+    let cur_slot = if is_major { SLOT_EVAC_CUR } else { SLOT_ALLOC_CUR }
+    let cv = raw_read_u64(gs, cur_slot)
+    let blk = (cv & 0xffff_ffff).to_u32()
+    let cur = (cv >> 32).to_u32()
+    let lim = if is_major { 4096u32 } else { (raw_read_u64(gs, SLOT_ALLOC_LIM) & 0xffff_ffff).to_u32() }
+
+    if blk != NONE32 && w32 <= (lim - cur) {
+        raw_write_u64(gs, cur_slot, blk.to_u64() | ((cur + w32).to_u64() << 32))
+        immix_record_alloc(base, nb64, blk, cur, w32, is_major)
+        return .Some(vein.abi.ObjId { raw: start_id + (blk << 12) + cur })
+    }
+
+    if !is_major {
+        let try_blk = blk
+        let next_line = lim >> 4
+        let scan_b: u32 = 0
+        loop {
+            if try_blk != NONE32 {
+                let lbase = base + (nb64 * 8) + (try_blk.to_u64() << 8)
+                let l = next_line
+                while l < 256 {
+                    while l < 256 && raw_read_u8(lbase, l.to_u64()) != 0 {
+                        l += 1
+                    }
+                    if l >= 256 {
+                        break
+                    }
+                    let h0 = l
+                    while l < 256 && raw_read_u8(lbase, l.to_u64()) == 0 {
+                        l += 1
+                    }
+                    let hs = h0 << 4
+                    let he = l << 4
+                    if w32 <= (he - hs) {
+                        let bm = raw_read_u64(base, try_blk.to_u64())
+                        raw_write_u64(base, try_blk.to_u64(), (bm & 0xffff_ffff_ffff_ff00) | IMMIX_BLK_UNAVAILABLE.to_u64())
+                        raw_write_u64(gs, SLOT_ALLOC_CUR, try_blk.to_u64() | ((hs + w32).to_u64() << 32))
+                        raw_write_u64(gs, SLOT_ALLOC_LIM, he.to_u64())
+                        immix_record_alloc(base, nb64, try_blk, hs, w32, false)
+                        return .Some(vein.abi.ObjId { raw: start_id + (try_blk << 12) + hs })
+                    }
+                }
+            }
+            try_blk = NONE32
+            while scan_b < nb {
+                let cand = scan_b
+                scan_b += 1
+                if (raw_read_u64(base, cand.to_u64()) & 0xff) == IMMIX_BLK_RECYCLABLE.to_u64() {
+                    try_blk = cand
+                    next_line = 0
+                    break
+                }
+            }
+            if try_blk == NONE32 {
+                break
+            }
+        }
+    }
+
+    for b in 0u32..nb {
+        if (raw_read_u64(base, b.to_u64()) & 0xff) == IMMIX_BLK_FREE.to_u64() {
+            raw_write_u64(base, b.to_u64(), IMMIX_BLK_UNAVAILABLE.to_u64())
+            let _ = SysMem.c_memset(base + (nb64 * 264) + (b.to_u64() << 8), 0xff, std.ffi.CSize.from_u64(256))
+            raw_write_u64(gs, cur_slot, b.to_u64() | (w32.to_u64() << 32))
+            if !is_major {
+                raw_write_u64(gs, SLOT_ALLOC_LIM, 4096)
+            }
+            immix_record_alloc(base, nb64, b, 0, w32, is_major)
+            return .Some(vein.abi.ObjId { raw: start_id + (b << 12) })
+        }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn trace_obj_edge(
+    ctx: vein.abi.VmCtx,
+    id: vein.abi.ObjId,
+    is_major: bool,
+    use_immix: bool,
+    mut to_top: u32,
+    mut wl_len: u64,
+) -> vein.abi.ObjId needs { SysMem, std.Unsafe } {
+    if id.raw == 0 || id.raw < ctx.static_end_id {
+        return id
+    }
+    let h = ctx.runtime_handle
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let im_start = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    let nb64 = nb.to_u64()
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+
+    let do_copy = false
+    let push_wl = false
+    let dst_id = id
+    let hdr = raw_read_header(ctx.heap_base, id)
+    let next_flags = hdr.flags()
+    let words: u64 = 0
+
+    if is_in_from_space(ctx, id) {
+        if hdr.is_forwarded() {
+            return hdr.forwarded_id()
+        }
+        words = hdr.total_words()
+        do_copy = true
+        if use_immix && (is_major || (hdr.flags() & OBJ_FLAG_NURSERY_AGED) != 0) {
+            if immix_alloc_words(h, words, is_major) is .Some(new_id) {
+                dst_id = new_id
+                next_flags = hdr.flags() & (0xff ^ OBJ_FLAG_NURSERY_AGED)
+                push_wl = true
+                raw_write_u64(gs, SLOT_PROMOTED, raw_read_u64(gs, SLOT_PROMOTED) + 1)
+            } else {
+                if !is_major {
+                    raw_write_u64(gs, SLOT_FLAGS, (raw_read_u64(gs, SLOT_FLAGS) & 0xffff_ffff_0000_0000) | 1)
+                }
+                dst_id = vein.abi.ObjId { raw: to_top }
+                to_top += words.to_u32()
+                next_flags = hdr.flags() | OBJ_FLAG_NURSERY_AGED
+            }
+        } else {
+            dst_id = vein.abi.ObjId { raw: to_top }
+            to_top += words.to_u32()
+            if use_immix {
+                next_flags = hdr.flags() | OBJ_FLAG_NURSERY_AGED
+            }
+        }
+    } else if is_major && use_immix && id.raw >= im_start && id.raw < (im_start + (nb << 12)) {
+        if hdr.is_forwarded() {
+            return hdr.forwarded_id()
+        }
+        let rel = id.raw - im_start
+        let blk = rel >> 12
+        let woff = rel & 4095
+        let mw = raw_read_u64(base + (nb64 * 1032), (blk.to_u64() << 6) + (woff >> 6).to_u64())
+        if ((mw >> (woff & 63).to_u64()) & 1) != 0 {
+            return id
+        }
+        words = hdr.total_words()
+        push_wl = true
+        if (raw_read_u64(base, blk.to_u64()) & 0xff) == IMMIX_BLK_EVAC_CANDIDATE.to_u64() {
+            if immix_alloc_words(h, words, true) is .Some(new_id) {
+                dst_id = new_id
+                do_copy = true
+                raw_write_u64(gs, SLOT_DEFRAG_EVAC, raw_read_u64(gs, SLOT_DEFRAG_EVAC) + 1)
+            }
+        }
+        if !do_copy {
+            immix_record_alloc(base, nb64, blk, woff, words.to_u32(), true)
+        }
+    } else if is_major && is_in_los(ctx, id) {
+        if (hdr.flags() & vein.abi.OBJ_FLAG_LOS_MARKED) == 0 {
+            raw_write_header(ctx.heap_base, id, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_LOS_MARKED))
+            let ptr = raw_read_u64(h, 12)
+            let len = raw_read_u64(h, 13)
+            let cap = raw_read_u64(h, 14)
+            if len < cap {
+                let w = raw_read_u64(ptr, len >> 1)
+                let nw = if (len & 1) == 0 { (w & 0xffff_ffff_0000_0000) | id.raw.to_u64() } else { (w & 0xffff_ffff) | (id.raw.to_u64() << 32) }
+                raw_write_u64(ptr, len >> 1, nw)
+                raw_write_u64(h, 13, len + 1)
+            }
+        }
+        return id
+    } else {
+        return id
+    }
+
+    if do_copy {
+        let _ = SysMem.c_memcpy(vein.abi.cage_addr(ctx.heap_base, dst_id), vein.abi.cage_addr(ctx.heap_base, id), std.ffi.CSize.from_u64(words << 3))
+        if next_flags != hdr.flags() {
+            raw_write_header(ctx.heap_base, dst_id, hdr.with_flags(next_flags))
+        }
+        raw_write_header(ctx.heap_base, id, vein.abi.HeapHeader.make_forwarded(dst_id, hdr.meta_word))
+        raw_write_u64(h + 144, 4, raw_read_u64(h + 144, 4) + 1)
+    }
+    if push_wl && wl_len < (nb64 << 11) {
+        raw_write_u64(base + (nb64 * 2120), wl_len, dst_id.raw.to_u64())
+        wl_len += 1
+    }
+    dst_id
+}
+
+@overflow(wrap)
+priv fn scan_obj_part(
+    ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    scan_hdr: bool,
+    s_begin: u64,
+    s_end_in: u64,
+    is_major: bool,
+    use_immix: bool,
+    to_start: u32,
+    mut to_top: u32,
+    mut wl_len: u64,
+    mark_cards: bool,
+) -> bool needs { SysMem, std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    let kind = hdr.kind()
+    let has_young = false
+    if scan_hdr {
+        if kind == vein.abi.KIND_RECORD {
+            let p0 = (hdr.meta_word & 0xffff_ffff).to_u32()
+            let e0 = (hdr.meta_word >> 32).to_u32()
+            let np = trace_obj_edge(ctx, vein.abi.ObjId { raw: p0 }, is_major, use_immix, mut to_top, mut wl_len)
+            let ne = trace_obj_edge(ctx, vein.abi.ObjId { raw: e0 }, is_major, use_immix, mut to_top, mut wl_len)
+            let nm = np.raw.to_u64() | (ne.raw.to_u64() << 32)
+            if nm != hdr.meta_word {
+                raw_write_header(ctx.heap_base, obj_id, vein.abi.HeapHeader { tag_word: hdr.tag_word, meta_word: nm })
+            }
+            if is_in_to_space(to_start, to_top, np) || is_in_to_space(to_start, to_top, ne) {
+                has_young = true
+                if mark_cards {
+                    mark_immix_word_dirty(ctx.runtime_handle, obj_id.raw)
+                }
+            }
+        } else if kind == vein.abi.KIND_ARRAY {
+            let p0 = (hdr.meta_word & 0xffff_ffff).to_u32()
+            let np = trace_obj_edge(ctx, vein.abi.ObjId { raw: p0 }, is_major, use_immix, mut to_top, mut wl_len)
+            if np.raw != p0 {
+                raw_write_header(ctx.heap_base, obj_id, vein.abi.HeapHeader { tag_word: hdr.tag_word, meta_word: (hdr.meta_word & 0xffff_ffff_0000_0000) | np.raw.to_u64() })
+            }
+            if is_in_to_space(to_start, to_top, np) {
+                has_young = true
+                if mark_cards {
+                    mark_immix_word_dirty(ctx.runtime_handle, obj_id.raw)
+                }
+            }
+        } else if kind == vein.abi.KIND_TYPED_VIEW {
+            let b0 = vein.abi.ObjId { raw: hdr.aux_len() }
+            let nb = trace_obj_edge(ctx, b0, is_major, use_immix, mut to_top, mut wl_len)
+            if nb.raw != b0.raw {
+                raw_write_header(ctx.heap_base, obj_id, hdr.with_aux_len(nb.raw))
+            }
+            if is_in_to_space(to_start, to_top, nb) {
+                has_young = true
+                if mark_cards {
+                    mark_immix_word_dirty(ctx.runtime_handle, obj_id.raw)
+                }
+            }
+        }
+    }
+    if kind == vein.abi.KIND_RECORD || kind == vein.abi.KIND_ARRAY {
+        let total_slots = hdr.aux_len().to_u64()
+        let s_end = if s_end_in < total_slots { s_end_in } else { total_slots }
+        if s_begin < s_end {
+            let addr = vein.abi.cage_addr(ctx.heap_base, obj_id)
+            for i in s_begin..s_end {
+                let v = vein.abi.Val { bits: raw_read_u64(addr, 2 + i) }
+                if v.as_obj() is .Some(cid) {
+                    let nid = trace_obj_edge(ctx, cid, is_major, use_immix, mut to_top, mut wl_len)
+                    if nid.raw != cid.raw {
+                        raw_write_u64(addr, 2 + i, vein.abi.Val.from_obj(nid).bits)
+                    }
+                    if is_in_to_space(to_start, to_top, nid) {
+                        has_young = true
+                        if mark_cards {
+                            mark_immix_word_dirty(ctx.runtime_handle, obj_id.raw + 2 + i.to_u32())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    has_young
+}
+
+@overflow(wrap)
+priv fn scan_immix_dirty_card(
+    ctx: vein.abi.VmCtx,
+    card_idx: u32,
+    to_start: u32,
+    mut to_top: u32,
+    mut wl_len: u64,
+) -> bool needs { SysMem, std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let im_start = (bounds & 0xffff_ffff).to_u32()
+    let nb64 = bounds >> 32
+    let lbits = raw_read_u64(gs, SLOT_META_BASE) + (nb64 * 520)
+    let blk_idx = card_idx >> 6
+    let cib = card_idx & 63
+    let blk_start = im_start + (blk_idx << 12)
+    let c_start = blk_start + (cib << 6)
+    let c_end = c_start + 64
+    let still_young = false
+
+    let prev_c = cib
+    let steps: u32 = 0
+    while prev_c > 0 && steps < 16 {
+        prev_c -= 1
+        steps += 1
+        let w = raw_read_u64(lbits, (blk_idx.to_u64() << 6) + prev_c.to_u64())
+        if w != 0 {
+            let owner_id = vein.abi.ObjId { raw: blk_start + (prev_c << 6) + (63 - std.u64.leading_zeros(w)).to_u32() }
+            let ohdr = raw_read_header(ctx.heap_base, owner_id)
+            if owner_id.raw + ohdr.total_words().to_u32() > c_start {
+                let ps = owner_id.raw + 2
+                let sb: u64 = if c_start > ps { (c_start - ps).to_u64() } else { 0 }
+                let se: u64 = if c_end > ps { (c_end - ps).to_u64() } else { 0 }
+                if sb < se && scan_obj_part(ctx, owner_id, false, sb, se, false, true, to_start, mut to_top, mut wl_len, false) {
+                    still_young = true
+                }
+            }
+            break
+        }
+    }
+
+    let w_cur = raw_read_u64(lbits, (blk_idx.to_u64() << 6) + cib.to_u64())
+    while w_cur != 0 {
+        let bit = std.u64.trailing_zeros(w_cur)
+        w_cur = std.u64.clear_lowest(w_cur)
+        let oid = vein.abi.ObjId { raw: c_start + bit.to_u32() }
+        let se: u64 = if (oid.raw + 2) < c_end { (c_end - (oid.raw + 2)).to_u64() } else { 0 }
+        if scan_obj_part(ctx, oid, true, 0, se, false, true, to_start, mut to_top, mut wl_len, false) {
+            still_young = true
+        }
+    }
+    still_young
+}
+
+@overflow(wrap)
+priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { SysMem, std.Unsafe } {
+    let h = ctx.runtime_handle
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let im_start = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    let nb64 = nb.to_u64()
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+    let use_immix = nb > 0 && (ctx.gc_flags & vein.abi.GC_FLAG_STRESS_MOVE_ALL) == 0
+    let is_major = is_major_req || !use_immix
+
+    let from_start = ctx.nursery_from_id
+    let from_old_top = ctx.nursery_top_id
+    let from_limit = ctx.nursery_limit_id
+    let to_start = ctx.nursery_alt_start_id
+    let to_limit = ctx.nursery_alt_limit_id
+    let to_top = to_start
+    let to_scan = to_start
+    let wl_len: u64 = 0
+    let wl_scan: u64 = 0
+    let fault = (raw_read_u64(gs, SLOT_FLAGS) >> 32).to_u32()
+
+    if is_major {
+        raw_write_u64(h, 13, 0)
+        raw_write_u64(h, 25, 0)
+        raw_write_u64(gs, SLOT_DIRTY_LEN, 0)
+        if use_immix {
+            let free_blocks: u32 = 0
+            for b in 0u32..nb {
+                if (raw_read_u64(base, b.to_u64()) & 0xff) == IMMIX_BLK_FREE.to_u64() {
+                    free_blocks += 1
+                }
+            }
+            let n_used = from_old_top - from_start
+            let p_blks = if n_used == 0 { 0u32 } else { (n_used + 4095) >> 12 }
+            if free_blocks > p_blks {
+                let budget = (free_blocks - p_blks) * 200
+                let used_l: u32 = 0
+                for b in 0u32..nb {
+                    if used_l >= budget {
+                        break
+                    }
+                    let bm = raw_read_u64(base, b.to_u64())
+                    let st = (bm & 0xff).to_u8()
+                    let holes = ((bm >> 16) & 0xffff).to_u16()
+                    let ml = ((bm >> 32) & 0xffff).to_u16()
+                    if st == IMMIX_BLK_RECYCLABLE && holes >= 1 && ml > 0 && ml <= 200 && (used_l + ml.to_u32()) <= budget {
+                        raw_write_u64(base, b.to_u64(), (bm & 0xffff_ffff_ffff_ff00) | IMMIX_BLK_EVAC_CANDIDATE.to_u64())
+                        used_l += ml.to_u32()
+                    }
+                }
+            }
+            let _ = SysMem.c_memset(base + (nb64 * 1032), 0, std.ffi.CSize.from_u64(nb64 * 512))
+            let _ = SysMem.c_memset(base + (nb64 * 8), 0, std.ffi.CSize.from_u64(nb64 * 256))
+            let _ = SysMem.c_memset(base + (nb64 * 1544), 0, std.ffi.CSize.from_u64(nb64 * 64))
+            raw_write_u64(gs, SLOT_ALLOC_CUR, NONE32.to_u64())
+            raw_write_u64(gs, SLOT_ALLOC_LIM, 0)
+            raw_write_u64(gs, SLOT_EVAC_CUR, NONE32.to_u64())
+        }
+    }
+
+    for i in 0u64..(ctx.roots_top.to_u64()) {
+        let v = vein.abi.Val { bits: raw_read_u64(ctx.roots_base, i) }
+        if v.as_obj() is .Some(oid) {
+            let nid = trace_obj_edge(ctx, oid, is_major, use_immix, mut to_top, mut wl_len)
+            if nid.raw != oid.raw {
+                raw_write_u64(ctx.roots_base, i, vein.abi.Val.from_obj(nid).bits)
+            }
+        }
+    }
+    if ctx.exc_has != 0 {
+        let ev = vein.abi.Val { bits: ctx.exc_val }
+        if ev.as_obj() is .Some(oid) {
+            ctx.exc_val = vein.abi.Val.from_obj(trace_obj_edge(ctx, oid, is_major, use_immix, mut to_top, mut wl_len)).bits
+        }
+    }
+    let pins_ptr = raw_read_u64(h, 6)
+    let pins_len = raw_read_u64(h, 7)
+    for i in 0u64..pins_len {
+        let pw = raw_read_u64(pins_ptr, i)
+        let pid = (pw & 0xffff_ffff).to_u32()
+        if (pw >> 32) != 0 && pid != 0 {
+            let nid = trace_obj_edge(ctx, vein.abi.ObjId { raw: pid }, is_major, use_immix, mut to_top, mut wl_len)
+            if nid.raw != pid {
+                raw_write_u64(pins_ptr, i, nid.raw.to_u64() | (1u64 << 32))
+            }
+        }
+    }
+
+    let cards_scanned: u64 = 0
+    let los_scanned: u64 = 0
+    let clean_los_scanned: u64 = 0
+    if !is_major {
+        raw_write_u64(gs, SLOT_LAST_CLEAN_LOS, 0)
+        let old_dc = raw_read_u64(gs, SLOT_DIRTY_LEN)
+        let keep_c: u64 = 0
+        let ct = base + (nb64 * 1544)
+        let dc_ptr = base + (nb64 * 1608)
+        for di in 0u64..old_dc {
+            let cidx = raw_read_u64(dc_ptr, di).to_u32()
+            raw_write_u8(ct, cidx.to_u64(), 0)
+            cards_scanned += 1
+            if scan_immix_dirty_card(ctx, cidx, to_start, mut to_top, mut wl_len)
+                && (fault & GEN_FAULT_CLEAR_SURVIVOR_CARD) == 0
+            {
+                raw_write_u8(ct, cidx.to_u64(), 1)
+                raw_write_u64(dc_ptr, keep_c, cidx.to_u64())
+                keep_c += 1
+            }
+        }
+        raw_write_u64(gs, SLOT_DIRTY_LEN, keep_c)
+
+        let ld_ptr = raw_read_u64(h, 24)
+        let ld_len = raw_read_u64(h, 25)
+        let keep_l: u64 = 0
+        for li in 0u64..ld_len {
+            let lw = raw_read_u64(ld_ptr, li >> 1)
+            let los_raw = if (li & 1) == 0 { (lw & 0xffff_ffff).to_u32() } else { (lw >> 32).to_u32() }
+            let los_id = vein.abi.ObjId { raw: los_raw }
+            let pre_lhdr = raw_read_header(ctx.heap_base, los_id)
+            if (pre_lhdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) == 0 {
+                clean_los_scanned += 1
+            }
+            los_scanned += 1
+            let hy = scan_obj_part(ctx, los_id, true, 0, std.u64.MAX, false, true, to_start, mut to_top, mut wl_len, false)
+            let lhdr = raw_read_header(ctx.heap_base, los_id)
+            if hy {
+                raw_write_header(ctx.heap_base, los_id, lhdr.with_flags(lhdr.flags() | vein.abi.OBJ_FLAG_LOS_DIRTY))
+                let kw = raw_read_u64(ld_ptr, keep_l >> 1)
+                let nkw = if (keep_l & 1) == 0 { (kw & 0xffff_ffff_0000_0000) | los_raw.to_u64() } else { (kw & 0xffff_ffff) | (los_raw.to_u64() << 32) }
+                raw_write_u64(ld_ptr, keep_l >> 1, nkw)
+                keep_l += 1
+            } else {
+                raw_write_header(ctx.heap_base, los_id, lhdr.with_flags(lhdr.flags() & (0xff ^ vein.abi.OBJ_FLAG_LOS_DIRTY)))
+            }
+        }
+        raw_write_u64(h, 25, keep_l)
+    }
+
+    loop {
+        let wl_los_len = raw_read_u64(h, 13)
+        if to_scan >= to_top && wl_scan >= wl_len && (!is_major || wl_los_len == 0) {
+            break
+        }
+        while to_scan < to_top {
+            let cid = vein.abi.ObjId { raw: to_scan }
+            let words = raw_read_header(ctx.heap_base, cid).total_words().to_u32()
+            let _ = scan_obj_part(ctx, cid, true, 0, std.u64.MAX, is_major, use_immix, to_start, mut to_top, mut wl_len, false)
+            to_scan += words
+        }
+        while wl_scan < wl_len {
+            let pid_raw = raw_read_u64(base + (nb64 * 2120), wl_scan).to_u32()
+            wl_scan += 1
+            let _ = scan_obj_part(ctx, vein.abi.ObjId { raw: pid_raw }, true, 0, std.u64.MAX, is_major, use_immix, to_start, mut to_top, mut wl_len, true)
+        }
+        if is_major {
+            let cur_lwl = raw_read_u64(h, 13)
+            if cur_lwl > 0 {
+                let last_idx = cur_lwl - 1
+                let lwl_ptr = raw_read_u64(h, 12)
+                let ww = raw_read_u64(lwl_ptr, last_idx >> 1)
+                let los_raw = if (last_idx & 1) == 0 { (ww & 0xffff_ffff).to_u32() } else { (ww >> 32).to_u32() }
+                raw_write_u64(h, 13, last_idx)
+                let los_id = vein.abi.ObjId { raw: los_raw }
+                let hy = scan_obj_part(ctx, los_id, true, 0, std.u64.MAX, true, use_immix, to_start, mut to_top, mut wl_len, false)
+                let lhdr = raw_read_header(ctx.heap_base, los_id)
+                if hy {
+                    raw_write_header(ctx.heap_base, los_id, lhdr.with_flags(lhdr.flags() | vein.abi.OBJ_FLAG_LOS_DIRTY))
+                    let ld_ptr = raw_read_u64(h, 24)
+                    let ld_len = raw_read_u64(h, 25)
+                    let ld_cap = raw_read_u64(h, 26)
+                    if ld_len < ld_cap {
+                        let dw = raw_read_u64(ld_ptr, ld_len >> 1)
+                        let ndw = if (ld_len & 1) == 0 { (dw & 0xffff_ffff_0000_0000) | los_raw.to_u64() } else { (dw & 0xffff_ffff) | (los_raw.to_u64() << 32) }
+                        raw_write_u64(ld_ptr, ld_len >> 1, ndw)
+                        raw_write_u64(h, 25, ld_len + 1)
+                    }
+                } else {
+                    raw_write_header(ctx.heap_base, los_id, lhdr.with_flags(lhdr.flags() & (0xff ^ vein.abi.OBJ_FLAG_LOS_DIRTY)))
+                }
+            }
+        }
+    }
+
+    let slabs_ptr = raw_read_u64(h, 0)
+    let slabs_len = raw_read_u64(h, 1)
+    for i in 0u64..slabs_len {
+        let base_w = i << 2
+        let w3 = raw_read_u64(slabs_ptr, base_w + 3)
+        if (w3 >> 32) == 0 {
+            continue
+        }
+        let w0 = raw_read_u64(slabs_ptr, base_w)
+        let owner_raw = (w0 & 0xffff_ffff).to_u32()
+        let active_io = (w0 >> 32).to_u32()
+        let dead = false
+        if owner_raw == 0 {
+            dead = true
+        } else {
+            let oid = vein.abi.ObjId { raw: owner_raw }
+            if oid.raw >= from_start && oid.raw < from_old_top {
+                let ohdr = raw_read_header(ctx.heap_base, oid)
+                if ohdr.is_forwarded() {
+                    raw_write_u64(slabs_ptr, base_w, (w0 & 0xffff_ffff_0000_0000) | ohdr.forwarded_id().raw.to_u64())
+                } else {
+                    dead = true
+                }
+            } else if use_immix && oid.raw >= im_start && oid.raw < (im_start + (nb << 12)) {
+                if is_major {
+                    let ohdr = raw_read_header(ctx.heap_base, oid)
+                    if ohdr.is_forwarded() {
+                        raw_write_u64(slabs_ptr, base_w, (w0 & 0xffff_ffff_0000_0000) | ohdr.forwarded_id().raw.to_u64())
+                    } else {
+                        let rel = oid.raw - im_start
+                        let mw = raw_read_u64(base + (nb64 * 1032), ((rel >> 12).to_u64() << 6) + ((rel & 4095) >> 6).to_u64())
+                        if ((mw >> (rel & 63).to_u64()) & 1) == 0 {
+                            dead = true
+                        }
+                    }
+                } else if (fault & GEN_FAULT_SWEEP_OLD_SLAB_MINOR) != 0 {
+                    dead = true
+                }
+            } else if is_major && is_in_los(ctx, oid) {
+                if (raw_read_header(ctx.heap_base, oid).flags() & vein.abi.OBJ_FLAG_LOS_MARKED) == 0 {
+                    dead = true
+                }
+            }
+        }
+        if dead {
+            if active_io == 0 {
+                let raw_ptr = raw_read_u64(slabs_ptr, base_w + 1)
+                let byte_len = raw_read_u64(slabs_ptr, base_w + 2)
+                if raw_ptr != 0 {
+                    SysMem.c_free(raw_ptr)
+                    let ext_b = raw_read_u64(h, 21)
+                    if ext_b >= byte_len {
+                        raw_write_u64(h, 21, ext_b - byte_len)
+                    }
+                }
+                let fhead = raw_read_u64(h, 20) & 0xffff_ffff
+                raw_write_u64(slabs_ptr, base_w, fhead)
+                raw_write_u64(slabs_ptr, base_w + 1, 0)
+                raw_write_u64(slabs_ptr, base_w + 2, 0)
+                raw_write_u64(slabs_ptr, base_w + 3, 0)
+                raw_write_u64(h, 20, i & 0xffff_ffff)
+            } else if owner_raw != 0 {
+                raw_write_u64(slabs_ptr, base_w, w0 & 0xffff_ffff_0000_0000)
+            }
+        }
+    }
+
+    let poison = (ctx.gc_flags & vein.abi.GC_FLAG_POISON_FREE) != 0
+    if is_major {
+        if use_immix {
+            let _ = SysMem.c_memcpy(base + (nb64 * 520), base + (nb64 * 1032), std.ffi.CSize.from_u64(nb64 * 512))
+            for b in 0u32..nb {
+                let was_free = (raw_read_u64(base, b.to_u64()) & 0xff) == IMMIX_BLK_FREE.to_u64()
+                let lbase = base + (nb64 * 8) + (b.to_u64() << 8)
+                let fbase = base + (nb64 * 264) + (b.to_u64() << 8)
+                let lbits = base + (nb64 * 520)
+                let bidx0 = b.to_u64() << 6
+                let blk_w0 = im_start + (b << 12)
+                let marked: u64 = 0
+                let holes: u64 = 0
+                let live_objs: u64 = 0
+                let in_h = false
+                for l in 0u64..256 {
+                    if raw_read_u8(lbase, l) != 0 {
+                        marked += 1
+                        in_h = false
+                        let cw = raw_read_u64(lbits, bidx0 + (l >> 2))
+                        let lb = (cw >> ((l & 3) * 16)) & 0xffff
+                        let fval: u8 = if lb == 0 { FIRST_OBJ_NONE_U8 } else { live_objs += std.u64.popcount(lb); std.u64.trailing_zeros(lb).to_u8() }
+                        raw_write_u8(fbase, l, fval)
+                    } else {
+                        if !in_h {
+                            holes += 1
+                            in_h = true
+                        }
+                        if !was_free {
+                            raw_write_u8(fbase, l, FIRST_OBJ_NONE_U8)
+                            if poison {
+                                let laddr = vein.abi.cage_addr(ctx.heap_base, vein.abi.ObjId { raw: blk_w0 + (l.to_u32() << 4) })
+                                let _ = SysMem.c_memset(laddr, POISON_IMMIX_BYTE, std.ffi.CSize.from_u64(IMMIX_LINE_BYTES))
+                            }
+                        }
+                    }
+                }
+                let nst: u64 = if marked == 0 { 0 } else if holes > 0 { 1 } else { 2 }
+                let nh: u64 = if marked == 0 { 0 } else { holes }
+                raw_write_u64(base, b.to_u64(), nst | (nh << 16) | (marked << 32) | (live_objs << 48))
+            }
+        }
+        sweep_los_blocks_major(mut ctx, poison)
+    }
+
+    if poison && from_old_top > from_start {
+        let from_addr = vein.abi.cage_addr(ctx.heap_base, vein.abi.ObjId { raw: from_start })
+        let _ = SysMem.c_memset(from_addr, POISON_NURSERY_BYTE, std.ffi.CSize.from_u64(((from_old_top - from_start).to_u64()) << 3))
+    }
+
+    ctx.nursery_from_id = to_start
+    ctx.nursery_top_id = to_top
+    ctx.nursery_limit_id = to_limit
+    ctx.nursery_alt_start_id = from_start
+    ctx.nursery_alt_limit_id = from_limit
+    ctx.gc_count += 1
+    if use_immix {
+        if is_major {
+            raw_write_u64(gs, SLOT_MAJOR_COUNT, raw_read_u64(gs, SLOT_MAJOR_COUNT) + 1)
+            raw_write_u64(gs, SLOT_FLAGS, fault.to_u64() << 32)
+        } else {
+            raw_write_u64(gs, SLOT_MINOR_COUNT, raw_read_u64(gs, SLOT_MINOR_COUNT) + 1)
+            raw_write_u64(gs, SLOT_LAST_CARDS, cards_scanned)
+            raw_write_u64(gs, SLOT_LAST_LOS, los_scanned)
+            raw_write_u64(gs, SLOT_LAST_CLEAN_LOS, clean_los_scanned)
+        }
+    }
+}
+
+/// Runs a generational Minor GC collecting only the Copying Nursery using 512 B dirty cards and `los_dirty_set` (`R02, R03`).
+pub fn collect_minor_garbage(mut ctx: vein.abi.VmCtx) needs { SysMem, std.Unsafe } {
+    collect_gc_core(mut ctx, false)
+}
+
+/// Runs a full Major GC (Immix Mark-Sweep + Opportunistic Defragmentation, or Semispace full under stress mode).
+pub fn collect_major_garbage(mut ctx: vein.abi.VmCtx) needs { SysMem, std.Unsafe } {
+    collect_gc_core(mut ctx, true)
+}
+
+/// Configures the generational fault-injection mask for L1 mutation calibration (`0` = clean production mode).
+pub fn set_gen_fault_mask(ctx: vein.abi.VmCtx, mask: u32) needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    let need = raw_read_u64(gs, SLOT_FLAGS) & 0xffff_ffff
+    raw_write_u64(gs, SLOT_FLAGS, need | (mask.to_u64() << 32))
+}
+
+/// Returns the number of 512 B cards scanned during the most recent Minor GC (`NoGC`).
+pub fn minor_gc_cards_scanned(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_LAST_CARDS)
+}
+
+/// Returns the number of dirty LOS objects scanned during the most recent Minor GC (`NoGC`).
+pub fn minor_gc_los_scanned(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_LAST_LOS)
+}
+
+/// Returns the number of non-dirty LOS objects inspected during the most recent Minor GC (`NoGC`).
+pub fn minor_gc_clean_los_scanned(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_LAST_CLEAN_LOS)
+}
+
+/// Returns the cumulative count of Minor GC cycles performed on `ctx` (`NoGC`).
+pub fn minor_gc_count(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_MINOR_COUNT)
+}
+
+/// Returns the cumulative count of Major GC cycles performed on `ctx` (`NoGC`).
+pub fn major_gc_count(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_MAJOR_COUNT)
+}
+
+/// Returns the cumulative count of Nursery objects promoted into Immix Old-Space (`NoGC`).
+pub fn immix_promoted_count(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_PROMOTED)
+}
+
+/// Returns the cumulative count of live Immix objects relocated by opportunistic defragmentation (`NoGC`).
+pub fn immix_defrag_evacuated_count(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_DEFRAG_EVAC)
+}
+
+/// True iff `id` currently resides inside the active Nursery region (`NoGC`).
+pub fn is_in_nursery(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool {
+    id.raw >= ctx.nursery_from_id && id.raw < ctx.nursery_top_id
+}
+
+/// True iff `id` currently resides inside the Immix Old-Space region (`NoGC`).
+@overflow(wrap)
+pub fn is_in_immix_old(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    let bounds = raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_IMMIX_BOUNDS)
+    let start_id = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    nb > 0 && id.raw >= start_id && id.raw < (start_id + (nb << 12))
+}
+
+/// True iff `id` currently resides inside the in-cage LOS region (`NoGC`).
+pub fn is_in_los_region(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool {
+    is_in_los(ctx, id)
+}
+
+/// Returns the number of currently dirty 512 B Immix cards (`NoGC`).
+pub fn immix_dirty_card_count(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_DIRTY_LEN)
+}
+
+/// True iff the 512 B Immix card covering `word_id` is currently marked dirty (`NoGC`).
+@overflow(wrap)
+pub fn immix_is_word_card_dirty(ctx: vein.abi.VmCtx, word_id: u32) -> bool needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let start_id = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    if nb == 0 || word_id < start_id || word_id >= (start_id + (nb << 12)) {
+        return false
+    }
+    let ct = raw_read_u64(gs, SLOT_META_BASE) + (nb.to_u64() * 1544)
+    raw_read_u8(ct, ((word_id - start_id) >> 6).to_u64()) != 0
+}
+
+/// Returns the number of LOS objects currently recorded in `los_dirty_set` (`NoGC`).
+pub fn los_dirty_set_count(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_LOS_DIRTY_TBL, 1)
+}
+
+/// True iff `id` is currently present in `los_dirty_set` (`NoGC`).
+pub fn los_is_in_dirty_set(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    if !is_in_los(ctx, id) {
+        return false
+    }
+    let ld = std.ffi.Ptr.from_raw<RawTable<u32>>(ctx.runtime_handle + OFF_LOS_DIRTY_TBL).read()
+    for i in 0u64..ld.len {
+        if ld.get_at(i) == id.raw {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns the total number of 32 KiB blocks provisioned in Immix Old-Space (`NoGC`).
+pub fn immix_block_count(ctx: vein.abi.VmCtx) -> u32 needs { std.Unsafe } {
+    (raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_IMMIX_BOUNDS) >> 32).to_u32()
+}
+
+/// Returns the current state (`IMMIX_BLK_*`) of Immix block `blk` (`NoGC`).
+pub fn immix_block_state(ctx: vein.abi.VmCtx, blk: u32) -> u8 needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    if blk >= ((raw_read_u64(gs, SLOT_IMMIX_BOUNDS) >> 32).to_u32()) {
+        return IMMIX_BLK_FREE
+    }
+    (raw_read_u64(raw_read_u64(gs, SLOT_META_BASE), blk.to_u64()) & 0xff).to_u8()
+}
+
+/// Returns the number of unmarked line holes recorded for Immix block `blk` (`NoGC`).
+pub fn immix_block_hole_count(ctx: vein.abi.VmCtx, blk: u32) -> u16 needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    if blk >= ((raw_read_u64(gs, SLOT_IMMIX_BOUNDS) >> 32).to_u32()) {
+        return 0
+    }
+    ((raw_read_u64(raw_read_u64(gs, SLOT_META_BASE), blk.to_u64()) >> 16) & 0xffff).to_u16()
+}
+
+/// Returns the number of marked 128 B lines in Immix block `blk` (`NoGC`).
+pub fn immix_block_marked_lines(ctx: vein.abi.VmCtx, blk: u32) -> u16 needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    if blk >= ((raw_read_u64(gs, SLOT_IMMIX_BOUNDS) >> 32).to_u32()) {
+        return 0
+    }
+    ((raw_read_u64(raw_read_u64(gs, SLOT_META_BASE), blk.to_u64()) >> 32) & 0xffff).to_u16()
+}
+
+/// Returns the `first_obj_offset` (`0..15` or `IMMIX_FIRST_OBJ_NONE`) for 128 B line `line` in block `blk` (`NoGC`).
+@overflow(wrap)
+pub fn immix_line_first_obj_offset(ctx: vein.abi.VmCtx, blk: u32, line: u32) -> u16 needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    let nb = (raw_read_u64(gs, SLOT_IMMIX_BOUNDS) >> 32).to_u32()
+    if blk >= nb || line >= 256 {
+        return IMMIX_FIRST_OBJ_NONE
+    }
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+    if (raw_read_u64(base, blk.to_u64()) & 0xff) == IMMIX_BLK_FREE.to_u64() {
+        return IMMIX_FIRST_OBJ_NONE
+    }
+    let v = raw_read_u8(base + (nb.to_u64() * 264) + (blk.to_u64() << 8), line.to_u64())
+    if v == FIRST_OBJ_NONE_U8 { IMMIX_FIRST_OBJ_NONE } else { v.to_u16() }
+}
+
+/// True iff `id` is marked live in the Immix `live_hdr_bits` bitmap (`NoGC`).
+@overflow(wrap)
+pub fn immix_is_live_header(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    let gs = ctx.runtime_handle + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let start_id = (bounds & 0xffff_ffff).to_u32()
+    let nb = (bounds >> 32).to_u32()
+    if nb == 0 || id.raw < start_id || id.raw >= (start_id + (nb << 12)) {
+        return false
+    }
+    let rel = id.raw - start_id
+    let lbits = raw_read_u64(gs, SLOT_META_BASE) + (nb.to_u64() * 520)
+    let w = raw_read_u64(lbits, ((rel >> 12).to_u64() << 6) + ((rel & 4095) >> 6).to_u64())
+    ((w >> (rel & 63).to_u64()) & 1) != 0
+}
