@@ -48,8 +48,8 @@ pub const IMMIX_BLK_EVAC_CANDIDATE: u8 = 3
 /// Fault mask bit 0: omit 512 B card mark for slot word offset `>= 64` (L1 mutation calibration).
 pub const GEN_FAULT_OMIT_CARD_SLOT64: u32 = 1
 
-/// Fault mask bit 1: omit write barrier on `ARRAY_SHAPE_INDIRECT` flip or header `meta_word` write (L1 mutation calibration).
-pub const GEN_FAULT_OMIT_INDIRECT_META_WB: u32 = 2
+/// Fault mask bit 1: omit write barrier on `ARRAY_SHAPE_INDIRECT` backing-array pointer updates (L1 mutation calibration).
+pub const GEN_FAULT_OMIT_INDIRECT_BACKING_WB: u32 = 2
 
 /// Fault mask bit 2: unconditionally clear dirty card on Minor GC even when survivor remains young (L1 mutation calibration).
 pub const GEN_FAULT_CLEAR_SURVIVOR_CARD: u32 = 4
@@ -59,6 +59,9 @@ pub const GEN_FAULT_OMIT_LOS_DIRTY_WB: u32 = 8
 
 /// Fault mask bit 4: erroneously sweep uncollected Immix Old-Space `SlabRecord` during Minor GC (L1 mutation calibration).
 pub const GEN_FAULT_SWEEP_OLD_SLAB_MINOR: u32 = 16
+
+/// Fault mask bit 5: omit write barrier on header `meta_word` (`proto_id` / `ext_overflow_id`) updates (L1 mutation calibration).
+pub const GEN_FAULT_OMIT_META_HEADER_WB: u32 = 32
 
 priv const OFF_LOS_DIRTY_TBL: u64 = 192
 priv const OFF_GEN_SLOTS: u64 = 216
@@ -77,6 +80,7 @@ priv const SLOT_DEFRAG_EVAC: u64 = 10
 priv const SLOT_LAST_CARDS: u64 = 11
 priv const SLOT_LAST_LOS: u64 = 12
 priv const SLOT_FLAGS: u64 = 13
+priv const SLOT_LAST_CLEAN_LOS: u64 = 14
 
 priv const NONE32: u32 = std.u32.MAX
 priv const FIRST_OBJ_NONE_U8: u8 = 0xff
@@ -158,7 +162,7 @@ pub fn gc_write_barrier_slot(
             if (fault & GEN_FAULT_OMIT_CARD_SLOT64) != 0 && slot_word_offset >= 64 {
                 return
             }
-            if (fault & GEN_FAULT_OMIT_INDIRECT_META_WB) != 0 && slot_word_offset == 0 {
+            if (fault & GEN_FAULT_OMIT_META_HEADER_WB) != 0 && slot_word_offset == 0 {
                 return
             }
         }
@@ -212,10 +216,32 @@ pub fn gc_write_barrier_indirect_backing(
     outer_id: vein.abi.ObjId,
     backing_id: vein.abi.ObjId,
 ) needs { std.Unsafe } {
-    if ((raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_FLAGS) >> 32).to_u32() & GEN_FAULT_OMIT_INDIRECT_META_WB) != 0 {
+    if ((raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_FLAGS) >> 32).to_u32() & GEN_FAULT_OMIT_INDIRECT_BACKING_WB) != 0 {
         return
     }
     gc_write_barrier_slot(ctx, outer_id, 2, backing_id)
+}
+
+@overflow(wrap)
+priv fn immix_has_alloc_space(h: u64) -> bool needs { std.Unsafe } {
+    let gs = h + OFF_GEN_SLOTS
+    let bounds = raw_read_u64(gs, SLOT_IMMIX_BOUNDS)
+    let nb = (bounds >> 32).to_u32()
+    if nb == 0 {
+        return false
+    }
+    let cv = raw_read_u64(gs, SLOT_ALLOC_CUR)
+    if (cv & 0xffff_ffff).to_u32() != NONE32 {
+        return true
+    }
+    let base = raw_read_u64(gs, SLOT_META_BASE)
+    for b in 0u32..nb {
+        let st = (raw_read_u64(base, b.to_u64()) & 0xff).to_u8()
+        if st == IMMIX_BLK_FREE || st == IMMIX_BLK_RECYCLABLE {
+            return true
+        }
+    }
+    false
 }
 
 @overflow(wrap)
@@ -288,8 +314,6 @@ priv fn immix_alloc_words(h: u64, words: u64, is_major: bool) -> Option<vein.abi
                 break
             }
         }
-        raw_write_u64(gs, SLOT_ALLOC_CUR, NONE32.to_u64())
-        raw_write_u64(gs, SLOT_ALLOC_LIM, 0)
     }
 
     for b in 0u32..nb {
@@ -647,7 +671,9 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
 
     let cards_scanned: u64 = 0
     let los_scanned: u64 = 0
+    let clean_los_scanned: u64 = 0
     if !is_major {
+        raw_write_u64(gs, SLOT_LAST_CLEAN_LOS, 0)
         let old_dc = raw_read_u64(gs, SLOT_DIRTY_LEN)
         let keep_c: u64 = 0
         let ct = base + (nb64 * 1544)
@@ -673,6 +699,10 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
             let lw = raw_read_u64(ld_ptr, li >> 1)
             let los_raw = if (li & 1) == 0 { (lw & 0xffff_ffff).to_u32() } else { (lw >> 32).to_u32() }
             let los_id = vein.abi.ObjId { raw: los_raw }
+            let pre_lhdr = raw_read_header(ctx.heap_base, los_id)
+            if (pre_lhdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) == 0 {
+                clean_los_scanned += 1
+            }
             los_scanned += 1
             let hy = scan_obj_part(ctx, los_id, true, 0, std.u64.MAX, false, true, to_start, mut to_top, mut wl_len, false)
             let lhdr = raw_read_header(ctx.heap_base, los_id)
@@ -865,6 +895,7 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
             raw_write_u64(gs, SLOT_MINOR_COUNT, raw_read_u64(gs, SLOT_MINOR_COUNT) + 1)
             raw_write_u64(gs, SLOT_LAST_CARDS, cards_scanned)
             raw_write_u64(gs, SLOT_LAST_LOS, los_scanned)
+            raw_write_u64(gs, SLOT_LAST_CLEAN_LOS, clean_los_scanned)
         }
     }
 }
@@ -896,10 +927,9 @@ pub fn minor_gc_los_scanned(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
     raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_LAST_LOS)
 }
 
-/// Returns the number of clean LOS objects scanned during the most recent Minor GC (always `0`) (`NoGC`).
-pub fn minor_gc_clean_los_scanned(ctx: vein.abi.VmCtx) -> u64 {
-    let _ = ctx
-    0
+/// Returns the number of non-dirty LOS objects inspected during the most recent Minor GC (`NoGC`).
+pub fn minor_gc_clean_los_scanned(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_LAST_CLEAN_LOS)
 }
 
 /// Returns the cumulative count of Minor GC cycles performed on `ctx` (`NoGC`).
