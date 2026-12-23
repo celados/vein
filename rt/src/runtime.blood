@@ -112,7 +112,6 @@ pub struct RtRealmStats {
     pub reserve_bytes: u64
     pub static_top_id: u32
     pub static_sealed: u32
-    pub next_req_gen: u32
     pub free_slab_head: u32
     pub external_slab_bytes: u64
     pub moved_objects_total: u64
@@ -131,7 +130,6 @@ pub struct RtSideState {
     pub reserve_bytes: u64
     pub static_top_id: u32
     pub static_sealed: u32
-    pub next_req_gen: u32
     pub free_slab_head: u32
     pub external_slab_bytes: u64
     pub moved_objects_total: u64
@@ -157,7 +155,6 @@ priv fn load_side(ctx: vein.abi.VmCtx) -> RtSideState needs { std.Unsafe } {
         reserve_bytes: s3.reserve_bytes,
         static_top_id: s3.static_top_id,
         static_sealed: s3.static_sealed,
-        next_req_gen: s3.next_req_gen,
         free_slab_head: s3.free_slab_head,
         external_slab_bytes: s3.external_slab_bytes,
         moved_objects_total: s3.moved_objects_total,
@@ -183,7 +180,6 @@ priv fn store_side_raw(base: u64, side: RtSideState) needs { std.Unsafe } {
         reserve_bytes: side.reserve_bytes,
         static_top_id: side.static_top_id,
         static_sealed: side.static_sealed,
-        next_req_gen: side.next_req_gen,
         free_slab_head: side.free_slab_head,
         external_slab_bytes: side.external_slab_bytes,
         moved_objects_total: side.moved_objects_total,
@@ -210,6 +206,12 @@ pub fn clear_error(mut ctx: vein.abi.VmCtx) {
 
 /// Initializes a new isolated `VmCtx` Realm with its unified address cage and separate flat root stack.
 pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(stack_limit) = detect_os_stack_limit() else {
+        return false
+    }
+    if stack_limit == 0 {
+        return false
+    }
     let static_b = align_up(cfg.static_bytes, PAGE_BYTES)
     let semi_b = align_up(cfg.semispace_bytes, PAGE_BYTES)
     let los_b = align_up(cfg.los_bytes, PAGE_BYTES)
@@ -260,7 +262,6 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
         reserve_bytes: reserve_b,
         static_top_id: 2,
         static_sealed: 0,
-        next_req_gen: 1,
         free_slab_head: FREE_LIST_NONE,
         external_slab_bytes: 0,
         moved_objects_total: 0,
@@ -284,7 +285,7 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
     ctx.roots_base = roots_base
     ctx.roots_top = 0
     ctx.roots_cap = cfg.roots_cap
-    ctx.stack_limit = detect_os_stack_limit()
+    ctx.stack_limit = stack_limit
     ctx.exc_val = vein.abi.VAL_UNDEFINED_BITS
     ctx.exc_has = 0
     ctx.last_err_kind = vein.abi.ERR_NONE
@@ -1434,9 +1435,6 @@ pub fn io_submit(mut ctx: vein.abi.VmCtx, target_root: vein.abi.RootIdx) -> Opti
         }
     }
 
-    let gen = side.next_req_gen
-    side.next_req_gen = if gen == std.u32.MAX { 1 } else { gen + 1 }
-
     let pin_idx: u64 = if side.free_pin_head != FREE_LIST_NONE {
         let idx = side.free_pin_head.to_u64()
         let next_free = side.io_pins.get_at(idx).obj_id
@@ -1449,22 +1447,28 @@ pub fn io_submit(mut ctx: vein.abi.VmCtx, target_root: vein.abi.RootIdx) -> Opti
         idx
     }
 
-    let req_rec = IoReqRecord {
-        slab_idx,
-        pin_slot: pin_idx.to_u32(),
-        gen,
-        active: 1,
-    }
-    let req_idx: u64 = if side.free_req_head != FREE_LIST_NONE {
+    let req_idx: u64 = 0
+    let gen: u32 = 1
+    if side.free_req_head != FREE_LIST_NONE {
         let idx = side.free_req_head.to_u64()
-        let next_free = side.io_reqs.get_at(idx).slab_idx
-        side.free_req_head = next_free
-        side.io_reqs.set_at(idx, move req_rec)
-        idx
+        let prev = side.io_reqs.get_at(idx)
+        side.free_req_head = prev.slab_idx
+        gen = prev.gen + 1
+        req_idx = idx
+        side.io_reqs.set_at(idx, move IoReqRecord {
+            slab_idx,
+            pin_slot: pin_idx.to_u32(),
+            gen,
+            active: 1,
+        })
     } else {
-        let idx = side.io_reqs.len
-        let _ = side.io_reqs.push_within_cap(move req_rec)
-        idx
+        req_idx = side.io_reqs.len
+        let _ = side.io_reqs.push_within_cap(move IoReqRecord {
+            slab_idx,
+            pin_slot: pin_idx.to_u32(),
+            gen: 1,
+            active: 1,
+        })
     }
 
     rec.active_io_reqs += 1
@@ -1475,6 +1479,7 @@ pub fn io_submit(mut ctx: vein.abi.VmCtx, target_root: vein.abi.RootIdx) -> Opti
 
 /// Completes or cancels an in-flight `(req_idx, gen)` I/O lease exactly once (`R03`).
 /// Stale or duplicate completions return `false` without underflowing `active_io_reqs`.
+/// Slots reaching `gen == u32::MAX` are permanently retired (never returned to `free_req_head`).
 pub fn io_finish(mut ctx: vein.abi.VmCtx, req_handle: u64) -> bool needs { SysMem, std.Unsafe } {
     let req_idx = vein.abi.unpack_lo_u32(req_handle).to_u64()
     let gen = vein.abi.unpack_hi_u32(req_handle)
@@ -1488,13 +1493,22 @@ pub fn io_finish(mut ctx: vein.abi.VmCtx, req_handle: u64) -> bool needs { SysMe
     }
     let pin_idx = req.pin_slot.to_u64()
     let slab_idx = req.slab_idx.to_u64()
-    side.io_reqs.set_at(req_idx, move IoReqRecord {
-        slab_idx: side.free_req_head,
-        pin_slot: 0,
-        gen: 0,
-        active: 0,
-    })
-    side.free_req_head = req_idx.to_u32()
+    if req.gen < std.u32.MAX {
+        side.io_reqs.set_at(req_idx, move IoReqRecord {
+            slab_idx: side.free_req_head,
+            pin_slot: 0,
+            gen: req.gen,
+            active: 0,
+        })
+        side.free_req_head = req_idx.to_u32()
+    } else {
+        side.io_reqs.set_at(req_idx, move IoReqRecord {
+            slab_idx: FREE_LIST_NONE,
+            pin_slot: 0,
+            gen: req.gen,
+            active: 0,
+        })
+    }
 
     if pin_idx < side.io_pins.len {
         side.io_pins.set_at(pin_idx, move IoPinSlot {
