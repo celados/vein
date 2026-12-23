@@ -3630,6 +3630,63 @@ priv fn aot_enqueue_job_rec_rooted(
     aot_realm_push_arr(mut ctx, REALM_MICROTASKS, r_job)
 }
 
+priv fn aot_track_rejected_promise_rooted(
+    mut ctx: vein.abi.VmCtx,
+    promise_root: vein.abi.RootIdx,
+) needs { SysMem, std.Unsafe } {
+    let .Some(pid) = root_get(ctx, promise_root).as_obj() else { return }
+    let phdr = raw_read_header(ctx.heap_base, pid)
+    if phdr.kind() != vein.abi.KIND_RECORD || phdr.shape_id() != SHAPE_PROMISE || phdr.aux_len() < 5 {
+        return
+    }
+    if (record_get_slot(ctx, pid, 4).as_f64() ?? -1.0) >= 0.0 {
+        return
+    }
+    if !aot_realm_push_arr(mut ctx, REALM_REJECTED_PROMISES, promise_root) {
+        return
+    }
+    if aot_realm_get(ctx, REALM_REJECTED_PROMISES).as_obj() is .Some(arr_id) {
+        let n = array_len(ctx, arr_id)
+        if n > 0 {
+            if root_get(ctx, promise_root).as_obj() is .Some(live_p) {
+                let _ = record_set_slot(mut ctx, live_p, 4, vein.abi.box_f64((n - 1).to_f64()))
+            }
+        }
+    }
+}
+
+priv fn aot_untrack_rejected_promise(mut ctx: vein.abi.VmCtx, pid: vein.abi.ObjId) needs { std.Unsafe } {
+    if pid.raw == 0 { return }
+    let phdr = raw_read_header(ctx.heap_base, pid)
+    if phdr.kind() != vein.abi.KIND_RECORD || phdr.shape_id() != SHAPE_PROMISE || phdr.aux_len() < 5 {
+        return
+    }
+    let idx_f = record_get_slot(ctx, pid, 4).as_f64() ?? -1.0
+    if idx_f < 0.0 {
+        return
+    }
+    let idx = idx_f.to_u32()
+    let _ = record_set_slot(mut ctx, pid, 4, vein.abi.box_f64(-1.0))
+    let .Some(arr_id) = aot_realm_get(ctx, REALM_REJECTED_PROMISES).as_obj() else { return }
+    let n = array_len(ctx, arr_id)
+    if idx >= n || n == 0 {
+        return
+    }
+    let last_idx = n - 1
+    if idx < last_idx {
+        let last_v = array_get(ctx, arr_id, last_idx)
+        let _ = array_set(mut ctx, arr_id, idx, last_v)
+        if last_v.as_obj() is .Some(last_pid) && last_pid.raw != 0 {
+            let lhdr = raw_read_header(ctx.heap_base, last_pid)
+            if lhdr.kind() == vein.abi.KIND_RECORD && lhdr.shape_id() == SHAPE_PROMISE && lhdr.aux_len() >= 5 {
+                let _ = record_set_slot(mut ctx, last_pid, 4, vein.abi.box_f64(idx.to_f64()))
+            }
+        }
+    }
+    let _ = array_set(mut ctx, arr_id, last_idx, vein.abi.Val.undefined())
+    array_set_len(ctx, arr_id, last_idx)
+}
+
 priv fn aot_settle_promise_rooted(
     mut ctx: vein.abi.VmCtx,
     promise_root: vein.abi.RootIdx,
@@ -3658,14 +3715,21 @@ priv fn aot_settle_promise_rooted(
     root_set(ctx, r_flag, vein.abi.Val.bool_val(is_fulfill))
     root_set(ctx, r_undef, vein.abi.Val.undefined())
     let n: u32 = if root_get(ctx, r_reacts).as_obj() is .Some(raid) { array_len(ctx, raid) } else { 0 }
-    if !is_fulfill && n == 0 {
-        let handled_now = if root_get(ctx, promise_root).as_obj() is .Some(lp) {
-            record_get_slot(ctx, lp, 3).bits == vein.abi.VAL_TRUE_BITS
+    if !is_fulfill {
+        if n > 0 {
+            if root_get(ctx, promise_root).as_obj() is .Some(lp) {
+                let _ = record_set_slot(mut ctx, lp, 3, vein.abi.Val.bool_val(true))
+                aot_untrack_rejected_promise(mut ctx, lp)
+            }
         } else {
-            false
-        }
-        if !handled_now {
-            let _ = aot_realm_push_arr(mut ctx, REALM_REJECTED_PROMISES, promise_root)
+            let handled_now = if root_get(ctx, promise_root).as_obj() is .Some(lp) {
+                record_get_slot(ctx, lp, 3).bits == vein.abi.VAL_TRUE_BITS
+            } else {
+                false
+            }
+            if !handled_now {
+                aot_track_rejected_promise_rooted(mut ctx, promise_root)
+            }
         }
     }
     for i in 0u32..n {
@@ -3683,14 +3747,15 @@ priv fn aot_alloc_promise_rooted(mut ctx: vein.abi.VmCtx, state: u32, val_root: 
     let r_p = vein.abi.RootIdx { raw: base + 1 }
     let .Some(ra) = js_alloc_array_cap(mut ctx, 2) else { return .None }
     root_set(ctx, r_ra, vein.abi.Val.from_obj(ra))
-    let .Some(pid) = alloc_record(mut ctx, SHAPE_PROMISE, vein.abi.OBJ_FLAG_INIT_DONE, 4, .None) else { return .None }
+    let .Some(pid) = alloc_record(mut ctx, SHAPE_PROMISE, vein.abi.OBJ_FLAG_INIT_DONE, 5, .None) else { return .None }
     let _ = record_set_slot(mut ctx, pid, 0, vein.abi.box_f64(state.to_f64()))
     let _ = record_set_slot(mut ctx, pid, 1, root_get(ctx, val_root))
     let _ = record_set_slot(mut ctx, pid, 2, root_get(ctx, r_ra))
     let _ = record_set_slot(mut ctx, pid, 3, vein.abi.Val.bool_val(false))
+    let _ = record_set_slot(mut ctx, pid, 4, vein.abi.box_f64(-1.0))
     if state == 2 {
         root_set(ctx, r_p, vein.abi.Val.from_obj(pid))
-        let _ = aot_realm_push_arr(mut ctx, REALM_REJECTED_PROMISES, r_p)
+        aot_track_rejected_promise_rooted(mut ctx, r_p)
         return root_get(ctx, r_p).as_obj()
     }
     .Some(pid)
@@ -3840,6 +3905,7 @@ pub fn core_aot_promise_resolve_step(
                 root_set(ctx, r_re, vein.abi.Val.from_obj(rid))
                 if root_get(ctx, r_v).as_obj() is .Some(live_v) {
                     let _ = record_set_slot(mut ctx, live_v, 3, vein.abi.Val.bool_val(true))
+                    aot_untrack_rejected_promise(mut ctx, live_v)
                     let st = (record_get_slot(ctx, live_v, 0).as_f64() ?? 0.0).to_u32()
                     if st == 0 {
                         let r_arr = r_flag
@@ -4114,6 +4180,7 @@ pub fn core_aot_promise_then(
         root_set(ctx, r_react, vein.abi.Val.from_obj(rid))
         if root_get(ctx, r_p).as_obj() is .Some(live_p) {
             let _ = record_set_slot(mut ctx, live_p, 3, vein.abi.Val.bool_val(true))
+            aot_untrack_rejected_promise(mut ctx, live_p)
             let st = (record_get_slot(ctx, live_p, 0).as_f64() ?? 0.0).to_u32()
             if st == 0 {
                 root_set(ctx, r_tmp0, record_get_slot(ctx, live_p, 2))

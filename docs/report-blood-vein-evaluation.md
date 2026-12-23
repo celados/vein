@@ -21,11 +21,11 @@ when: >
 | 包 | 命名空间 | 生产文件 / LOC | 测试文件 / LOC | 总 LOC | `std.Unsafe` | 角色 |
 |---|---|---:|---:|---:|---:|---|
 | `abi/` | `vein.abi` | 3 / 479 | 1 / 105 | 584 | **0** | 封闭 `BoxF64` NaN-Boxing、`HeapHeader`、`@repr(C) VmCtx`、`PropDesc` |
-| `rt/` | `vein.rt` | 12 / 13,912 | 5 / 4,951 | 18,863 | 受控内存原语 | **Tier 0** 纯核单静态库 `libvein_rt.a`（4 GiB 地址笼、GenImmix GC、两级根栈、`SlabTable`） |
+| `rt/` | `vein.rt` | 12 / 13,979 | 5 / 4,951 | 18,930 | 受控内存原语 | **Tier 0** 纯核单静态库 `libvein_rt.a`（4 GiB 地址笼、GenImmix GC、两级根栈、`SlabTable`） |
 | `regex_rt/` | `vein.rt` | 5 / 5,878 | 1 / 930 | 6,808 | 薄 FFI 桥 | **Tier 1** 自包含单静态库 `libvein_regex.a`（`pkg/regex` JS `/u` 重写层 + 命名捕获组 + 薄转发 `rt/`） |
-| `io_rt/` | `vein.rt` | 7 / 5,771 | 1 / 1,330 | 7,101 | 薄 FFI 桥 | **Tier 2** 自包含单静态库 `libvein_io.a`（O(1) 定时器、`bsqlite`、`http`、`time`、`zlib` + 零 `Unsafe` VM 桥） |
-| `vein/` | `vein.{fe,ir,emit,verify}` | 16 / 38,317 | 7 / 7,355 | 45,672 | **0** | 并行前端、ESM/CJS 链接器、MIR + MIR VM、CHA/纯数值特化 LLVM 后端、L0–L3 Oracle（含 `inline_hot: true` L2 真生产路径） |
-| **合计** | **6 个（达标）** | **43 / 64,357** | **15 / 14,671** | **79,028** | — | 全栈纯 Blood 实现 |
+| `io_rt/` | `vein.rt` | 7 / 5,771 | 1 / 1,325 | 7,096 | 薄 FFI 桥 | **Tier 2** 自包含单静态库 `libvein_io.a`（O(1) 定时器、`bsqlite`、`http`、`time`、`zlib` + 零 `Unsafe` VM 桥） |
+| `vein/` | `vein.{fe,ir,emit,verify}` | 16 / 38,447 | 7 / 7,485 | 45,932 | **0** | 并行前端、ESM/CJS 链接器、MIR + MIR VM、CHA/纯数值特化 LLVM 后端、L0–L3 Oracle（含 `inline_hot: true` L2 真生产路径） |
+| **合计** | **6 个（达标）** | **43 / 64,554** | **15 / 14,796** | **79,350** | — | 全栈纯 Blood 实现 |
 
 ### 三层单静态库按需链接阶梯与子系统 Dead-Strip
 
@@ -38,7 +38,7 @@ flowchart LR
     P -->|"uses_io_ext"| T2["Tier 2: libvein_io.a<br/>含 rt+regex 薄转发 · 子系统 dead-strip"]
 ```
 
-- **实测裁剪效果**：将单体 `vein_rt_io_ext_aot_op` 拆分为 `timer` / `sqlite` / `time_basic` / `time_zone` / `gzip` / `deflate` / `utf8` / `http` 8 个独立 `@export` 入口，并结合 `vein:{time,zlib,http}` 按需导入裁剪与 `vein:prelude` 独立 `-Oz` 编译单元，使 `examples/cli_log_analyzer.ts` 剥离 PIE 体积从 **7,448,304 B（7.10 MiB）** 骤降至 **1,568,424 B（1.496 MiB，`< 1.5 MiB` 门禁达标）**，同时保持 `vein doctor` / `hello` 剥离 PIE 仅 **68,208 B / 68,152 B（`< 80 KiB` 门禁达标）**。
+- **实测裁剪效果**：将单体 `vein_rt_io_ext_aot_op` 拆分为 `timer` / `sqlite` / `time_basic` / `time_zone` / `gzip` / `deflate` / `utf8` / `http` 8 个独立 `@export` 入口，并结合 `vein:{time,zlib,http}` 按需导入裁剪与 `vein:prelude` 独立 `-Oz` 编译单元，使 `examples/cli_log_analyzer.ts` 剥离 PIE 体积从 **7,448,304 B（7.10 MiB）** 骤降至 **1,568,528 B（1.496 MiB，`< 1.5 MiB` 门禁达标）**，同时保持 `vein doctor` / `hello` 剥离 PIE 仅 **68,208 B / 68,152 B（`< 80 KiB` 门禁达标）**。
 
 ---
 
@@ -54,8 +54,8 @@ flowchart LR
 | **Vein AOT (`hello`, Tier 0)** | **68,152 B (66.6 KB)** | **2.61 ms** | **2.99 ms** | **+0.22 ms** | **1.39 MB** |
 | Bun 1.4.5 (`hello.ts`) | —（含运行时解释器） | 18.27 ms | 19.92 ms | +15.88 ms (7.0× Vein) | 13.81 MB |
 | Node v26.15.1 (`--experimental-strip-types`) | —（含 V8 运行时） | 55.39 ms | 57.00 ms | +53.00 ms (21.2× Vein) | 68.33 MB |
-| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,568,424 B (1.496 MiB)** | — | — | `< 1.5 MiB` 门禁通过 | — |
-| **Vein AOT (`examples/http_sqlite_service.ts`)** | **7,295,120 B (6.96 MiB)** | — | — | 含 `bsqlite+http+tls+regex+time+zlib` | **1.84 MiB** (物理足迹) |
+| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,568,528 B (1.496 MiB)** | — | — | `< 1.5 MiB` 门禁通过 | — |
+| **Vein AOT (`examples/http_sqlite_service.ts`)** | **7,294,160 B (6.96 MiB)** | — | — | 含 `bsqlite+http+tls+regex+time+zlib` | **1.84 MiB** (物理足迹) |
 
 ### 2.2 六项核心计算基准（7 轮交替配对，参考 `tsn/bench/RESULTS.md` 设计）
 
@@ -155,13 +155,14 @@ flowchart LR
 
 1. **`examples/cli_log_analyzer.ts`**：
    - 使用封存 `class LogRecord` / `AnalyzerReport`、`process.argv.slice(2)`（完整对齐 Node `[execPath, scriptPath, ...userArgs]`）、6 组复杂 `/u` RegExp（含正向前瞻 `(?=...)`、反向引用 `\1`、`matchAll`、`replace` 函数回调、`split`）、`vein:time`（`fixedOffset` + `formatIso`）与 `vein:zlib`（`gzipSync` + `gunzipSync` + `utf8Decode`）。
-   - 编译为独立 `strip -x` 原生 PIE 体积 **1,568,424 B（1.496 MiB `< 1.5 MiB`）**，在 `verify_m3_e2e_tests.blood` 中与等效 Node 脚本对拍 JSON 输出 **100% 逐字段一致**。
+   - 编译为独立 `strip -x` 原生 PIE 体积 **1,568,528 B（1.496 MiB `< 1.5 MiB`）**，在 `verify_m3_e2e_tests.blood` 中与等效 Node 脚本对拍 JSON 输出 **100% 逐字段一致**。
 2. **`examples/http_sqlite_service.ts`**：
-   - 真实原生 HTTP/1.1 + WAL `vein:sqlite` + `vein:time` + `/u` RegExp 校验/搜索过滤 + `vein:zlib` gzip 响应微服务；具备空连接/坏 HTTP 请求容错（对畸形报文回 `400 Bad Request` 并仅关闭单连接，空闲超时续跑而不误退）。
-   - 在 `verify_m3_e2e_tests.blood` 中以独立子进程启动监听 `127.0.0.1:0`，先经受空 TCP 探活、`GARBAGE\r\n\r\n` 坏包与半包断开三轮对抗探测，再完成两轮 `POST /items`（参数化 `INSERT ... RETURNING`）、一次非法输入 `400` 拦截、`GET /items?q=%5Ealpha` 正则过滤、`GET /report.gz` 真 gzip 解压核对、`POST /shutdown` 退出码 `0`，随后重开 WAL SQLite 文件用纯 Blood `vm_sqlite_query` 验证 `COUNT(*)=4, SUM(score)=200` 持久化无损。
-3. **跨厂商对抗复验闭环与最终门禁实测**：
-   - 已全量闭合对抗复验检出的 `B1, B2` 与 `M1–M7`（L2 批量四路启用生产 `inline_hot: true`、`OBJ_FLAG_ARR_HAS_NAMED` 隔离数组自有命名属性 IC、`vein:{sqlite,zlib,time,http}` 抛出真实 JS `Error`/`RangeError`、`process.argv` `[execPath, scriptPath, ...userArgs]` 与 `--vm` 标准输出、ES2018 命名捕获组 `(?<name>...)` 与 `$<name>`、O(1) 定时器表与 32-bit `delayMs` 截断、VM `INSERT ... RETURNING` 与 AOT/VM `Uint8Array` 下标读写、Unhandled Promise Rejection 诊断非零退出、以及 `Error` 子类独立原型与 `Error.prototype.toString`）。
-   - 最终 5-crate 无缓存全量门禁：`blood check` `ok: check`、`blood lint` `ok: 0 lint findings`、`BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --timeout 900` **88/88 全绿**（`failed=0 skipped=0 refused=0`，含 2,000/2,000 `inline_hot: true` L2 随机四路差分与 2.32× Node 几何平均吞吐门禁）、`./target/vein doctor` 剥离 PIE **68,208 B**（`< 80 KiB`）。
+   - 真实原生 HTTP/1.1 + WAL `vein:sqlite` + `vein:time` + `/u` RegExp 校验/搜索过滤 + `vein:zlib` gzip 响应微服务（剥离 PIE **7,294,160 B**）；对畸形 HTTP 报文回 `400 Bad Request` 并仅关闭单连接，在 2 秒 `accept` 轮询超时下持续运行直至 60 秒自终止空闲上限，并在收到 `POST /shutdown` 时立即优雅退出。
+   - 在 `verify_m3_e2e_tests.blood` 中以独立子进程启动监听 `127.0.0.1:0`，先经受空 TCP 探活、`GARBAGE\r\n\r\n` 坏包与半包断开三轮对抗探测，再完成两轮 `POST /items`（参数化 `INSERT ... RETURNING`）、一次非法输入 `400` 与一次畸形 JSON `{bad` 返回 `SyntaxError:` 校验、`GET /items?q=%5Ealpha` 正则过滤、`GET /report.gz` 真 gzip 解压核对、`POST /shutdown` 退出码 `0`，随后重开 WAL SQLite 文件用纯 Blood `vm_sqlite_query` 验证 `COUNT(*)=4, SUM(score)=200` 持久化无损。
+3. **两轮跨厂商对抗复验闭环与最终门禁实测**：
+   - **Round-1 闭环（`B1, B2, M1–M7` + 基线加固）**：L2 批量四路启用生产 `inline_hot: true`、`OBJ_FLAG_ARR_HAS_NAMED` 隔离数组自有命名属性 IC、`vein:{sqlite,zlib,time,http}` 抛出真实 JS `Error`/`RangeError`、`process.argv` `[execPath, scriptPath, ...userArgs]` 与 `--vm` 标准输出、ES2018 命名捕获组 `(?<name>...)` 与 `$<name>`、O(1) 定时器表与 32-bit `delayMs` 截断、VM `INSERT ... RETURNING` 与 AOT/VM `Uint8Array` 下标读写、Unhandled Promise Rejection 诊断非零退出、以及 `Error` 子类独立原型与 `Error.prototype.toString`。
+   - **Round-2 闭环（`B1, M2, M3`）**：① 同批到期定时器在触发任何回调前完成预提取（`st.batch`）并立即腾空 `st.list[slot]`，配合 `clearTimeout` 扫描 `st.batch` 支持同批取消，杜绝同批续订/并发 `sleep` 槽位复写；② `SHAPE_PROMISE` 扩至 5 槽（slot 4 存追踪表索引）实现 `REALM_REJECTED_PROMISES` O(1) swap-remove，实测 400,000 次 `try { await a(); } catch` 零堆积并在 `< 5 s` 内完成；③ `scan_prelude_usage` 在出现 `try`/`throw`、`Object.prototype`、JSON 或 RegExp 时统一装载 `Error.prototype.toString` 与错误子类原型，消除未显式引用 `Error` 标识符时的 `"[object Object]"` 格式化退化。
+   - 最终 5-crate 无缓存全量门禁：`blood check` `ok: check`、`blood lint` `ok: 0 lint findings`、`BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --timeout 900` **88/88 全绿**（`failed=0 skipped=0 refused=0`，含 2,000/2,000 `inline_hot: true` L2 随机四路差分与 `> 2×` Node 几何平均吞吐门禁）、`./target/vein doctor` 剥离 PIE **68,208 B**（`< 80 KiB`）。
 
 ---
 
@@ -169,8 +170,8 @@ flowchart LR
 
 结合 `metrics/blood-agent-friction.jsonl` 中 M0–M3 累计记录的 **19 条真实开发遥测**，从编译器/运行时作者与 Agent 工程视角总结 Blood 的实测表现：
 
-### 5.1 显著优势（大幅降低 7.8 万行系统工程的摩擦）
-1. **能力系统与效应边界极强**：`abi/`（585 LOC）与 `vein/`（44,935 LOC）在编译器强制下维持 **0 处 `std.Unsafe`**；`needs { ... }` / `provide { ... }` 让 MIR VM 零副作用核（`run_mir_program`）与宿主 I/O 桥（`run_mir_program_host`）彻底正交隔离，不会隐式污染测试。
+### 5.1 显著优势（大幅降低 7.9 万行系统工程的摩擦）
+1. **能力系统与效应边界极强**：`abi/`（584 LOC）与 `vein/`（45,932 LOC）在编译器强制下维持 **0 处 `std.Unsafe`**；`needs { ... }` / `provide { ... }` 让 MIR VM 零副作用核（`run_mir_program`）与宿主 I/O 桥（`run_mir_program_host`）彻底正交隔离，不会隐式污染测试。
 2. **`std.hot` 代际句柄消除跨 C-ABI 悬垂指针**：`regex_rt/` 与 `io_rt/` 利用 `std.hot.try_box_new` / `try_with_box_mut` 将 48-bit 代际句柄以 `(lo32, hi32)` 无损存进 JS 对象槽，在 `vein/src/` 与 `io_rt/src/vm_bridge.blood` 中实现 **零 `std.Unsafe`** 的全生命周期安全管理。
 3. **第一方纯 Blood 生态闭环能力**：`pkg/regex`（支持 `unset_backref_matches_empty` 与 `pike_unicode`）、`pkg/bsqlite`（实测 19.10 ms 超越 Bun/Node C SQLite3！）、`pkg/http`、`pkg/time` 与 `std.compress` 直接在同语言同工具链内无缝静态链接，无需管理任何 C/Rust 外部依赖地狱。
 4. **诊断质量对 Agent 极友好**：`blood check` 与 `blood lint` 报错定位精确、带一键修复提示（如 `needless_clone`、`service_wiring` 精确给出需提升的 `provide` 集合），本轮 M0–M3 大部分诊断单次修复耗时在 **10–45 秒**。
