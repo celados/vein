@@ -1,0 +1,527 @@
+namespace vein.rt
+
+priv struct SqliteRegistry {
+    pub active: Vec<u64>
+}
+
+priv linear struct ManagedSqliteDb {
+    pub owner_registry: u64
+    pub read_only: bool
+    pub db: bsqlite.Database
+}
+
+priv fn sqlite_set_js_error(mut ctx: vein.abi.VmCtx, msg: str) needs { SysMem, std.Unsafe } {
+    if aot_has_realm(ctx) {
+        aot_raise_js_error(mut ctx, 0, msg)
+        return
+    }
+    if ctx.heap_base != 0 {
+        let raw = std.bytes.of_str(msg)
+        if alloc_usv_string(mut ctx, raw.view_of()) is .Some(sid) {
+            set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(sid))
+            return
+        }
+    }
+    set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.undefined())
+}
+
+priv fn sqlite_error_message(e: bsqlite.Error) -> str {
+    let s: str = "SQLiteError: "
+    e.show(mut s)
+    s
+}
+
+priv fn sqlite_require_string(
+    mut ctx: vein.abi.VmCtx,
+    root: vein.abi.RootIdx,
+) -> Option<str> needs { SysMem, std.Unsafe } {
+    if ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let .Some(obj_id) = root_get(ctx, root).as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    if obj_id.raw == 0 || raw_read_header(ctx.heap_base, obj_id).kind() != vein.abi.KIND_STRING {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let bytes = string_copy_utf8(ctx, obj_id)
+    try { .Some(std.text.from_utf8(bytes)?) } catch {
+        std.Malformed { .. } => {
+            sqlite_set_js_error(mut ctx, "SQLiteError: invalid UTF-8 string")
+            .None
+        }
+    }
+}
+
+priv fn sqlite_close_managed(move entry: ManagedSqliteDb) needs { std.sys.Fs } {
+    let ManagedSqliteDb { owner_registry: _, read_only: _, db } = move entry
+    bsqlite.Database.close(move db)
+}
+
+priv fn sqlite_empty_ro_image() -> Vec<u8> {
+    let img: Vec<u8> = Vec.with_capacity_u8(4096)
+    for _ in 0u64..4096u64 {
+        img.push(0u8)
+    }
+    let magic = "SQLite format 3"
+    for i in 0u64..magic.len() {
+        img[i] = magic.byte(i)
+    }
+    img[15] = 0u8
+    img[16] = 0x10u8
+    img[17] = 0x00u8
+    img[18] = 1u8
+    img[19] = 1u8
+    img[20] = 0u8
+    img[21] = 64u8
+    img[22] = 32u8
+    img[23] = 32u8
+    img[27] = 1u8
+    img[31] = 1u8
+    img[47] = 4u8
+    img[59] = 1u8
+    img[95] = 1u8
+    img[96] = 0x00u8
+    img[97] = 0x2eu8
+    img[98] = 0x76u8
+    img[99] = 0x38u8
+    img[100] = 0x0du8
+    img[105] = 0x10u8
+    img[106] = 0x00u8
+    img
+}
+
+priv fn sqlite_random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } {
+    try { std.crypto.SipKey.random()? } catch {
+        std.os.Errno { .. } => std.crypto.SipKey.from_bytes([0u8; 16]),
+    }
+}
+
+priv fn sqlite_sync_wall_clock(mut db: bsqlite.Database) needs { std.sys.Clock } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+}
+
+priv fn sqlite_extract_js_bytes(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<Vec<u8>> needs { std.Unsafe } {
+    let .Some(tbls) = slab_tables_read(ctx) else {
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() == vein.abi.KIND_ARRAY_BUFFER {
+        let idx = hdr.aux_len().to_u64()
+        if idx >= tbls.slabs.len {
+            return .None
+        }
+        let rec = tbls.slabs.get_at(idx)
+        if rec.alive == 0 || rec.detached != 0 {
+            return .None
+        }
+        let out = Vec.with_capacity_u8(rec.byte_len)
+        for i in 0u64..rec.byte_len {
+            out.push(raw_read_u8(rec.raw_ptr, i))
+        }
+        return .Some(move out)
+    }
+    if hdr.kind() == vein.abi.KIND_TYPED_VIEW {
+        let addr = vein.abi.cage_addr(ctx.heap_base, obj_id)
+        let byte_off = raw_read_u64(addr, 2)
+        let view_len = hdr.meta_word
+        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
+        if buf_id.raw == 0 {
+            return .None
+        }
+        let bhdr = raw_read_header(ctx.heap_base, buf_id)
+        if bhdr.kind() != vein.abi.KIND_ARRAY_BUFFER {
+            return .None
+        }
+        let idx = bhdr.aux_len().to_u64()
+        if idx >= tbls.slabs.len {
+            return .None
+        }
+        let rec = tbls.slabs.get_at(idx)
+        if rec.alive == 0 || rec.detached != 0 || byte_off > rec.byte_len || view_len > (rec.byte_len - byte_off) {
+            return .None
+        }
+        let out = Vec.with_capacity_u8(view_len)
+        for i in 0u64..view_len {
+            out.push(raw_read_u8(rec.raw_ptr, byte_off + i))
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn sqlite_val_to_owned(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Option<bsqlite.OwnedVal> needs { SysMem, std.Unsafe } {
+    match v.classify() {
+        .Null | .Undefined | .ArrayHole | .TdzUninit => .Some(bsqlite.OwnedVal.Null),
+        .Bool(b) => .Some(bsqlite.OwnedVal.Int(if b { 1i64 } else { 0i64 })),
+        .F64 { bits } => {
+            let f = std.f64.from_bits(bits)
+            if !f.is_finite() {
+                return .Some(bsqlite.OwnedVal.Null)
+            }
+            if f >= -9223372036854775808.0 && f < 9223372036854775808.0 {
+                let i = f.to_i64()
+                if i.to_f64() == f && bits != 0x8000_0000_0000_0000 {
+                    return .Some(bsqlite.OwnedVal.Int(i))
+                }
+            }
+            .Some(bsqlite.OwnedVal.Real(f))
+        }
+        .Obj(obj_id) => {
+            if obj_id.raw == 0 {
+                return .Some(bsqlite.OwnedVal.Null)
+            }
+            let hdr = raw_read_header(ctx.heap_base, obj_id)
+            if hdr.kind() == vein.abi.KIND_STRING {
+                let utf8 = string_copy_utf8(ctx, obj_id)
+                return .Some(bsqlite.OwnedVal.Text(move utf8))
+            }
+            if hdr.kind() == vein.abi.KIND_ARRAY_BUFFER || hdr.kind() == vein.abi.KIND_TYPED_VIEW {
+                let .Some(blob) = sqlite_extract_js_bytes(ctx, obj_id) else {
+                    set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+                    return .None
+                }
+                return .Some(bsqlite.OwnedVal.Blob(move blob))
+            }
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            .None
+        }
+        _ => {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            .None
+        }
+    }
+}
+
+priv fn sqlite_decode_params(
+    mut ctx: vein.abi.VmCtx,
+    params_root: Option<vein.abi.RootIdx>,
+) -> Option<Vec<bsqlite.OwnedVal>> needs { SysMem, std.Unsafe } {
+    let out: Vec<bsqlite.OwnedVal> = []
+    let .Some(proot) = params_root else {
+        return .Some(move out)
+    }
+    let pv = root_get(ctx, proot)
+    if pv.bits == vein.abi.VAL_UNDEFINED_BITS || pv.bits == vein.abi.VAL_NULL_BITS {
+        return .Some(move out)
+    }
+    let .Some(arr_id) = pv.as_obj() else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    if arr_id.raw == 0 || raw_read_header(ctx.heap_base, arr_id).kind() != vein.abi.KIND_ARRAY {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let n = array_len(ctx, arr_id)
+    for i in 0u32..n {
+        let elem = array_get(ctx, arr_id, i)
+        let .Some(ov) = sqlite_val_to_owned(mut ctx, elem) else {
+            return .None
+        }
+        out.push(move ov)
+    }
+    .Some(move out)
+}
+
+priv fn sqlite_owned_to_js_val(
+    mut ctx: vein.abi.VmCtx,
+    cell: bsqlite.OwnedVal,
+) -> Option<vein.abi.Val> needs { SysMem, std.Unsafe } {
+    match cell {
+        .Null => .Some(vein.abi.Val.null()),
+        .Int(n) => .Some(vein.abi.box_f64(n.to_f64())),
+        .Real(f) => .Some(vein.abi.box_f64(f)),
+        .Text(bytes) => {
+            let .Some(sid) = alloc_usv_string(mut ctx, bytes.view_of()) else {
+                return .None
+            }
+            .Some(vein.abi.Val.from_obj(sid))
+        }
+        .Blob(bytes) => {
+            let .Some(vid) = io_ext_alloc_u8_view(mut ctx, bytes.view_of()) else {
+                return .None
+            }
+            .Some(vein.abi.Val.from_obj(vid))
+        }
+    }
+}
+
+priv fn sqlite_materialize_rowset(
+    mut ctx: vein.abi.VmCtx,
+    rs: bsqlite.RowSet,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 5) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+
+    let r_rows = vein.abi.RootIdx { raw: base }
+    let r_cols = vein.abi.RootIdx { raw: base + 1 }
+    let r_obj = vein.abi.RootIdx { raw: base + 2 }
+    let r_key = vein.abi.RootIdx { raw: base + 3 }
+    let r_val = vein.abi.RootIdx { raw: base + 4 }
+
+    let num_cols = rs.columns.len().to_u32()
+    let .Some(cols_arr) = alloc_array(mut ctx, num_cols, vein.abi.Val.undefined()) else {
+        return .None
+    }
+    root_set(ctx, r_cols, vein.abi.Val.from_obj(cols_arr))
+    for c in 0u64..rs.columns.len() {
+        let cname_bytes = std.bytes.of_str(rs.columns[c].name)
+        let .Some(ksid) = alloc_usv_string(mut ctx, cname_bytes.view_of()) else {
+            return .None
+        }
+        let .Some(live_cols) = root_get(ctx, r_cols).as_obj() else {
+            return .None
+        }
+        let _ = array_set(mut ctx, live_cols, c.to_u32(), vein.abi.Val.from_obj(ksid))
+    }
+
+    let num_rows = rs.rows.len().to_u32()
+    let .Some(rows_arr) = alloc_array(mut ctx, num_rows, vein.abi.Val.undefined()) else {
+        return .None
+    }
+    root_set(ctx, r_rows, vein.abi.Val.from_obj(rows_arr))
+
+    for r in 0u64..rs.rows.len() {
+        let .Some(row_obj) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+            return .None
+        }
+        root_set(ctx, r_obj, vein.abi.Val.from_obj(row_obj))
+        let row = rs.rows[r]
+        let cell_count = if row.vals.len() < rs.columns.len() { row.vals.len() } else { rs.columns.len() }
+        for c in 0u64..cell_count {
+            let .Some(live_cols) = root_get(ctx, r_cols).as_obj() else {
+                return .None
+            }
+            let k_val = array_get(ctx, live_cols, c.to_u32())
+            root_set(ctx, r_key, k_val)
+            let .Some(js_v) = sqlite_owned_to_js_val(mut ctx, row.vals[c]) else {
+                return .None
+            }
+            root_set(ctx, r_val, js_v)
+            if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_key, r_val) {
+                return .None
+            }
+        }
+        let .Some(live_rows) = root_get(ctx, r_rows).as_obj() else {
+            return .None
+        }
+        let _ = array_set(mut ctx, live_rows, r.to_u32(), root_get(ctx, r_obj))
+    }
+    root_get(ctx, r_rows).as_obj()
+}
+
+/// Allocates a per-Realm SQLite handle registry stored in `std.hot` (`NoGC`).
+pub fn sqlite_registry_new() -> u64 {
+    match std.hot.try_box_new<SqliteRegistry>(move SqliteRegistry { active: [] }) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Closes every open `bsqlite.Database` handle owned by `registry_handle` and destroys the registry (`NoGC`).
+pub fn sqlite_registry_free(registry_handle: u64) needs { std.sys.Fs } {
+    if registry_handle == 0 {
+        return
+    }
+    let .Some(reg) = std.hot.try_box_into_inner<SqliteRegistry>(registry_handle) else {
+        return
+    }
+    for i in 0u64..reg.active.len() {
+        if std.hot.try_box_into_inner<ManagedSqliteDb>(reg.active[i]) is .Some(entry) {
+            sqlite_close_managed(move entry)
+        }
+    }
+}
+
+/// Returns the number of currently open SQLite database handles in `registry_handle` (`NoGC`).
+pub fn sqlite_registry_live_count(registry_handle: u64) -> u32 {
+    if registry_handle == 0 {
+        return 0
+    }
+    std.hot.try_with_box<SqliteRegistry, u32>(registry_handle, |reg| reg.active.len().to_u32()) ?? 0
+}
+
+/// Opens a `:memory:` or file-backed `bsqlite.Database` registered under optional `registry_handle` (`NoGC`).
+pub fn sqlite_open_str(
+    mut ctx: vein.abi.VmCtx,
+    registry_handle: u64,
+    path: str,
+    read_only: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SysMem, std.Unsafe } {
+    if registry_handle != 0 {
+        let reg_ok = std.hot.try_with_box<SqliteRegistry, bool>(registry_handle, |_| true) ?? false
+        if !reg_ok {
+            sqlite_set_js_error(mut ctx, "SQLiteError: invalid registry handle")
+            return 0
+        }
+    }
+    let key = sqlite_random_sip_key()
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        if path == ":memory:" {
+            if read_only {
+                let empty_img = sqlite_empty_ro_image()
+                bsqlite.Database.open_memory_with_key(empty_img.view_of(), bsqlite.Access.Reader, key)?
+            } else {
+                bsqlite.Database.open_memory_rw_with_key(key)?
+            }
+        } else if read_only {
+            bsqlite.Database.open_with_key(path, key)?
+        } else {
+            bsqlite.Database.open_rw_with_key(path, key)?
+        }
+    }
+    let db = match move opened {
+        .Ok(d) => move d,
+        .Err(e) => {
+            sqlite_set_js_error(mut ctx, sqlite_error_message(e))
+            return 0
+        }
+    }
+    sqlite_sync_wall_clock(mut db)
+    let entry = ManagedSqliteDb {
+        owner_registry: registry_handle,
+        read_only,
+        db: move db,
+    }
+    let handle = match std.hot.try_box_new<ManagedSqliteDb>(move entry) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            sqlite_close_managed(move rejected)
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+            return 0
+        }
+    }
+    if registry_handle != 0 {
+        let added = std.hot.try_with_box_mut<SqliteRegistry, bool>(registry_handle, |mut reg| {
+            reg.active.push(handle)
+            true
+        }) ?? false
+        if !added {
+            if std.hot.try_box_into_inner<ManagedSqliteDb>(handle) is .Some(e2) {
+                sqlite_close_managed(move e2)
+            }
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+            return 0
+        }
+    }
+    handle
+}
+
+/// Opens a `:memory:` or file-backed `bsqlite.Database` from a rooted `KIND_STRING` path (`MayGC`).
+pub fn sqlite_open(
+    mut ctx: vein.abi.VmCtx,
+    registry_handle: u64,
+    path_root: vein.abi.RootIdx,
+    read_only: bool,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, SysMem, std.Unsafe } {
+    let .Some(path) = sqlite_require_string(mut ctx, path_root) else {
+        return 0
+    }
+    sqlite_open_str(mut ctx, registry_handle, path, read_only)
+}
+
+/// Closes an open `bsqlite.Database` handle and retires its `std.hot` generation (`NoGC`).
+pub fn sqlite_close(db_handle: u64) -> bool needs { std.sys.Fs } {
+    if db_handle == 0 {
+        return false
+    }
+    let .Some(entry) = std.hot.try_box_into_inner<ManagedSqliteDb>(db_handle) else {
+        return false
+    }
+    let reg_h = entry.owner_registry
+    sqlite_close_managed(move entry)
+    if reg_h != 0 {
+        let _ = std.hot.try_with_box_mut<SqliteRegistry, bool>(reg_h, |mut reg| {
+            let n = reg.active.len()
+            for i in 0u64..n {
+                if reg.active[i] == db_handle {
+                    if i + 1 < n {
+                        reg.active[i] = reg.active[n - 1]
+                    }
+                    reg.active.truncate(n - 1)
+                    return true
+                }
+            }
+            false
+        })
+    }
+    true
+}
+
+/// Executes DDL, DML, or transaction control SQL on `db_handle`, surfacing SQL errors on `ctx` (`MayGC`).
+pub fn sqlite_exec(
+    mut ctx: vein.abi.VmCtx,
+    db_handle: u64,
+    sql_root: vein.abi.RootIdx,
+) -> bool needs { std.sys.Fs, std.sys.Clock, SysMem, std.Unsafe } {
+    let .Some(sql) = sqlite_require_string(mut ctx, sql_root) else {
+        return false
+    }
+    let .Some(entry) = std.hot.try_box_take<ManagedSqliteDb>(db_handle) else {
+        sqlite_set_js_error(mut ctx, "SQLiteError: invalid or closed database handle")
+        return false
+    }
+    sqlite_sync_wall_clock(mut entry.db)
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try { entry.db.exec(sql)? }
+    if std.hot.try_box_put<ManagedSqliteDb>(db_handle, move entry) is .Some(orphan) {
+        sqlite_close_managed(move orphan)
+    }
+    match res {
+        .Ok(_) => true,
+        .Err(e) => {
+            sqlite_set_js_error(mut ctx, sqlite_error_message(e))
+            false
+        }
+    }
+}
+
+priv fn sql_is_returning_or_write(sql: str) -> bool {
+    let trimmed = sql.trim()
+    let upper = std.text.upper(trimmed)
+    upper.starts_with("INSERT") || upper.starts_with("UPDATE") || upper.starts_with("DELETE") || upper.contains("RETURNING")
+}
+
+/// Executes a parameterized SQL query (`SELECT` / `PRAGMA` / `INSERT|UPDATE|DELETE ... RETURNING`)
+/// and materializes its `bsqlite.RowSet` into a rooted JS `KIND_ARRAY` of `SHAPE_DYN_OBJECT` rows (`MayGC`).
+pub fn sqlite_query_rooted(
+    mut ctx: vein.abi.VmCtx,
+    db_handle: u64,
+    sql_root: vein.abi.RootIdx,
+    params_root: Option<vein.abi.RootIdx>,
+) -> Option<vein.abi.ObjId> needs { std.sys.Fs, std.sys.Clock, SysMem, std.Unsafe } {
+    let .Some(sql) = sqlite_require_string(mut ctx, sql_root) else {
+        return .None
+    }
+    let .Some(params) = sqlite_decode_params(mut ctx, params_root) else {
+        return .None
+    }
+    let .Some(entry) = std.hot.try_box_take<ManagedSqliteDb>(db_handle) else {
+        sqlite_set_js_error(mut ctx, "SQLiteError: invalid or closed database handle")
+        return .None
+    }
+    sqlite_sync_wall_clock(mut entry.db)
+    let is_ret = sql_is_returning_or_write(sql)
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = try {
+        if is_ret {
+            entry.db.returning_params(sql, params.view_of())?
+        } else {
+            entry.db.query_params(sql, params.view_of())?
+        }
+    }
+    if std.hot.try_box_put<ManagedSqliteDb>(db_handle, move entry) is .Some(orphan) {
+        sqlite_close_managed(move orphan)
+    }
+    match move res {
+        .Ok(rs) => sqlite_materialize_rowset(mut ctx, rs),
+        .Err(e) => {
+            sqlite_set_js_error(mut ctx, sqlite_error_message(e))
+            .None
+        }
+    }
+}

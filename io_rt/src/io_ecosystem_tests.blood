@@ -1,0 +1,1325 @@
+namespace vein.verify
+
+priv fn make_rooted_str(
+    mut ctx: vein.abi.VmCtx,
+    slot: vein.abi.RootIdx,
+    s: str,
+) -> bool needs { vein.rt.SysMem, std.Unsafe } {
+    let raw = std.bytes.of_str(s)
+    let .Some(id) = vein.rt.alloc_usv_string(mut ctx, raw.view_of()) else {
+        return false
+    }
+    vein.rt.root_set(ctx, slot, vein.abi.Val.from_obj(id))
+    true
+}
+
+priv fn read_obj_prop_str(
+    mut ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    key_name: str,
+) -> Option<str> needs { vein.rt.SysMem, std.Unsafe } {
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 2) else {
+        return .None
+    }
+    defer vein.rt.frame_leave(mut ctx, base)
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let r_key = vein.abi.RootIdx { raw: base + 1 }
+    vein.rt.root_set(ctx, r_obj, vein.abi.Val.from_obj(obj_id))
+    if !make_rooted_str(mut ctx, r_key, key_name) {
+        return .None
+    }
+    let .Some(live_obj) = vein.rt.root_get(ctx, r_obj).as_obj() else {
+        return .None
+    }
+    let .Some(live_key) = vein.rt.root_get(ctx, r_key).as_obj() else {
+        return .None
+    }
+    let desc = vein.rt.js_prop_lookup_str(ctx, live_obj, live_key)
+    if (desc.kind_and_flags & 0xff) != vein.abi.PROP_DATA {
+        return .None
+    }
+    let .Some(val_id) = (vein.abi.Val { bits: desc.payload_val }).as_obj() else {
+        return .None
+    }
+    let bytes = vein.rt.string_copy_utf8(ctx, val_id)
+    try { .Some(std.text.from_utf8(bytes)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn read_obj_prop_val(
+    mut ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    key_name: str,
+) -> Option<vein.abi.Val> needs { vein.rt.SysMem, std.Unsafe } {
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 2) else {
+        return .None
+    }
+    defer vein.rt.frame_leave(mut ctx, base)
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let r_key = vein.abi.RootIdx { raw: base + 1 }
+    vein.rt.root_set(ctx, r_obj, vein.abi.Val.from_obj(obj_id))
+    if !make_rooted_str(mut ctx, r_key, key_name) {
+        return .None
+    }
+    let .Some(live_obj) = vein.rt.root_get(ctx, r_obj).as_obj() else {
+        return .None
+    }
+    let .Some(live_key) = vein.rt.root_get(ctx, r_key).as_obj() else {
+        return .None
+    }
+    let desc = vein.rt.js_prop_lookup_str(ctx, live_obj, live_key)
+    if (desc.kind_and_flags & 0xff) != vein.abi.PROP_DATA {
+        return .None
+    }
+    .Some(vein.abi.Val { bits: desc.payload_val })
+}
+
+priv fn read_view_bytes(
+    mut ctx: vein.abi.VmCtx,
+    view_id: vein.abi.ObjId,
+    n: u64,
+) -> Vec<u8> needs { std.Unsafe } {
+    let out = Vec.with_capacity_u8(n)
+    for i in 0u64..n {
+        let b = vein.rt.typed_view_read_u8(mut ctx, view_id, i) ?? 0u8
+        out.push(b)
+    }
+    out
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let hex_digits = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..data.len() {
+        let b = data[i].to_u64()
+        let hi = (b >> 4) & 0xf
+        let lo = b & 0xf
+        out.push(hex_digits[hi..hi + 1])
+        out.push(hex_digits[lo..lo + 1])
+    }
+    out
+}
+
+priv fn hex_to_bytes(hex: str) -> Vec<u8> {
+    let trimmed = hex.trim()
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < trimmed.len() {
+        let hi = std.num.digit_value(trimmed.byte(i))
+        let lo = std.num.digit_value(trimmed.byte(i + 1))
+        if hi < 16 && lo < 16 {
+            out.push((hi << 4) | lo)
+        }
+        i += 2
+    }
+    out
+}
+
+priv fn run_node_eval(code: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "node",
+        args: ["-e", code.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn node"),
+    }
+    match res.status {
+        .Code { code: rc } if rc == 0 => .Ok(res.stdout),
+        _ => .Err("node failed: ${res.stderr}"),
+    }
+}
+
+priv fn run_r03_interleaving_suite(
+    mut ctx: vein.abi.VmCtx,
+    generational: bool,
+) needs { std.sys.Poll, std.sys.Clock, vein.rt.SysMem, std.Unsafe } {
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 40) else {
+        assert false
+        return
+    }
+    defer vein.rt.frame_leave(mut ctx, base)
+
+    let lp = vein.rt.io_loop_new_test()
+    assert lp != 0
+    defer {
+        let _ = vein.rt.io_loop_free(mut ctx, lp)
+    }
+
+    let op_handles: Vec<u64> = []
+    let pinned_ptrs: Vec<u64> = []
+    let initial_buf_ids: Vec<u32> = []
+    let timer_ids: Vec<u64> = []
+
+    for i in 0u32..16u32 {
+        let r_buf = vein.abi.RootIdx { raw: base + i }
+        let r_view = vein.abi.RootIdx { raw: base + 16 + i }
+        let .Some(ab_id) = vein.rt.alloc_array_buffer(mut ctx, 32) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_buf, vein.abi.Val.from_obj(ab_id))
+        let .Some(v_id) = vein.rt.alloc_typed_view(mut ctx, r_buf, 4, 16, vein.abi.VIEW_ELEM_U8) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_view, vein.abi.Val.from_obj(v_id))
+        let .Some(sub_id) = vein.rt.alloc_subarray_view(mut ctx, r_view, 2, 10) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_view, vein.abi.Val.from_obj(sub_id))
+
+        let live_ab = vein.rt.root_get(ctx, r_buf).as_obj() ?? vein.abi.ObjId.null()
+        initial_buf_ids.push(live_ab.raw)
+
+        let .Some(live_sub) = vein.rt.root_get(ctx, r_view).as_obj() else {
+            assert false
+            return
+        }
+        assert vein.rt.typed_view_write_u8(mut ctx, live_sub, 0, (0x40u32 + i).to_u8())
+
+        let fd = (100u32 + i).to_i32()
+        let tok = (1000u32 + i).to_u64()
+        assert vein.rt.io_loop_register_fd(lp, fd, tok, vein.rt.IO_INTEREST_READ | vein.rt.IO_INTEREST_WRITE)
+
+        let op_kind = if (i & 1u32) == 0u32 { vein.rt.IO_OP_BUF_READ } else { vein.rt.IO_OP_BUF_WRITE }
+        let op_h = vein.rt.io_loop_submit_async_op(mut ctx, lp, op_kind, fd, tok, r_view)
+        assert op_h != 0
+        op_handles.push(op_h)
+
+        let raw_p = vein.rt.io_loop_op_pinned_ptr(ctx, lp, op_h)
+        assert raw_p != 0
+        pinned_ptrs.push(raw_p)
+
+        let deadline = ((16u32 - i).to_u64() / 2u64 + 1u64) * 1000u64
+        let tid = vein.rt.io_loop_set_timeout(lp, deadline)
+        assert tid != 0
+        timer_ids.push(tid)
+    }
+
+    let r_str = vein.abi.RootIdx { raw: base + 32 }
+    assert make_rooted_str(mut ctx, r_str, "async-utf8-🚀-payload")
+    let str_op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_STR_WRITE, 200, 2000, r_str)
+    assert str_op != 0
+    vein.rt.root_set(ctx, r_str, vein.abi.Val.undefined())
+
+    assert vein.rt.io_loop_active_op_count(lp) == 17u32
+
+    for i in 0u32..16u32 {
+        let r_buf = vein.abi.RootIdx { raw: base + i }
+        vein.rt.clear_error(mut ctx)
+        assert !vein.rt.array_buffer_detach(mut ctx, r_buf)
+        assert ctx.exc_has == 1u32
+        assert ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        vein.rt.clear_error(mut ctx)
+
+        assert vein.rt.array_buffer_transfer(mut ctx, r_buf, 64) is .None
+        assert ctx.exc_has == 1u32
+        assert ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+        vein.rt.clear_error(mut ctx)
+    }
+
+    for g in 0u32..4u32 {
+        let _ = vein.rt.alloc_array_holes(mut ctx, 16)
+        if generational {
+            vein.rt.collect_minor_garbage(mut ctx)
+            if g == 2u32 {
+                vein.rt.collect_major_garbage(mut ctx)
+            }
+        } else {
+            vein.rt.collect_garbage(mut ctx)
+        }
+    }
+
+    let moved_any = false
+    for i in 0u32..16u32 {
+        let r_buf = vein.abi.RootIdx { raw: base + i }
+        let cur_ab = vein.rt.root_get(ctx, r_buf).as_obj() ?? vein.abi.ObjId.null()
+        assert cur_ab.raw != 0
+        if cur_ab.raw != initial_buf_ids[i.to_u64()] {
+            moved_any = true
+        }
+        assert vein.rt.io_loop_op_pinned_ptr(ctx, lp, op_handles[i.to_u64()]) == pinned_ptrs[i.to_u64()]
+    }
+    assert moved_any
+
+    let .Some(staged_str) = vein.rt.io_loop_op_write_bytes(lp, str_op) else {
+        assert false
+        return
+    }
+    assert (std.text.from_utf8(staged_str) ?? "") == "async-utf8-🚀-payload"
+
+    assert vein.rt.io_loop_clear_timeout(lp, timer_ids[3])
+    assert !vein.rt.io_loop_clear_timeout(lp, timer_ids[3])
+    assert vein.rt.io_loop_clear_timeout(lp, timer_ids[7])
+
+    assert vein.rt.io_loop_cancel_async_op(lp, op_handles[2])
+    assert !vein.rt.io_loop_cancel_async_op(lp, op_handles[2])
+    assert vein.rt.io_loop_cancel_async_op(lp, op_handles[10])
+
+    let r_buf2 = vein.abi.RootIdx { raw: base + 2 }
+    assert !vein.rt.array_buffer_detach(mut ctx, r_buf2)
+    assert ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
+    vein.rt.clear_error(mut ctx)
+
+    assert vein.rt.io_loop_test_mark_ready(lp, 100, vein.rt.IO_READY_READ)
+    assert vein.rt.io_loop_test_mark_ready(lp, 105, vein.rt.IO_READY_WRITE)
+
+    let pay0: [u8; 6] = [0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op_handles[0], 0, pay0)
+    assert !vein.rt.io_loop_complete_async_op(mut ctx, lp, op_handles[0], 0, pay0)
+    assert !vein.rt.io_loop_cancel_async_op(lp, op_handles[0])
+
+    let pay_cancel: [u8; 4] = [0x99, 0x99, 0x99, 0x99]
+    assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op_handles[2], 0, pay_cancel)
+    assert !vein.rt.io_loop_complete_async_op(mut ctx, lp, op_handles[2], 0, pay_cancel)
+
+    let .Some(batch1_id) = vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(0), .Some(4500)) else {
+        assert false
+        return
+    }
+    let r_batch = vein.abi.RootIdx { raw: base + 33 }
+    vein.rt.root_set(ctx, r_batch, vein.abi.Val.from_obj(batch1_id))
+    let b1_len = vein.rt.array_len(ctx, batch1_id)
+    assert b1_len >= 6u32
+
+    let saw_op0_complete = false
+    let saw_op2_cancelled = false
+    let saw_fd100_ready = false
+    let saw_fd105_ready = false
+    let prev_timer_dl: i64 = -1
+    let fired_timers: u32 = 0
+
+    for j in 0u32..b1_len {
+        let .Some(b1_live) = vein.rt.root_get(ctx, r_batch).as_obj() else {
+            assert false
+            return
+        }
+        let .Some(rec_id) = vein.rt.array_get(ctx, b1_live, j).as_obj() else {
+            assert false
+            return
+        }
+        let ek = (vein.rt.record_get_slot(ctx, rec_id, 0).as_f64() ?? 0.0).to_u32()
+        let eid = (vein.rt.record_get_slot(ctx, rec_id, 1).as_f64() ?? 0.0).to_u64()
+        let eres = (vein.rt.record_get_slot(ctx, rec_id, 3).as_f64() ?? 0.0).to_i64()
+        if ek == vein.rt.IO_EV_OP_COMPLETE && eid == op_handles[0] {
+            assert eres == 6
+            saw_op0_complete = true
+        } else if ek == vein.rt.IO_EV_OP_CANCELLED && eid == op_handles[2] {
+            assert eres == 0
+            saw_op2_cancelled = true
+        } else if ek == vein.rt.IO_EV_FD_READY && eid == 1000u64 {
+            assert (eres.to_u32() & vein.rt.IO_READY_READ) != 0
+            saw_fd100_ready = true
+        } else if ek == vein.rt.IO_EV_FD_READY && eid == 1005u64 {
+            assert (eres.to_u32() & vein.rt.IO_READY_WRITE) != 0
+            saw_fd105_ready = true
+        } else if ek == vein.rt.IO_EV_TIMER {
+            assert eid != timer_ids[3]
+            assert eid != timer_ids[7]
+            assert eres >= prev_timer_dl
+            prev_timer_dl = eres
+            fired_timers += 1
+        }
+    }
+    assert saw_op0_complete
+    assert saw_op2_cancelled
+    assert saw_fd100_ready
+    assert saw_fd105_ready
+    assert fired_timers > 0u32
+
+    let .Some(live_v0) = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: base + 16 }).as_obj() else {
+        assert false
+        return
+    }
+    assert (vein.rt.typed_view_read_u8(mut ctx, live_v0, 0) ?? 0u8) == 0xaa
+    assert (vein.rt.typed_view_read_u8(mut ctx, live_v0, 5) ?? 0u8) == 0xff
+
+    let .Some(live_v2) = vein.rt.root_get(ctx, vein.abi.RootIdx { raw: base + 18 }).as_obj() else {
+        assert false
+        return
+    }
+    assert (vein.rt.typed_view_read_u8(mut ctx, live_v2, 0) ?? 0u8) == 0x42
+
+    for i in 1u32..16u32 {
+        if i == 2u32 {
+            continue
+        }
+        let rev = 16u32 - i
+        if rev != 0u32 && rev != 2u32 {
+            let payload: [u8; 2] = [rev.to_u8(), (rev + 1u32).to_u8()]
+            let _ = vein.rt.io_loop_complete_async_op(mut ctx, lp, op_handles[rev.to_u64()], 0, payload)
+        }
+    }
+    for i in 0u32..16u32 {
+        let payload: [u8; 2] = [i.to_u8(), 0x7fu8]
+        let _ = vein.rt.io_loop_complete_async_op(mut ctx, lp, op_handles[i.to_u64()], 0, payload)
+    }
+    assert vein.rt.io_loop_complete_async_op(mut ctx, lp, str_op, 0, [])
+    assert vein.rt.io_loop_active_op_count(lp) == 0u32
+
+    let .Some(batch2_id) = vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(0), .Some(20000)) else {
+        assert false
+        return
+    }
+    assert vein.rt.array_len(ctx, batch2_id) > 0u32
+
+    for i in 0u32..16u32 {
+        let r_buf = vein.abi.RootIdx { raw: base + i }
+        assert vein.rt.array_buffer_detach(mut ctx, r_buf)
+    }
+    assert vein.rt.live_slab_count(ctx) == 0u64
+}
+
+test "m3b_r03_poll_test_async_cancel_interleaving_stress_move_all" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        let cfg = vein.rt.CageConfig.compact_stress(16384, 8192, 512, true)
+        assert vein.rt.init_vm(mut ctx, cfg)
+        defer vein.rt.destroy_vm(mut ctx)
+        run_r03_interleaving_suite(mut ctx, false)
+    }
+}
+
+test "m3b_r03_poll_test_async_cancel_interleaving_generational_immix" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        let cfg = vein.rt.CageConfig.compact_generational(16384, 32768, 8192, 512)
+        assert vein.rt.init_vm(mut ctx, cfg)
+        defer vein.rt.destroy_vm(mut ctx)
+        run_r03_interleaving_suite(mut ctx, true)
+    }
+}
+
+test "m3b_bsqlite_memory_and_file_wal_under_stress_move_all" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        let cfg = vein.rt.CageConfig.compact_stress(32768, 8192, 512, true)
+        assert vein.rt.init_vm(mut ctx, cfg)
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 12) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+
+        let r_path = vein.abi.RootIdx { raw: base }
+        let r_sql = vein.abi.RootIdx { raw: base + 1 }
+        let r_params = vein.abi.RootIdx { raw: base + 2 }
+        let r_tmp = vein.abi.RootIdx { raw: base + 3 }
+        let r_rows = vein.abi.RootIdx { raw: base + 4 }
+
+        let reg = vein.rt.sqlite_registry_new()
+        assert reg != 0
+        defer vein.rt.sqlite_registry_free(reg)
+
+        assert make_rooted_str(mut ctx, r_path, ":memory:")
+        let mem_db = vein.rt.sqlite_open(mut ctx, reg, r_path, false)
+        assert mem_db != 0
+        assert vein.rt.sqlite_registry_live_count(reg) == 1u32
+
+        assert make_rooted_str(
+            mut ctx,
+            r_sql,
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, score REAL, active INTEGER, note TEXT, raw BLOB);",
+        )
+        assert vein.rt.sqlite_exec(mut ctx, mem_db, r_sql)
+
+        assert make_rooted_str(mut ctx, r_sql, "BEGIN; INSERT INTO items (name, score) VALUES ('rolled_back', 1.5); ROLLBACK;")
+        assert vein.rt.sqlite_exec(mut ctx, mem_db, r_sql)
+
+        assert make_rooted_str(mut ctx, r_sql, "SELECT COUNT(*) AS cnt FROM items")
+        let .Some(cnt_rows) = vein.rt.sqlite_query_rooted(mut ctx, mem_db, r_sql, .None) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_rows, vein.abi.Val.from_obj(cnt_rows))
+        let .Some(row0) = vein.rt.array_get(ctx, cnt_rows, 0).as_obj() else {
+            assert false
+            return
+        }
+        let cnt_val = read_obj_prop_val(mut ctx, row0, "cnt") ?? vein.abi.Val.undefined()
+        assert (cnt_val.as_f64() ?? -1.0) == 0.0
+
+        let .Some(blob_ab) = vein.rt.alloc_array_buffer(mut ctx, 4) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_tmp, vein.abi.Val.from_obj(blob_ab))
+        let .Some(blob_v) = vein.rt.alloc_typed_view(mut ctx, r_tmp, 0, 4, vein.abi.VIEW_ELEM_U8) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_tmp, vein.abi.Val.from_obj(blob_v))
+        assert vein.rt.typed_view_write_u8(mut ctx, blob_v, 0, 0xde)
+        assert vein.rt.typed_view_write_u8(mut ctx, blob_v, 1, 0xad)
+        assert vein.rt.typed_view_write_u8(mut ctx, blob_v, 2, 0xbe)
+        assert vein.rt.typed_view_write_u8(mut ctx, blob_v, 3, 0xef)
+
+        let .Some(p_arr) = vein.rt.alloc_array(mut ctx, 5, vein.abi.Val.undefined()) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_params, vein.abi.Val.from_obj(p_arr))
+
+        let r_name = vein.abi.RootIdx { raw: base + 5 }
+        assert make_rooted_str(mut ctx, r_name, "😀🧪 vein-sql")
+        let .Some(live_p) = vein.rt.root_get(ctx, r_params).as_obj() else {
+            assert false
+            return
+        }
+        assert vein.rt.array_set(mut ctx, live_p, 0, vein.rt.root_get(ctx, r_name))
+        assert vein.rt.array_set(mut ctx, live_p, 1, vein.abi.box_f64(3.14159))
+        assert vein.rt.array_set(mut ctx, live_p, 2, vein.abi.Val.bool_val(true))
+        assert vein.rt.array_set(mut ctx, live_p, 3, vein.abi.Val.null())
+        assert vein.rt.array_set(mut ctx, live_p, 4, vein.rt.root_get(ctx, r_tmp))
+
+        assert make_rooted_str(
+            mut ctx,
+            r_sql,
+            "INSERT INTO items (name, score, active, note, raw) VALUES (?, ?, ?, ?, ?) RETURNING id, name, score, active, note, raw",
+        )
+        let .Some(ret_rows) = vein.rt.sqlite_query_rooted(mut ctx, mem_db, r_sql, .Some(r_params)) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_rows, vein.abi.Val.from_obj(ret_rows))
+        assert vein.rt.array_len(ctx, ret_rows) == 1u32
+
+        let .Some(r0_live) = vein.rt.array_get(ctx, ret_rows, 0).as_obj() else {
+            assert false
+            return
+        }
+        let r_row0 = vein.abi.RootIdx { raw: base + 6 }
+        vein.rt.root_set(ctx, r_row0, vein.abi.Val.from_obj(r0_live))
+
+        let name_out = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_row0).as_obj() ?? vein.abi.ObjId.null(), "name") ?? ""
+        assert name_out == "😀🧪 vein-sql"
+        let id_out = read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_row0).as_obj() ?? vein.abi.ObjId.null(), "id") ?? vein.abi.Val.undefined()
+        assert (id_out.as_f64() ?? 0.0) == 1.0
+        let score_out = read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_row0).as_obj() ?? vein.abi.ObjId.null(), "score") ?? vein.abi.Val.undefined()
+        assert (score_out.as_f64() ?? 0.0) == 3.14159
+        let active_out = read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_row0).as_obj() ?? vein.abi.ObjId.null(), "active") ?? vein.abi.Val.undefined()
+        assert (active_out.as_f64() ?? 0.0) == 1.0
+        let note_out = read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_row0).as_obj() ?? vein.abi.ObjId.null(), "note") ?? vein.abi.Val.undefined()
+        assert note_out.bits == vein.abi.VAL_NULL_BITS
+        let raw_out = read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_row0).as_obj() ?? vein.abi.ObjId.null(), "raw") ?? vein.abi.Val.undefined()
+        let .Some(raw_view_id) = raw_out.as_obj() else {
+            assert false
+            return
+        }
+        let blob_back = read_view_bytes(mut ctx, raw_view_id, 4)
+        assert blob_back.len() == 4u64
+        assert blob_back[0] == 0xde && blob_back[1] == 0xad && blob_back[2] == 0xbe && blob_back[3] == 0xef
+
+        assert make_rooted_str(mut ctx, r_sql, "SELECT * FROM nonexistent_table_xyz")
+        vein.rt.clear_error(mut ctx)
+        assert vein.rt.sqlite_query_rooted(mut ctx, mem_db, r_sql, .None) is .None
+        assert ctx.exc_has == 1u32
+        assert ctx.last_err_kind == vein.abi.ERR_USER_THROW
+        vein.rt.clear_error(mut ctx)
+
+        let tmp = try { std.r#test.TempDir.with_prefix("vein_io_sqlite")? } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let db_file = std.path.join(tmp.path(), "test_wal.db")
+        assert make_rooted_str(mut ctx, r_path, db_file)
+        let fdb = vein.rt.sqlite_open(mut ctx, reg, r_path, false)
+        assert fdb != 0
+        assert make_rooted_str(
+            mut ctx,
+            r_sql,
+            "PRAGMA journal_mode=WAL; CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT); BEGIN; INSERT INTO kv VALUES ('hello', 'world-🌍'); COMMIT;",
+        )
+        assert vein.rt.sqlite_exec(mut ctx, fdb, r_sql)
+        assert vein.rt.sqlite_close(fdb)
+
+        let ro_db = vein.rt.sqlite_open(mut ctx, reg, r_path, true)
+        assert ro_db != 0
+        assert make_rooted_str(mut ctx, r_sql, "SELECT k, v FROM kv WHERE k = ?")
+        let .Some(qp) = vein.rt.alloc_array(mut ctx, 1, vein.abi.Val.undefined()) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_params, vein.abi.Val.from_obj(qp))
+        assert make_rooted_str(mut ctx, r_name, "hello")
+        let .Some(live_qp) = vein.rt.root_get(ctx, r_params).as_obj() else {
+            assert false
+            return
+        }
+        assert vein.rt.array_set(mut ctx, live_qp, 0, vein.rt.root_get(ctx, r_name))
+        let .Some(ro_rows) = vein.rt.sqlite_query_rooted(mut ctx, ro_db, r_sql, .Some(r_params)) else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, ro_rows) == 1u32
+        let .Some(ro_r0) = vein.rt.array_get(ctx, ro_rows, 0).as_obj() else {
+            assert false
+            return
+        }
+        assert (read_obj_prop_str(mut ctx, ro_r0, "v") ?? "") == "world-🌍"
+        assert vein.rt.sqlite_close(ro_db)
+    }
+}
+
+test "m3b_time_tzif_and_compress_node_zlib_parity" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        let cfg = vein.rt.CageConfig.compact_stress(32768, 8192, 512, true)
+        assert vein.rt.init_vm(mut ctx, cfg)
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 10) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+
+        let now_ms = vein.rt.clock_now_ms()
+        assert now_ms > 1_700_000_000_000i64
+        let m0 = vein.rt.clock_monotonic_ns()
+        let m1 = vein.rt.clock_monotonic_ns()
+        assert m1 >= m0
+
+        let tz_u = vein.rt.tz_utc()
+        assert tz_u != 0
+        defer { let _ = vein.rt.tz_free(tz_u) }
+        assert vein.rt.tz_offset_at(tz_u, 1782907200) == 0i64
+        let .Some(iso_u) = vein.rt.tz_format_iso_at(mut ctx, tz_u, 1782907200500i64) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso_u)) ?? "") == "2026-07-01T12:00:00.500Z"
+
+        let r_abbrev = vein.abi.RootIdx { raw: base }
+        assert make_rooted_str(mut ctx, r_abbrev, "CST")
+        let tz_cst = vein.rt.tz_fixed_rooted(mut ctx, 28800i32, r_abbrev)
+        assert tz_cst != 0
+        defer { let _ = vein.rt.tz_free(tz_cst) }
+        assert vein.rt.tz_offset_at(tz_cst, 1782907200) == 28800i64
+        let .Some(iso_cst) = vein.rt.tz_format_iso_at(mut ctx, tz_cst, 1782907200500i64) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso_cst)) ?? "") == "2026-07-01T20:00:00.500+08:00"
+
+        let .Some(res_u) = vein.rt.tz_resolve_local_rooted(mut ctx, tz_cst, 1782936000) else {
+            assert false
+            return
+        }
+        assert (read_obj_prop_str(mut ctx, res_u, "kind") ?? "") == "unique"
+
+        assert make_rooted_str(mut ctx, r_abbrev, "America/New_York")
+        let tz_ny = vein.rt.tz_load_system_rooted(mut ctx, r_abbrev)
+        if tz_ny != 0 {
+            defer { let _ = vein.rt.tz_free(tz_ny) }
+            assert vein.rt.tz_offset_at(tz_ny, 1767225600) == -18000i64
+            assert vein.rt.tz_offset_at(tz_ny, 1782907200) == -14400i64
+            let .Some(iso_ny) = vein.rt.tz_format_iso_at(mut ctx, tz_ny, 1782907200500i64) else {
+                assert false
+                return
+            }
+            assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso_ny)) ?? "") == "2026-07-01T08:00:00.500-04:00"
+        }
+
+        let payload = "Vein M3-IO compression parity check 😀🧪 — repeated payload repeated payload repeated payload 1234567890!"
+        let r_in = vein.abi.RootIdx { raw: base + 1 }
+        let r_comp = vein.abi.RootIdx { raw: base + 2 }
+        let r_dec = vein.abi.RootIdx { raw: base + 3 }
+        assert make_rooted_str(mut ctx, r_in, payload)
+
+        let .Some(z_comp) = vein.rt.zlib_compress_rooted(mut ctx, r_in) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_comp, vein.abi.Val.from_obj(z_comp))
+        let .Some(z_dec) = vein.rt.zlib_decompress_rooted(mut ctx, r_comp) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_dec, vein.abi.Val.from_obj(z_dec))
+        let .Some(z_str) = vein.rt.bytes_to_utf8_string_rooted(mut ctx, r_dec) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, z_str)) ?? "") == payload
+
+        let .Some(d_comp) = vein.rt.deflate_raw_compress_rooted(mut ctx, r_in) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_comp, vein.abi.Val.from_obj(d_comp))
+        let .Some(d_dec) = vein.rt.deflate_raw_decompress_rooted(mut ctx, r_comp) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_dec, vein.abi.Val.from_obj(d_dec))
+        let .Some(d_str) = vein.rt.bytes_to_utf8_string_rooted(mut ctx, r_dec) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, d_str)) ?? "") == payload
+
+        let .Some(g_comp) = vein.rt.gzip_compress_rooted(mut ctx, r_in) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_comp, vein.abi.Val.from_obj(g_comp))
+        let g_hdr = vein.rt.raw_read_header(ctx.heap_base, g_comp)
+        let g_len = g_hdr.meta_word
+        let g_bytes = read_view_bytes(mut ctx, g_comp, g_len)
+        let g_hex = bytes_to_hex(g_bytes.view_of())
+
+        let node_gunzip = run_node_eval("const z=require('node:zlib');process.stdout.write(z.gunzipSync(Buffer.from('${g_hex}','hex')).toString('utf8'))")
+        match node_gunzip {
+            .Ok(decoded_by_node) => assert decoded_by_node == payload,
+            .Err(_) => assert false,
+        }
+
+        let node_gzip = run_node_eval("const z=require('node:zlib');process.stdout.write(z.gzipSync(Buffer.from('${payload}','utf8')).toString('hex'))")
+        let node_gz_bytes: Vec<u8> = match node_gzip {
+            .Ok(h) => hex_to_bytes(h),
+            .Err(_) => {
+                assert false
+                []
+            }
+        }
+        let .Some(ng_ab) = vein.rt.alloc_array_buffer(mut ctx, node_gz_bytes.len()) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_comp, vein.abi.Val.from_obj(ng_ab))
+        let .Some(ng_view) = vein.rt.alloc_typed_view(mut ctx, r_comp, 0, node_gz_bytes.len(), vein.abi.VIEW_ELEM_U8) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_comp, vein.abi.Val.from_obj(ng_view))
+        for i in 0u64..node_gz_bytes.len() {
+            assert vein.rt.typed_view_write_u8(mut ctx, ng_view, i, node_gz_bytes[i])
+        }
+        let .Some(vein_gunzipped) = vein.rt.gzip_decompress_rooted(mut ctx, r_comp) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_dec, vein.abi.Val.from_obj(vein_gunzipped))
+        let .Some(v_str) = vein.rt.bytes_to_utf8_string_rooted(mut ctx, r_dec) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, v_str)) ?? "") == payload
+    }
+}
+
+test "m3b_http_client_stub_and_loopback_sqlite_gzip_time_e2e" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host, std.tasks.PoolTasks } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        let cfg = vein.rt.CageConfig.compact_stress(65536, 16384, 512, true)
+        assert vein.rt.init_vm(mut ctx, cfg)
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 16) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+
+        let r_m = vein.abi.RootIdx { raw: base }
+        let r_u = vein.abi.RootIdx { raw: base + 1 }
+        let r_ct = vein.abi.RootIdx { raw: base + 2 }
+        let r_body = vein.abi.RootIdx { raw: base + 3 }
+        let r_resp = vein.abi.RootIdx { raw: base + 4 }
+
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_get("/stub/health", 200, "{\"ok\":true}")
+            assert make_rooted_str(mut ctx, r_m, "GET")
+            assert make_rooted_str(mut ctx, r_u, "http:/\u{2f}stub.local/stub/health")
+            let .Some(stub_resp) = vein.rt.http_fetch_with_client_rooted(mut ctx, r_m, r_u, .None, .None, 5000) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_resp, vein.abi.Val.from_obj(stub_resp))
+            let st_v = read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_resp).as_obj() ?? vein.abi.ObjId.null(), "status") ?? vein.abi.Val.undefined()
+            assert (st_v.as_f64() ?? 0.0) == 200.0
+            let bd_s = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_resp).as_obj() ?? vein.abi.ObjId.null(), "body") ?? ""
+            assert bd_s == "{\"ok\":true}"
+        }
+
+        let reg = vein.rt.sqlite_registry_new()
+        assert reg != 0
+        defer vein.rt.sqlite_registry_free(reg)
+
+        let r_path = vein.abi.RootIdx { raw: base + 5 }
+        let r_sql = vein.abi.RootIdx { raw: base + 6 }
+        let r_params = vein.abi.RootIdx { raw: base + 7 }
+        let r_req = vein.abi.RootIdx { raw: base + 8 }
+        let r_out = vein.abi.RootIdx { raw: base + 9 }
+        let r_gz = vein.abi.RootIdx { raw: base + 10 }
+
+        assert make_rooted_str(mut ctx, r_path, ":memory:")
+        let db = vein.rt.sqlite_open(mut ctx, reg, r_path, false)
+        assert db != 0
+        assert make_rooted_str(mut ctx, r_sql, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT, created_at TEXT)")
+        assert vein.rt.sqlite_exec(mut ctx, db, r_sql)
+
+        let tz_u = vein.rt.tz_utc()
+        assert tz_u != 0
+        defer { let _ = vein.rt.tz_free(tz_u) }
+
+        let srv = vein.rt.http_server_bind(vein.rt.HTTP_LOOPBACK_IPV4, 0)
+        assert srv != 0
+        defer { let _ = vein.rt.http_server_close(srv) }
+        let port = vein.rt.http_server_port(srv)
+        assert port > 0u16
+
+        let post_status: u16 = 0u16
+        let post_body_str: str = ""
+        let get_status: u16 = 0u16
+        let get_gz_bytes: Vec<u8> = []
+
+        scope {
+            let client_task = fork {
+                let fcfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+                provide { http.DnsLookup, http.ClientFetch(fcfg) } {
+                    let post_req = http.ClientRequest.post("http:/\u{2f}127.0.0.1:${port}/items")
+                        .with_text_body("alpha-🚀-item")
+                        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 10000, idle_ms: 5000 })
+                    let r1: Option<(u16, str)> = try {
+                        let resp1 = http.Client.execute(post_req)?
+                        .Some((resp1.status, resp1.text()?))
+                    } catch {
+                        e => {
+                            let _ = e
+                            .None
+                        }
+                    }
+                    let get_req = http.ClientRequest.get("http:/\u{2f}127.0.0.1:${port}/items?format=gzip")
+                        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 10000, idle_ms: 5000 })
+                    let r2: Option<(u16, Vec<u8>)> = try {
+                        let resp2 = http.Client.execute(get_req)?
+                        .Some((resp2.status, resp2.body))
+                    } catch {
+                        e => {
+                            let _ = e
+                            .None
+                        }
+                    }
+                    (r1, r2)
+                }
+            }
+
+            let .Some(req1_id) = vein.rt.http_server_accept_request_rooted(mut ctx, srv, 5000) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_req, vein.abi.Val.from_obj(req1_id))
+            let req1_num = (read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "reqId") ?? vein.abi.Val.undefined()).as_f64() ?? 0.0
+            let req1_method = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "method") ?? ""
+            let req1_path = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "path") ?? ""
+            let req1_body = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "body") ?? ""
+            assert req1_method == "POST"
+            assert req1_path == "/items"
+            assert req1_body == "alpha-🚀-item"
+
+            let .Some(ts_id) = vein.rt.tz_format_iso_at(mut ctx, tz_u, 1782907200500i64) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_out, vein.abi.Val.from_obj(ts_id))
+
+            let .Some(pa) = vein.rt.alloc_array(mut ctx, 2, vein.abi.Val.undefined()) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_params, vein.abi.Val.from_obj(pa))
+            assert make_rooted_str(mut ctx, r_body, req1_body)
+            let .Some(live_pa) = vein.rt.root_get(ctx, r_params).as_obj() else {
+                assert false
+                return
+            }
+            assert vein.rt.array_set(mut ctx, live_pa, 0, vein.rt.root_get(ctx, r_body))
+            assert vein.rt.array_set(mut ctx, live_pa, 1, vein.rt.root_get(ctx, r_out))
+
+            assert make_rooted_str(mut ctx, r_sql, "INSERT INTO items (label, created_at) VALUES (?, ?) RETURNING id, label, created_at")
+            let .Some(ins_rows) = vein.rt.sqlite_query_rooted(mut ctx, db, r_sql, .Some(r_params)) else {
+                assert false
+                return
+            }
+            assert vein.rt.array_len(ctx, ins_rows) == 1u32
+
+            assert make_rooted_str(mut ctx, r_ct, "text/plain; charset=utf-8")
+            assert make_rooted_str(mut ctx, r_body, "created:1")
+            assert vein.rt.http_server_respond_rooted(mut ctx, srv, req1_num.to_u64(), 201u16, r_ct, r_body)
+
+            let .Some(req2_id) = vein.rt.http_server_accept_request_rooted(mut ctx, srv, 5000) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_req, vein.abi.Val.from_obj(req2_id))
+            let req2_num = (read_obj_prop_val(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "reqId") ?? vein.abi.Val.undefined()).as_f64() ?? 0.0
+            let req2_method = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "method") ?? ""
+            let req2_path = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "path") ?? ""
+            let req2_query = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_req).as_obj() ?? vein.abi.ObjId.null(), "query") ?? ""
+            assert req2_method == "GET"
+            assert req2_path == "/items"
+            assert req2_query == "format=gzip"
+
+            assert make_rooted_str(mut ctx, r_sql, "SELECT id, label, created_at FROM items ORDER BY id")
+            let .Some(q_rows) = vein.rt.sqlite_query_rooted(mut ctx, db, r_sql, .None) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_out, vein.abi.Val.from_obj(q_rows))
+            assert vein.rt.array_len(ctx, q_rows) == 1u32
+            let .Some(qr0) = vein.rt.array_get(ctx, q_rows, 0).as_obj() else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_out, vein.abi.Val.from_obj(qr0))
+            let q_label = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_out).as_obj() ?? vein.abi.ObjId.null(), "label") ?? ""
+            let q_ts = read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r_out).as_obj() ?? vein.abi.ObjId.null(), "created_at") ?? ""
+            let json_payload = "[{\"id\":1,\"label\":\"${q_label}\",\"ts\":\"${q_ts}\"}]"
+
+            assert make_rooted_str(mut ctx, r_body, json_payload)
+            let .Some(gz_view) = vein.rt.gzip_compress_rooted(mut ctx, r_body) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r_gz, vein.abi.Val.from_obj(gz_view))
+            assert make_rooted_str(mut ctx, r_ct, "application/gzip")
+            assert vein.rt.http_server_respond_rooted(mut ctx, srv, req2_num.to_u64(), 200u16, r_ct, r_gz)
+
+            let (c1, c2) = std.tasks.Task.join_ok(move client_task)
+            match c1 {
+                .Some((st, txt)) => {
+                    post_status = st
+                    post_body_str = txt
+                }
+                .None => assert false,
+            }
+            match move c2 {
+                .Some((st, bytes)) => {
+                    get_status = st
+                    get_gz_bytes = move bytes
+                }
+                .None => assert false,
+            }
+        }
+
+        assert post_status == 201u16
+        assert post_body_str == "created:1"
+        assert get_status == 200u16
+        assert get_gz_bytes.len() > 18u64
+
+        let expected_json = "[{\"id\":1,\"label\":\"alpha-🚀-item\",\"ts\":\"2026-07-01T12:00:00.500Z\"}]"
+        let vein_dec = try { std.compress.gzip.decompress(get_gz_bytes.view_of(), 65536)? } catch {
+            e => {
+                let _ = e
+                []
+            }
+        }
+        assert (std.text.from_utf8(vein_dec) ?? "") == expected_json
+
+        let hex_gz = bytes_to_hex(get_gz_bytes.view_of())
+        let node_dec = run_node_eval("const z=require('node:zlib');process.stdout.write(z.gunzipSync(Buffer.from('${hex_gz}','hex')).toString('utf8'))")
+        match node_dec {
+            .Ok(s) => assert s == expected_json,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "m3b_cabi_exports_and_tzif_dst_resolution" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host, std.tasks.PoolTasks } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        let cfg = vein.rt.CageConfig.compact_stress(32768, 8192, 512, true)
+        assert vein.rt.init_vm(mut ctx, cfg)
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 12) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+
+        let r0 = vein.abi.RootIdx { raw: base }
+        let r1 = vein.abi.RootIdx { raw: base + 1 }
+        let r2 = vein.abi.RootIdx { raw: base + 2 }
+        let r3 = vein.abi.RootIdx { raw: base + 3 }
+
+        let live_lp = vein.rt.rt_io_ext_loop_new_live()
+        assert live_lp != 0
+        let t1 = vein.rt.rt_io_ext_set_timeout(live_lp, 1)
+        assert t1 != 0
+        let poll_bits = vein.rt.rt_io_ext_poll_rooted(mut ctx, live_lp, 0)
+        let .Some(poll_arr) = (vein.abi.Val { bits: poll_bits }).as_obj() else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, poll_arr) == 1u32
+        assert vein.rt.rt_io_ext_loop_free(mut ctx, live_lp) == 1
+
+        let sreg = vein.rt.rt_io_ext_sqlite_registry_new()
+        assert sreg != 0
+        assert make_rooted_str(mut ctx, r0, ":memory:")
+        let sdb = vein.rt.rt_io_ext_sqlite_open(mut ctx, sreg, r0.raw, 0)
+        assert sdb != 0
+        assert make_rooted_str(mut ctx, r1, "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (7);")
+        assert vein.rt.rt_io_ext_sqlite_exec(mut ctx, sdb, r1.raw) == 1
+        assert make_rooted_str(mut ctx, r1, "SELECT x FROM t")
+        let qbits = vein.rt.rt_io_ext_sqlite_query_rooted(mut ctx, sdb, r1.raw, 0, 0)
+        let .Some(qarr) = (vein.abi.Val { bits: qbits }).as_obj() else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, qarr) == 1u32
+        vein.rt.rt_io_ext_sqlite_registry_free(sreg)
+
+        assert vein.rt.rt_io_ext_clock_now_ms() > 1_700_000_000_000i64
+        assert vein.rt.rt_io_ext_clock_monotonic_ns() > 0u64
+
+        let tz_path = "/usr/share/zoneinfo/America/New_York"
+        let tz_raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(tz_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if tz_raw is .Some(raw_bytes) {
+            let .Some(ab_id) = vein.rt.alloc_array_buffer(mut ctx, raw_bytes.len()) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r0, vein.abi.Val.from_obj(ab_id))
+            let .Some(v_id) = vein.rt.alloc_typed_view(mut ctx, r0, 0, raw_bytes.len(), vein.abi.VIEW_ELEM_U8) else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r0, vein.abi.Val.from_obj(v_id))
+            for i in 0u64..raw_bytes.len() {
+                assert vein.rt.typed_view_write_u8(mut ctx, v_id, i, raw_bytes[i])
+            }
+            let tz_h = vein.rt.rt_io_ext_tz_parse_rooted(mut ctx, r0.raw)
+            assert tz_h != 0
+            assert vein.rt.rt_io_ext_tz_offset_at(tz_h, 1767225600) == -18000i64
+            assert vein.rt.rt_io_ext_tz_offset_at(tz_h, 1782907200) == -14400i64
+
+            let gap_bits = vein.rt.rt_io_ext_tz_resolve_local_rooted(mut ctx, tz_h, 1772937000)
+            let .Some(gap_obj) = (vein.abi.Val { bits: gap_bits }).as_obj() else {
+                assert false
+                return
+            }
+            assert (read_obj_prop_str(mut ctx, gap_obj, "kind") ?? "") == "gap"
+
+            let amb_bits = vein.rt.rt_io_ext_tz_resolve_local_rooted(mut ctx, tz_h, 1793496600)
+            let .Some(amb_obj) = (vein.abi.Val { bits: amb_bits }).as_obj() else {
+                assert false
+                return
+            }
+            assert (read_obj_prop_str(mut ctx, amb_obj, "kind") ?? "") == "ambiguous"
+            assert vein.rt.rt_io_ext_tz_free(tz_h) == 1
+        }
+
+        assert make_rooted_str(mut ctx, r0, "cabi-zlib-gzip-roundtrip-🚀")
+        let gz_bits = vein.rt.rt_io_ext_gzip_compress(mut ctx, r0.raw)
+        vein.rt.root_set(ctx, r1, vein.abi.Val { bits: gz_bits })
+        let gunz_bits = vein.rt.rt_io_ext_gzip_decompress(mut ctx, r1.raw)
+        vein.rt.root_set(ctx, r2, vein.abi.Val { bits: gunz_bits })
+        let .Some(s_back) = vein.rt.bytes_to_utf8_string_rooted(mut ctx, r2) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, s_back)) ?? "") == "cabi-zlib-gzip-roundtrip-🚀"
+
+        let ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        scope {
+            let bg_server = fork {
+                let s = std.sync.Sink.share(sink)
+                defer std.sync.Sink.release(move s)
+                let opened: Option<std.os.Fd> = try { .Some(http.listen(0)?) } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match move opened {
+                    .None => {
+                        let _ = s.send(0u16)
+                    }
+                    .Some(lfd) => {
+                        defer std.sys.Net.close_quiet(move lfd)
+                        let p: u16 = try { std.sys.Net.local_port(lfd)? } catch {
+                            std.sys.IoError { .. } => 0u16,
+                        }
+                        let _ = s.send(p)
+                        if p != 0u16 {
+                            let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(lfd)?) } catch {
+                                std.sys.IoError { .. } => .None,
+                            }
+                            match move accepted {
+                                .Some(cfd) => {
+                                    defer std.sys.Net.close_quiet(move cfd)
+                                    let rx = std.bytes.Bytes.with_capacity(1024)
+                                    let _ = try std.sys.Net.recv_upto(cfd, mut rx, 1024)
+                                    let reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong"
+                                    let _ = try std.sys.Net.send(cfd, std.bytes.of_str(reply).view_of())
+                                    let _ = try std.sys.Net.shutdown_write(cfd)
+                                }
+                                .None => (),
+                            }
+                        }
+                    }
+                }
+            }
+            let srv_port = try { ch.recv()? } catch {
+                std.sync.ChannelClosed {} => 0u16,
+            }
+            assert srv_port > 0u16
+            assert make_rooted_str(mut ctx, r0, "GET")
+            assert make_rooted_str(mut ctx, r1, "http:/\u{2f}127.0.0.1:${srv_port}/ping")
+            let fbits = vein.rt.rt_io_ext_http_fetch_rooted(mut ctx, r0.raw, r1.raw, 0, r2.raw, 0, r3.raw, 1, 1, 5000)
+            let .Some(fobj) = (vein.abi.Val { bits: fbits }).as_obj() else {
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, r2, vein.abi.Val.from_obj(fobj))
+            assert (read_obj_prop_str(mut ctx, vein.rt.root_get(ctx, r2).as_obj() ?? vein.abi.ObjId.null(), "body") ?? "") == "pong"
+            let _ = std.tasks.Task.join_ok(move bg_server)
+        }
+    }
+}
+
+test "m3b_reg_live_queue_nonblocking_poll" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_s = vein.abi.RootIdx { raw: base }
+        let lp = vein.rt.io_loop_new_live()
+        assert lp != 0
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        assert make_rooted_str(mut ctx, r_s, "ok")
+        let op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_STR_WRITE, 3, 42, r_s)
+        assert op != 0
+        assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op, 0, [])
+        let start = std.sys.Clock.now()
+        let .Some(batch) = vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(300_000_000), .None) else {
+            assert false
+            return
+        }
+        let elapsed = std.sys.Clock.now() - start
+        assert vein.rt.array_len(ctx, batch) == 1u32
+        assert elapsed < 150_000_000u64
+    }
+}
+
+test "m3b_reg_cross_vm_op_isolation" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+
+        let other = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut other, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut other)
+        let .Some((slot, _)) = vein.rt.frame_enter(mut other, 2) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut other, slot)
+        let r_other = vein.abi.RootIdx { raw: slot }
+
+        let lp = vein.rt.io_loop_new_test()
+        let lp2 = vein.rt.io_loop_new_test()
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        defer { let _ = vein.rt.io_loop_free(mut other, lp2) }
+
+        let buf = vein.rt.alloc_array_buffer(mut ctx, 4) ?? vein.abi.ObjId.null()
+        let second = vein.rt.alloc_array_buffer(mut other, 4) ?? vein.abi.ObjId.null()
+        vein.rt.root_set(ctx, r_a, vein.abi.Val.from_obj(buf))
+        vein.rt.root_set(other, r_other, vein.abi.Val.from_obj(second))
+
+        let op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_BUF_READ, 3, 1, r_a)
+        let op2 = vein.rt.io_loop_submit_async_op(mut other, lp2, vein.rt.IO_OP_BUF_READ, 4, 2, r_other)
+        assert op != 0 && op2 != 0
+        assert vein.rt.io_loop_op_pinned_ptr(other, lp, op) == 0
+        assert !vein.rt.io_loop_complete_async_op(mut other, lp, op, 0, [42u8])
+        assert !vein.rt.array_buffer_detach(mut other, r_other)
+        assert !vein.rt.array_buffer_detach(mut ctx, r_a)
+        vein.rt.clear_error(mut other)
+        vein.rt.clear_error(mut ctx)
+
+        assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op, 0, [42u8])
+        assert vein.rt.io_loop_complete_async_op(mut other, lp2, op2, 0, [7u8])
+        assert vein.rt.array_buffer_detach(mut ctx, r_a)
+        assert vein.rt.array_buffer_detach(mut other, r_other)
+    }
+}
+
+test "m3b_reg_sqlite_memory_readonly_enforced" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+        let reg = vein.rt.sqlite_registry_new()
+        defer vein.rt.sqlite_registry_free(reg)
+
+        assert make_rooted_str(mut ctx, r_a, ":memory:")
+        let db = vein.rt.sqlite_open(mut ctx, reg, r_a, true)
+        assert db != 0
+
+        assert make_rooted_str(mut ctx, r_a, "SELECT 1 AS v")
+        let .Some(rows) = vein.rt.sqlite_query_rooted(mut ctx, db, r_a, .None) else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, rows) == 1u32
+
+        assert make_rooted_str(mut ctx, r_a, "CREATE TABLE t(id INTEGER)")
+        vein.rt.clear_error(mut ctx)
+        assert !vein.rt.sqlite_exec(mut ctx, db, r_a)
+        assert ctx.exc_has == 1u32
+    }
+}
+
+test "m3b_reg_timer_token_reserved_rejected" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let lp = vein.rt.io_loop_new_test()
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        assert !vein.rt.io_loop_register_fd(lp, 33, std.sys.timer_token(0).raw, vein.rt.IO_INTEREST_READ)
+        assert vein.rt.io_loop_register_fd(lp, 33, 999u64, vein.rt.IO_INTEREST_READ)
+        assert !vein.rt.io_loop_modify_fd(lp, 33, std.sys.timer_token(1).raw, vein.rt.IO_INTEREST_WRITE)
+    }
+}
+
+test "m3b_reg_iso_far_future_and_negative_no_overflow" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let tz = vein.rt.tz_utc()
+        defer { let _ = vein.rt.tz_free(tz) }
+
+        let .Some(iso2300) = vein.rt.tz_format_iso_at(mut ctx, tz, 10_413_792_000_000i64) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso2300)) ?? "") == "2300-01-01T00:00:00.000Z"
+
+        let .Some(iso_neg) = vein.rt.tz_format_iso_at(mut ctx, tz, -1i64) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso_neg)) ?? "") == "1969-12-31T23:59:59.999Z"
+
+        vein.rt.clear_error(mut ctx)
+        assert vein.rt.tz_format_iso_at(mut ctx, tz, 8_640_000_000_000_001i64) is .None
+        assert ctx.exc_has == 1u32
+    }
+}
+
+test "m3b_reg_http_accept_oom_no_ghost_req_id" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 8) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+        let r_b = vein.abi.RootIdx { raw: base + 1 }
+
+        let srv = vein.rt.http_server_bind(vein.rt.HTTP_LOOPBACK_IPV4, 0)
+        assert srv != 0
+        let port = vein.rt.http_server_port(srv)
+        assert port > 0u16
+
+        let sock = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = vein.rt.http_server_close(srv)
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move sock)
+        let raw = "POST /oom HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+        assert (try std.sys.Net.send(sock, std.bytes.of_str(raw).view_of())).is_ok()
+        assert make_rooted_str(mut ctx, r_a, "text/plain")
+        assert make_rooted_str(mut ctx, r_b, "done")
+
+        let .Some((old, _)) = vein.rt.frame_enter(mut ctx, 503) else {
+            let _ = vein.rt.http_server_close(srv)
+            assert false
+            return
+        }
+        assert vein.rt.http_server_accept_request_rooted(mut ctx, srv, 1000) is .None
+        assert ctx.exc_has == 1u32 && ctx.last_err_kind == vein.abi.ERR_OOM_ROOTS
+        vein.rt.frame_leave(mut ctx, old)
+        vein.rt.clear_error(mut ctx)
+
+        let ghost = vein.rt.http_server_respond_rooted(mut ctx, srv, 1, 200, r_a, r_b)
+        assert vein.rt.http_server_close(srv)
+        assert !ghost
+    }
+}
+
+test "m3b_reg_poll_oom_requeues_events_without_loss" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 8) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+        let lp = vein.rt.io_loop_new_test()
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        assert make_rooted_str(mut ctx, r_a, "ok")
+        let op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_STR_WRITE, 3, 42, r_a)
+        assert op != 0
+        assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op, 0, [])
+
+        let .Some((old, _)) = vein.rt.frame_enter(mut ctx, 503) else {
+            assert false
+            return
+        }
+        assert vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(0), .Some(0)) is .None
+        assert ctx.exc_has == 1u32 && ctx.last_err_kind == vein.abi.ERR_OOM_ROOTS
+        vein.rt.frame_leave(mut ctx, old)
+        vein.rt.clear_error(mut ctx)
+
+        let .Some(batch) = vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(0), .Some(0)) else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, batch) == 1u32
+    }
+}

@@ -1,0 +1,653 @@
+namespace vein.rt
+
+priv struct AotIoRealmState {
+    pub loop_handle: u64
+    pub sqlite_reg: u64
+    pub tz_handles: Vec<u64>
+    pub http_servers: Vec<u64>
+}
+
+priv fn aot_io_ensure_realm(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    let cur = aot_realm_get_ext_handle(ctx, 1)
+    if cur != 0 {
+        return cur
+    }
+    let st = AotIoRealmState {
+        loop_handle: 0,
+        sqlite_reg: 0,
+        tz_handles: [],
+        http_servers: [],
+    }
+    let h = match std.hot.try_box_new<AotIoRealmState>(move st) {
+        .Ok(v) => v,
+        .Err(_) => 0,
+    }
+    if h != 0 {
+        aot_realm_set_ext_handle(mut ctx, 1, h)
+    }
+    h
+}
+
+priv fn aot_io_ensure_loop(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe, std.sys.Poll } {
+    let rh = aot_io_ensure_realm(mut ctx)
+    if rh == 0 { return 0 }
+    let existing = std.hot.try_with_box<AotIoRealmState, u64>(rh, |st| st.loop_handle) ?? 0
+    if existing != 0 { return existing }
+    let lh = io_loop_new_live()
+    if lh != 0 {
+        let _ = std.hot.try_with_box_mut<AotIoRealmState, bool>(rh, |mut st| {
+            st.loop_handle = lh
+            true
+        })
+    }
+    lh
+}
+
+priv fn aot_io_ensure_sqlite_reg(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    let rh = aot_io_ensure_realm(mut ctx)
+    if rh == 0 { return 0 }
+    let existing = std.hot.try_with_box<AotIoRealmState, u64>(rh, |st| st.sqlite_reg) ?? 0
+    if existing != 0 { return existing }
+    let sr = sqlite_registry_new()
+    if sr != 0 {
+        let _ = std.hot.try_with_box_mut<AotIoRealmState, bool>(rh, |mut st| {
+            st.sqlite_reg = sr
+            true
+        })
+    }
+    sr
+}
+
+priv fn aot_io_track_tz(mut ctx: vein.abi.VmCtx, tz_h: u64) needs { std.Unsafe } {
+    if tz_h == 0 { return }
+    let rh = aot_io_ensure_realm(mut ctx)
+    if rh == 0 { return }
+    let _ = std.hot.try_with_box_mut<AotIoRealmState, bool>(rh, |mut st| {
+        st.tz_handles.push(tz_h)
+        true
+    })
+}
+
+priv fn aot_io_track_server(mut ctx: vein.abi.VmCtx, srv_h: u64) needs { std.Unsafe } {
+    if srv_h == 0 { return }
+    let rh = aot_io_ensure_realm(mut ctx)
+    if rh == 0 { return }
+    let _ = std.hot.try_with_box_mut<AotIoRealmState, bool>(rh, |mut st| {
+        st.http_servers.push(srv_h)
+        true
+    })
+}
+
+priv fn aot_io_hidden_key(suffix: str) -> Vec<u8> {
+    let v: Vec<u8> = [2u8]
+    let sb: [u8] = suffix
+    for i in 0u64..sb.len() {
+        v.push(sb[i])
+    }
+    v
+}
+
+priv fn aot_io_wrap_handle(
+    mut ctx: vein.abi.VmCtx,
+    tag_prefix: str,
+    handle: u64,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else { return .None }
+    defer frame_leave(mut ctx, base)
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let r_k = vein.abi.RootIdx { raw: base + 1 }
+    let r_v = vein.abi.RootIdx { raw: base + 2 }
+    let .Some(oid) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else { return .None }
+    root_set(ctx, r_obj, vein.abi.Val.from_obj(oid))
+    let klo = aot_io_hidden_key("${tag_prefix}_lo")
+    let khi = aot_io_hidden_key("${tag_prefix}_hi")
+    let .Some(klo_id) = alloc_usv_string(mut ctx, klo.view_of()) else { return .None }
+    root_set(ctx, r_k, vein.abi.Val.from_obj(klo_id))
+    root_set(ctx, r_v, vein.abi.box_f64((handle & 0xffff_ffffu64).to_f64()))
+    if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_k, r_v) { return .None }
+    let .Some(khi_id) = alloc_usv_string(mut ctx, khi.view_of()) else { return .None }
+    root_set(ctx, r_k, vein.abi.Val.from_obj(khi_id))
+    root_set(ctx, r_v, vein.abi.box_f64(((handle >> 32) & 0xffff_ffffu64).to_f64()))
+    if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_k, r_v) { return .None }
+    root_get(ctx, r_obj).as_obj()
+}
+
+priv fn aot_io_unwrap_handle(ctx: vein.abi.VmCtx, val: vein.abi.Val, tag_prefix: str) -> u64 needs { std.Unsafe } {
+    let .Some(oid) = val.as_obj() else { return 0 }
+    let klo = aot_io_hidden_key("${tag_prefix}_lo")
+    let khi = aot_io_hidden_key("${tag_prefix}_hi")
+    let .Some(vlo) = aot_dyn_get_str_prop(ctx, oid, klo.view_of()) else { return 0 }
+    let .Some(vhi) = aot_dyn_get_str_prop(ctx, oid, khi.view_of()) else { return 0 }
+    let lo = (vlo.as_f64() ?? 0.0).to_u64() & 0xffff_ffffu64
+    let hi = (vhi.as_f64() ?? 0.0).to_u64() & 0xffff_ffffu64
+    (hi << 32) | lo
+}
+
+priv fn aot_io_arg(ctx: vein.abi.VmCtx, r_args: vein.abi.RootIdx, idx: u32) -> vein.abi.Val needs { std.Unsafe } {
+    if root_get(ctx, r_args).as_obj() is .Some(aid) && idx < array_len(ctx, aid) {
+        return array_get(ctx, aid, idx)
+    }
+    vein.abi.Val.undefined()
+}
+
+priv fn aot_io_coerce_str_root(
+    mut ctx: vein.abi.VmCtx,
+    v: vein.abi.Val,
+    dst_root: vein.abi.RootIdx,
+) -> bool needs { SysMem, std.Unsafe } {
+    if v.as_obj() is .Some(oid) && oid.raw != 0 && raw_read_header(ctx.heap_base, oid).kind() == vein.abi.KIND_STRING {
+        root_set(ctx, dst_root, v)
+        return true
+    }
+    let s = aot_val_to_utf8_str(ctx, v)
+    let sb: [u8] = s
+    let .Some(sid) = alloc_usv_string(mut ctx, sb) else { return false }
+    root_set(ctx, dst_root, vein.abi.Val.from_obj(sid))
+    true
+}
+
+/// C-ABI root releasing the Realm's event loop handle (`NoGC`).
+@export("vein_rt_io_ext_aot_timer_free")
+pub fn rt_io_ext_aot_timer_free(mut ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let rh = aot_realm_get_ext_handle(ctx, 1)
+        if rh == 0 { return }
+        let lh = std.hot.try_with_box_mut<AotIoRealmState, u64>(rh, |mut st| {
+            let h = st.loop_handle
+            st.loop_handle = 0
+            h
+        }) ?? 0
+        if lh != 0 {
+            let _ = io_loop_free(mut ctx, lh)
+        }
+    }
+}
+
+/// C-ABI root closing all Realm-owned SQLite databases (`NoGC`).
+@export("vein_rt_io_ext_aot_sqlite_free")
+pub fn rt_io_ext_aot_sqlite_free(mut ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe, std.sys.Host } {
+        let rh = aot_realm_get_ext_handle(ctx, 1)
+        if rh == 0 { return }
+        let sr = std.hot.try_with_box_mut<AotIoRealmState, u64>(rh, |mut st| {
+            let h = st.sqlite_reg
+            st.sqlite_reg = 0
+            h
+        }) ?? 0
+        if sr != 0 {
+            sqlite_registry_free(sr)
+        }
+    }
+}
+
+/// C-ABI root releasing all Realm-owned timezone handles (`NoGC`).
+@export("vein_rt_io_ext_aot_time_free")
+pub fn rt_io_ext_aot_time_free(mut ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe } {
+        let rh = aot_realm_get_ext_handle(ctx, 1)
+        if rh == 0 { return }
+        let tzs = std.hot.try_with_box_mut<AotIoRealmState, Vec<u64>>(rh, |mut st| {
+            let out: Vec<u64> = []
+            for i in 0u64..st.tz_handles.len() { out.push(st.tz_handles[i]) }
+            st.tz_handles.clear()
+            out
+        }) ?? []
+        for i in 0u64..tzs.len() {
+            let _ = tz_free(tzs[i])
+        }
+    }
+}
+
+/// C-ABI root closing all Realm-owned HTTP server listeners (`NoGC`).
+@export("vein_rt_io_ext_aot_http_free")
+pub fn rt_io_ext_aot_http_free(mut ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe, std.sys.Host } {
+        let rh = aot_realm_get_ext_handle(ctx, 1)
+        if rh == 0 { return }
+        let srvs = std.hot.try_with_box_mut<AotIoRealmState, Vec<u64>>(rh, |mut st| {
+            let out: Vec<u64> = []
+            for i in 0u64..st.http_servers.len() { out.push(st.http_servers[i]) }
+            st.http_servers.clear()
+            out
+        }) ?? []
+        for i in 0u64..srvs.len() {
+            let _ = http_server_close(srvs[i])
+        }
+    }
+}
+
+/// C-ABI root freeing the lightweight Realm I/O handle registry box (`NoGC`, zero subsystem deps).
+@export("vein_rt_io_ext_aot_realm_free")
+pub fn rt_io_ext_aot_realm_free(mut ctx: vein.abi.VmCtx) {
+    provide { std.Unsafe } {
+        let rh = aot_realm_get_ext_handle(ctx, 1)
+        if rh == 0 { return }
+        aot_realm_set_ext_handle(mut ctx, 1, 0)
+        let _ = std.hot.try_box_drop<AotIoRealmState>(rh)
+    }
+}
+
+/// C-ABI root dispatching timer operations (`0=arm, 1=clear, 2=poll_due`) without pulling SQLite/HTTP (`MayGC`, `T1`).
+/// `poll_due(true)` never sleeps and returns an empty batch while the next deadline lies in the future.
+@export("vein_rt_io_ext_aot_timer_op")
+pub fn rt_io_ext_aot_timer_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 2) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let r1 = vein.abi.RootIdx { raw: base + 1 }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+
+        if op == 0 {
+            let lh = aot_io_ensure_loop(mut ctx)
+            if lh == 0 {
+                aot_raise_js_error(mut ctx, 0, "IoError: failed to initialize event loop")
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            let delay_f = aot_val_to_f64(mut ctx, a0)
+            let delay_ms: u64 = if !delay_f.is_finite() || delay_f <= 0.0 {
+                0u64
+            } else if delay_f > 2_147_483_647.0 {
+                1u64
+            } else {
+                delay_f.trunc().to_u64()
+            }
+            let now_ns = clock_monotonic_ns()
+            let deadline = now_ns + delay_ms * 1_000_000u64
+            let tid = io_loop_set_timeout(lh, deadline)
+            return vein.abi.box_f64(tid.to_f64()).bits
+        }
+        if op == 1 {
+            let lh = aot_io_ensure_loop(mut ctx)
+            let tid_f = aot_val_to_f64(mut ctx, a0)
+            if lh != 0 && tid_f.is_finite() && tid_f > 0.0 {
+                let ok = io_loop_clear_timeout(lh, tid_f.trunc().to_u64())
+                return vein.abi.Val.bool_val(ok).bits
+            }
+            return vein.abi.Val.bool_val(false).bits
+        }
+        if op == 2 {
+            let lh = aot_io_ensure_loop(mut ctx)
+            if lh == 0 {
+                let .Some(ea) = js_alloc_array_cap(mut ctx, 0) else { return vein.abi.VAL_UNDEFINED_BITS }
+                return vein.abi.Val.from_obj(ea).bits
+            }
+            let non_blocking = a0.bits == vein.abi.VAL_TRUE_BITS
+            let due: Vec<u64> = if non_blocking && io_loop_next_deadline(lh) > clock_monotonic_ns() {
+                []
+            } else {
+                vm_io_poll_due_timers(lh)
+            }
+            let .Some(arr_id) = js_alloc_array_cap(mut ctx, due.len().to_u32()) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r0, vein.abi.Val.from_obj(arr_id))
+            for i in 0u64..due.len() {
+                root_set(ctx, r1, vein.abi.box_f64(due[i].to_f64()))
+                let .Some(na) = js_array_push_rooted(mut ctx, r0, r1) else { return vein.abi.VAL_UNDEFINED_BITS }
+                root_set(ctx, r0, vein.abi.Val.from_obj(na))
+            }
+            return root_get(ctx, r0).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching SQLite operations (`3=open, 4=close, 5=exec, 6=query`) without pulling HTTP/TLS (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_sqlite_op")
+pub fn rt_io_ext_aot_sqlite_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 2) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let r1 = vein.abi.RootIdx { raw: base + 1 }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        let a1 = aot_io_arg(ctx, r_args, 1)
+        let a2 = aot_io_arg(ctx, r_args, 2)
+
+        if op == 3 {
+            let sr = aot_io_ensure_sqlite_reg(mut ctx)
+            if sr == 0 {
+                aot_raise_js_error(mut ctx, 0, "SQLiteError: failed to create registry")
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            if !aot_io_coerce_str_root(mut ctx, a0, r0) { return vein.abi.VAL_UNDEFINED_BITS }
+            let ro = a1.bits == vein.abi.VAL_TRUE_BITS
+            let dbh = sqlite_open(mut ctx, sr, r0, ro)
+            if dbh == 0 { return vein.abi.VAL_UNDEFINED_BITS }
+            if aot_io_wrap_handle(mut ctx, "db", dbh) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 4 {
+            let dbh = aot_io_unwrap_handle(ctx, a0, "db")
+            let ok = sqlite_close(dbh)
+            return vein.abi.Val.bool_val(ok).bits
+        }
+        if op == 5 {
+            let dbh = aot_io_unwrap_handle(ctx, a0, "db")
+            if !aot_io_coerce_str_root(mut ctx, a1, r0) { return vein.abi.VAL_UNDEFINED_BITS }
+            let _ = sqlite_exec(mut ctx, dbh, r0)
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 6 {
+            let dbh = aot_io_unwrap_handle(ctx, a0, "db")
+            if !aot_io_coerce_str_root(mut ctx, a1, r0) { return vein.abi.VAL_UNDEFINED_BITS }
+            let p_opt: Option<vein.abi.RootIdx> = if a2.bits != vein.abi.VAL_UNDEFINED_BITS && a2.bits != vein.abi.VAL_NULL_BITS {
+                root_set(ctx, r1, a2)
+                .Some(r1)
+            } else {
+                .None
+            }
+            if sqlite_query_rooted(mut ctx, dbh, r0, p_opt) is .Some(aid) {
+                return vein.abi.Val.from_obj(aid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching basic clock/UTC/fixed-offset/ISO operations (`7,8,9,10,12,13`) without pulling TZif parser (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_time_basic_op")
+pub fn rt_io_ext_aot_time_basic_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        let a1 = aot_io_arg(ctx, r_args, 1)
+
+        if op == 7 {
+            return vein.abi.box_f64(clock_now_ms().to_f64()).bits
+        }
+        if op == 8 {
+            return vein.abi.box_f64(clock_monotonic_ns().to_f64()).bits
+        }
+        if op == 9 {
+            let tzh = tz_utc()
+            aot_io_track_tz(mut ctx, tzh)
+            if aot_io_wrap_handle(mut ctx, "tz", tzh) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 10 {
+            let off_i32 = aot_val_to_f64(mut ctx, a0).trunc().to_i32()
+            let abbr = if a1.bits == vein.abi.VAL_UNDEFINED_BITS { "FIXED" } else { aot_val_to_utf8_str(ctx, a1) }
+            let tzh = tz_fixed(off_i32, abbr)
+            aot_io_track_tz(mut ctx, tzh)
+            if aot_io_wrap_handle(mut ctx, "tz", tzh) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 12 {
+            let tzh = aot_io_unwrap_handle(ctx, a0, "tz")
+            let ms = aot_val_to_f64(mut ctx, a1).trunc().to_i64()
+            if tz_format_iso_at(mut ctx, tzh, ms) is .Some(sid) {
+                return vein.abi.Val.from_obj(sid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 13 {
+            let tzh = aot_io_unwrap_handle(ctx, a0, "tz")
+            let secs = aot_val_to_f64(mut ctx, a1).trunc().to_i64()
+            let off = tz_offset_at(tzh, secs)
+            return vein.abi.box_f64(off.to_f64()).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching system TZif loading and DST local resolution (`11,14`) (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_time_zone_op")
+pub fn rt_io_ext_aot_time_zone_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        let a1 = aot_io_arg(ctx, r_args, 1)
+
+        if op == 11 {
+            if !aot_io_coerce_str_root(mut ctx, a0, r0) { return vein.abi.VAL_UNDEFINED_BITS }
+            let tzh = tz_load_system_rooted(mut ctx, r0)
+            if tzh == 0 { return vein.abi.VAL_UNDEFINED_BITS }
+            aot_io_track_tz(mut ctx, tzh)
+            if aot_io_wrap_handle(mut ctx, "tz", tzh) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 14 {
+            let tzh = aot_io_unwrap_handle(ctx, a0, "tz")
+            let secs = aot_val_to_f64(mut ctx, a1).trunc().to_i64()
+            if tz_resolve_local_rooted(mut ctx, tzh, secs) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching gzip compress/decompress (`15..16`) without pulling raw deflate/zlib wrappers (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_gzip_op")
+pub fn rt_io_ext_aot_gzip_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        root_set(ctx, r0, a0)
+        let res_opt: Option<vein.abi.ObjId> = if op == 15 {
+            gzip_compress_rooted(mut ctx, r0)
+        } else {
+            gzip_decompress_rooted(mut ctx, r0)
+        }
+        if res_opt is .Some(oid) {
+            return vein.abi.Val.from_obj(oid).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching zlib/raw-deflate compress/decompress (`17..20`) (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_deflate_op")
+pub fn rt_io_ext_aot_deflate_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        root_set(ctx, r0, a0)
+        let res_opt: Option<vein.abi.ObjId> = if op == 17 {
+            zlib_compress_rooted(mut ctx, r0)
+        } else if op == 18 {
+            zlib_decompress_rooted(mut ctx, r0)
+        } else if op == 19 {
+            deflate_raw_compress_rooted(mut ctx, r0)
+        } else {
+            deflate_raw_decompress_rooted(mut ctx, r0)
+        }
+        if res_opt is .Some(oid) {
+            return vein.abi.Val.from_obj(oid).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching UTF-8 encode/decode (`21..22`) (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_utf8_op")
+pub fn rt_io_ext_aot_utf8_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        root_set(ctx, r0, a0)
+        let res_opt: Option<vein.abi.ObjId> = if op == 21 {
+            utf8_encode_rooted(mut ctx, r0)
+        } else {
+            bytes_to_utf8_string_rooted(mut ctx, r0)
+        }
+        if res_opt is .Some(oid) {
+            return vein.abi.Val.from_obj(oid).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
+
+/// C-ABI root dispatching HTTP client and server operations (`23..27`) (`MayGC`, `T1`).
+@export("vein_rt_io_ext_aot_http_op")
+pub fn rt_io_ext_aot_http_op(
+    mut ctx: vein.abi.VmCtx,
+    op: u32,
+    args_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let r_args = vein.abi.RootIdx { raw: args_root_raw }
+        let .Some((base, _)) = frame_enter(mut ctx, 5) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, base)
+        let r0 = vein.abi.RootIdx { raw: base }
+        let r1 = vein.abi.RootIdx { raw: base + 1 }
+        let r2 = vein.abi.RootIdx { raw: base + 2 }
+        let r3 = vein.abi.RootIdx { raw: base + 3 }
+        let r4 = vein.abi.RootIdx { raw: base + 4 }
+        let a0 = aot_io_arg(ctx, r_args, 0)
+        let a1 = aot_io_arg(ctx, r_args, 1)
+        let a2 = aot_io_arg(ctx, r_args, 2)
+        let a3 = aot_io_arg(ctx, r_args, 3)
+
+        if op == 23 {
+            if !aot_io_coerce_str_root(mut ctx, a0, r1) { return vein.abi.VAL_UNDEFINED_BITS }
+            let method_str: str = "GET"
+            let allow_http = true
+            let allow_private = true
+            let timeout_ms: u64 = 10_000
+            let has_ct = false
+            let has_body = false
+            if a1.as_obj() is .Some(opts_id) {
+                if aot_dyn_get_str_prop(ctx, opts_id, b"method") is .Some(mv) && mv.bits != vein.abi.VAL_UNDEFINED_BITS {
+                    method_str = aot_val_to_utf8_str(ctx, mv)
+                }
+                if aot_dyn_get_str_prop(ctx, opts_id, b"contentType") is .Some(cv) && cv.bits != vein.abi.VAL_UNDEFINED_BITS && cv.bits != vein.abi.VAL_NULL_BITS {
+                    if !aot_io_coerce_str_root(mut ctx, cv, r2) { return vein.abi.VAL_UNDEFINED_BITS }
+                    has_ct = true
+                }
+                if aot_dyn_get_str_prop(ctx, opts_id, b"body") is .Some(bv) && bv.bits != vein.abi.VAL_UNDEFINED_BITS && bv.bits != vein.abi.VAL_NULL_BITS {
+                    root_set(ctx, r3, bv)
+                    has_body = true
+                }
+                if aot_dyn_get_str_prop(ctx, opts_id, b"allowHttp") is .Some(ah) {
+                    allow_http = ah.bits == vein.abi.VAL_TRUE_BITS
+                }
+                if aot_dyn_get_str_prop(ctx, opts_id, b"allowPrivateIps") is .Some(ap) {
+                    allow_private = ap.bits == vein.abi.VAL_TRUE_BITS
+                }
+                if aot_dyn_get_str_prop(ctx, opts_id, b"timeoutMs") is .Some(tv) && tv.bits != vein.abi.VAL_UNDEFINED_BITS {
+                    let tf = aot_val_to_f64(mut ctx, tv)
+                    if tf.is_finite() && tf > 0.0 { timeout_ms = tf.trunc().to_u64() }
+                }
+            }
+            let mb: [u8] = method_str
+            let .Some(msid) = alloc_usv_string(mut ctx, mb) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r0, vein.abi.Val.from_obj(msid))
+            let ct_opt: Option<vein.abi.RootIdx> = if has_ct { .Some(r2) } else { .None }
+            let body_opt: Option<vein.abi.RootIdx> = if has_body { .Some(r3) } else { .None }
+            let policy = HttpFetchPolicy {
+                allow_http,
+                allow_private_ips: allow_private,
+                timeout_ms,
+            }
+            if http_fetch_rooted(mut ctx, r0, r1, ct_opt, body_opt, policy) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        if op == 24 {
+            let port_f = aot_val_to_f64(mut ctx, a0)
+            let port_u16: u16 = if !port_f.is_finite() || port_f <= 0.0 { 0u16 } else { port_f.trunc().to_u16() }
+            let host_str = if a1.bits == vein.abi.VAL_UNDEFINED_BITS { "127.0.0.1" } else { aot_val_to_utf8_str(ctx, a1) }
+            let ip = parse_ipv4_host(host_str)
+            let srv_h = http_server_bind(ip, port_u16)
+            if srv_h == 0 {
+                aot_raise_js_error(mut ctx, 0, "HttpError: failed to bind HTTP server")
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            aot_io_track_server(mut ctx, srv_h)
+            let actual_port = http_server_port(srv_h)
+            let .Some(oid) = aot_io_wrap_handle(mut ctx, "srv", srv_h) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r4, vein.abi.Val.from_obj(oid))
+            let _ = io_ext_set_prop_prim(mut ctx, r4, "port", vein.abi.box_f64(actual_port.to_f64()))
+            return root_get(ctx, r4).bits
+        }
+        if op == 25 {
+            let srv_h = aot_io_unwrap_handle(ctx, a0, "srv")
+            let t_ms: u64 = if a1.bits == vein.abi.VAL_UNDEFINED_BITS {
+                5_000u64
+            } else {
+                let tf = aot_val_to_f64(mut ctx, a1)
+                if !tf.is_finite() || tf < 0.0 { 0u64 } else { tf.trunc().to_u64() }
+            }
+            if http_server_accept_request_rooted(mut ctx, srv_h, t_ms) is .Some(oid) {
+                return vein.abi.Val.from_obj(oid).bits
+            }
+            if ctx.exc_has != 0 { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.VAL_NULL_BITS
+        }
+        if op == 26 {
+            let srv_h = aot_io_unwrap_handle(ctx, a0, "srv")
+            let req_id = aot_val_to_f64(mut ctx, a1).trunc().to_u64()
+            let status = aot_val_to_f64(mut ctx, a2).trunc().to_u16()
+            if !aot_io_coerce_str_root(mut ctx, a3, r0) { return vein.abi.VAL_UNDEFINED_BITS }
+            let a4 = aot_io_arg(ctx, r_args, 4)
+            if a4.bits == vein.abi.VAL_UNDEFINED_BITS || a4.bits == vein.abi.VAL_NULL_BITS {
+                let .Some(es) = alloc_usv_string(mut ctx, b"") else { return vein.abi.VAL_UNDEFINED_BITS }
+                root_set(ctx, r1, vein.abi.Val.from_obj(es))
+            } else {
+                root_set(ctx, r1, a4)
+            }
+            let ok = http_server_respond_rooted(mut ctx, srv_h, req_id, status, r0, r1)
+            return vein.abi.Val.bool_val(ok).bits
+        }
+        if op == 27 {
+            let srv_h = aot_io_unwrap_handle(ctx, a0, "srv")
+            let ok = http_server_close(srv_h)
+            return vein.abi.Val.bool_val(ok).bits
+        }
+        vein.abi.VAL_UNDEFINED_BITS
+    }
+}
