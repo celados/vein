@@ -1,5 +1,7 @@
 namespace vein.rt
 
+pub const ARRAY_SHAPE_INDIRECT: u16 = 1
+
 pub const PAGE_BYTES: u64 = 16384
 
 pub const POISON_NURSERY_BYTE: i32 = 0xde
@@ -889,6 +891,7 @@ pub fn alloc_record(
         vein.abi.pack_u32_pair(proto_id.raw, 0),
     )
     raw_write_header(ctx.heap_base, id, hdr)
+    los_write_barrier_obj(ctx, id, proto_id)
     let fill = if (flags & vein.abi.OBJ_FLAG_INIT_DONE) != 0 {
         vein.abi.VAL_UNDEFINED_BITS
     } else {
@@ -920,14 +923,9 @@ pub fn record_get_slot(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, slot: u32) -> ve
     vein.abi.Val { bits: raw_read_u64(addr, 2 + slot.to_u64()) }
 }
 
-priv fn record_los_write_barrier(ctx: vein.abi.VmCtx, target_id: vein.abi.ObjId, val: vein.abi.Val) needs { std.Unsafe } {
-    if !is_in_los(ctx, target_id) {
-        return
-    }
-    let .Some(child_id) = val.as_obj() else {
-        return
-    }
-    if !is_in_from_space(ctx, child_id) {
+/// Marks a LOS parent object dirty in both header flags and `los_blocks` when storing a young reference (`NoGC`).
+pub fn los_write_barrier_obj(ctx: vein.abi.VmCtx, target_id: vein.abi.ObjId, child_id: vein.abi.ObjId) needs { std.Unsafe } {
+    if !is_in_los(ctx, target_id) || child_id.raw == 0 || !is_in_from_space(ctx, child_id) {
         return
     }
     let hdr = raw_read_header(ctx.heap_base, target_id)
@@ -945,6 +943,12 @@ priv fn record_los_write_barrier(ctx: vein.abi.VmCtx, target_id: vein.abi.ObjId,
             }
             return
         }
+    }
+}
+
+priv fn record_los_write_barrier(ctx: vein.abi.VmCtx, target_id: vein.abi.ObjId, val: vein.abi.Val) needs { std.Unsafe } {
+    if val.as_obj() is .Some(child_id) {
+        los_write_barrier_obj(ctx, target_id, child_id)
     }
 }
 
@@ -987,8 +991,9 @@ pub fn check_define_or_delete_target(mut ctx: vein.abi.VmCtx, target_id: vein.ab
 /// Treats `TDZ_UNINIT` strictly as absent and continues walking the prototype chain.
 pub fn lookup_slot_chain(ctx: vein.abi.VmCtx, start_id: vein.abi.ObjId, slot: u32) -> vein.abi.PropDesc needs { std.Unsafe } {
     let cur = start_id
-    let hops: u32 = 0
-    while cur.raw != 0 && hops < 256 {
+    let slow = start_id
+    let step: u64 = 0
+    while cur.raw != 0 {
         let hdr = raw_read_header(ctx.heap_base, cur)
         if hdr.kind() != vein.abi.KIND_RECORD {
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
@@ -1001,7 +1006,18 @@ pub fn lookup_slot_chain(ctx: vein.abi.VmCtx, start_id: vein.abi.ObjId, slot: u3
             }
         }
         cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
-        hops += 1
+        step += 1
+        if (step & 1) == 0 && slow.raw != 0 {
+            let shdr = raw_read_header(ctx.heap_base, slow)
+            slow = if shdr.kind() == vein.abi.KIND_RECORD {
+                vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(shdr.meta_word) }
+            } else {
+                vein.abi.ObjId.null()
+            }
+        }
+        if cur.raw != 0 && cur == slow {
+            break
+        }
     }
     vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
 }
@@ -1083,20 +1099,78 @@ pub fn alloc_array(mut ctx: vein.abi.VmCtx, len: u32, non_obj_fill: vein.abi.Val
     .Some(id)
 }
 
+priv fn array_backing_id(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    let addr = vein.abi.cage_addr(ctx.heap_base, id)
+    let v = vein.abi.Val { bits: raw_read_u64(addr, 2) }
+    v.as_obj()
+}
+
+/// Mirrors `OBJ_FLAG_LOS_DIRTY` from an indirect array's LOS backing storage onto its stable outer handle.
+pub fn array_sync_indirect_dirty(ctx: vein.abi.VmCtx, outer_id: vein.abi.ObjId, backing_id: vein.abi.ObjId) needs { std.Unsafe } {
+    let bhdr = raw_read_header(ctx.heap_base, backing_id)
+    if (bhdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) != 0 {
+        let ohdr = raw_read_header(ctx.heap_base, outer_id)
+        if (ohdr.flags() & vein.abi.OBJ_FLAG_LOS_DIRTY) == 0 {
+            raw_write_header(ctx.heap_base, outer_id, ohdr.with_flags(ohdr.flags() | vein.abi.OBJ_FLAG_LOS_DIRTY))
+        }
+    }
+}
+
 pub fn array_len(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
     let hdr = raw_read_header(ctx.heap_base, id)
     if hdr.kind() != vein.abi.KIND_ARRAY {
         return 0
     }
+    if hdr.shape_id() == ARRAY_SHAPE_INDIRECT {
+        let .Some(bid) = array_backing_id(ctx, id) else {
+            return 0
+        }
+        let bhdr = raw_read_header(ctx.heap_base, bid)
+        if bhdr.kind() != vein.abi.KIND_ARRAY {
+            return 0
+        }
+        return bhdr.aux_len()
+    }
     hdr.aux_len()
+}
+
+pub fn array_set_len(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, new_len: u32) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, id)
+    if hdr.kind() != vein.abi.KIND_ARRAY {
+        return
+    }
+    if hdr.shape_id() == ARRAY_SHAPE_INDIRECT {
+        if array_backing_id(ctx, id) is .Some(bid) {
+            let bhdr = raw_read_header(ctx.heap_base, bid)
+            if bhdr.kind() == vein.abi.KIND_ARRAY {
+                raw_write_header(ctx.heap_base, bid, bhdr.with_aux_len(new_len))
+            }
+        }
+        let addr = vein.abi.cage_addr(ctx.heap_base, id)
+        raw_write_u64(addr, 3, vein.abi.box_f64(new_len.to_f64()).bits)
+        return
+    }
+    raw_write_header(ctx.heap_base, id, hdr.with_aux_len(new_len))
 }
 
 pub fn array_get(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32) -> vein.abi.Val needs { std.Unsafe } {
     let hdr = raw_read_header(ctx.heap_base, id)
-    if hdr.kind() != vein.abi.KIND_ARRAY || idx >= hdr.aux_len() {
+    if hdr.kind() != vein.abi.KIND_ARRAY {
         return vein.abi.Val.undefined()
     }
-    let addr = vein.abi.cage_addr(ctx.heap_base, id)
+    let target_id = if hdr.shape_id() == ARRAY_SHAPE_INDIRECT {
+        let .Some(bid) = array_backing_id(ctx, id) else {
+            return vein.abi.Val.undefined()
+        }
+        bid
+    } else {
+        id
+    }
+    let thdr = raw_read_header(ctx.heap_base, target_id)
+    if thdr.kind() != vein.abi.KIND_ARRAY || idx >= thdr.aux_len() {
+        return vein.abi.Val.undefined()
+    }
+    let addr = vein.abi.cage_addr(ctx.heap_base, target_id)
     let v = vein.abi.Val { bits: raw_read_u64(addr, 2 + idx.to_u64()) }
     if v.bits == vein.abi.VAL_ARRAY_HOLE_BITS {
         vein.abi.Val.undefined()
@@ -1107,7 +1181,24 @@ pub fn array_get(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32) -> vein.abi.
 
 pub fn array_set(mut ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32, val: vein.abi.Val) -> bool needs { std.Unsafe } {
     let hdr = raw_read_header(ctx.heap_base, id)
-    if hdr.kind() != vein.abi.KIND_ARRAY || idx >= hdr.aux_len() {
+    if hdr.kind() != vein.abi.KIND_ARRAY {
+        return false
+    }
+    if hdr.shape_id() == ARRAY_SHAPE_INDIRECT {
+        let .Some(bid) = array_backing_id(ctx, id) else {
+            return false
+        }
+        let bhdr = raw_read_header(ctx.heap_base, bid)
+        if bhdr.kind() != vein.abi.KIND_ARRAY || idx >= bhdr.aux_len() {
+            return false
+        }
+        let baddr = vein.abi.cage_addr(ctx.heap_base, bid)
+        raw_write_u64(baddr, 2 + idx.to_u64(), val.bits)
+        record_los_write_barrier(ctx, bid, val)
+        array_sync_indirect_dirty(ctx, id, bid)
+        return true
+    }
+    if idx >= hdr.aux_len() {
         return false
     }
     let addr = vein.abi.cage_addr(ctx.heap_base, id)
