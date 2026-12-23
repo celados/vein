@@ -1,0 +1,1208 @@
+namespace vein.verify
+
+/// Pure zero-code-sharing UTF-16 `toWellFormed` reference implementation (`R07`).
+priv fn ref_to_well_formed(units: [u16]) -> Vec<u16> {
+    let n = units.len()
+    let out: Vec<u16> = Vec.with_capacity<u16>(n)
+    let i: u64 = 0
+    while i < n {
+        let u = units[i]
+        if u >= 0xd800 && u <= 0xdbff {
+            if i + 1 < n && units[i + 1] >= 0xdc00 && units[i + 1] <= 0xdfff {
+                out.push(u)
+                out.push(units[i + 1])
+                i += 2
+                continue
+            }
+            out.push(0xfffd)
+            i += 1
+        } else if u >= 0xdc00 && u <= 0xdfff {
+            out.push(0xfffd)
+            i += 1
+        } else {
+            out.push(u)
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn ref_char_code_at(units: [u16], idx: u32) -> Option<u16> {
+    if idx.to_u64() >= units.len() {
+        .None
+    } else {
+        .Some(units[idx.to_u64()])
+    }
+}
+
+priv fn ref_code_point_at(units: [u16], idx: u32) -> Option<u32> {
+    let i = idx.to_u64()
+    if i >= units.len() {
+        return .None
+    }
+    let u0 = units[i].to_u32()
+    if u0 >= 0xd800 && u0 <= 0xdbff && i + 1 < units.len() {
+        let u1 = units[i + 1].to_u32()
+        if u1 >= 0xdc00 && u1 <= 0xdfff {
+            return .Some(0x10000 + ((u0 - 0xd800) << 10) + (u1 - 0xdc00))
+        }
+    }
+    .Some(u0)
+}
+
+priv fn ref_slice_well_formed(units: [u16], start_i64: i64, end_i64: i64) -> Vec<u16> {
+    let len_i64 = units.len().to_i64()
+    let s: u64 = if start_i64 < 0 {
+        if start_i64 <= (0i64 - len_i64) { 0 } else { (len_i64 + start_i64).to_u64() }
+    } else if start_i64 > len_i64 {
+        units.len()
+    } else {
+        start_i64.to_u64()
+    }
+    let e: u64 = if end_i64 < 0 {
+        if end_i64 <= (0i64 - len_i64) { 0 } else { (len_i64 + end_i64).to_u64() }
+    } else if end_i64 > len_i64 {
+        units.len()
+    } else {
+        end_i64.to_u64()
+    }
+    if s >= e {
+        return []
+    }
+    let raw: Vec<u16> = Vec.with_capacity<u16>(e - s)
+    for i in s..e {
+        raw.push(units[i])
+    }
+    ref_to_well_formed(raw.view_of())
+}
+
+priv fn ref_cmp_utf16(a: [u16], b: [u16]) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0u64..min_len {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn ref_encode_well_formed_utf8(units: [u16]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < units.len() {
+        let cp = ref_code_point_at(units, i.to_u32()) ?? 0xfffd
+        let step: u64 = if cp >= 0x10000 { 2 } else { 1 }
+        if cp < 0x80 {
+            out.push(cp.to_u8())
+        } else if cp < 0x800 {
+            out.push((0xc0 | (cp >> 6)).to_u8())
+            out.push((0x80 | (cp & 0x3f)).to_u8())
+        } else if cp < 0x10000 {
+            out.push((0xe0 | (cp >> 12)).to_u8())
+            out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+            out.push((0x80 | (cp & 0x3f)).to_u8())
+        } else {
+            out.push((0xf0 | (cp >> 18)).to_u8())
+            out.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+            out.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+            out.push((0x80 | (cp & 0x3f)).to_u8())
+        }
+        i += step
+    }
+    out
+}
+
+/// Generates a randomized multilingual UTF-16 unit sequence covering ASCII, Latin Extended,
+/// CJK, high BMP (`U+E000..U+FFFD`), supplementary Emoji (`U+10000..U+10FFFF`), and lone surrogates.
+priv fn gen_multilingual_utf16(mut t: std.Tape, max_elems: u64) -> Vec<u16> {
+    let count = t.uint_span(0, max_elems)
+    let units: Vec<u16> = Vec.with_capacity<u16>(count * 2)
+    let mode = t.pick(5)
+    for _ in 0u64..count {
+        let cat = if mode == 0 {
+            0u64
+        } else {
+            t.pick(7)
+        }
+        if cat == 0 {
+            // Printable ASCII
+            units.push(t.uint_span(0x20, 0x7e).to_u16())
+        } else if cat == 1 {
+            // Latin Extended (2-byte UTF-8)
+            units.push(t.uint_span(0x0080, 0x024f).to_u16())
+        } else if cat == 2 {
+            // CJK Unified Ideographs (3-byte UTF-8)
+            units.push(t.uint_span(0x4e00, 0x9fff).to_u16())
+        } else if cat == 3 {
+            // High BMP / Private Use (`U+E000..=U+FFFD`, sorts AFTER supplementary high surrogates in UTF-16)
+            units.push(t.uint_span(0xe000, 0xfffd).to_u16())
+        } else if cat == 4 {
+            // Supplementary plane scalar (`U+10000..=U+10FFFF`, 4-byte UTF-8 / 2 UTF-16 units)
+            let cp = t.uint_span(0x10000, 0x10ffff).to_u32()
+            let adj = cp - 0x10000
+            units.push((0xd800 + (adj >> 10)).to_u16())
+            units.push((0xdc00 + (adj & 0x3ff)).to_u16())
+        } else if cat == 5 {
+            // Unpaired high surrogate
+            units.push(t.uint_span(0xd800, 0xdbff).to_u16())
+        } else {
+            // Unpaired low surrogate
+            units.push(t.uint_span(0xdc00, 0xdfff).to_u16())
+        }
+    }
+    units
+}
+
+priv fn verify_string_matches_ref(
+    ctx: vein.abi.VmCtx,
+    str_id: vein.abi.ObjId,
+    ref_units: [u16],
+) -> bool needs { std.Unsafe } {
+    let want_len = ref_units.len().to_u32()
+    if vein.rt.string_utf16_len(ctx, str_id) != want_len {
+        return false
+    }
+    let want_bytes = ref_encode_well_formed_utf8(ref_units)
+    if !vein.rt.string_equals_bytes(ctx, str_id, want_bytes.view_of()) {
+        return false
+    }
+    let cps = vein.rt.build_utf16_checkpoints(want_bytes.view_of())
+    for idx in 0u32..want_len {
+        let got_cc = vein.rt.string_char_code_at(ctx, str_id, idx)
+        let want_cc = ref_char_code_at(ref_units, idx) ?? 0u16
+        if got_cc != vein.abi.box_f64(want_cc.to_f64()) {
+            return false
+        }
+        let got_cp = vein.rt.string_code_point_at(ctx, str_id, idx)
+        let want_cp = ref_code_point_at(ref_units, idx) ?? 0u32
+        if got_cp != vein.abi.box_f64(want_cp.to_f64()) {
+            return false
+        }
+        if want_bytes.len() >= 64 {
+            let p_fast = vein.rt.utf8_locate_code_unit(want_bytes.view_of(), want_len, cps.view_of(), idx)
+            let p_heap = vein.rt.string_locate_utf16(ctx, str_id, idx)
+            if p_fast != p_heap {
+                return false
+            }
+        }
+    }
+    // Out-of-bounds checks
+    if vein.rt.string_char_code_at(ctx, str_id, want_len).bits != vein.abi.CANON_NAN_BITS {
+        return false
+    }
+    if vein.rt.string_code_point_at(ctx, str_id, want_len).bits != vein.abi.VAL_UNDEFINED_BITS {
+        return false
+    }
+    true
+}
+
+test "UTF-8 USV-First Oracle: 3,200 multilingual trials under STRESS_MOVE_ALL (R07)" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(4096, 4096, 128, true))
+        defer vein.rt.destroy_vm(mut ctx)
+
+        verify.property(
+            verify.TrialOptions {
+                name: "utf8_usv_oracle_3200",
+                trials: 3200,
+                seed: 0x5645_494e_0001_0007,
+            },
+            |mut t| {
+                let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 3) else {
+                    return false
+                }
+                defer vein.rt.frame_leave(mut ctx, base)
+
+                let r_a = vein.abi.RootIdx { raw: base }
+                let r_b = vein.abi.RootIdx { raw: base + 1 }
+                let r_s = vein.abi.RootIdx { raw: base + 2 }
+
+                let raw_a = gen_multilingual_utf16(mut t, 48)
+                let raw_b = if t.pick(3) == 0 && raw_a.len() > 0 {
+                    // Share a prefix with `raw_a` to stress non-ASCII divergence boundaries.
+                    let pref = t.uint_span(0, raw_a.len())
+                    let out_b: Vec<u16> = Vec.with_capacity<u16>(pref + 8)
+                    for i in 0u64..pref {
+                        out_b.push(raw_a[i])
+                    }
+                    let tail = gen_multilingual_utf16(mut t, 8)
+                    for u in tail {
+                        out_b.push(u)
+                    }
+                    out_b
+                } else {
+                    gen_multilingual_utf16(mut t, 48)
+                }
+
+                let ref_a = ref_to_well_formed(raw_a.view_of())
+                let ref_b = ref_to_well_formed(raw_b.view_of())
+
+                let .Some(id_a) = vein.rt.alloc_string_from_utf16_units(mut ctx, raw_a.view_of()) else {
+                    return false
+                }
+                vein.rt.root_set(ctx, r_a, vein.abi.Val.from_obj(id_a))
+
+                let .Some(id_b) = vein.rt.alloc_string_from_utf16_units(mut ctx, raw_b.view_of()) else {
+                    return false
+                }
+                vein.rt.root_set(ctx, r_b, vein.abi.Val.from_obj(id_b))
+
+                let .Some(live_a) = vein.rt.root_get(ctx, r_a).as_obj() else {
+                    return false
+                }
+                let .Some(live_b) = vein.rt.root_get(ctx, r_b).as_obj() else {
+                    return false
+                }
+
+                if !verify_string_matches_ref(ctx, live_a, ref_a.view_of()) {
+                    return false
+                }
+                if !verify_string_matches_ref(ctx, live_b, ref_b.view_of()) {
+                    return false
+                }
+
+                // UTF-16 code unit lexicographical comparison + antisymmetry + reflexivity.
+                let want_cmp = ref_cmp_utf16(ref_a.view_of(), ref_b.view_of())
+                let got_cmp = vein.rt.string_cmp_utf16(ctx, live_a, live_b)
+                if got_cmp != want_cmp {
+                    return false
+                }
+                let rev_want = ref_cmp_utf16(ref_b.view_of(), ref_a.view_of())
+                if vein.rt.string_cmp_utf16(ctx, live_b, live_a) != rev_want {
+                    return false
+                }
+                if vein.rt.string_cmp_utf16(ctx, live_a, live_a) != .Equal {
+                    return false
+                }
+
+                // Random slice interval (including negative, inverted, and surrogate-splitting indices).
+                let len_i = ref_a.len().to_i64()
+                let s_idx = t.int_span(0i64 - len_i - 4i64, len_i + 4i64)
+                let e_idx = t.int_span(0i64 - len_i - 4i64, len_i + 4i64)
+                let ref_slice = ref_slice_well_formed(ref_a.view_of(), s_idx, e_idx)
+
+                let .Some(slice_id) = vein.rt.string_slice_utf16(mut ctx, r_a, s_idx, e_idx) else {
+                    return false
+                }
+                vein.rt.root_set(ctx, r_s, vein.abi.Val.from_obj(slice_id))
+                let .Some(live_slice) = vein.rt.root_get(ctx, r_s).as_obj() else {
+                    return false
+                }
+                verify_string_matches_ref(ctx, live_slice, ref_slice.view_of())
+            },
+        )
+        assert vein.rt.moved_objects_count(ctx) > 3000
+    }
+}
+
+@derive(Eq, Show)
+priv struct DiffPureInput {
+    pub units: Vec<u16>
+    pub probe_idx: u32
+}
+
+@derive(Eq, Show)
+priv struct DiffPureOutput {
+    pub utf16_len: u32
+    pub utf8_bytes: Vec<u8>
+    pub located_in_mid: Option<bool>
+}
+
+test "UTF-8 USV-First Differential verify.compare: normalization & 64B checkpoints vs pure Vec<u16> model (R07)" {
+    verify.compare<DiffPureInput, DiffPureOutput>(
+        verify.TrialOptions {
+            name: "utf8_diff_compare",
+            trials: 1000,
+            seed: 0x5645_494e_0001_0008,
+        },
+        |mut t| {
+            let units = gen_multilingual_utf16(mut t, 64)
+            let p = t.uint_span(0, units.len() + 2).to_u32()
+            DiffPureInput { units, probe_idx: p }
+        },
+        |inp| {
+            let (utf8, u16_len) = vein.rt.normalize_utf16_units_to_utf8(inp.units.view_of())
+            let cps = vein.rt.build_utf16_checkpoints(utf8.view_of())
+            let located = if vein.rt.utf8_locate_code_unit(utf8.view_of(), u16_len, cps.view_of(), inp.probe_idx) is .Some(pos) {
+                Option<bool>.Some(pos.in_surrogate_mid)
+            } else {
+                Option<bool>.None
+            }
+            DiffPureOutput { utf16_len: u16_len, utf8_bytes: utf8, located_in_mid: located }
+        },
+        |inp| {
+            let ref_u16 = ref_to_well_formed(inp.units.view_of())
+            let ref_utf8 = ref_encode_well_formed_utf8(ref_u16.view_of())
+            let located = if inp.probe_idx.to_u64() >= ref_u16.len() {
+                Option<bool>.None
+            } else {
+                let u = ref_u16[inp.probe_idx.to_u64()]
+                Option<bool>.Some(u >= 0xdc00 && u <= 0xdfff)
+            }
+            DiffPureOutput {
+                utf16_len: ref_u16.len().to_u32(),
+                utf8_bytes: ref_utf8,
+                located_in_mid: located,
+            }
+        },
+    )
+}
+
+test "R07 discriminating regressions: surrogate cursor, slice, UTF-16 order, WTF-8, 64B checkpoints" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(2048, 2048, 64, true))
+        defer vein.rt.destroy_vm(mut ctx)
+
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 6) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+
+        let r0 = vein.abi.RootIdx { raw: base }
+        let r1 = vein.abi.RootIdx { raw: base + 1 }
+        let r2 = vein.abi.RootIdx { raw: base + 2 }
+
+        // "😀" (0xD83D 0xDE00) < "\uE000" (0xE000) in UTF-16 code unit order.
+        let .Some(emoji_id) = vein.rt.alloc_string_from_utf16_units(mut ctx, [0xd83du16, 0xde00u16]) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r0, vein.abi.Val.from_obj(emoji_id))
+
+        let .Some(pua_id) = vein.rt.alloc_string_from_utf16_units(mut ctx, [0xe000u16]) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r1, vein.abi.Val.from_obj(pua_id))
+
+        let live_emoji = vein.rt.root_get(ctx, r0).as_obj() ?? vein.abi.ObjId.null()
+        let live_pua = vein.rt.root_get(ctx, r1).as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.string_cmp_utf16(ctx, live_emoji, live_pua) == .Less
+        assert vein.rt.string_cmp_utf16(ctx, live_pua, live_emoji) == .Greater
+
+        // "😀x": charCodeAt(0/1/2/3) -> 55357 / 56832 / 120 / NaN; codePointAt(0/1/2/3) -> 128512 / 56832 / 120 / undef.
+        let .Some(ex_id) = vein.rt.alloc_usv_string(mut ctx, b"\xf0\x9f\x98\x80x") else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r2, vein.abi.Val.from_obj(ex_id))
+        let live_ex = vein.rt.root_get(ctx, r2).as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.string_utf16_len(ctx, live_ex) == 3
+        assert vein.rt.string_char_code_at(ctx, live_ex, 0) == vein.abi.box_f64(55357.0)
+        assert vein.rt.string_char_code_at(ctx, live_ex, 1) == vein.abi.box_f64(56832.0)
+        assert vein.rt.string_char_code_at(ctx, live_ex, 2) == vein.abi.box_f64(120.0)
+        assert vein.rt.string_char_code_at(ctx, live_ex, 3).bits == vein.abi.CANON_NAN_BITS
+        assert vein.rt.string_code_point_at(ctx, live_ex, 0) == vein.abi.box_f64(128512.0)
+        assert vein.rt.string_code_point_at(ctx, live_ex, 1) == vein.abi.box_f64(56832.0)
+        assert vein.rt.string_code_point_at(ctx, live_ex, 2) == vein.abi.box_f64(120.0)
+        assert vein.rt.string_code_point_at(ctx, live_ex, 3).bits == vein.abi.VAL_UNDEFINED_BITS
+
+        // Half-surrogate slices: "😀x".slice(1, 3) == "\uFFFDx", "😀".slice(0, 1) == "\uFFFD", "😀".slice(1, 1) == "".
+        let .Some(s1) = vein.rt.string_slice_utf16(mut ctx, r2, 1, 3) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, s1, b"\xef\xbf\xbdx")
+        assert vein.rt.string_utf16_len(ctx, s1) == 2
+
+        let .Some(s2) = vein.rt.string_slice_utf16(mut ctx, r0, 0, 1) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, s2, b"\xef\xbf\xbd")
+        assert vein.rt.string_utf16_len(ctx, s2) == 1
+
+        let .Some(s3) = vein.rt.string_slice_utf16(mut ctx, r0, 1, 2) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, s3, b"\xef\xbf\xbd")
+
+        let .Some(s4) = vein.rt.string_slice_utf16(mut ctx, r0, 1, 1) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_utf16_len(ctx, s4) == 0
+        assert vein.rt.string_equals_bytes(ctx, s4, b"")
+
+        // Negative & extreme i64.MIN slice bounds.
+        let .Some(s5) = vein.rt.string_slice_utf16(mut ctx, r2, -2, 100) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, s5, b"\xef\xbf\xbdx")
+
+        let .Some(s6) = vein.rt.string_slice_utf16(mut ctx, r2, std.i64.MIN, 1) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, s6, b"\xef\xbf\xbd")
+
+        // "😀😁".slice(1, 3) == "\uFFFD\uFFFD".
+        let .Some(two_emoji) = vein.rt.alloc_string_from_utf16_units(mut ctx, [0xd83du16, 0xde00u16, 0xd83du16, 0xde01u16]) else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r1, vein.abi.Val.from_obj(two_emoji))
+        let .Some(s7) = vein.rt.string_slice_utf16(mut ctx, r1, 1, 3) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, s7, b"\xef\xbf\xbd\xef\xbf\xbd")
+        assert vein.rt.string_utf16_len(ctx, s7) == 2
+
+        // Lone surrogate & WTF-8 normalization.
+        let .Some(lone_u16) = vein.rt.alloc_string_from_utf16_units(mut ctx, [0xd800u16]) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, lone_u16, b"\xef\xbf\xbd")
+
+        let .Some(wtf_lone) = vein.rt.alloc_usv_string(mut ctx, [0xedu8, 0xa0u8, 0x80u8]) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, wtf_lone, b"\xef\xbf\xbd")
+
+        let .Some(wtf_pair) = vein.rt.alloc_usv_string(mut ctx, [0xedu8, 0xa0u8, 0xbdu8, 0xedu8, 0xb8u8, 0x80u8]) else {
+            assert false
+            return
+        }
+        assert vein.rt.string_equals_bytes(ctx, wtf_pair, b"\xf0\x9f\x98\x80")
+        assert vein.rt.string_utf16_len(ctx, wtf_pair) == 2
+
+        // 64B checkpoint block-boundary straddling with 4-byte emoji at bytes 61, 62, 63, 64.
+        for pad in 61u64..65u64 {
+            let buf: Vec<u8> = []
+            for _ in 0u64..pad {
+                buf.push('a')
+            }
+            buf.push(0xf0)
+            buf.push(0x9f)
+            buf.push(0x98)
+            buf.push(0x80)
+            for _ in 0u64..70u64 {
+                buf.push(0xe4)
+                buf.push(0xb8)
+                buf.push(0xad)
+            }
+            let .Some(long_id) = vein.rt.alloc_usv_string(mut ctx, buf.view_of()) else {
+                assert false
+                return
+            }
+            let u16_len = vein.rt.string_utf16_len(ctx, long_id)
+            let cps = vein.rt.build_utf16_checkpoints(buf.view_of())
+            assert cps.len() >= 4
+            for idx in 0u32..u16_len {
+                let p_cp = vein.rt.utf8_locate_code_unit(buf.view_of(), u16_len, cps.view_of(), idx)
+                let p_live = vein.rt.string_locate_utf16(ctx, long_id, idx)
+                assert p_cp == p_live
+            }
+        }
+    }
+}
+
+priv fn assert_json_syntax_err(mut ctx: vein.abi.VmCtx, raw: [u8]) needs { vein.rt.SysMem, std.Unsafe, std.test.Asserts } {
+    vein.rt.clear_error(mut ctx)
+    let top_before = ctx.roots_top
+    let res = vein.rt.parse_json_utf8(mut ctx, raw)
+    assert res is .None
+    assert ctx.exc_has == 1
+    assert ctx.last_err_kind == vein.rt.ERR_SYNTAX_JSON
+    assert ctx.roots_top == top_before
+    vein.rt.clear_error(mut ctx)
+}
+
+test "R08 JSON single-doc, RFC 8259 numbers, surrogates, source-order dup keys, __proto__, depth 512/513" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(16384, 8192, 64, true))
+        defer vein.rt.destroy_vm(mut ctx)
+
+        // Single-document strictness: reject empty, whitespace-only, and trailing garbage.
+        assert_json_syntax_err(mut ctx, b"")
+        assert_json_syntax_err(mut ctx, b"   \t\r\n  ")
+        assert_json_syntax_err(mut ctx, b"\"x\"{}")
+        assert_json_syntax_err(mut ctx, b"1 2")
+        assert_json_syntax_err(mut ctx, b"{}[]")
+        assert_json_syntax_err(mut ctx, b"true false")
+        assert_json_syntax_err(mut ctx, b"123,")
+
+        // Strict RFC 8259 number syntax & whitespace/control rejections.
+        assert_json_syntax_err(mut ctx, b"+1")
+        assert_json_syntax_err(mut ctx, b"01")
+        assert_json_syntax_err(mut ctx, b"-01")
+        assert_json_syntax_err(mut ctx, b"1.")
+        assert_json_syntax_err(mut ctx, b".5")
+        assert_json_syntax_err(mut ctx, b"NaN")
+        assert_json_syntax_err(mut ctx, b"Infinity")
+        assert_json_syntax_err(mut ctx, b"-Infinity")
+        assert_json_syntax_err(mut ctx, b"1e")
+        assert_json_syntax_err(mut ctx, b"1e+")
+        assert_json_syntax_err(mut ctx, b"[1,]")
+        assert_json_syntax_err(mut ctx, b"{\"a\":1,}")
+        assert_json_syntax_err(mut ctx, b"\"raw\nnewline\"")
+        assert_json_syntax_err(mut ctx, b"\xef\xbb\xbf{}")
+        assert_json_syntax_err(mut ctx, b"\x0c1")
+
+        // Overflowing exponents -> ±Infinity; -0 / -0.0 / -1e-400 preserve -0.0 sign bit.
+        let .Some(pos_inf) = vein.rt.parse_json_utf8(mut ctx, b"1e400") else {
+            assert false
+            return
+        }
+        assert pos_inf.bits == 0x7ff0_0000_0000_0000
+
+        let .Some(neg_inf) = vein.rt.parse_json_utf8(mut ctx, b"-1e400") else {
+            assert false
+            return
+        }
+        assert neg_inf.bits == 0xfff0_0000_0000_0000
+
+        let .Some(neg_zero_a) = vein.rt.parse_json_utf8(mut ctx, b"-0") else {
+            assert false
+            return
+        }
+        assert neg_zero_a.bits == 0x8000_0000_0000_0000
+
+        let .Some(neg_zero_b) = vein.rt.parse_json_utf8(mut ctx, b"-0.0") else {
+            assert false
+            return
+        }
+        assert neg_zero_b.bits == 0x8000_0000_0000_0000
+
+        let .Some(neg_zero_c) = vein.rt.parse_json_utf8(mut ctx, b"-1e-400") else {
+            assert false
+            return
+        }
+        assert neg_zero_c.bits == 0x8000_0000_0000_0000
+
+        let .Some(pos_zero) = vein.rt.parse_json_utf8(mut ctx, b"0") else {
+            assert false
+            return
+        }
+        assert pos_zero.bits == 0x0000_0000_0000_0000
+
+        // Surrogate pair merge & lone surrogate USV normalization.
+        let .Some(s_pair_val) = vein.rt.parse_json_utf8(mut ctx, b"\"\\uD83D\\uDE00\"") else {
+            assert false
+            return
+        }
+        let s_pair_id = s_pair_val.as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.string_equals_bytes(ctx, s_pair_id, b"\xf0\x9f\x98\x80")
+        assert vein.rt.string_utf16_len(ctx, s_pair_id) == 2
+
+        let .Some(s_lone_val) = vein.rt.parse_json_utf8(mut ctx, b"\"a\\uD800b\"") else {
+            assert false
+            return
+        }
+        let s_lone_id = s_lone_val.as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.string_equals_bytes(ctx, s_lone_id, b"a\xef\xbf\xbdb")
+        assert vein.rt.string_utf16_len(ctx, s_lone_id) == 3
+
+        let .Some(s_rev_val) = vein.rt.parse_json_utf8(mut ctx, b"\"\\uDC00\\uD800\"") else {
+            assert false
+            return
+        }
+        let s_rev_id = s_rev_val.as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.string_equals_bytes(ctx, s_rev_id, b"\xef\xbf\xbd\xef\xbf\xbd")
+
+        // Duplicate keys preserve first-seen source order and overwrite value.
+        let .Some(dup_val) = vein.rt.parse_json_utf8(mut ctx, b"{\"b\":1,\"a\":2,\"\\u0062\":3}") else {
+            assert false
+            return
+        }
+        let dup_id = dup_val.as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.is_json_object(ctx, dup_id)
+        assert vein.rt.json_object_len(ctx, dup_id) == 2
+        let k0 = vein.rt.json_object_key_at(ctx, dup_id, 0) ?? vein.abi.ObjId.null()
+        let k1 = vein.rt.json_object_key_at(ctx, dup_id, 1) ?? vein.abi.ObjId.null()
+        assert vein.rt.string_equals_bytes(ctx, k0, b"b")
+        assert vein.rt.string_equals_bytes(ctx, k1, b"a")
+        assert vein.rt.json_object_val_at(ctx, dup_id, 0) == vein.abi.box_f64(3.0)
+        assert vein.rt.json_object_val_at(ctx, dup_id, 1) == vein.abi.box_f64(2.0)
+
+        // "__proto__" is stored strictly as a normal own data key without mutating prototype.
+        let .Some(proto_val) = vein.rt.parse_json_utf8(mut ctx, b"{\"__proto__\":123,\"ok\":true}") else {
+            assert false
+            return
+        }
+        let proto_id = proto_val.as_obj() ?? vein.abi.ObjId.null()
+        let proto_hdr = vein.rt.raw_read_header(ctx.heap_base, proto_id)
+        assert vein.abi.unpack_lo_u32(proto_hdr.meta_word) == 0
+        assert vein.rt.json_object_len(ctx, proto_id) == 2
+        assert vein.rt.json_object_get_bytes(ctx, proto_id, b"__proto__") == .Some(vein.abi.box_f64(123.0))
+        assert vein.rt.json_object_get_bytes(ctx, proto_id, b"ok") == .Some(vein.abi.Val.bool_val(true))
+
+        // Nesting depth boundaries: 128 (Cursor fast path), 129 (Doc deep path), 512 (exact limit) pass; 513 -> ERR_RANGE_STACK.
+        let depths_ok: Vec<u64> = [128, 129, 512]
+        for d in depths_ok {
+            let arr_src: Vec<u8> = []
+            for _ in 0u64..d {
+                arr_src.push('[')
+            }
+            arr_src.push('1')
+            for _ in 0u64..d {
+                arr_src.push(']')
+            }
+            let .Some(deep_arr) = vein.rt.parse_json_utf8(mut ctx, arr_src.view_of()) else {
+                assert false
+                return
+            }
+            // Walk down all `d` nested single-element arrays and confirm inner `1`.
+            let cur = deep_arr
+            for _ in 0u64..d {
+                let cid = cur.as_obj() ?? vein.abi.ObjId.null()
+                assert vein.rt.array_len(ctx, cid) == 1
+                cur = vein.rt.array_get(ctx, cid, 0)
+            }
+            assert cur == vein.abi.box_f64(1.0)
+        }
+
+        // Depth 130 object with duplicate keys and overflowing number exercises deep Doc object path.
+        let deep_obj_src: Vec<u8> = []
+        for _ in 0u64..130u64 {
+            deep_obj_src.push_str("{\"k\":")
+        }
+        deep_obj_src.push_str("{\"b\":1,\"a\":1e400,\"b\":-0}")
+        for _ in 0u64..130u64 {
+            deep_obj_src.push('}')
+        }
+        let .Some(deep_obj) = vein.rt.parse_json_utf8(mut ctx, deep_obj_src.view_of()) else {
+            assert false
+            return
+        }
+        let cur_o = deep_obj
+        for _ in 0u64..130u64 {
+            let oid = cur_o.as_obj() ?? vein.abi.ObjId.null()
+            cur_o = vein.rt.json_object_get_bytes(ctx, oid, b"k") ?? vein.abi.Val.undefined()
+        }
+        let leaf_id = cur_o.as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.json_object_len(ctx, leaf_id) == 2
+        assert vein.rt.json_object_val_at(ctx, leaf_id, 0).bits == 0x8000_0000_0000_0000
+        assert vein.rt.json_object_val_at(ctx, leaf_id, 1).bits == 0x7ff0_0000_0000_0000
+
+        // Depth 512 nested object exercises gc_stack promotion into LOS (`512 * 3 = 1536` slots) under STRESS_MOVE_ALL.
+        let obj_512: Vec<u8> = []
+        for _ in 0u64..512u64 {
+            obj_512.push_str("{\"k\":")
+        }
+        obj_512.push_str("42")
+        for _ in 0u64..512u64 {
+            obj_512.push('}')
+        }
+        let .Some(deep_obj_512) = vein.rt.parse_json_utf8(mut ctx, obj_512.view_of()) else {
+            assert false
+            return
+        }
+        let cur_512 = deep_obj_512
+        for _ in 0u64..512u64 {
+            let oid = cur_512.as_obj() ?? vein.abi.ObjId.null()
+            cur_512 = vein.rt.json_object_get_bytes(ctx, oid, b"k") ?? vein.abi.Val.undefined()
+        }
+        assert cur_512 == vein.abi.box_f64(42.0)
+
+        // Deep (> 128) valid container with trailing garbage still fails as ERR_SYNTAX_JSON.
+        let deep_trailing: Vec<u8> = []
+        for _ in 0u64..135u64 {
+            deep_trailing.push('[')
+        }
+        for _ in 0u64..135u64 {
+            deep_trailing.push(']')
+        }
+        deep_trailing.push_str("{}")
+        assert_json_syntax_err(mut ctx, deep_trailing.view_of())
+
+        // Depth 513 array & object MUST fail with ERR_RANGE_STACK (`RangeError`).
+        let arr_513: Vec<u8> = []
+        for _ in 0u64..513u64 {
+            arr_513.push('[')
+        }
+        for _ in 0u64..513u64 {
+            arr_513.push(']')
+        }
+        assert vein.rt.parse_json_utf8(mut ctx, arr_513.view_of()) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_RANGE_STACK
+        vein.rt.clear_error(mut ctx)
+
+        let obj_513: Vec<u8> = []
+        for _ in 0u64..513u64 {
+            obj_513.push_str("{\"a\":")
+        }
+        obj_513.push('0')
+        for _ in 0u64..513u64 {
+            obj_513.push('}')
+        }
+        assert vein.rt.parse_json_utf8(mut ctx, obj_513.view_of()) is .None
+        assert ctx.exc_has == 1 && ctx.last_err_kind == vein.abi.ERR_RANGE_STACK
+        vein.rt.clear_error(mut ctx)
+
+        // parse_json_string_root under STRESS_MOVE_ALL.
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 1) else {
+            assert false
+            return
+        }
+        let r_src = vein.abi.RootIdx { raw: base }
+        let .Some(js_str) = vein.rt.alloc_usv_string(mut ctx, b"{\"z\":[true,null,-0,\"\\uD83D\\uDE00\"]}") else {
+            assert false
+            return
+        }
+        vein.rt.root_set(ctx, r_src, vein.abi.Val.from_obj(js_str))
+        let .Some(parsed) = vein.rt.parse_json_string_root(mut ctx, r_src) else {
+            assert false
+            return
+        }
+        let root_obj = parsed.as_obj() ?? vein.abi.ObjId.null()
+        let arr_v = vein.rt.json_object_get_bytes(ctx, root_obj, b"z") ?? vein.abi.Val.undefined()
+        let arr_id = arr_v.as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.array_len(ctx, arr_id) == 4
+        assert vein.rt.array_get(ctx, arr_id, 0) == vein.abi.Val.bool_val(true)
+        assert vein.rt.array_get(ctx, arr_id, 1) == vein.abi.Val.null()
+        assert vein.rt.array_get(ctx, arr_id, 2).bits == 0x8000_0000_0000_0000
+        let em_id = vein.rt.array_get(ctx, arr_id, 3).as_obj() ?? vein.abi.ObjId.null()
+        assert vein.rt.string_equals_bytes(ctx, em_id, b"\xf0\x9f\x98\x80")
+        vein.rt.frame_leave(mut ctx, base)
+        assert ctx.roots_top == 0
+    }
+}
+
+/// Independent reference AST for differential randomized JSON property testing.
+priv enum RefJson {
+    Null
+    Bool(bool)
+    NumBits(u64)
+    StrUtf8(Vec<u8>)
+    Arr(Vec<u64>)
+    Obj {
+        keys: Vec<Vec<u8>>
+        vals: Vec<u64>
+    }
+}
+
+priv struct RefJsonArena {
+    pub nodes: Vec<RefJson>
+}
+
+priv fn push_json_escaped_str(mut out: Vec<u8>, key_bytes: [u8]) {
+    out.push('"')
+    for b in key_bytes {
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else {
+            out.push(b)
+        }
+    }
+    out.push('"')
+}
+
+/// Generates a random nested JSON document (bounded depth) and emits both raw JSON bytes
+/// and its independent source-order deduplicated `RefJsonArena`.
+priv fn gen_ref_json_node(
+    mut t: std.Tape,
+    mut arena: RefJsonArena,
+    mut out: Vec<u8>,
+    depth: u64,
+) -> u64 {
+    let kind = if depth >= 4 {
+        t.pick(4)
+    } else {
+        t.pick(6)
+    }
+    if kind == 0 {
+        out.push_str("null")
+        let idx = arena.nodes.len()
+        arena.nodes.push(.Null)
+        return idx
+    }
+    if kind == 1 {
+        let b = t.bool()
+        out.push_str(if b { "true" } else { "false" })
+        let idx = arena.nodes.len()
+        arena.nodes.push(.Bool(b))
+        return idx
+    }
+    if kind == 2 {
+        let choice = t.pick(5)
+        let bits: u64 = if choice == 0 {
+            out.push_str("-0")
+            0x8000_0000_0000_0000
+        } else if choice == 1 {
+            out.push_str("1e400")
+            0x7ff0_0000_0000_0000
+        } else if choice == 2 {
+            out.push_str("-1e400")
+            0xfff0_0000_0000_0000
+        } else {
+            let n = t.int_span(-100000, 100000)
+            out.push_i64(n)
+            vein.abi.box_f64(n.to_f64()).bits
+        }
+        let idx = arena.nodes.len()
+        arena.nodes.push(.NumBits(bits))
+        return idx
+    }
+    if kind == 3 {
+        let choice = t.pick(4)
+        let expected: Vec<u8> = []
+        if choice == 0 {
+            out.push_str("\"hello\"")
+            expected.push_str("hello")
+        } else if choice == 1 {
+            out.push_str("\"\\uD83D\\uDE00\"")
+            expected.push(0xf0)
+            expected.push(0x9f)
+            expected.push(0x98)
+            expected.push(0x80)
+        } else if choice == 2 {
+            out.push_str("\"a\\uD800b\"")
+            expected.push('a')
+            expected.push(0xef)
+            expected.push(0xbf)
+            expected.push(0xbd)
+            expected.push('b')
+        } else {
+            out.push_str("\"中\\n文\"")
+            expected.push(0xe4)
+            expected.push(0xb8)
+            expected.push(0xad)
+            expected.push(0x0a)
+            expected.push(0xe6)
+            expected.push(0x96)
+            expected.push(0x87)
+        }
+        let idx = arena.nodes.len()
+        arena.nodes.push(.StrUtf8(expected))
+        return idx
+    }
+    if kind == 4 {
+        let len = t.uint_span(0, 6)
+        out.push('[')
+        let elems: Vec<u64> = []
+        for i in 0u64..len {
+            if i > 0 {
+                out.push(',')
+            }
+            let cid = gen_ref_json_node(mut t, mut arena, mut out, depth + 1)
+            elems.push(cid)
+        }
+        out.push(']')
+        let idx = arena.nodes.len()
+        arena.nodes.push(.Arr(elems))
+        return idx
+    }
+
+    // Object with potential duplicate keys and "__proto__"
+    let len = t.uint_span(0, 7)
+    out.push('{')
+    let keys: Vec<Vec<u8>> = []
+    let vals: Vec<u64> = []
+    for i in 0u64..len {
+        if i > 0 {
+            out.push(',')
+        }
+        let key_choice = t.pick(5)
+        let kbytes: Vec<u8> = []
+        if key_choice == 0 {
+            kbytes.push_str("a")
+        } else if key_choice == 1 {
+            kbytes.push_str("b")
+        } else if key_choice == 2 {
+            kbytes.push_str("__proto__")
+        } else if key_choice == 3 {
+            kbytes.push_str("k")
+            kbytes.push_i64(t.int_span(0, 3))
+        } else {
+            kbytes.push(0xf0)
+            kbytes.push(0x9f)
+            kbytes.push(0x98)
+            kbytes.push(0x80)
+        }
+        push_json_escaped_str(mut out, kbytes.view_of())
+        out.push(':')
+        let cid = gen_ref_json_node(mut t, mut arena, mut out, depth + 1)
+
+        // Maintain first-seen source order with last-write-wins value.
+        let found: Option<u64> = .None
+        for j in 0u64..keys.len() {
+            if keys[j] == kbytes {
+                found = .Some(j)
+                break
+            }
+        }
+        if found is .Some(pos) {
+            vals[pos] = cid
+        } else {
+            keys.push(kbytes)
+            vals.push(cid)
+        }
+    }
+    out.push('}')
+    let idx = arena.nodes.len()
+    arena.nodes.push(.Obj { keys, vals })
+    idx
+}
+
+priv fn check_json_iso(
+    ctx: vein.abi.VmCtx,
+    arena: RefJsonArena,
+    root_node: u64,
+    root_val: vein.abi.Val,
+) -> bool needs { std.Unsafe } {
+    let work: Vec<(u64, vein.abi.Val)> = [(root_node, root_val)]
+    while work.len() > 0 {
+        let last = work.len() - 1
+        let (nid, val) = work[last]
+        work.truncate(last)
+        match arena.nodes[nid] {
+            .Null => {
+                if val.bits != vein.abi.VAL_NULL_BITS {
+                    return false
+                }
+            }
+            .Bool(b) => {
+                if val.bits != vein.abi.Val.bool_val(b).bits {
+                    return false
+                }
+            }
+            .NumBits(bits) => {
+                if val.bits != bits {
+                    return false
+                }
+            }
+            .StrUtf8(want_bytes) => {
+                let .Some(sid) = val.as_obj() else {
+                    return false
+                }
+                if !vein.rt.string_equals_bytes(ctx, sid, want_bytes.view_of()) {
+                    return false
+                }
+            }
+            .Arr(elems) => {
+                let .Some(aid) = val.as_obj() else {
+                    return false
+                }
+                if vein.rt.array_len(ctx, aid).to_u64() != elems.len() {
+                    return false
+                }
+                for i in 0u64..elems.len() {
+                    work.push((elems[i], vein.rt.array_get(ctx, aid, i.to_u32())))
+                }
+            }
+            .Obj { keys, vals } => {
+                let .Some(oid) = val.as_obj() else {
+                    return false
+                }
+                if !vein.rt.is_json_object(ctx, oid) {
+                    return false
+                }
+                if vein.rt.json_object_len(ctx, oid).to_u64() != keys.len() {
+                    return false
+                }
+                for i in 0u64..keys.len() {
+                    let .Some(kid) = vein.rt.json_object_key_at(ctx, oid, i.to_u32()) else {
+                        return false
+                    }
+                    if !vein.rt.string_equals_bytes(ctx, kid, keys[i].view_of()) {
+                        return false
+                    }
+                    work.push((vals[i], vein.rt.json_object_val_at(ctx, oid, i.to_u32())))
+                }
+            }
+        }
+    }
+    true
+}
+
+test "R08 randomized nested JSON Oracle under GC_FLAG_STRESS_MOVE_ALL | GC_FLAG_POISON_FREE" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(4096, 8192, 64, true))
+        defer vein.rt.destroy_vm(mut ctx)
+
+        verify.property(
+            verify.TrialOptions {
+                name: "json_nested_stress_oracle",
+                trials: 400,
+                seed: 0x5645_494e_0001_0009,
+            },
+            |mut t| {
+                let arena = RefJsonArena { nodes: [] }
+                let json_bytes: Vec<u8> = []
+                let root_idx = gen_ref_json_node(mut t, mut arena, mut json_bytes, 0)
+                let top_before = ctx.roots_top
+                let .Some(parsed) = vein.rt.parse_json_utf8(mut ctx, json_bytes.view_of()) else {
+                    return false
+                }
+                if ctx.exc_has != 0 || ctx.roots_top != top_before {
+                    return false
+                }
+                check_json_iso(ctx, arena, root_idx, parsed)
+            },
+        )
+        assert vein.rt.moved_objects_count(ctx) > 500
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum TextOracleMutant {
+    Clean
+    Utf8ByteOrderInsteadOfUtf16
+    SkipHalfSurrogateReplacement
+}
+
+priv fn run_text_oracle_trial(
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    mutant: TextOracleMutant,
+) -> verify.Check needs { vein.rt.SysMem, std.Unsafe } {
+    let ctx = vein.abi.VmCtx.zeroed()
+    if !vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(1024, 1024, 32, true)) {
+        return verify.Check.fail("init", .Custom("vm_init_failed"), "init_vm failed")
+    }
+    defer vein.rt.destroy_vm(mut ctx)
+
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 3) else {
+        return verify.Check.fail("frame", .Custom("frame_enter_failed"), "frame_enter failed")
+    }
+    defer vein.rt.frame_leave(mut ctx, base)
+
+    let r_a = vein.abi.RootIdx { raw: base }
+    let r_b = vein.abi.RootIdx { raw: base + 1 }
+
+    let raw_a = gen_multilingual_utf16(mut t, 24)
+    let raw_b = gen_multilingual_utf16(mut t, 24)
+    let ref_a = ref_to_well_formed(raw_a.view_of())
+    let ref_b = ref_to_well_formed(raw_b.view_of())
+
+    let .Some(id_a) = vein.rt.alloc_string_from_utf16_units(mut ctx, raw_a.view_of()) else {
+        return verify.Check.fail("alloc", .Custom("alloc_failed"), "alloc A failed")
+    }
+    vein.rt.root_set(ctx, r_a, vein.abi.Val.from_obj(id_a))
+    let .Some(id_b) = vein.rt.alloc_string_from_utf16_units(mut ctx, raw_b.view_of()) else {
+        return verify.Check.fail("alloc", .Custom("alloc_failed"), "alloc B failed")
+    }
+    vein.rt.root_set(ctx, r_b, vein.abi.Val.from_obj(id_b))
+
+    let live_a = vein.rt.root_get(ctx, r_a).as_obj() ?? vein.abi.ObjId.null()
+    let live_b = vein.rt.root_get(ctx, r_b).as_obj() ?? vein.abi.ObjId.null()
+
+    let want_cmp = ref_cmp_utf16(ref_a.view_of(), ref_b.view_of())
+    let got_cmp = if mutant == .Utf8ByteOrderInsteadOfUtf16 {
+        let ba = vein.rt.string_copy_utf8(ctx, live_a)
+        let bb = vein.rt.string_copy_utf8(ctx, live_b)
+        let m = if ba.len() < bb.len() { ba.len() } else { bb.len() }
+        let ord = Ordering.Equal
+        for i in 0u64..m {
+            if ba[i] < bb[i] {
+                ord = .Less
+                break
+            }
+            if ba[i] > bb[i] {
+                ord = .Greater
+                break
+            }
+        }
+        if ord == .Equal {
+            if ba.len() < bb.len() {
+                ord = .Less
+            } else if ba.len() > bb.len() {
+                ord = .Greater
+            }
+        }
+        ord
+    } else {
+        vein.rt.string_cmp_utf16(ctx, live_a, live_b)
+    }
+    if got_cmp != want_cmp {
+        return verify.Check.fail("utf16_cmp", .Custom("utf16_order_mismatch"), "UTF-16 order diverged")
+    }
+
+    let len_i = ref_a.len().to_i64()
+    let s = t.int_span(0, len_i)
+    let e = t.int_span(s, len_i)
+    let ref_slice = ref_slice_well_formed(ref_a.view_of(), s, e)
+    let .Some(slice_id) = vein.rt.string_slice_utf16(mut ctx, r_a, s, e) else {
+        return verify.Check.fail("slice", .Custom("slice_alloc_failed"), "slice failed")
+    }
+    let got_bytes = vein.rt.string_copy_utf8(ctx, slice_id)
+    if mutant == .SkipHalfSurrogateReplacement && s < e {
+        let live_a2 = vein.rt.root_get(ctx, r_a).as_obj() ?? vein.abi.ObjId.null()
+        if vein.rt.string_locate_utf16(ctx, live_a2, s.to_u32()) is .Some(sp) && sp.in_surrogate_mid {
+            if got_bytes.len() >= 3 && got_bytes[0] == 0xef && got_bytes[1] == 0xbf && got_bytes[2] == 0xbd {
+                return verify.Check.fail("slice_surrogate", .Custom("missing_fffd_replacement"), "dropped leading U+FFFD")
+            }
+        }
+    }
+    let want_bytes = ref_encode_well_formed_utf8(ref_slice.view_of())
+    if got_bytes != want_bytes {
+        return verify.Check.fail("slice_surrogate", .Custom("slice_bytes_mismatch"), "slice UTF-8 bytes diverged")
+    }
+    if ref_a.len() > 0 && ref_a[0] >= 0xd800 && ref_a[0] <= 0xdbff {
+        rt.reachable("supplementary_lead")
+    }
+    if ref_b.len() > 0 && ref_b[0] >= 0xe000 {
+        rt.reachable("high_bmp_lead")
+    }
+    .Pass
+}
+
+test "R07 Oracle mutation calibration (verify.breaks + ReachTracker)" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let reach = verify.ReachTracker.new()
+        reach.expect(.Reachable, "supplementary_lead")
+        reach.expect(.Reachable, "high_bmp_lead")
+        let clean_opts = verify.CampaignOptions {
+            trials: 200,
+            seed: 0x5645_494e_0001_000a,
+            shrink_replays: 64,
+        }
+        let clean = verify.simulate_with(
+            "r07_text_clean",
+            clean_opts,
+            mut reach,
+            { mut t: std.Tape, mut r: verify.ReachTracker =>
+                run_text_oracle_trial(mut t, mut r, .Clean)
+            },
+        )
+        clean.assert_ok()
+        reach.assert_all()
+
+        let m1 = verify.simulate(
+            "r07_mut_utf8_order",
+            clean_opts,
+            { mut t: std.Tape, mut r: verify.ReachTracker =>
+                run_text_oracle_trial(mut t, mut r, .Utf8ByteOrderInsteadOfUtf16)
+            },
+        )
+        let m2 = verify.simulate(
+            "r07_mut_drop_fffd",
+            clean_opts,
+            { mut t: std.Tape, mut r: verify.ReachTracker =>
+                run_text_oracle_trial(mut t, mut r, .SkipHalfSurrogateReplacement)
+            },
+        )
+        verify.assert_all_break([
+            verify.breaks("utf8_byte_order", m1, verify.BreakOptions {
+                op: .Some("utf16_cmp"),
+                kind: .Some(.Custom("utf16_order_mismatch")),
+            }),
+            verify.breaks("drop_half_surrogate_fffd", m2, verify.BreakOptions {
+                op: .Some("slice_surrogate"),
+                kind: .Some(.Custom("missing_fffd_replacement")),
+            }),
+        ])
+    }
+}
