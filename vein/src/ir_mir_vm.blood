@@ -25,6 +25,8 @@ priv enum VmProp {
 priv struct VmPropEntry {
     pub key: str
     pub prop: VmProp
+    pub sealed: bool
+    pub order: u64
 }
 
 priv struct VmObject {
@@ -35,7 +37,9 @@ priv struct VmObject {
     pub class_id: Option<ClassId>
     pub class_slots: Vec<vein.abi.Val>
     pub class_slot_names: Vec<str>
+    pub class_slot_orders: Vec<u64>
     pub props: Vec<VmPropEntry>
+    pub next_prop_order: u64
 }
 
 priv struct VmArray {
@@ -54,12 +58,13 @@ priv struct VmClosure {
     pub proto: Option<vein.abi.ObjId>
     pub class_id: Option<ClassId>
     pub props: Vec<VmPropEntry>
+    pub next_prop_order: u64
 }
 
 @derive(Copy, Eq)
 priv enum VmBuiltinFn {
-    PromiseResolveCb { promise_id: vein.abi.ObjId }
-    PromiseRejectCb { promise_id: vein.abi.ObjId }
+    PromiseResolveCb { promise_id: vein.abi.ObjId, guard_id: u64 }
+    PromiseRejectCb { promise_id: vein.abi.ObjId, guard_id: u64 }
 }
 
 priv struct VmErrorObj {
@@ -84,7 +89,6 @@ priv struct VmPromiseReaction {
 priv struct VmPromise {
     pub state: VmPromiseState
     pub reactions: Vec<VmPromiseReaction>
-    pub already_resolved: bool
 }
 
 @derive(Copy, Eq)
@@ -130,6 +134,7 @@ priv enum FrameReturnAction {
     IterCloseFinish { from_throw: bool, outer_err: vein.abi.Val }
     ResumeTask
     ReactionFinish { derived_promise: vein.abi.ObjId }
+    ThenableCallFinish { promise_id: vein.abi.ObjId, guard_id: u64 }
 }
 
 priv struct VmCallFrame {
@@ -147,7 +152,7 @@ priv struct VmCallFrame {
 @derive(Copy, Eq)
 priv enum CjsModState {
     Unloaded
-    InProgress { exports_val: vein.abi.Val }
+    InProgress { module_obj: vein.abi.ObjId }
     Loaded { exports_val: vein.abi.Val }
 }
 
@@ -191,7 +196,10 @@ priv enum StringifyPhase {
 
 priv struct StringifyTask {
     pub dst: RegId
+    pub target_call_depth: u64
     pub replacer: Option<vein.abi.Val>
+    pub property_list: Option<Vec<str>>
+    pub gap: str
     pub ancestors: Vec<vein.abi.ObjId>
     pub stack: Vec<StringifyPhase>
     pub out: str
@@ -207,6 +215,7 @@ priv enum ReviveStep {
 
 priv struct ReviveTask {
     pub dst: RegId
+    pub target_call_depth: u64
     pub reviver: vein.abi.Val
     pub root_holder: vein.abi.ObjId
     pub stack: Vec<ReviveStep>
@@ -215,6 +224,7 @@ priv struct ReviveTask {
 
 @derive(Copy, Eq)
 priv struct PromiseThenLookupTask {
+    pub target_call_depth: u64
     pub promise_id: vein.abi.ObjId
     pub thenable: vein.abi.Val
     pub dst: Option<RegId>
@@ -223,6 +233,7 @@ priv struct PromiseThenLookupTask {
 
 @derive(Copy, Eq)
 priv struct IterCloseTask {
+    pub target_call_depth: u64
     pub iter_val: vein.abi.Val
     pub from_throw: bool
     pub outer_err: vein.abi.Val
@@ -248,6 +259,7 @@ pub struct MirVm {
     priv builtins: Vec<VmBuiltinFn>
     priv errs: Vec<VmErrorObj>
     priv promises: Vec<VmPromise>
+    priv resolve_guards: Vec<bool>
     priv frames: Vec<VmCallFrame>
     priv tasks: Vec<TaskRef>
     priv stringify_tasks: Vec<StringifyTask>
@@ -288,6 +300,7 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         builtins: [],
         errs: [],
         promises: [],
+        resolve_guards: [],
         frames: [],
         tasks: [],
         stringify_tasks: [],
@@ -355,7 +368,9 @@ priv fn alloc_plain_obj(mut vm: MirVm, proto: Option<vein.abi.ObjId>, sealed_bui
         class_id: .None,
         class_slots: [],
         class_slot_names: [],
+        class_slot_orders: [],
         props: [],
+        next_prop_order: 1,
     })
     push_heap_ref(mut vm, .Obj(idx))
 }
@@ -369,6 +384,10 @@ priv fn alloc_class_obj(
     move slots: Vec<vein.abi.Val>,
 ) -> vein.abi.ObjId {
     let idx = vm.objs.len()
+    let orders: Vec<u64> = Vec.with_capacity<u64>(slots.len())
+    for _ in 0u64..slots.len() {
+        orders.push(0)
+    }
     vm.objs.push(VmObject {
         proto,
         sealed_builtin: false,
@@ -377,7 +396,9 @@ priv fn alloc_class_obj(
         class_id: .Some(class_id),
         class_slots: move slots,
         class_slot_names: move names,
+        class_slot_orders: move orders,
         props: [],
+        next_prop_order: 1,
     })
     push_heap_ref(mut vm, .Obj(idx))
 }
@@ -402,6 +423,7 @@ priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -
         proto: .None,
         class_id: .None,
         props: [],
+        next_prop_order: 1,
     })
     push_heap_ref(mut vm, .Closure(idx))
 }
@@ -412,12 +434,11 @@ priv fn alloc_builtin_fn(mut vm: MirVm, bf: VmBuiltinFn) -> vein.abi.ObjId {
     push_heap_ref(mut vm, .BuiltinFn(idx))
 }
 
-priv fn alloc_promise(mut vm: MirVm, state: VmPromiseState, already_resolved: bool) -> vein.abi.ObjId {
+priv fn alloc_promise(mut vm: MirVm, state: VmPromiseState) -> vein.abi.ObjId {
     let idx = vm.promises.len()
     vm.promises.push(VmPromise {
         state,
         reactions: [],
-        already_resolved,
     })
     push_heap_ref(mut vm, .Promise(idx))
 }
@@ -842,14 +863,27 @@ priv enum PropLookupResult {
     FoundAccessor { holder: vein.abi.ObjId, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val> }
 }
 
+priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
+    let .Some(href) = get_heap_ref(vm, id) else {
+        return .None
+    }
+    match href {
+        .Obj(oi) => vm.objs[oi].proto,
+        .Arr(ai) => vm.arrs[ai].proto,
+        .Closure(ci) => vm.closures[ci].proto,
+        _ => .None,
+    }
+}
+
 priv fn lookup_prop_chain(
     mut vm: MirVm,
     start_id: vein.abi.ObjId,
     key: str,
 ) -> PropLookupResult {
     let cur_opt: Option<vein.abi.ObjId> = .Some(start_id)
-    let hops: u32 = 0
-    while cur_opt is .Some(cur) && hops < 256 {
+    let slow_opt: Option<vein.abi.ObjId> = .Some(start_id)
+    let step: u64 = 0
+    while cur_opt is .Some(cur) {
         let .Some(href) = get_heap_ref(vm, cur) else {
             return .NotFound
         }
@@ -937,7 +971,13 @@ priv fn lookup_prop_chain(
             _ => {}
         }
         cur_opt = next_proto
-        hops += 1
+        step += 1
+        if (step & 1) == 0 && slow_opt is .Some(sl) {
+            slow_opt = get_obj_proto(vm, sl)
+        }
+        if cur_opt is .Some(c2) && slow_opt is .Some(s2) && c2 == s2 {
+            break
+        }
     }
     .NotFound
 }
@@ -985,38 +1025,158 @@ priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
     }
 }
 
+priv fn set_class_slot_val(mut vm: MirVm, oi: u64, si: u64, val: vein.abi.Val) {
+    if si >= vm.objs[oi].class_slots.len() {
+        return
+    }
+    let prev = vm.objs[oi].class_slots[si]
+    vm.objs[oi].class_slots[si] = val
+    if val.bits == vein.abi.VAL_TDZ_UNINIT_BITS {
+        if si < vm.objs[oi].class_slot_orders.len() {
+            vm.objs[oi].class_slot_orders[si] = 0
+        }
+    } else if prev.bits == vein.abi.VAL_TDZ_UNINIT_BITS
+        || (si < vm.objs[oi].class_slot_orders.len() && vm.objs[oi].class_slot_orders[si] == 0)
+    {
+        let ord = vm.objs[oi].next_prop_order
+        vm.objs[oi].next_prop_order = ord + 1
+        if si < vm.objs[oi].class_slot_orders.len() {
+            vm.objs[oi].class_slot_orders[si] = ord
+        }
+    }
+}
+
+priv fn sort_entries_ordinary(
+    move raw_keys: Vec<str>,
+    move raw_ords: Vec<u64>,
+    move raw_vals: Vec<vein.abi.Val>,
+) -> (Vec<str>, Vec<vein.abi.Val>) {
+    let idx_keys: Vec<str> = []
+    let idx_nums: Vec<u64> = []
+    let idx_vals: Vec<vein.abi.Val> = []
+    let str_keys: Vec<str> = []
+    let str_ords: Vec<u64> = []
+    let str_vals: Vec<vein.abi.Val> = []
+
+    for i in 0u64..raw_keys.len() {
+        let k = raw_keys[i].clone()
+        let v = raw_vals[i]
+        if parse_array_index(k) is .Some(n) {
+            idx_keys.push(move k)
+            idx_nums.push(n)
+            idx_vals.push(v)
+        } else {
+            str_keys.push(move k)
+            str_ords.push(raw_ords[i])
+            str_vals.push(v)
+        }
+    }
+
+    for i in 1u64..idx_nums.len() {
+        let key_n = idx_nums[i]
+        let key_s = idx_keys[i].clone()
+        let key_v = idx_vals[i]
+        let j = i
+        while j > 0 && idx_nums[j - 1] > key_n {
+            idx_nums[j] = idx_nums[j - 1]
+            idx_keys[j] = idx_keys[j - 1].clone()
+            idx_vals[j] = idx_vals[j - 1]
+            j -= 1
+        }
+        idx_nums[j] = key_n
+        idx_keys[j] = move key_s
+        idx_vals[j] = key_v
+    }
+
+    for i in 1u64..str_ords.len() {
+        let key_o = str_ords[i]
+        let key_s = str_keys[i].clone()
+        let key_v = str_vals[i]
+        let j = i
+        while j > 0 && str_ords[j - 1] > key_o {
+            str_ords[j] = str_ords[j - 1]
+            str_keys[j] = str_keys[j - 1].clone()
+            str_vals[j] = str_vals[j - 1]
+            j -= 1
+        }
+        str_ords[j] = key_o
+        str_keys[j] = move key_s
+        str_vals[j] = key_v
+    }
+
+    let out_keys: Vec<str> = Vec.with_capacity<str>(idx_keys.len() + str_keys.len())
+    let out_vals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(idx_vals.len() + str_vals.len())
+    for i in 0u64..idx_keys.len() {
+        out_keys.push(idx_keys[i].clone())
+        out_vals.push(idx_vals[i])
+    }
+    for i in 0u64..str_keys.len() {
+        out_keys.push(str_keys[i].clone())
+        out_vals.push(str_vals[i])
+    }
+    (out_keys, out_vals)
+}
+
+priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.Val>) {
+    let raw_keys: Vec<str> = []
+    let raw_ords: Vec<u64> = []
+    let raw_vals: Vec<vein.abi.Val> = []
+    for si in 0u64..vm.objs[oi].class_slot_names.len() {
+        if si < vm.objs[oi].class_slots.len()
+            && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
+        {
+            raw_keys.push(vm.objs[oi].class_slot_names[si].clone())
+            let ord = if si < vm.objs[oi].class_slot_orders.len() {
+                vm.objs[oi].class_slot_orders[si]
+            } else {
+                0
+            }
+            raw_ords.push(ord)
+            raw_vals.push(vm.objs[oi].class_slots[si])
+        }
+    }
+    for pi in 0u64..vm.objs[oi].props.len() {
+        match vm.objs[oi].props[pi].prop {
+            .Data { val: pv, .. } => {
+                if pv.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                    raw_keys.push(vm.objs[oi].props[pi].key.clone())
+                    raw_ords.push(vm.objs[oi].props[pi].order)
+                    raw_vals.push(pv)
+                }
+            }
+            .Accessor { .. } => {
+                raw_keys.push(vm.objs[oi].props[pi].key.clone())
+                raw_ords.push(vm.objs[oi].props[pi].order)
+                raw_vals.push(vein.abi.Val.undefined())
+            }
+        }
+    }
+    sort_entries_ordinary(move raw_keys, move raw_ords, move raw_vals)
+}
+
 priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
-    let out: Vec<str> = []
     let .Some(href) = get_heap_ref(vm, obj_id) else {
-        return out
+        return []
     }
     match href {
         .Obj(oi) => {
-            for si in 0u64..vm.objs[oi].class_slot_names.len() {
-                if si < vm.objs[oi].class_slots.len()
-                    && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
-                {
-                    out.push(vm.objs[oi].class_slot_names[si].clone())
-                }
-            }
-            for pi in 0u64..vm.objs[oi].props.len() {
-                let include = match vm.objs[oi].props[pi].prop {
-                    .Data { val, .. } => val.bits != vein.abi.VAL_TDZ_UNINIT_BITS,
-                    .Accessor { .. } => true,
-                }
-                if include {
-                    out.push(vm.objs[oi].props[pi].key.clone())
-                }
-            }
+            let (keys, _) = collect_obj_own_entries(vm, oi)
+            keys
         }
         .Closure(ci) => {
+            let raw_keys: Vec<str> = []
+            let raw_ords: Vec<u64> = []
+            let raw_vals: Vec<vein.abi.Val> = []
             for pi in 0u64..vm.closures[ci].props.len() {
-                out.push(vm.closures[ci].props[pi].key.clone())
+                raw_keys.push(vm.closures[ci].props[pi].key.clone())
+                raw_ords.push(vm.closures[ci].props[pi].order)
+                raw_vals.push(vein.abi.Val.undefined())
             }
+            let (keys, _) = sort_entries_ordinary(move raw_keys, move raw_ords, move raw_vals)
+            keys
         }
-        _ => {}
+        _ => [],
     }
-    out
 }
 
 priv fn define_own_prop_inner(
@@ -1041,22 +1201,40 @@ priv fn define_own_prop_inner(
                     }
                     match prop {
                         .Data { val, .. } => {
-                            vm.objs[oi].class_slots[si] = val
+                            set_class_slot_val(mut vm, oi, si, val)
                             return .Ok(())
                         }
                         .Accessor { .. } => {
-                            vm.objs[oi].class_slots[si] = vein.abi.Val.tdz_uninit()
+                            set_class_slot_val(mut vm, oi, si, vein.abi.Val.tdz_uninit())
                         }
                     }
                 }
             }
             for pi in 0u64..vm.objs[oi].props.len() {
                 if vm.objs[oi].props[pi].key == key {
+                    if !allow_sealed_setup && vm.objs[oi].props[pi].sealed {
+                        return .Err("Cannot redefine sealed class property")
+                    }
+                    let was_tdz = match vm.objs[oi].props[pi].prop {
+                        .Data { val, .. } => val.bits == vein.abi.VAL_TDZ_UNINIT_BITS,
+                        .Accessor { .. } => false,
+                    }
                     vm.objs[oi].props[pi].prop = prop
+                    if was_tdz {
+                        let ord = vm.objs[oi].next_prop_order
+                        vm.objs[oi].next_prop_order = ord + 1
+                        vm.objs[oi].props[pi].order = ord
+                    }
+                    if allow_sealed_setup && vm.objs[oi].sealed_class {
+                        vm.objs[oi].props[pi].sealed = true
+                    }
                     return .Ok(())
                 }
             }
-            vm.objs[oi].props.push(VmPropEntry { key: key.clone(), prop })
+            let ord = vm.objs[oi].next_prop_order
+            vm.objs[oi].next_prop_order = ord + 1
+            let mark_sealed = allow_sealed_setup && vm.objs[oi].sealed_class
+            vm.objs[oi].props.push(VmPropEntry { key: key.clone(), prop, sealed: mark_sealed, order: ord })
             .Ok(())
         }
         .Closure(ci) => {
@@ -1066,7 +1244,9 @@ priv fn define_own_prop_inner(
                     return .Ok(())
                 }
             }
-            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop })
+            let ord = vm.closures[ci].next_prop_order
+            vm.closures[ci].next_prop_order = ord + 1
+            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop, sealed: false, order: ord })
             .Ok(())
         }
         .Arr(ai) => {
@@ -1104,18 +1284,23 @@ priv fn set_own_data_prop(
             }
             for si in 0u64..vm.objs[oi].class_slot_names.len() {
                 if vm.objs[oi].class_slot_names[si] == key {
-                    vm.objs[oi].class_slots[si] = val
+                    set_class_slot_val(mut vm, oi, si, val)
                     return .Ok(())
                 }
             }
             for pi in 0u64..vm.objs[oi].props.len() {
                 if vm.objs[oi].props[pi].key == key {
                     match vm.objs[oi].props[pi].prop {
-                        .Data { writable, .. } => {
+                        .Data { val: prev_val, writable } => {
                             if !writable {
                                 return .Err("Cannot assign to read only property")
                             }
                             vm.objs[oi].props[pi].prop = .Data { val, writable: true }
+                            if prev_val.bits == vein.abi.VAL_TDZ_UNINIT_BITS && val.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+                                let ord = vm.objs[oi].next_prop_order
+                                vm.objs[oi].next_prop_order = ord + 1
+                                vm.objs[oi].props[pi].order = ord
+                            }
                             return .Ok(())
                         }
                         .Accessor { .. } => {
@@ -1124,7 +1309,14 @@ priv fn set_own_data_prop(
                     }
                 }
             }
-            vm.objs[oi].props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true } })
+            let ord = vm.objs[oi].next_prop_order
+            vm.objs[oi].next_prop_order = ord + 1
+            vm.objs[oi].props.push(VmPropEntry {
+                key: key.clone(),
+                prop: .Data { val, writable: true },
+                sealed: false,
+                order: ord,
+            })
             .Ok(())
         }
         .Arr(ai) => {
@@ -1154,7 +1346,14 @@ priv fn set_own_data_prop(
                     return .Ok(())
                 }
             }
-            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true } })
+            let ord = vm.closures[ci].next_prop_order
+            vm.closures[ci].next_prop_order = ord + 1
+            vm.closures[ci].props.push(VmPropEntry {
+                key: key.clone(),
+                prop: .Data { val, writable: true },
+                sealed: false,
+                order: ord,
+            })
             .Ok(())
         }
         _ => .Err("Cannot set property on non-object"),
@@ -1179,13 +1378,16 @@ priv fn delete_own_prop(
                     if vm.objs[oi].sealed_class {
                         return .Err("Cannot delete declared field on sealed class instance")
                     }
-                    vm.objs[oi].class_slots[si] = vein.abi.Val.tdz_uninit()
+                    set_class_slot_val(mut vm, oi, si, vein.abi.Val.tdz_uninit())
                     return .Ok(true)
                 }
             }
             let found_idx: Option<u64> = .None
             for pi in 0u64..vm.objs[oi].props.len() {
                 if vm.objs[oi].props[pi].key == key {
+                    if vm.objs[oi].props[pi].sealed {
+                        return .Err("Cannot delete sealed class property")
+                    }
                     found_idx = .Some(pi)
                     break
                 }
@@ -1198,6 +1400,8 @@ priv fn delete_own_prop(
                         next_props.push(VmPropEntry {
                             key: vm.objs[oi].props[i].key.clone(),
                             prop: vm.objs[oi].props[i].prop,
+                            sealed: vm.objs[oi].props[i].sealed,
+                            order: vm.objs[oi].props[i].order,
                         })
                     }
                 }
@@ -1215,6 +1419,32 @@ priv fn delete_own_prop(
     }
 }
 
+priv fn proto_chain_contains(vm: MirVm, start: vein.abi.ObjId, needle: vein.abi.ObjId) -> bool {
+    let slow_opt: Option<vein.abi.ObjId> = .Some(start)
+    let fast_opt: Option<vein.abi.ObjId> = .Some(start)
+    while fast_opt is .Some(f0) {
+        if f0 == needle {
+            return true
+        }
+        let f1_opt = get_obj_proto(vm, f0)
+        if f1_opt is .Some(f1) {
+            if f1 == needle {
+                return true
+            }
+            fast_opt = get_obj_proto(vm, f1)
+        } else {
+            return false
+        }
+        if slow_opt is .Some(sl) {
+            slow_opt = get_obj_proto(vm, sl)
+        }
+        if fast_opt is .Some(f2) && slow_opt is .Some(s2) && f2 == s2 {
+            return false
+        }
+    }
+    false
+}
+
 priv fn set_object_proto(
     mut vm: MirVm,
     target_id: vein.abi.ObjId,
@@ -1223,12 +1453,23 @@ priv fn set_object_proto(
     let .Some(href) = get_heap_ref(vm, target_id) else {
         return .Err("Cannot set prototype on null")
     }
+    if new_proto is .Some(np) && proto_chain_contains(vm, np, target_id) {
+        return .Err("Cyclic __proto__ value")
+    }
     match href {
         .Obj(oi) => {
             if vm.objs[oi].sealed_builtin || vm.objs[oi].sealed_class {
                 return .Err("Cannot setPrototypeOf on sealed target")
             }
             vm.objs[oi].proto = new_proto
+            .Ok(())
+        }
+        .Arr(ai) => {
+            vm.arrs[ai].proto = new_proto
+            .Ok(())
+        }
+        .Closure(ci) => {
+            vm.closures[ci].proto = new_proto
             .Ok(())
         }
         _ => .Err("Target is not an object"),
@@ -1260,24 +1501,23 @@ priv fn check_instanceof(vm: MirVm, lhs: vein.abi.Val, rhs: vein.abi.Val) -> Res
         return .Ok(false)
     }
     let cur_opt: Option<vein.abi.ObjId> = .Some(lhs_id)
-    let hops: u32 = 0
-    while cur_opt is .Some(cur) && hops < 256 {
-        let .Some(href) = get_heap_ref(vm, cur) else {
-            return .Ok(false)
-        }
-        let next_p: Option<vein.abi.ObjId> = match href {
-            .Obj(oi) => vm.objs[oi].proto,
-            .Arr(ai) => vm.arrs[ai].proto,
-            .Closure(ci) => vm.closures[ci].proto,
-            _ => .None,
-        }
+    let slow_opt: Option<vein.abi.ObjId> = .Some(lhs_id)
+    let step: u64 = 0
+    while cur_opt is .Some(cur) {
+        let next_p = get_obj_proto(vm, cur)
         if next_p is .Some(p) {
             if p == want_proto {
                 return .Ok(true)
             }
         }
         cur_opt = next_p
-        hops += 1
+        step += 1
+        if (step & 1) == 0 && slow_opt is .Some(sl) {
+            slow_opt = get_obj_proto(vm, sl)
+        }
+        if cur_opt is .Some(c2) && slow_opt is .Some(s2) && c2 == s2 {
+            break
+        }
     }
     .Ok(false)
 }
@@ -1341,7 +1581,6 @@ priv fn settle_promise_fulfill(mut vm: MirVm, promise_id: vein.abi.ObjId, val: v
         return
     }
     vm.promises[pi].state = .Fulfilled(val)
-    vm.promises[pi].already_resolved = true
     let count = vm.promises[pi].reactions.len()
     for i in 0u64..count {
         let r = vm.promises[pi].reactions[i]
@@ -1358,7 +1597,6 @@ priv fn settle_promise_reject(mut vm: MirVm, promise_id: vein.abi.ObjId, reason:
         return
     }
     vm.promises[pi].state = .Rejected(reason)
-    vm.promises[pi].already_resolved = true
     let count = vm.promises[pi].reactions.len()
     for i in 0u64..count {
         let r = vm.promises[pi].reactions[i]
@@ -1392,6 +1630,22 @@ priv fn resolve_promise_with_val(
     let .Some(vid) = val.as_obj() else {
         return .None
     }
+    if get_heap_ref(vm, vid) is .Some(.Promise(src_pi)) {
+        let reaction = VmPromiseReaction {
+            on_fulfilled: .None,
+            on_rejected: .None,
+            derived_promise: promise_id,
+        }
+        match vm.promises[src_pi].state {
+            .Pending => vm.promises[src_pi].reactions.push(reaction),
+            .Fulfilled(fv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: fv }),
+            .Rejected(rv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: false, arg: rv }),
+        }
+        if dst is .Some(d) {
+            frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
+        }
+        return .None
+    }
     match lookup_prop_chain(mut vm, vid, "then") {
         .NotFound => {
             settle_promise_fulfill(mut vm, promise_id, val)
@@ -1414,7 +1668,9 @@ priv fn resolve_promise_with_val(
         .FoundAccessor { getter, .. } => {
             if getter is .Some(gfn) && is_callable_val(vm, gfn) {
                 let pti = vm.promise_tasks.len()
+                let target_depth = vm.frames.len()
                 vm.promise_tasks.push(PromiseThenLookupTask {
+                    target_call_depth: target_depth,
                     promise_id,
                     thenable: val,
                     dst,
@@ -1469,20 +1725,16 @@ priv fn push_call_val(
             let bf = vm.builtins[bi]
             let arg0 = if args.len() > 0 { args[0] } else { vein.abi.Val.undefined() }
             match bf {
-                .PromiseResolveCb { promise_id } => {
-                    if get_heap_ref(vm, promise_id) is .Some(.Promise(pi)) {
-                        if !vm.promises[pi].already_resolved {
-                            vm.promises[pi].already_resolved = true
-                            let _ = resolve_promise_with_val(mut vm, prog, promise_id, arg0, .None)
-                        }
+                .PromiseResolveCb { promise_id, guard_id } => {
+                    if guard_id < vm.resolve_guards.len() && !vm.resolve_guards[guard_id] {
+                        vm.resolve_guards[guard_id] = true
+                        let _ = resolve_promise_with_val(mut vm, prog, promise_id, arg0, .None)
                     }
                 }
-                .PromiseRejectCb { promise_id } => {
-                    if get_heap_ref(vm, promise_id) is .Some(.Promise(pi)) {
-                        if !vm.promises[pi].already_resolved {
-                            vm.promises[pi].already_resolved = true
-                            settle_promise_reject(mut vm, promise_id, arg0)
-                        }
+                .PromiseRejectCb { promise_id, guard_id } => {
+                    if guard_id < vm.resolve_guards.len() && !vm.resolve_guards[guard_id] {
+                        vm.resolve_guards[guard_id] = true
+                        settle_promise_reject(mut vm, promise_id, arg0)
                     }
                 }
             }
@@ -1599,6 +1851,53 @@ priv fn stringify_primitive_or_omit(vm: MirVm, val: vein.abi.Val, in_array: bool
     }
 }
 
+priv fn compute_json_space_gap(vm: MirVm, space_opt: Option<vein.abi.Val>) -> str {
+    let .Some(sv) = space_opt else {
+        return ""
+    }
+    if sv.as_f64() is .Some(f) {
+        if f.is_nan() || f <= 0.0 {
+            return ""
+        }
+        let n = if f >= 10.0 { 10u64 } else { f.trunc().to_u64() }
+        let out = ""
+        for _ in 0u64..n {
+            out.push(" ")
+        }
+        return out
+    }
+    if get_str_value(vm, sv) is .Some(s) {
+        let bytes: [u8] = s
+        let pos: u64 = 0
+        let units: u32 = 0
+        while pos < bytes.len() {
+            let (cp, step) = decode_utf8_scalar(bytes, pos)
+            if step == 0 {
+                break
+            }
+            let u = if cp >= 0x10000 { 2u32 } else { 1u32 }
+            if units + u > 10 {
+                break
+            }
+            units += u
+            pos += step
+        }
+        return std.text.from_utf8_lossy(bytes[0..pos])
+    }
+    ""
+}
+
+priv fn push_json_indent(mut vm: MirVm, task_idx: u64, level: u64) {
+    let gap = vm.stringify_tasks[task_idx].gap.clone()
+    if gap.len() == 0 {
+        return
+    }
+    vm.stringify_tasks[task_idx].out.push("\n")
+    for _ in 0u64..level {
+        vm.stringify_tasks[task_idx].out.push(gap)
+    }
+}
+
 priv fn mark_parent_obj_emitted(mut vm: MirVm, task_idx: u64, key: str) {
     if vm.stringify_tasks[task_idx].stack.len() == 0 {
         return
@@ -1613,8 +1912,17 @@ priv fn mark_parent_obj_emitted(mut vm: MirVm, task_idx: u64, key: str) {
             if emitted_any {
                 vm.stringify_tasks[task_idx].out.push(",")
             }
+            let has_gap = vm.stringify_tasks[task_idx].gap.len() > 0
+            if has_gap {
+                let depth = vm.stringify_tasks[task_idx].ancestors.len()
+                push_json_indent(mut vm, task_idx, depth)
+            }
             vm.stringify_tasks[task_idx].out.push(escape_json_str(key))
-            vm.stringify_tasks[task_idx].out.push(":")
+            if has_gap {
+                vm.stringify_tasks[task_idx].out.push(": ")
+            } else {
+                vm.stringify_tasks[task_idx].out.push(":")
+            }
             vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
                 obj_id,
                 keys: move keys,
@@ -1655,7 +1963,7 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
 
         match step {
             .SerializeVal { holder, key, val, in_array, is_root } => {
-                if is_object_val(vm, val) && !is_callable_val(vm, val) {
+                if is_object_val(vm, val) {
                     if val.as_obj() is .Some(vid) {
                         match lookup_prop_chain(mut vm, vid, "toJSON") {
                             .FoundData { val: tj_fn, .. } => {
@@ -1767,7 +2075,15 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
                     vm.stringify_tasks[task_idx].out.push("[")
                     vm.stringify_tasks[task_idx].stack.push(.EmitArrayNext { arr_id: cid, idx: 0, len: alen })
                 } else {
-                    let obj_keys = obj_own_enumerable_keys(vm, cid)
+                    let obj_keys = if vm.stringify_tasks[task_idx].property_list is .Some(plist) {
+                        let copy_keys: Vec<str> = Vec.with_capacity<str>(plist.len())
+                        for pk in plist {
+                            copy_keys.push(pk.clone())
+                        }
+                        copy_keys
+                    } else {
+                        obj_own_enumerable_keys(vm, cid)
+                    }
                     vm.stringify_tasks[task_idx].out.push("{")
                     vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
                         obj_id: cid,
@@ -1779,20 +2095,33 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
             }
             .EmitArrayNext { arr_id, idx, len } => {
                 if idx >= len {
-                    vm.stringify_tasks[task_idx].out.push("]")
                     if vm.stringify_tasks[task_idx].ancestors.len() > 0 {
                         let al = vm.stringify_tasks[task_idx].ancestors.len() - 1
                         vm.stringify_tasks[task_idx].ancestors.truncate(al)
                     }
+                    if len > 0 && vm.stringify_tasks[task_idx].gap.len() > 0 {
+                        let parent_depth = vm.stringify_tasks[task_idx].ancestors.len()
+                        push_json_indent(mut vm, task_idx, parent_depth)
+                    }
+                    vm.stringify_tasks[task_idx].out.push("]")
                     continue
                 }
-                let el = if get_heap_ref(vm, arr_id) is .Some(.Arr(arr_i)) && idx < vm.arrs[arr_i].elems.len() {
+                let raw_el = if get_heap_ref(vm, arr_id) is .Some(.Arr(arr_i)) && idx < vm.arrs[arr_i].elems.len() {
                     vm.arrs[arr_i].elems[idx]
                 } else {
                     vein.abi.Val.undefined()
                 }
+                let el = if raw_el.bits == vein.abi.VAL_ARRAY_HOLE_BITS || raw_el.bits == vein.abi.VAL_TDZ_UNINIT_BITS {
+                    vein.abi.Val.undefined()
+                } else {
+                    raw_el
+                }
                 if idx > 0 {
                     vm.stringify_tasks[task_idx].out.push(",")
+                }
+                if vm.stringify_tasks[task_idx].gap.len() > 0 {
+                    let depth = vm.stringify_tasks[task_idx].ancestors.len()
+                    push_json_indent(mut vm, task_idx, depth)
                 }
                 vm.stringify_tasks[task_idx].stack.push(.EmitArrayNext { arr_id, idx: idx + 1, len })
                 vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
@@ -1805,11 +2134,15 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
             }
             .EmitObjectNext { obj_id, keys, idx, emitted_any } => {
                 if idx >= keys.len() {
-                    vm.stringify_tasks[task_idx].out.push("}")
                     if vm.stringify_tasks[task_idx].ancestors.len() > 0 {
                         let al = vm.stringify_tasks[task_idx].ancestors.len() - 1
                         vm.stringify_tasks[task_idx].ancestors.truncate(al)
                     }
+                    if emitted_any && vm.stringify_tasks[task_idx].gap.len() > 0 {
+                        let parent_depth = vm.stringify_tasks[task_idx].ancestors.len()
+                        push_json_indent(mut vm, task_idx, parent_depth)
+                    }
+                    vm.stringify_tasks[task_idx].out.push("}")
                     continue
                 }
                 let pkey = keys[idx].clone()
@@ -1830,6 +2163,13 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
                             keys: move keys,
                             idx: idx + 1,
                             emitted_any,
+                        })
+                        vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
+                            holder: vein.abi.Val.from_obj(obj_id),
+                            key: move pkey,
+                            val: vein.abi.Val.undefined(),
+                            in_array: false,
+                            is_root: false,
                         })
                     }
                     .FoundData { val, .. } => {
@@ -2236,10 +2576,22 @@ priv fn drain_one_microtask(mut vm: MirVm, prog: MirProgram) -> bool {
             let _ = push_call_val(mut vm, prog, callee, this_val, move args, .Discard)
         }
         .ResolveThenable { promise_id, thenable, then_fn } => {
-            let res_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseResolveCb { promise_id }))
-            let rej_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseRejectCb { promise_id }))
-            if push_call_val(mut vm, prog, then_fn, thenable, move [res_fn, rej_fn], .Discard) is .Some(err) {
-                settle_promise_reject(mut vm, promise_id, err)
+            let guard_id = vm.resolve_guards.len()
+            vm.resolve_guards.push(false)
+            let res_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseResolveCb { promise_id, guard_id }))
+            let rej_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseRejectCb { promise_id, guard_id }))
+            if push_call_val(
+                mut vm,
+                prog,
+                then_fn,
+                thenable,
+                move [res_fn, rej_fn],
+                .ThenableCallFinish { promise_id, guard_id },
+            ) is .Some(err) {
+                if !vm.resolve_guards[guard_id] {
+                    vm.resolve_guards[guard_id] = true
+                    settle_promise_reject(mut vm, promise_id, err)
+                }
             }
         }
         .PromiseReaction { reaction, is_fulfill, arg } => {
@@ -2555,6 +2907,16 @@ priv fn unwind_completion(
                         return .None
                     }
                     let _ = resolve_promise_with_val(mut vm, prog, derived_promise, comp_val, .None)
+                    return .None
+                }
+                .ThenableCallFinish { promise_id, guard_id } => {
+                    if is_throw {
+                        if guard_id < vm.resolve_guards.len() && !vm.resolve_guards[guard_id] {
+                            vm.resolve_guards[guard_id] = true
+                            settle_promise_reject(mut vm, promise_id, comp_val)
+                        }
+                        return .None
+                    }
                     return .None
                 }
             }
@@ -2909,6 +3271,11 @@ priv fn exec_inst(
             if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
                 vm.objs[oi].sealed_builtin = sealed_builtin
                 vm.objs[oi].sealed_class = sealed_class
+                if sealed_class {
+                    for pi in 0u64..vm.objs[oi].props.len() {
+                        vm.objs[oi].props[pi].sealed = true
+                    }
+                }
             }
             .None
         }
@@ -2930,9 +3297,7 @@ priv fn exec_inst(
                     return .Some(alloc_error_val(mut vm, .TypeError, "Cannot write slot on sealed builtin"))
                 }
                 let si = slot.to_u64()
-                if si < vm.objs[oi].class_slots.len() {
-                    vm.objs[oi].class_slots[si] = v
-                }
+                set_class_slot_val(mut vm, oi, si, v)
             }
             .None
         }
@@ -3223,8 +3588,12 @@ priv fn exec_inst(
                     frame_write_reg(mut vm, dst, exports_val)
                     .None
                 }
-                .InProgress { exports_val } => {
-                    frame_write_reg(mut vm, dst, exports_val)
+                .InProgress { module_obj } => {
+                    let live_exports = match lookup_prop_chain(mut vm, module_obj, "exports") {
+                        .FoundData { val, .. } => val,
+                        _ => vein.abi.Val.undefined(),
+                    }
+                    frame_write_reg(mut vm, dst, live_exports)
                     .None
                 }
                 .Unloaded => {
@@ -3238,7 +3607,7 @@ priv fn exec_inst(
                         .Data { val: exports_val, writable: true },
                         false,
                     )
-                    vm.cjs_states[mi] = .InProgress { exports_val }
+                    vm.cjs_states[mi] = .InProgress { module_obj }
                     let init_fn = prog.modules[mi].init_fn
                     if vm.frames.len() >= vm.max_call_depth {
                         vm.cjs_states[mi] = .Unloaded
@@ -3296,7 +3665,9 @@ priv fn exec_inst(
                 .FoundAccessor { getter, .. } => {
                     if getter is .Some(gfn) && is_callable_val(vm, gfn) {
                         let ii = vm.iter_tasks.len()
+                        let target_depth = vm.frames.len()
                         vm.iter_tasks.push(IterCloseTask {
+                            target_call_depth: target_depth,
                             iter_val,
                             from_throw,
                             outer_err,
@@ -3325,18 +3696,22 @@ priv fn exec_inst(
             .None
         }
         .PromiseNew { dst } => {
-            let pid = alloc_promise(mut vm, .Pending, false)
+            let pid = alloc_promise(mut vm, .Pending)
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(pid))
             .None
         }
         .PromiseResolve { dst, val } => {
             let v = frame_read_reg(vm, val)
-            let pid = alloc_promise(mut vm, .Pending, false)
+            if v.as_obj() is .Some(vid) && get_heap_ref(vm, vid) is .Some(.Promise(_)) {
+                frame_write_reg(mut vm, dst, v)
+                return .None
+            }
+            let pid = alloc_promise(mut vm, .Pending)
             resolve_promise_with_val(mut vm, prog, pid, v, .Some(dst))
         }
         .PromiseReject { dst, reason } => {
             let r = frame_read_reg(vm, reason)
-            let pid = alloc_promise(mut vm, .Rejected(r), true)
+            let pid = alloc_promise(mut vm, .Rejected(r))
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(pid))
             .None
         }
@@ -3350,7 +3725,7 @@ priv fn exec_inst(
             let .Some(.Promise(pi)) = get_heap_ref(vm, pid) else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "PromiseThen requires a Promise"))
             }
-            let derived = alloc_promise(mut vm, .Pending, false)
+            let derived = alloc_promise(mut vm, .Pending)
             let reaction = VmPromiseReaction {
                 on_fulfilled: of_val,
                 on_rejected: or_val,
@@ -3366,9 +3741,10 @@ priv fn exec_inst(
         }
         .DrainMicrotasks => {
             let caller_fi = vm.frames.len() - 1
-            let started = drain_one_microtask(mut vm, prog)
-            if started && has_pending_microtasks(vm) && vm.frames[caller_fi].ip > 0 {
-                vm.frames[caller_fi].ip -= 1
+            if drain_one_microtask(mut vm, prog) {
+                if vm.frames[caller_fi].ip > 0 {
+                    vm.frames[caller_fi].ip -= 1
+                }
             }
             .None
         }
@@ -3389,8 +3765,10 @@ priv fn exec_inst(
                                 false,
                             )
                             let ri = vm.revive_tasks.len()
+                            let target_depth = vm.frames.len()
                             vm.revive_tasks.push(ReviveTask {
                                 dst,
+                                target_call_depth: target_depth,
                                 reviver: rev_val,
                                 root_holder,
                                 stack: [ReviveStep.Enter {
@@ -3411,15 +3789,52 @@ priv fn exec_inst(
                 }
             }
         }
-        .JsonStringify { dst, val, replacer, space: _ } => {
+        .JsonStringify { dst, val, replacer, space } => {
             let v = frame_read_reg(vm, val)
-            let rep: Option<vein.abi.Val> = if replacer is .Some(rr) { .Some(frame_read_reg(vm, rr)) } else { .None }
+            let rep_fn: Option<vein.abi.Val> = .None
+            let prop_list: Option<Vec<str>> = .None
+            if replacer is .Some(rr) {
+                let rv = frame_read_reg(vm, rr)
+                if is_callable_val(vm, rv) {
+                    rep_fn = .Some(rv)
+                } else if rv.as_obj() is .Some(rid) && get_heap_ref(vm, rid) is .Some(.Arr(ai)) {
+                    let plist: Vec<str> = []
+                    for el in vm.arrs[ai].elems {
+                        let item_opt: Option<str> = if get_str_value(vm, el) is .Some(s) {
+                            .Some(s)
+                        } else if el.as_f64() is .Some(f) {
+                            .Some(js_num_to_str(f))
+                        } else {
+                            .None
+                        }
+                        if item_opt is .Some(item) {
+                            let exists = for existing in plist {
+                                if existing == item {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !exists {
+                                plist.push(move item)
+                            }
+                        }
+                    }
+                    prop_list = .Some(move plist)
+                }
+            }
+            let space_val: Option<vein.abi.Val> = if space is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
+            let gap = compute_json_space_gap(vm, space_val)
             let wrapper = alloc_plain_obj(mut vm, .None, false)
             let _ = define_own_prop_inner(mut vm, wrapper, "", .Data { val: v, writable: true }, false)
             let si = vm.stringify_tasks.len()
+            let target_depth = vm.frames.len()
             vm.stringify_tasks.push(StringifyTask {
                 dst,
-                replacer: rep,
+                target_call_depth: target_depth,
+                replacer: rep_fn,
+                property_list: move prop_list,
+                gap: move gap,
                 ancestors: [],
                 stack: [StringifyPhase.SerializeVal {
                     holder: vein.abi.Val.from_obj(wrapper),
@@ -3577,6 +3992,16 @@ priv fn exec_term(
     }
 }
 
+priv fn top_task_target_depth(vm: MirVm) -> u64 {
+    let tref = vm.tasks[vm.tasks.len() - 1]
+    match tref {
+        .Stringify(si) => vm.stringify_tasks[si].target_call_depth,
+        .Revive(ri) => vm.revive_tasks[ri].target_call_depth,
+        .PromiseThen(pi) => vm.promise_tasks[pi].target_call_depth,
+        .IterClose(ii) => vm.iter_tasks[ii].target_call_depth,
+    }
+}
+
 /// Runs `entry_fn` on `vm` using an explicit iterative frame loop (zero host recursion for JS calls).
 pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutcome {
     let entry_frame = make_call_frame(prog, entry_fn, vein.abi.Val.undefined(), .None, move [], .TopLevel)
@@ -3589,23 +4014,22 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
         }
         vm.step_count += 1
 
+        if vm.tasks.len() > 0 && top_task_target_depth(vm) == vm.frames.len() {
+            if step_top_protocol_task(mut vm, prog) is .Some(err_val) {
+                if vm.frames.len() > 0 {
+                    if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
+                        return out
+                    }
+                }
+            }
+            continue
+        }
+
         if vm.frames.len() == 0 {
             if drain_one_microtask(mut vm, prog) {
                 continue
             }
             return .Ok(vein.abi.Val.undefined())
-        }
-
-        if vm.tasks.len() > 0 {
-            let top_action = vm.frames[vm.frames.len() - 1].on_return
-            if !(top_action is .ResumeTask) {
-                if step_top_protocol_task(mut vm, prog) is .Some(err_val) {
-                    if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
-                        return out
-                    }
-                }
-                continue
-            }
         }
 
         let fi = vm.frames.len() - 1
@@ -3625,39 +4049,42 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
         } else {
             let term = prog.functions[fn_idx].blocks[blk_idx].term
             if exec_term(mut vm, prog, term) is .Some(out) {
-                if has_pending_microtasks(vm) && out is .Ok(_) {
+                if out is .Ok(_) && (has_pending_microtasks(vm) || vm.tasks.len() > 0) {
                     let saved_ok = out
-                    while drain_one_microtask(mut vm, prog) {
-                        while vm.frames.len() > 0 {
-                            if vm.step_count >= vm.max_steps {
-                                let err = alloc_error_val(mut vm, .RangeError, "Execution step budget exceeded")
-                                return .UncaughtThrow(err)
-                            }
-                            vm.step_count += 1
-                            if vm.tasks.len() > 0 {
-                                let ta = vm.frames[vm.frames.len() - 1].on_return
-                                if !(ta is .ResumeTask) {
-                                    if step_top_protocol_task(mut vm, prog) is .Some(ev) {
-                                        let _ = unwind_completion(mut vm, prog, .Throw, ev)
-                                    }
-                                    continue
-                                }
-                            }
-                            let cfi = vm.frames.len() - 1
-                            let cfn = vm.frames[cfi].fn_id.raw.to_u64()
-                            let cblk = vm.frames[cfi].block_id.raw.to_u64()
-                            let cip = vm.frames[cfi].ip
-                            let clen = prog.functions[cfn].blocks[cblk].insts.len()
-                            if cip < clen {
-                                vm.frames[cfi].ip = cip + 1
-                                let cinst = prog.functions[cfn].blocks[cblk].insts[cip]
-                                if exec_inst(mut vm, prog, cinst) is .Some(ev) {
+                    while has_pending_microtasks(vm) || vm.frames.len() > 0 || vm.tasks.len() > 0 {
+                        if vm.step_count >= vm.max_steps {
+                            let err = alloc_error_val(mut vm, .RangeError, "Execution step budget exceeded")
+                            return .UncaughtThrow(err)
+                        }
+                        vm.step_count += 1
+                        if vm.tasks.len() > 0 && top_task_target_depth(vm) == vm.frames.len() {
+                            if step_top_protocol_task(mut vm, prog) is .Some(ev) {
+                                if vm.frames.len() > 0 {
                                     let _ = unwind_completion(mut vm, prog, .Throw, ev)
                                 }
-                            } else {
-                                let cterm = prog.functions[cfn].blocks[cblk].term
-                                let _ = exec_term(mut vm, prog, cterm)
                             }
+                            continue
+                        }
+                        if vm.frames.len() == 0 {
+                            if !drain_one_microtask(mut vm, prog) {
+                                break
+                            }
+                            continue
+                        }
+                        let cfi = vm.frames.len() - 1
+                        let cfn = vm.frames[cfi].fn_id.raw.to_u64()
+                        let cblk = vm.frames[cfi].block_id.raw.to_u64()
+                        let cip = vm.frames[cfi].ip
+                        let clen = prog.functions[cfn].blocks[cblk].insts.len()
+                        if cip < clen {
+                            vm.frames[cfi].ip = cip + 1
+                            let cinst = prog.functions[cfn].blocks[cblk].insts[cip]
+                            if exec_inst(mut vm, prog, cinst) is .Some(ev) {
+                                let _ = unwind_completion(mut vm, prog, .Throw, ev)
+                            }
+                        } else {
+                            let cterm = prog.functions[cfn].blocks[cblk].term
+                            let _ = exec_term(mut vm, prog, cterm)
                         }
                     }
                     return saved_ok
@@ -3823,30 +4250,7 @@ priv fn format_l2_val_into(
                                 } else {
                                     out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[")
                                     stack.push(.Text("]}"))
-                                    let keys: Vec<str> = []
-                                    let vals: Vec<vein.abi.Val> = []
-                                    for i in 0u64..vm.objs[oi].class_slot_names.len() {
-                                        if i < vm.objs[oi].class_slots.len()
-                                            && vm.objs[oi].class_slots[i].bits != vein.abi.VAL_TDZ_UNINIT_BITS
-                                        {
-                                            keys.push(vm.objs[oi].class_slot_names[i].clone())
-                                            vals.push(vm.objs[oi].class_slots[i])
-                                        }
-                                    }
-                                    for i in 0u64..vm.objs[oi].props.len() {
-                                        match vm.objs[oi].props[i].prop {
-                                            .Data { val: pv, .. } => {
-                                                if pv.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
-                                                    keys.push(vm.objs[oi].props[i].key.clone())
-                                                    vals.push(pv)
-                                                }
-                                            }
-                                            .Accessor { .. } => {
-                                                keys.push(vm.objs[oi].props[i].key.clone())
-                                                vals.push(vein.abi.Val.undefined())
-                                            }
-                                        }
-                                    }
+                                    let (keys, vals) = collect_obj_own_entries(vm, oi)
                                     let pi = keys.len()
                                     while pi > 0 {
                                         pi -= 1
