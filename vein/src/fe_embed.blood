@@ -1,0 +1,303 @@
+namespace vein.fe
+
+/// C-representable type of one `--staticlib` boundary parameter or result.
+@derive(Copy, Eq, Show)
+pub enum EmbedTy {
+    Void
+    Number
+    Boolean
+    /// `type VeinHandle = number`: an opaque `uint32_t` owned by the host.
+    Handle
+    /// A numeric typed array crossing as `(const T *data, size_t count)`; payload is `VIEW_ELEM_*`.
+    View { elem_kind: u32 }
+}
+
+/// Named boundary parameter.
+@derive(Eq, Show)
+pub struct EmbedParam {
+    pub name: str
+    pub ty: EmbedTy
+}
+
+/// Validated signature of one host callback (`declare function`) or TypeScript export (`export function`).
+@derive(Eq, Show)
+pub struct EmbedFn {
+    pub name: str
+    pub params: Vec<EmbedParam>
+    pub ret: EmbedTy
+    pub line: u32
+    pub col: u32
+}
+
+/// C boundary of an embedded entry module, in declaration order.
+@derive(Eq, Show)
+pub struct EmbedBoundary {
+    pub callbacks: Vec<EmbedFn>
+    pub exports: Vec<EmbedFn>
+}
+
+/// Longest boundary identifier accepted, keeping every derived C symbol within portable limits.
+pub const EMBED_NAME_MAX: u64 = 80
+
+priv const EMBED_RESERVED_GLOBALS: [str; 37] = [
+    "Array", "ArrayBuffer", "Boolean", "Error", "EvalError", "Float32Array", "Float64Array", "Function",
+    "Infinity", "Int16Array", "Int32Array", "Int8Array", "JSON", "Math", "NaN", "Number", "Object", "Promise",
+    "RangeError", "ReferenceError", "Reflect", "RegExp", "String", "Symbol", "SyntaxError", "TypeError",
+    "URIError", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "clearTimeout", "console",
+    "globalThis", "process", "queueMicrotask", "setTimeout",
+]
+
+priv struct EmbedScan {
+    priv file: str
+    priv toks: Vec<Token>
+    priv pos: u64
+    priv handles: std.Set<str>
+}
+
+priv fn embed_err(file: str, t: Token, message: str, hint: str) -> FeDiagnostic {
+    make_diag(.EmbedBoundary, file, t.line, t.col, message, hint)
+}
+
+priv fn embed_kind(s: EmbedScan, ahead: u64) -> TokenKind {
+    let i = s.pos + ahead
+    if i < s.toks.len() { s.toks[i].kind } else { .Eof }
+}
+
+priv fn embed_is_word(s: EmbedScan, ahead: u64, word: str) -> bool {
+    let i = s.pos + ahead
+    i < s.toks.len() && s.toks[i].kind == .Ident && s.toks[i].text == word
+}
+
+priv fn embed_here(s: EmbedScan) -> Token {
+    let last = s.toks.len() - 1
+    s.toks[if s.pos < last { s.pos } else { last }].clone()
+}
+
+priv fn embed_name_ok(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > EMBED_NAME_MAX {
+        return false
+    }
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        let digit = c >= 48 && c <= 57
+        if !(alpha || (i > 0 && (digit || c == 95))) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn embed_type(mut s: EmbedScan, is_result: bool) -> Result<EmbedTy, FeDiagnostic> {
+    let t = embed_here(s)
+    let ty: Option<EmbedTy> = if t.kind == .KwVoid && is_result {
+        .Some(EmbedTy.Void)
+    } else if t.kind != .Ident {
+        .None
+    } else if t.text == "number" {
+        .Some(EmbedTy.Number)
+    } else if t.text == "boolean" {
+        .Some(EmbedTy.Boolean)
+    } else if s.handles.contains_str(t.text) {
+        .Some(EmbedTy.Handle)
+    } else if !is_result && vein.abi.view_elem_from_ctor_name(t.text) is .Some(k) {
+        .Some(EmbedTy.View { elem_kind: k })
+    } else {
+        .None
+    }
+    let .Some(found) = ty else {
+        let allowed = if is_result {
+            "results must be void, number, boolean, or a local `type VeinHandle = number`"
+        } else {
+            "parameters must be number, boolean, a numeric typed array, or a local `type VeinHandle = number`"
+        }
+        return .Err(embed_err(s.file, t, "unsupported boundary type `${t.text}`", allowed))
+    }
+    s.pos += 1
+    .Ok(found)
+}
+
+priv fn embed_signature(mut s: EmbedScan, what: str) -> Result<EmbedFn, FeDiagnostic> {
+    let nt = embed_here(s)
+    if nt.kind == .Star {
+        return .Err(embed_err(s.file, nt, "$what functions cannot be generators", "use a plain synchronous function"))
+    }
+    if nt.kind != .Ident {
+        return .Err(embed_err(s.file, nt, "$what functions need a name", "name the function"))
+    }
+    if !embed_name_ok(nt.text) {
+        return .Err(embed_err(s.file, nt, "boundary name `${nt.text}` is not a portable C identifier", "use 1-80 ASCII letters, digits, or underscores, starting with a letter"))
+    }
+    for i in 0u64..EMBED_RESERVED_GLOBALS.len() {
+        if EMBED_RESERVED_GLOBALS[i] == nt.text {
+            return .Err(embed_err(s.file, nt, "boundary name `${nt.text}` shadows a built-in global", "rename the function"))
+        }
+    }
+    s.pos += 1
+    if embed_kind(s, 0) == .Lt {
+        return .Err(embed_err(s.file, embed_here(s), "boundary function `${nt.text}` cannot be generic", "use concrete parameter types"))
+    }
+    if embed_kind(s, 0) != .LParen {
+        return .Err(embed_err(s.file, embed_here(s), "expected `(` after boundary function `${nt.text}`", "declare a parameter list"))
+    }
+    s.pos += 1
+    let params: Vec<EmbedParam> = []
+    while embed_kind(s, 0) != .RParen {
+        let pt = embed_here(s)
+        if pt.kind != .Ident {
+            return .Err(embed_err(s.file, pt, "boundary function `${nt.text}` accepts only plain named parameters", "remove rest, destructured, and `this` parameters"))
+        }
+        s.pos += 1
+        if embed_kind(s, 0) == .Question {
+            return .Err(embed_err(s.file, pt, "boundary parameter `${pt.text}` cannot be optional", "every C argument is always present"))
+        }
+        if embed_kind(s, 0) != .Colon {
+            return .Err(embed_err(s.file, pt, "boundary parameter `${pt.text}` needs an explicit type", "add a type annotation"))
+        }
+        s.pos += 1
+        let ty = match embed_type(mut s, false) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        params.push(EmbedParam { name: pt.text.clone(), ty })
+        let sep = embed_here(s)
+        if sep.kind == .Comma {
+            s.pos += 1
+        } else if sep.kind == .Eq {
+            return .Err(embed_err(s.file, pt, "boundary parameter `${pt.text}` cannot have a default", "every C argument is always present"))
+        } else if sep.kind != .RParen {
+            return .Err(embed_err(s.file, sep, "unsupported type for boundary parameter `${pt.text}`", "use a single type name without unions, generics, or array suffixes"))
+        }
+    }
+    s.pos += 1
+    if embed_kind(s, 0) != .Colon {
+        return .Err(embed_err(s.file, nt, "boundary function `${nt.text}` needs an explicit return type", "annotate it, for example `: void`"))
+    }
+    s.pos += 1
+    let ret = match embed_type(mut s, true) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(EmbedFn { name: nt.text.clone(), params, ret, line: nt.line, col: nt.col })
+}
+
+priv fn embed_push_unique(file: str, mut list: Vec<EmbedFn>, move f: EmbedFn) -> Option<FeDiagnostic> {
+    for g in list {
+        if g.name == f.name {
+            return .Some(make_diag(.EmbedBoundary, file, f.line, f.col, "boundary function `${f.name}` is declared twice", "overloads cannot cross the C boundary"))
+        }
+    }
+    list.push(move f)
+    .None
+}
+
+/// Extracts the C boundary of an embedded entry module from its source text.
+/// Anything exported at runtime that is not a plain synchronous `export function` is rejected.
+pub fn scan_embed_boundary(path: str, source: str) -> Result<EmbedBoundary, FeDiagnostic> {
+    let toks = match lex_source_with_mode(path, source, is_ts_path(path)) {
+        .Ok(ts) => ts,
+        .Err(e) => return .Err(e),
+    }
+    let out = EmbedBoundary { callbacks: [], exports: [] }
+    if toks.len() == 0 {
+        return .Ok(out)
+    }
+    let s = EmbedScan { file: path.clone(), toks, pos: 0, handles: std.Set.new<str>() }
+    for i in 0u64..s.toks.len() {
+        s.pos = i
+        let aliased = embed_is_word(s, 0, "type")
+            && (embed_is_word(s, 1, "VeinHandle") || embed_is_word(s, 1, "TsnHandle"))
+            && embed_kind(s, 2) == .Eq
+            && embed_is_word(s, 3, "number")
+        if aliased && (embed_kind(s, 4) == .Semicolon || embed_kind(s, 4) == .Eof || s.toks[i + 4].line_before) {
+            let _ = s.handles.insert(s.toks[i + 1].text.clone())
+        }
+    }
+    s.pos = 0
+    let depth: u32 = 0
+    loop {
+        let k = embed_kind(s, 0)
+        if k == .Eof {
+            break
+        }
+        if k == .LBrace || k == .LParen || k == .LBracket {
+            depth += 1
+        } else if (k == .RBrace || k == .RParen || k == .RBracket) && depth > 0 {
+            depth -= 1
+        }
+        if depth > 0 {
+            s.pos += 1
+            continue
+        }
+        if embed_is_word(s, 0, "declare") && embed_kind(s, 1) == .KwFunction {
+            s.pos += 2
+            let f = match embed_signature(mut s, "host callback") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let end = embed_here(s)
+            if end.kind != .Semicolon && end.kind != .Eof && !end.line_before {
+                return .Err(embed_err(path, end, "unsupported result type for host callback `${f.name}`", "use a single type name"))
+            }
+            if embed_push_unique(path, mut out.callbacks, move f) is .Some(d) {
+                return .Err(d)
+            }
+            continue
+        }
+        if k == .KwExport {
+            let t = embed_here(s)
+            s.pos += 1
+            if embed_is_word(s, 0, "type") || embed_is_word(s, 0, "interface") {
+                s.pos += 1
+                continue
+            }
+            if embed_kind(s, 0) != .KwFunction {
+                let what = if embed_is_word(s, 0, "async") {
+                    "exported functions cannot be async"
+                } else {
+                    "only `export function` can cross the C boundary"
+                }
+                return .Err(embed_err(path, t, what, "export plain synchronous functions from the entry module; `export type` and `export interface` are ignored"))
+            }
+            s.pos += 1
+            let f = match embed_signature(mut s, "exported") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if embed_kind(s, 0) != .LBrace {
+                return .Err(embed_err(path, embed_here(s), "exported function `${f.name}` must have a body right after its result type", "overloads and compound result types cannot cross the C boundary"))
+            }
+            if embed_push_unique(path, mut out.exports, move f) is .Some(d) {
+                return .Err(d)
+            }
+            continue
+        }
+        s.pos += 1
+    }
+    for f in out.callbacks {
+        for g in out.exports {
+            if g.name == f.name {
+                return .Err(make_diag(.EmbedBoundary, path, g.line, g.col, "`${f.name}` is both a host callback and an export", "rename one of them"))
+            }
+        }
+    }
+    .Ok(out)
+}
+
+/// Checks an embedded entry module and extracts its C boundary.
+pub fn check_embed_entry_file(entry_path: str) -> Result<(LinkedProgram, EmbedBoundary), FeDiagnostic> needs { std.sys.Fs, std.tasks.Tasks } {
+    let linked = match check_entry_file(entry_path) {
+        .Ok(lp) => lp,
+        .Err(e) => return .Err(e),
+    }
+    let entry_norm = normalize_mod_path(entry_path)
+    let src = match read_disk_file_utf8(entry_norm) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    match scan_embed_boundary(entry_norm, src) {
+        .Ok(b) => .Ok((move linked, b)),
+        .Err(e) => .Err(e),
+    }
+}

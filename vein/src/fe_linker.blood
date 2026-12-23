@@ -1,0 +1,1409 @@
+namespace vein.fe
+
+/// Module execution model determined by the lightweight linker (`R09`).
+@derive(Copy, Eq, Show)
+pub enum ModuleKind {
+    Esm
+    Cjs
+}
+
+/// Lazy CommonJS factory plan generated for each static CJS module (`R09`).
+@derive(Eq, Show)
+pub struct CjsFactoryPlan {
+    pub mod_id: u32
+    pub path: str
+    pub body_stmts: Vec<StmtId>
+}
+
+/// Linked module record with in-place `RequireCall` rewrites and pure-ESM static deps.
+@derive(Eq, Show)
+pub struct LinkedModule {
+    pub mod_id: u32
+    pub path: str
+    pub kind: ModuleKind
+    pub module: ParsedModule
+    pub esm_deps: Vec<u32>
+}
+
+/// Complete linked frontend program ready for MIR lowering.
+@derive(Eq, Show)
+pub struct LinkedProgram {
+    pub entry_mod_id: u32
+    pub modules: Vec<LinkedModule>
+    pub esm_eval_order: Vec<u32>
+    pub cjs_factories: Vec<CjsFactoryPlan>
+}
+
+@derive(Eq, Show)
+priv enum ExportLookup {
+    Found { origin_mod_id: u32, origin_name: str }
+    TypeOnly
+    NotFound
+    Ambiguous
+}
+
+priv enum JsonVal {
+    Null
+    Bool { v: bool }
+    Num
+    Str { v: str }
+    Arr { items: Vec<JsonVal> }
+    Obj { entries: Vec<(str, JsonVal)> }
+}
+
+priv struct JsonReader {
+    src: str
+    pos: u64
+    len: u64
+}
+
+priv fn jr_peek(r: JsonReader) -> u8 {
+    if r.pos < r.len { std.text.byte(r.src, r.pos) } else { 0u8 }
+}
+
+priv fn jr_skip_ws(mut r: JsonReader) {
+    loop {
+        if r.pos >= r.len {
+            return
+        }
+        let b = jr_peek(r)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            r.pos = r.pos + 1
+            continue
+        }
+        return
+    }
+}
+
+priv fn jr_parse_hex4(mut r: JsonReader) -> Option<u32> {
+    if r.pos + 4 > r.len {
+        return .None
+    }
+    let val = 0u32
+    let i = 0u32
+    loop {
+        if i >= 4 {
+            return .Some(val)
+        }
+        let d = hex_val(std.text.byte(r.src, r.pos))
+        if d < 0 {
+            return .None
+        }
+        r.pos = r.pos + 1
+        val = (val << 4) | d.to_u32()
+        i = i + 1
+    }
+}
+
+priv fn jr_parse_str(mut r: JsonReader) -> Option<str> {
+    jr_skip_ws(mut r)
+    if jr_peek(r) != 34 {
+        return .None
+    }
+    r.pos = r.pos + 1
+    let out = std.text.Builder.new()
+    let chunk_start = r.pos
+    loop {
+        if r.pos >= r.len {
+            return .None
+        }
+        let b = jr_peek(r)
+        if b == 34 {
+            if r.pos > chunk_start {
+                out.push_str_range(r.src, chunk_start, r.pos - chunk_start)
+            }
+            r.pos = r.pos + 1
+            return .Some(out.finish())
+        }
+        if b == 92 {
+            if r.pos > chunk_start {
+                out.push_str_range(r.src, chunk_start, r.pos - chunk_start)
+            }
+            r.pos = r.pos + 1
+            if r.pos >= r.len {
+                return .None
+            }
+            let esc = jr_peek(r)
+            r.pos = r.pos + 1
+            match esc {
+                34 => out.push_byte(34),
+                92 => out.push_byte(92),
+                47 => out.push_byte(47),
+                98 => out.push_byte(8),
+                102 => out.push_byte(12),
+                110 => out.push_byte(10),
+                114 => out.push_byte(13),
+                116 => out.push_byte(9),
+                117 => {
+                    let .Some(cp) = jr_parse_hex4(mut r) else {
+                        return .None
+                    }
+                    if cp >= 0xD800 && cp <= 0xDBFF && r.pos + 2 <= r.len && std.text.byte(r.src, r.pos) == 92 && std.text.byte(r.src, r.pos + 1) == 117 {
+                        let save = r.pos
+                        r.pos = r.pos + 2
+                        if jr_parse_hex4(mut r) is .Some(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
+                            let combined = 0x10000u32 + ((cp - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                            push_unicode_scalar(mut out, combined)
+                        } else {
+                            r.pos = save
+                            push_unicode_scalar(mut out, 0xFFFD)
+                        }
+                    } else {
+                        push_unicode_scalar(mut out, cp)
+                    }
+                }
+                _ => return .None,
+            }
+            chunk_start = r.pos
+            continue
+        }
+        r.pos = r.pos + 1
+    }
+}
+
+priv fn jr_parse_val(mut r: JsonReader, depth: u32) -> Option<JsonVal> {
+    if depth > 64 {
+        return .None
+    }
+    jr_skip_ws(mut r)
+    if r.pos >= r.len {
+        return .None
+    }
+    let b = jr_peek(r)
+    if b == 34 {
+        let .Some(s) = jr_parse_str(mut r) else { return .None }
+        return .Some(.Str { v: s })
+    }
+    if b == 123 {
+        r.pos = r.pos + 1
+        let entries: Vec<(str, JsonVal)> = []
+        jr_skip_ws(mut r)
+        if jr_peek(r) == 125 {
+            r.pos = r.pos + 1
+            return .Some(.Obj { entries })
+        }
+        loop {
+            let .Some(k) = jr_parse_str(mut r) else { return .None }
+            jr_skip_ws(mut r)
+            if jr_peek(r) != 58 {
+                return .None
+            }
+            r.pos = r.pos + 1
+            let .Some(v) = jr_parse_val(mut r, depth + 1) else { return .None }
+            entries.push((k, move v))
+            jr_skip_ws(mut r)
+            let sep = jr_peek(r)
+            if sep == 44 {
+                r.pos = r.pos + 1
+                continue
+            }
+            if sep == 125 {
+                r.pos = r.pos + 1
+                return .Some(.Obj { entries })
+            }
+            return .None
+        }
+    }
+    if b == 91 {
+        r.pos = r.pos + 1
+        let items: Vec<JsonVal> = []
+        jr_skip_ws(mut r)
+        if jr_peek(r) == 93 {
+            r.pos = r.pos + 1
+            return .Some(.Arr { items })
+        }
+        loop {
+            let .Some(v) = jr_parse_val(mut r, depth + 1) else { return .None }
+            items.push(move v)
+            jr_skip_ws(mut r)
+            let sep = jr_peek(r)
+            if sep == 44 {
+                r.pos = r.pos + 1
+                continue
+            }
+            if sep == 93 {
+                r.pos = r.pos + 1
+                return .Some(.Arr { items })
+            }
+            return .None
+        }
+    }
+    if b == 116 && r.pos + 4 <= r.len && slice_utf8(r.src, r.pos, r.pos + 4) == "true" {
+        r.pos = r.pos + 4
+        return .Some(.Bool { v: true })
+    }
+    if b == 102 && r.pos + 5 <= r.len && slice_utf8(r.src, r.pos, r.pos + 5) == "false" {
+        r.pos = r.pos + 5
+        return .Some(.Bool { v: false })
+    }
+    if b == 110 && r.pos + 4 <= r.len && slice_utf8(r.src, r.pos, r.pos + 4) == "null" {
+        r.pos = r.pos + 4
+        return .Some(.Null)
+    }
+    if b == 45 || is_ascii_digit(b) {
+        r.pos = r.pos + 1
+        loop {
+            if r.pos >= r.len {
+                break
+            }
+            let c = jr_peek(r)
+            if is_ascii_digit(c) || c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
+                r.pos = r.pos + 1
+                continue
+            }
+            break
+        }
+        return .Some(.Num)
+    }
+    .None
+}
+
+priv fn parse_json(src: str) -> Option<JsonVal> {
+    let r = JsonReader { src: src.clone(), pos: 0, len: src.len() }
+    jr_parse_val(mut r, 0)
+}
+
+priv fn eval_exports_condition(val: JsonVal, is_esm_import: bool, depth: u32) -> Option<str> {
+    if depth > 32 {
+        return .None
+    }
+    match val {
+        .Str { v } => .Some(v.clone()),
+        .Arr { items } => {
+            for item in items {
+                if eval_exports_condition(item, is_esm_import, depth + 1) is .Some(s) {
+                    return .Some(s)
+                }
+            }
+            .None
+        }
+        .Obj { entries } => {
+            let primary = if is_esm_import { "import" } else { "require" }
+            for (k, v) in entries {
+                if k == primary || k == "node" || k == "default" {
+                    if eval_exports_condition(v, is_esm_import, depth + 1) is .Some(s) {
+                        return .Some(s)
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn resolve_pkg_json_entry(pkg_json: str, subpath: str, is_esm_import: bool) -> (bool, Option<str>) {
+    let .Some(root) = parse_json(pkg_json) else {
+        return (false, .None)
+    }
+    let .Obj { entries } = root else {
+        return (false, .None)
+    }
+    for (k, v) in entries {
+        if k == "exports" {
+            match v {
+                .Str { v: s } => {
+                    if subpath == "." {
+                        return (true, .Some(s.clone()))
+                    }
+                    return (true, .None)
+                }
+                .Arr { .. } => {
+                    if subpath == "." {
+                        return (true, eval_exports_condition(v, is_esm_import, 0))
+                    }
+                    return (true, .None)
+                }
+                .Obj { entries: exp_entries } => {
+                    let has_subpath_keys = for (ek, _) in exp_entries {
+                        if ek.starts_with(".") {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if has_subpath_keys {
+                        for (ek, ev) in exp_entries {
+                            if ek == subpath {
+                                return (true, eval_exports_condition(ev, is_esm_import, 0))
+                            }
+                        }
+                        return (true, .None)
+                    }
+                    if subpath == "." {
+                        return (true, eval_exports_condition(v, is_esm_import, 0))
+                    }
+                    return (true, .None)
+                }
+                _ => return (true, .None),
+            }
+        }
+    }
+    if subpath == "." {
+        for (k, v) in entries {
+            if k == "main" {
+                if v is .Str { v: m } {
+                    return (false, .Some(m.clone()))
+                }
+            }
+        }
+    }
+    (false, .None)
+}
+
+priv fn split_slash(path: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start = 0u64
+    let i = 0u64
+    let n = path.len()
+    loop {
+        if i >= n {
+            if i > start {
+                parts.push(slice_utf8(path, start, i))
+            }
+            return parts
+        }
+        if std.text.byte(path, i) == 47 {
+            if i > start {
+                parts.push(slice_utf8(path, start, i))
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+}
+
+priv fn normalize_mod_path(raw: str) -> str {
+    let is_abs = raw.starts_with("/")
+    let raw_parts = split_slash(raw)
+    let stack: Vec<str> = []
+    for seg in raw_parts {
+        if seg == "" || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." {
+                stack.truncate(stack.len() - 1)
+            } else if !is_abs {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(seg.clone())
+    }
+    let out = std.text.Builder.new()
+    if is_abs {
+        out.push_str("/")
+    }
+    let i = 0u64
+    loop {
+        if i >= stack.len() {
+            return out.finish()
+        }
+        if i > 0 {
+            out.push_str("/")
+        }
+        out.push_str(stack[i])
+        i = i + 1
+    }
+}
+
+priv fn dir_of_path(path: str) -> str {
+    let norm = normalize_mod_path(path)
+    let n = norm.len()
+    let i = n
+    loop {
+        if i == 0 {
+            return ""
+        }
+        i = i - 1
+        if std.text.byte(norm, i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            return slice_utf8(norm, 0, i)
+        }
+    }
+}
+
+priv fn join_mod_path(dir: str, rel: str) -> str {
+    if dir == "" {
+        normalize_mod_path(rel)
+    } else if dir == "/" {
+        normalize_mod_path("/$rel")
+    } else {
+        normalize_mod_path("$dir/$rel")
+    }
+}
+
+priv fn candidate_paths_for(base: str) -> Vec<str> {
+    let norm = normalize_mod_path(base)
+    let out: Vec<str> = [norm.clone()]
+    if norm.ends_with(".js") && norm.len() > 3 {
+        let stem = slice_utf8(norm, 0, norm.len() - 3)
+        out.push("$stem.ts")
+        out.push("$stem.mts")
+    } else if norm.ends_with(".mjs") && norm.len() > 4 {
+        let stem = slice_utf8(norm, 0, norm.len() - 4)
+        out.push("$stem.mts")
+    } else if norm.ends_with(".cjs") && norm.len() > 4 {
+        let stem = slice_utf8(norm, 0, norm.len() - 4)
+        out.push("$stem.cts")
+    }
+    out.push("$norm.ts")
+    out.push("$norm.mts")
+    out.push("$norm.cts")
+    out.push("$norm.js")
+    out.push("$norm.mjs")
+    out.push("$norm.cjs")
+    out.push("$norm/index.ts")
+    out.push("$norm/index.mts")
+    out.push("$norm/index.js")
+    out.push("$norm/index.mjs")
+    out.push("$norm/index.cjs")
+    out.push("$norm/index.cts")
+    out
+}
+
+priv fn split_bare_package_spec(spec: str) -> (str, str) {
+    let parts = split_slash(spec)
+    if parts.len() == 0 {
+        return (spec.clone(), ".")
+    }
+    if parts[0].starts_with("@") && parts.len() >= 2 {
+        let pkg = "${parts[0]}/${parts[1]}"
+        if parts.len() == 2 {
+            return (pkg, ".")
+        }
+        let sub = std.text.Builder.new()
+        sub.push_str(".")
+        let i = 2u64
+        loop {
+            if i >= parts.len() {
+                return (pkg, sub.finish())
+            }
+            sub.push_str("/")
+            sub.push_str(parts[i])
+            i = i + 1
+        }
+    }
+    let pkg = parts[0].clone()
+    if parts.len() == 1 {
+        return (pkg, ".")
+    }
+    let sub = std.text.Builder.new()
+    sub.push_str(".")
+    let i = 1u64
+    loop {
+        if i >= parts.len() {
+            return (pkg, sub.finish())
+        }
+        sub.push_str("/")
+        sub.push_str(parts[i])
+        i = i + 1
+    }
+}
+
+/// Returns true iff `spec` is one of Vein's built-in virtual ecosystem modules (`vein:{sqlite,http,time,zlib}`).
+pub fn is_builtin_vein_spec(spec: str) -> bool {
+    spec == "vein:sqlite" || spec == "vein:http" || spec == "vein:time" || spec == "vein:zlib"
+}
+
+priv fn make_builtin_vein_module(spec: str) -> ParsedModule {
+    let pm = new_parsed_module(spec)
+    pm.manifest.has_esm_syntax = true
+    pm.manifest.has_default_value_export = true
+    let names: Vec<str> = if spec == "vein:sqlite" {
+        ["open", "Database"]
+    } else if spec == "vein:time" {
+        ["nowMs", "monotonicNs", "utc", "fixedOffset", "loadZone", "formatIso", "offsetAt", "resolveLocal"]
+    } else if spec == "vein:zlib" {
+        ["gzipSync", "gunzipSync", "deflateSync", "inflateSync", "deflateRawSync", "inflateRawSync", "utf8Decode", "utf8Encode"]
+    } else if spec == "vein:http" {
+        ["fetch", "listen"]
+    } else {
+        []
+    }
+    for n in names {
+        pm.manifest.value_exports.push(n.clone())
+        pm.manifest.value_export_origins.push(ValueExportOrigin {
+            exported_name: n.clone(),
+            local_origin_name: n.clone(),
+        })
+    }
+    pm
+}
+
+priv fn resolve_in_memory_spec(
+    from_path: str,
+    spec: str,
+    is_esm_import: bool,
+    norm_index: std.Map<str, str>,
+    pkg_jsons: std.Map<str, str>,
+) -> Option<str> {
+    if is_builtin_vein_spec(spec) {
+        return .Some(spec.clone())
+    }
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
+        let base = if spec.starts_with("/") {
+            normalize_mod_path(spec)
+        } else {
+            join_mod_path(dir_of_path(from_path), spec)
+        }
+        for c in candidate_paths_for(base) {
+            if norm_index.lookup_str(c) is .Some(actual_key) {
+                return .Some(actual_key)
+            }
+        }
+        return .None
+    }
+    let (pkg_name, subpath) = split_bare_package_spec(spec)
+    let cur_dir = dir_of_path(from_path)
+    loop {
+        let pkg_dir = if cur_dir == "" {
+            normalize_mod_path("node_modules/$pkg_name")
+        } else {
+            join_mod_path(cur_dir, "node_modules/$pkg_name")
+        }
+        let pkg_json_path = join_mod_path(pkg_dir, "package.json")
+        if pkg_jsons.lookup_str(pkg_json_path) is .Some(json_src) {
+            let (has_exports, target_opt) = resolve_pkg_json_entry(json_src, subpath, is_esm_import)
+            if target_opt is .Some(rel_target) {
+                let target_base = join_mod_path(pkg_dir, rel_target)
+                for c in candidate_paths_for(target_base) {
+                    if norm_index.lookup_str(c) is .Some(actual_key) {
+                        return .Some(actual_key)
+                    }
+                }
+            }
+            if has_exports {
+                if cur_dir == "" || cur_dir == "/" {
+                    return .None
+                }
+                cur_dir = dir_of_path(cur_dir)
+                continue
+            }
+        }
+        let nm_base = if cur_dir == "" {
+            normalize_mod_path("node_modules/$spec")
+        } else {
+            join_mod_path(cur_dir, "node_modules/$spec")
+        }
+        for c in candidate_paths_for(nm_base) {
+            if norm_index.lookup_str(c) is .Some(actual_key) {
+                return .Some(actual_key)
+            }
+        }
+        if cur_dir == "" || cur_dir == "/" {
+            return .None
+        }
+        cur_dir = dir_of_path(cur_dir)
+    }
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vec_contains_u32(xs: Vec<u32>, target: u32) -> bool {
+    for x in xs {
+        if x == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pkg_json_type_is_module(pkg_json: str) -> bool {
+    let .Some(root) = parse_json(pkg_json) else {
+        return false
+    }
+    let .Obj { entries } = root else {
+        return false
+    }
+    for (k, v) in entries {
+        if k == "type" {
+            return v is .Str { v: t } && t == "module"
+        }
+    }
+    false
+}
+
+priv fn nearest_pkg_is_esm_in_memory(mod_path: str, norm_pkgs: std.Map<str, str>) -> bool {
+    let cur_dir = dir_of_path(mod_path)
+    loop {
+        let pj_path = if cur_dir == "" {
+            "package.json"
+        } else {
+            join_mod_path(cur_dir, "package.json")
+        }
+        if norm_pkgs.lookup_str(pj_path) is .Some(json_src) {
+            return pkg_json_type_is_module(json_src)
+        }
+        if cur_dir == "" || cur_dir == "/" {
+            return false
+        }
+        cur_dir = dir_of_path(cur_dir)
+    }
+}
+
+priv fn is_inherently_esm(path: str, mf: ExportManifest, norm_pkgs: std.Map<str, str>) -> bool {
+    if path.ends_with(".mjs") || path.ends_with(".mts") || mf.has_esm_syntax {
+        return true
+    }
+    if path.ends_with(".js") {
+        return nearest_pkg_is_esm_in_memory(path, norm_pkgs)
+    }
+    false
+}
+
+priv fn resolve_export(
+    modules: Vec<LinkedModule>,
+    edge_map: std.Map<str, u32>,
+    mod_id: u32,
+    sym: str,
+    mut active_path: Vec<str>,
+) -> ExportLookup {
+    let vkey = "$mod_id:$sym"
+    if vec_contains_str(active_path, vkey) {
+        return .NotFound
+    }
+    active_path.push(vkey)
+    let res = resolve_export_inner(modules, edge_map, mod_id, sym, mut active_path)
+    if active_path.len() > 0 {
+        active_path.truncate(active_path.len() - 1)
+    }
+    res
+}
+
+priv fn resolve_export_inner(
+    modules: Vec<LinkedModule>,
+    edge_map: std.Map<str, u32>,
+    mod_id: u32,
+    sym: str,
+    mut active_path: Vec<str>,
+) -> ExportLookup {
+    let lm = modules[mod_id.to_u64()]
+    if lm.kind == .Cjs {
+        return .Found { origin_mod_id: mod_id, origin_name: sym.clone() }
+    }
+    let mf = lm.module.manifest
+
+    for ve in mf.value_export_origins {
+        if ve.exported_name == sym {
+            for imp in mf.value_imports {
+                if !imp.is_namespace && imp.local_name == ve.local_origin_name {
+                    let ekey = "$mod_id:${imp.specifier}"
+                    if edge_map.lookup_str(ekey) is .Some(tmid) {
+                        let lookup_sym = if imp.is_default { "default" } else { imp.imported_name.clone() }
+                        return resolve_export(modules, edge_map, tmid, lookup_sym, mut active_path)
+                    }
+                }
+            }
+            return .Found { origin_mod_id: mod_id, origin_name: ve.local_origin_name.clone() }
+        }
+    }
+
+    if vec_contains_str(mf.value_exports, sym) || (sym == "default" && mf.has_default_value_export) {
+        return .Found { origin_mod_id: mod_id, origin_name: sym.clone() }
+    }
+
+    for re in mf.named_reexports {
+        if re.exported_name == sym {
+            if re.is_type_only {
+                return .TypeOnly
+            }
+            let ekey = "$mod_id:${re.specifier}"
+            if edge_map.lookup_str(ekey) is .Some(tmid) {
+                return resolve_export(modules, edge_map, tmid, re.local_name, mut active_path)
+            }
+            return .NotFound
+        }
+    }
+
+    let saw_type_only = vec_contains_str(mf.type_only_exports, sym)
+
+    if sym != "default" {
+        let star_origin: Option<(u32, str)> = .None
+        for star_spec in mf.star_reexports {
+            let ekey = "$mod_id:$star_spec"
+            let .Some(tmid) = edge_map.lookup_str(ekey) else {
+                continue
+            }
+            match resolve_export(modules, edge_map, tmid, sym, mut active_path) {
+                .Ambiguous => return .Ambiguous,
+                .TypeOnly => {
+                    saw_type_only = true
+                }
+                .NotFound => {}
+                .Found { origin_mod_id, origin_name } => {
+                    match star_origin {
+                        .None => {
+                            star_origin = .Some((origin_mod_id, origin_name))
+                        }
+                        .Some((prev_mod, prev_name)) => {
+                            if prev_mod != origin_mod_id || prev_name != origin_name {
+                                return .Ambiguous
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if star_origin is .Some((omid, oname)) {
+            return .Found { origin_mod_id: omid, origin_name: oname }
+        }
+    }
+
+    if saw_type_only {
+        .TypeOnly
+    } else {
+        .NotFound
+    }
+}
+
+priv fn compute_esm_postorder(modules: Vec<LinkedModule>, entry_mod_id: u32) -> Vec<u32> {
+    let order: Vec<u32> = []
+    let state: Vec<u8> = []
+    let i = 0u64
+    loop {
+        if i >= modules.len() {
+            break
+        }
+        state.push(0u8)
+        i = i + 1
+    }
+    let work: Vec<(u32, bool)> = [(entry_mod_id, false)]
+    loop {
+        if work.len() == 0 {
+            return order
+        }
+        let (mid, post) = try {
+            work.pop()?
+        } catch {
+            std.NotFound {} => return order
+        }
+        let idx = mid.to_u64()
+        if post {
+            if state[idx] != 2 {
+                state[idx] = 2
+                order.push(mid)
+            }
+            continue
+        }
+        if state[idx] != 0 {
+            continue
+        }
+        state[idx] = 1
+        work.push((mid, true))
+        let deps = modules[idx].esm_deps
+        let di = deps.len()
+        loop {
+            if di == 0 {
+                break
+            }
+            di = di - 1
+            let dep_id = deps[di]
+            if state[dep_id.to_u64()] == 0 {
+                work.push((dep_id, false))
+            }
+        }
+    }
+}
+
+priv fn find_esm_spec_loc(mf: ExportManifest, spec: str) -> (u32, u32) {
+    for req in mf.value_imports {
+        if req.specifier == spec {
+            return (req.line, req.col)
+        }
+    }
+    for re in mf.named_reexports {
+        if re.specifier == spec {
+            return (re.line, re.col)
+        }
+    }
+    (1u32, 1u32)
+}
+
+/// Links an in-memory map of parsed modules starting at `entry_path`, validating all runtime
+/// value imports against `ExportManifest` (`TS1484` / `TS2308`) and lowering static `require("...")`
+/// sites in place to lazy `CjsFactoryPlan` calls without hoisting them into ESM static imports (`R09`).
+pub fn link_modules_in_memory(
+    entry_path: str,
+    files: std.Map<str, ParsedModule>,
+) -> Result<LinkedProgram, FeDiagnostic> {
+    link_modules_in_memory_with_packages(entry_path, files, std.Map.new<str, str>())
+}
+
+/// Links an in-memory map of parsed modules alongside virtual `package.json` manifests for conditional
+/// `exports` and `main` resolution.
+pub fn link_modules_in_memory_with_packages(
+    entry_path: str,
+    files: std.Map<str, ParsedModule>,
+    pkg_jsons: std.Map<str, str>,
+) -> Result<LinkedProgram, FeDiagnostic> {
+    let norm_index = std.Map.new<str, str>()
+    let keys = files.keys()
+    for k in keys {
+        let nk = normalize_mod_path(k)
+        norm_index.insert(nk, k.clone())
+    }
+
+    let norm_pkgs = std.Map.new<str, str>()
+    let pkeys = pkg_jsons.keys()
+    for pk in pkeys {
+        if pkg_jsons.lookup_str(pk) is .Some(jval) {
+            norm_pkgs.insert(normalize_mod_path(pk), jval)
+        }
+    }
+
+    let entry_norm = normalize_mod_path(entry_path)
+    let entry_key = match norm_index.lookup_str(entry_norm) {
+        .Some(k) => k,
+        .None => {
+            return .Err(make_diag(
+                .ModuleNotFound,
+                entry_path,
+                1,
+                1,
+                "entry module `$entry_path` not found",
+                "check the entry file path",
+            ))
+        }
+    }
+
+    let path_to_id = std.Map.new<str, u32>()
+    let queue: Vec<str> = [entry_key.clone()]
+    path_to_id.insert(entry_key.clone(), 0u32)
+
+    let modules: Vec<LinkedModule> = []
+    let required_mod_ids = std.Set.new<u32>()
+    let edge_map = std.Map.new<str, u32>()
+
+    let qhead = 0u64
+    loop {
+        if qhead >= queue.len() {
+            break
+        }
+        let cur_key = queue[qhead].clone()
+        let cur_id = qhead.to_u32()
+        qhead = qhead + 1
+
+        let pm = if is_builtin_vein_spec(cur_key) {
+            make_builtin_vein_module(cur_key)
+        } else {
+            match files.lookup_str(cur_key) {
+                .Some(m) => m,
+                .None => {
+                    return .Err(make_diag(
+                        .ModuleNotFound,
+                        cur_key,
+                        1,
+                        1,
+                        "missing parsed module `$cur_key`",
+                        "ensure all referenced modules are parsed",
+                    ))
+                }
+            }
+        }
+
+        let esm_deps: Vec<u32> = []
+        for spec in pm.manifest.ordered_esm_deps {
+            let (err_line, err_col) = find_esm_spec_loc(pm.manifest, spec)
+            let target_key = match resolve_in_memory_spec(cur_key, spec, true, norm_index, norm_pkgs) {
+                .Some(tk) => tk,
+                .None => {
+                    return .Err(make_diag(
+                        .ModuleNotFound,
+                        cur_key,
+                        err_line,
+                        err_col,
+                        "cannot resolve module `$spec`",
+                        "verify relative path, `.js -> .ts` mapping, or node_modules package exports",
+                    ))
+                }
+            }
+            let tid = match path_to_id.lookup_str(target_key) {
+                .Some(id) => id,
+                .None => {
+                    let nid = queue.len().to_u32()
+                    queue.push(target_key.clone())
+                    path_to_id.insert(target_key.clone(), nid)
+                    nid
+                }
+            }
+            edge_map.insert("$cur_id:$spec", tid)
+            if !vec_contains_u32(esm_deps, tid) {
+                esm_deps.push(tid)
+            }
+        }
+
+        let lowered_pm = pm
+        for site in lowered_pm.manifest.static_requires {
+            let target_key = match resolve_in_memory_spec(cur_key, site.specifier, false, norm_index, norm_pkgs) {
+                .Some(tk) => tk,
+                .None => {
+                    return .Err(make_diag(
+                        .ModuleNotFound,
+                        cur_key,
+                        site.line,
+                        site.col,
+                        "cannot resolve static require(`${site.specifier}`)",
+                        "verify relative path or node_modules entry",
+                    ))
+                }
+            }
+            let tid = match path_to_id.lookup_str(target_key) {
+                .Some(id) => id,
+                .None => {
+                    let nid = queue.len().to_u32()
+                    queue.push(target_key.clone())
+                    path_to_id.insert(target_key.clone(), nid)
+                    nid
+                }
+            }
+            let _ = required_mod_ids.insert(tid)
+            lowered_pm.exprs[site.expr_id.idx.to_u64()] = HirExpr.RequireCall {
+                target_mod_id: tid,
+                specifier: site.specifier.clone(),
+            }
+        }
+
+        let init_kind = if is_inherently_esm(cur_key, lowered_pm.manifest, norm_pkgs) {
+            ModuleKind.Esm
+        } else if lowered_pm.manifest.uses_cjs_exports || cur_key.ends_with(".cjs") {
+            ModuleKind.Cjs
+        } else {
+            ModuleKind.Esm
+        }
+
+        modules.push(LinkedModule {
+            mod_id: cur_id,
+            path: cur_key,
+            kind: init_kind,
+            module: lowered_pm,
+            esm_deps,
+        })
+    }
+
+    let mi = 0u64
+    loop {
+        if mi >= modules.len() {
+            break
+        }
+        if required_mod_ids.contains(modules[mi].mod_id) && !is_inherently_esm(modules[mi].path, modules[mi].module.manifest, norm_pkgs) {
+            modules[mi].kind = ModuleKind.Cjs
+        }
+        mi = mi + 1
+    }
+
+    for lm in modules {
+        for req in lm.module.manifest.value_imports {
+            if req.is_namespace {
+                continue
+            }
+            let ekey = "${lm.mod_id}:${req.specifier}"
+            let tid = match edge_map.lookup_str(ekey) {
+                .Some(id) => id,
+                .None => continue,
+            }
+            let active_path: Vec<str> = []
+            let lookup_sym = if req.is_default { "default" } else { req.imported_name.clone() }
+            match resolve_export(modules, edge_map, tid, lookup_sym, mut active_path) {
+                .Found { .. } => {}
+                .Ambiguous => {
+                    return .Err(make_diag(
+                        .AmbiguousReexport,
+                        lm.path,
+                        req.line,
+                        req.col,
+                        "ambiguous re-export of `${req.imported_name}` in `${req.specifier}`",
+                        "explicitly re-export `${req.imported_name}` in `${req.specifier}` to resolve the ambiguity",
+                    ))
+                }
+                .TypeOnly => {
+                    let hint = if req.is_default {
+                        "export a default runtime value or use `import type ${req.local_name} from \"${req.specifier}\"`"
+                    } else {
+                        "rewrite as `import type { ${req.imported_name} } from \"${req.specifier}\"`"
+                    }
+                    return .Err(make_diag(
+                        .Ts1484TypeOnlyImport,
+                        lm.path,
+                        req.line,
+                        req.col,
+                        "`${req.imported_name}` is a type and must be imported using a type-only import",
+                        hint,
+                    ))
+                }
+                .NotFound => {
+                    let hint = if req.is_default {
+                        "export a default runtime value or use `import type ${req.local_name} from \"${req.specifier}\"`"
+                    } else {
+                        "rewrite as `import type { ${req.imported_name} } from \"${req.specifier}\"`"
+                    }
+                    return .Err(make_diag(
+                        .Ts1484TypeOnlyImport,
+                        lm.path,
+                        req.line,
+                        req.col,
+                        "module `${req.specifier}` has no runtime value export named `${req.imported_name}`",
+                        hint,
+                    ))
+                }
+            }
+        }
+        for re in lm.module.manifest.named_reexports {
+            if re.is_type_only {
+                continue
+            }
+            let ekey = "${lm.mod_id}:${re.specifier}"
+            let tid = match edge_map.lookup_str(ekey) {
+                .Some(id) => id,
+                .None => continue,
+            }
+            let active_path: Vec<str> = []
+            match resolve_export(modules, edge_map, tid, re.local_name, mut active_path) {
+                .Found { .. } => {}
+                .Ambiguous => {
+                    return .Err(make_diag(
+                        .AmbiguousReexport,
+                        lm.path,
+                        re.line,
+                        re.col,
+                        "ambiguous re-export of `${re.local_name}` in `${re.specifier}`",
+                        "explicitly re-export `${re.local_name}` in `${re.specifier}` to resolve the ambiguity",
+                    ))
+                }
+                .TypeOnly => {
+                    return .Err(make_diag(
+                        .Ts1484TypeOnlyImport,
+                        lm.path,
+                        re.line,
+                        re.col,
+                        "`${re.local_name}` is a type and must be re-exported using a type-only export",
+                        "rewrite as `export type { ${re.local_name} } from \"${re.specifier}\"`",
+                    ))
+                }
+                .NotFound => {
+                    return .Err(make_diag(
+                        .Ts1484TypeOnlyImport,
+                        lm.path,
+                        re.line,
+                        re.col,
+                        "module `${re.specifier}` has no runtime value export named `${re.local_name}`",
+                        "rewrite as `export type { ${re.local_name} } from \"${re.specifier}\"`",
+                    ))
+                }
+            }
+        }
+    }
+
+    let cjs_factories: Vec<CjsFactoryPlan> = []
+    for lm in modules {
+        if lm.kind == .Cjs {
+            cjs_factories.push(CjsFactoryPlan {
+                mod_id: lm.mod_id,
+                path: lm.path.clone(),
+                body_stmts: lm.module.top_stmts.clone(),
+            })
+        }
+    }
+
+    let esm_eval_order = compute_esm_postorder(modules, 0u32)
+
+    .Ok(LinkedProgram {
+        entry_mod_id: 0u32,
+        modules,
+        esm_eval_order,
+        cjs_factories,
+    })
+}
+
+priv fn read_disk_file_utf8(path: str) -> Result<str, FeDiagnostic> needs { std.sys.Fs } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            return .Err(make_diag(
+                .ModuleNotFound,
+                path,
+                1,
+                1,
+                "failed to read source file `$path`",
+                "verify that the file exists and is readable",
+            ))
+        }
+    }
+    let text = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            return .Err(make_diag(
+                .LexError,
+                path,
+                1,
+                1,
+                "source file `$path` is not valid UTF-8",
+                "save the source file using UTF-8 encoding",
+            ))
+        }
+    }
+    .Ok(text)
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == .File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn resolve_disk_spec(
+    from_path: str,
+    spec: str,
+    is_esm_import: bool,
+    mut pkg_jsons: std.Map<str, str>,
+) -> Option<str> needs { std.sys.Fs } {
+    if is_builtin_vein_spec(spec) {
+        return .Some(spec.clone())
+    }
+    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/") {
+        let base = if spec.starts_with("/") {
+            normalize_mod_path(spec)
+        } else {
+            join_mod_path(dir_of_path(from_path), spec)
+        }
+        for c in candidate_paths_for(base) {
+            if is_regular_file(c) {
+                return .Some(c.clone())
+            }
+        }
+        return .None
+    }
+    let (pkg_name, subpath) = split_bare_package_spec(spec)
+    let cur_dir = dir_of_path(from_path)
+    loop {
+        let pkg_dir = if cur_dir == "" {
+            normalize_mod_path("node_modules/$pkg_name")
+        } else {
+            join_mod_path(cur_dir, "node_modules/$pkg_name")
+        }
+        let pkg_json_path = join_mod_path(pkg_dir, "package.json")
+        if is_regular_file(pkg_json_path) {
+            let json_opt: Option<str> = match pkg_jsons.lookup_str(pkg_json_path) {
+                .Some(cached) => .Some(cached),
+                .None => {
+                    match read_disk_file_utf8(pkg_json_path) {
+                        .Ok(txt) => {
+                            pkg_jsons.insert(pkg_json_path.clone(), txt.clone())
+                            .Some(txt)
+                        }
+                        .Err(_) => .None,
+                    }
+                }
+            }
+            if json_opt is .Some(json_src) {
+                let (has_exports, target_opt) = resolve_pkg_json_entry(json_src, subpath, is_esm_import)
+                if target_opt is .Some(rel_target) {
+                    let target_base = join_mod_path(pkg_dir, rel_target)
+                    for c in candidate_paths_for(target_base) {
+                        if is_regular_file(c) {
+                            return .Some(c.clone())
+                        }
+                    }
+                }
+                if has_exports {
+                    if cur_dir == "" || cur_dir == "/" {
+                        return .None
+                    }
+                    cur_dir = dir_of_path(cur_dir)
+                    continue
+                }
+            }
+        }
+        let nm_base = if cur_dir == "" {
+            normalize_mod_path("node_modules/$spec")
+        } else {
+            join_mod_path(cur_dir, "node_modules/$spec")
+        }
+        for c in candidate_paths_for(nm_base) {
+            if is_regular_file(c) {
+                return .Some(c.clone())
+            }
+        }
+        if cur_dir == "" || cur_dir == "/" {
+            return .None
+        }
+        cur_dir = dir_of_path(cur_dir)
+    }
+}
+
+priv fn collect_nearest_pkg_json_disk(mod_path: str, mut pkg_jsons: std.Map<str, str>) needs { std.sys.Fs } {
+    if !mod_path.ends_with(".js") {
+        return
+    }
+    let cur_dir = dir_of_path(mod_path)
+    loop {
+        let pj_path = if cur_dir == "" {
+            "package.json"
+        } else {
+            join_mod_path(cur_dir, "package.json")
+        }
+        if pkg_jsons.lookup_str(pj_path) is .Some(_) {
+            return
+        }
+        if is_regular_file(pj_path) {
+            if read_disk_file_utf8(pj_path) is .Ok(txt) {
+                pkg_jsons.insert(pj_path, txt)
+            }
+            return
+        }
+        if cur_dir == "" || cur_dir == "/" {
+            return
+        }
+        cur_dir = dir_of_path(cur_dir)
+    }
+}
+
+/// Loads `entry_path` and its transitive module graph from disk, parses each discovery wave in
+/// parallel via `parse_modules_parallel`, and runs lightweight `ExportManifest`/CJS linking.
+pub fn check_entry_file(entry_path: str) -> Result<LinkedProgram, FeDiagnostic> needs { std.sys.Fs, std.tasks.Tasks } {
+    let entry_norm = normalize_mod_path(entry_path)
+    let parsed_map = std.Map.new<str, ParsedModule>()
+    let pkg_jsons = std.Map.new<str, str>()
+    let seen = std.Set.new<str>()
+    let frontier: Vec<str> = [entry_norm.clone()]
+    let _ = seen.insert(entry_norm.clone())
+
+    loop {
+        if frontier.len() == 0 {
+            break
+        }
+        let batch_sources: Vec<(str, str)> = []
+        for path in frontier {
+            collect_nearest_pkg_json_disk(path, mut pkg_jsons)
+            let src = match read_disk_file_utf8(path) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            batch_sources.push((path.clone(), src))
+        }
+        let results = parse_modules_parallel(batch_sources)
+        let next_frontier: Vec<str> = []
+        for res in move results {
+            let pm = match move res {
+                .Ok(m) => m,
+                .Err(e) => return .Err(e),
+            }
+            let cur_path = pm.path.clone()
+            let esm_specs = pm.manifest.ordered_esm_deps.clone()
+            let cjs_specs: Vec<str> = []
+            for site in pm.manifest.static_requires {
+                cjs_specs.push(site.specifier.clone())
+            }
+            parsed_map.insert(cur_path.clone(), move pm)
+            for spec in esm_specs {
+                if is_builtin_vein_spec(spec) {
+                    continue
+                }
+                if resolve_disk_spec(cur_path, spec, true, mut pkg_jsons) is .Some(resolved) {
+                    let rn = normalize_mod_path(resolved)
+                    if !seen.contains_str(rn) {
+                        let _ = seen.insert(rn.clone())
+                        next_frontier.push(rn)
+                    }
+                }
+            }
+            for spec in cjs_specs {
+                if is_builtin_vein_spec(spec) {
+                    continue
+                }
+                if resolve_disk_spec(cur_path, spec, false, mut pkg_jsons) is .Some(resolved) {
+                    let rn = normalize_mod_path(resolved)
+                    if !seen.contains_str(rn) {
+                        let _ = seen.insert(rn.clone())
+                        next_frontier.push(rn)
+                    }
+                }
+            }
+        }
+        frontier = next_frontier
+    }
+
+    link_modules_in_memory_with_packages(entry_norm, parsed_map, pkg_jsons)
+}
+
+/// Runs an in-memory frontend & linker smoke verification used by `vein doctor`.
+pub fn run_frontend_self_check() -> Result<str, str> needs { std.tasks.Tasks } {
+    let sources: Vec<(str, str)> = [
+        ("entry.ts", r#"
+import { add } from "./math";
+import type { Point } from "./types";
+export function run(p: Point): number {
+    if (false) {
+        const broken = require("./lazy");
+        return broken.x;
+    }
+    return add<number, Map<string, number>>(1, 2);
+}
+"#),
+        ("math.ts", r#"
+export function add<T, U>(a: number, b: number): number {
+    return a + b;
+}
+"#),
+        ("types.ts", r#"
+export interface Point { x: number; y: number; }
+"#),
+        ("lazy.cjs", r#"
+module.exports = { x: 42 };
+"#),
+    ]
+    let parsed = parse_modules_parallel(sources)
+    let file_map = std.Map.new<str, ParsedModule>()
+    for item in move parsed {
+        match move item {
+            .Ok(pm) => {
+                let key = pm.path.clone()
+                file_map.insert(key, move pm)
+            }
+            .Err(d) => return .Err(format_diag(d)),
+        }
+    }
+    let linked = match link_modules_in_memory("entry.ts", file_map) {
+        .Ok(prog) => prog,
+        .Err(d) => return .Err(format_diag(d)),
+    }
+    if linked.cjs_factories.len() != 1 || linked.esm_eval_order.len() != 2 {
+        return .Err("unexpected frontend self-check module graph shape")
+    }
+    let bad_sources: Vec<(str, str)> = [
+        ("bad.ts", "import { Point } from \"./types\";\n"),
+        ("types.ts", "export interface Point { x: number; }\n"),
+    ]
+    let bad_parsed = parse_modules_parallel(bad_sources)
+    let bad_map = std.Map.new<str, ParsedModule>()
+    for item in move bad_parsed {
+        match move item {
+            .Ok(pm) => {
+                let key = pm.path.clone()
+                bad_map.insert(key, move pm)
+            }
+            .Err(d) => return .Err(format_diag(d)),
+        }
+    }
+    match link_modules_in_memory("bad.ts", bad_map) {
+        .Err(d) if d.code == .Ts1484TypeOnlyImport => {
+            .Ok("fe ok (modules=${linked.modules.len()}, esm=${linked.esm_eval_order.len()}, cjs=${linked.cjs_factories.len()})")
+        }
+        _ => .Err("frontend self-check failed to catch TS1484"),
+    }
+}

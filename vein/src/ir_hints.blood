@@ -1,0 +1,235 @@
+namespace vein.ir
+
+/// Expected run-time shape of a value. `1..=VIEW_ELEM_KIND_COUNT` is a typed array of that element kind.
+/// Hints come from annotations and stores the compiler can see, never from proof: every use needs a guard.
+pub const HINT_ANY: u8 = 0
+
+/// A plain array holding arbitrary values.
+pub const HINT_ARRAY: u8 = 64
+
+/// A plain array that starts out holding only numbers.
+pub const HINT_PACKED: u8 = 65
+
+priv const HINT_NUMBER: u8 = 32
+priv const HINT_CTOR: u8 = 128
+priv const HINT_NULLISH: u8 = 254
+priv const HINT_UNSEEN: u8 = 255
+
+/// Program-wide hints for property names and module bindings.
+pub struct ValueHints {
+    priv fields: std.Map<u32, u8>
+    priv bindings: std.Map<u64, u8>
+}
+
+priv fn hint_merge(a: u8, b: u8) -> u8 {
+    if a == b || b == HINT_UNSEEN || b == HINT_NULLISH { return a }
+    if a == HINT_UNSEEN || a == HINT_NULLISH { return b }
+    if (a == HINT_ARRAY || a == HINT_PACKED) && (b == HINT_ARRAY || b == HINT_PACKED) { return HINT_ARRAY }
+    HINT_ANY
+}
+
+/// Element kind of a typed array hint.
+pub fn hint_view_kind(h: u8) -> Option<u32> {
+    if h >= 1 && h.to_u32() <= vein.abi.VIEW_ELEM_KIND_COUNT { .Some(h.to_u32()) } else { .None }
+}
+
+priv fn hint_of_ctor_name(name: str) -> u8 {
+    for k in 1u32..(vein.abi.VIEW_ELEM_KIND_COUNT + 1) {
+        if name == vein.abi.view_elem_ctor_name(k) { return k.to_u8() }
+    }
+    HINT_ANY
+}
+
+/// Hint carried by a parameter's type annotation.
+pub fn hint_of_type(t: vein.fe.ShallowTypeHint) -> u8 {
+    match t {
+        .Number => HINT_NUMBER,
+        .Array => HINT_ARRAY,
+        .Uint8Array => vein.abi.VIEW_ELEM_U8.to_u8(),
+        .NamedClass { name } => hint_of_ctor_name(name),
+        _ => HINT_ANY,
+    }
+}
+
+priv struct HintScan {
+    priv regs: Vec<u8>
+    priv names: std.Map<u32, u32>
+}
+
+priv fn hint_at(s: HintScan, r: RegId) -> u8 {
+    let i = r.raw.to_u64()
+    if i < s.regs.len() { s.regs[i] } else { HINT_ANY }
+}
+
+priv fn binding_key(mod_id: ModId, slot: u32) -> u64 {
+    (mod_id.raw.to_u64() << 32) | slot.to_u64()
+}
+
+priv fn hint_of_result(prog: MirProgram, known: ValueHints, func: MirFn, s: HintScan, inst: MirInst) -> u8 {
+    match inst {
+        .ConstF64 { .. } => HINT_NUMBER,
+        .ConstNull { .. } | .ConstUndefined { .. } | .ConstTdzUninit { .. } => HINT_NULLISH,
+        .Copy { src, .. } => hint_at(s, src),
+        .LoadParam { index, .. } => {
+            let i = index.to_u64()
+            if i < func.param_hints.len() { func.param_hints[i] } else { HINT_ANY }
+        }
+        .BinOp { op, lhs, rhs, .. } => match op {
+            .Add => if hint_at(s, lhs) == HINT_NUMBER && hint_at(s, rhs) == HINT_NUMBER { HINT_NUMBER } else { HINT_ANY },
+            .Sub | .Mul | .Div | .Mod => HINT_NUMBER,
+            _ => HINT_ANY,
+        },
+        .UnaryOp { op, .. } => if op == .Neg || op == .Pos { HINT_NUMBER } else { HINT_ANY },
+        .MathOp { .. } => HINT_NUMBER,
+        .NewArray { elems, .. } => {
+            if elems.len() == 0 { return HINT_ARRAY }
+            for e in elems {
+                if hint_at(s, e) != HINT_NUMBER { return HINT_ARRAY }
+            }
+            HINT_PACKED
+        }
+        .Construct { ctor, .. } => ctor_result(hint_at(s, ctor)),
+        .ConstructWithThis { ctor, .. } => ctor_result(hint_at(s, ctor)),
+        .EsmGetBinding { mod_id, slot, .. } => {
+            if known.bindings.lookup(binding_key(mod_id, slot)) is .Some(h) { return h }
+            let mi = mod_id.raw.to_u64()
+            if mi >= prog.modules.len() || slot.to_u64() >= prog.modules[mi].esm_bindings.len() { return HINT_ANY }
+            let sid = prog.modules[mi].esm_bindings[slot.to_u64()].raw.to_u64()
+            let k = if sid < prog.strings.len() { hint_of_ctor_name(prog.strings[sid]) } else { HINT_ANY }
+            if k == HINT_ANY { HINT_ANY } else { HINT_CTOR + k }
+        }
+        .GetProp { key, .. } => {
+            let .Some(sid) = s.names.lookup(key.raw) else { return HINT_ANY }
+            known.fields.lookup(sid) ?? HINT_ANY
+        }
+        _ => HINT_ANY,
+    }
+}
+
+priv fn ctor_result(ctor: u8) -> u8 {
+    if ctor > HINT_CTOR && ctor.to_u32() <= HINT_CTOR.to_u32() + vein.abi.VIEW_ELEM_KIND_COUNT { ctor - HINT_CTOR } else { HINT_ANY }
+}
+
+priv fn hint_step(prog: MirProgram, known: ValueHints, func: MirFn, mut s: HintScan, inst: MirInst) {
+    let .Some(d) = inst_def_reg(inst) else { return }
+    let h = hint_of_result(prog, known, func, s, inst)
+    let sid: Option<u32> = match inst {
+        .ConstStr { str_id, .. } => .Some(str_id.raw),
+        .Copy { src, .. } => s.names.lookup(src.raw),
+        _ => .None,
+    }
+    if sid is .Some(v) { s.names.insert(d.raw, v) } else { let _ = s.names.remove(d.raw) }
+    if d.raw.to_u64() < s.regs.len() { s.regs[d.raw.to_u64()] = h }
+}
+
+priv fn fn_hints(prog: MirProgram, known: ValueHints, func: MirFn) -> Vec<Vec<u8>> {
+    let nb = func.blocks.len()
+    let nr = func.reg_count.to_u64()
+    let ins: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(nb)
+    for _ in 0u64..nb {
+        let row: Vec<u8> = Vec.with_capacity<u8>(nr)
+        for _ in 0u64..nr { row.push(HINT_UNSEEN) }
+        ins.push(move row)
+    }
+    let succs = mir_block_succs(func)
+    let work: Vec<u64> = []
+    let queued: Vec<bool> = Vec.with_capacity<bool>(nb)
+    for bi in 0u64..nb {
+        queued.push(true)
+        work.push(nb - 1 - bi)
+    }
+    while work.len() > 0 {
+        let bi = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        queued[bi] = false
+        let s = HintScan { regs: ins[bi].clone(), names: std.Map.new<u32, u32>() }
+        for inst in func.blocks[bi].insts { hint_step(prog, known, func, mut s, inst) }
+        for t in succs[bi] {
+            let changed = false
+            for r in 0u64..nr {
+                let m = hint_merge(ins[t][r], s.regs[r])
+                if m != ins[t][r] {
+                    ins[t][r] = m
+                    changed = true
+                }
+            }
+            if changed && !queued[t] {
+                queued[t] = true
+                work.push(t)
+            }
+        }
+    }
+    ins
+}
+
+/// Expected shape of the object operand of every property and element access in block `bi`.
+pub fn block_base_hints(prog: MirProgram, known: ValueHints, fi: u64, entry: Vec<Vec<u8>>, bi: u64) -> Vec<u8> {
+    let func = prog.functions[fi]
+    let blk = func.blocks[bi]
+    let out: Vec<u8> = Vec.with_capacity<u8>(blk.insts.len())
+    if bi >= entry.len() {
+        for _ in 0u64..blk.insts.len() { out.push(HINT_ANY) }
+        return out
+    }
+    let s = HintScan { regs: entry[bi].clone(), names: std.Map.new<u32, u32>() }
+    for inst in blk.insts {
+        out.push(match inst {
+            .GetProp { obj, .. } => access_hint(hint_at(s, obj)),
+            .SetProp { obj, .. } => access_hint(hint_at(s, obj)),
+            _ => HINT_ANY,
+        })
+        hint_step(prog, known, func, mut s, inst)
+    }
+    out
+}
+
+/// Keeps only hints that describe an indexable value.
+pub fn access_hint(h: u8) -> u8 {
+    if h == HINT_ARRAY || h == HINT_PACKED || hint_view_kind(h) is .Some(_) { h } else { HINT_ANY }
+}
+
+priv fn hint_round(prog: MirProgram, known: ValueHints) -> ValueHints {
+    let next = ValueHints { fields: std.Map.new<u32, u8>(), bindings: std.Map.new<u64, u8>() }
+    for fi in prog.prelude_fn_end..prog.functions.len() {
+        let func = prog.functions[fi]
+        let entry = fn_hints(prog, known, func)
+        for bi in 0u64..func.blocks.len() {
+            let s = HintScan { regs: entry[bi].clone(), names: std.Map.new<u32, u32>() }
+            for inst in func.blocks[bi].insts {
+                let put: Option<(RegId, RegId)> = match inst {
+                    .SetProp { key, val, .. } => .Some((key, val)),
+                    .DefineDataProp { key, val, .. } => .Some((key, val)),
+                    _ => .None,
+                }
+                if put is .Some((key, val)) && s.names.lookup(key.raw) is .Some(sid) {
+                    next.fields.insert(sid, hint_merge(next.fields.lookup(sid) ?? HINT_UNSEEN, hint_at(s, val)))
+                }
+                if inst is .EsmSetBinding { mod_id, slot, val } {
+                    let k = binding_key(mod_id, slot)
+                    next.bindings.insert(k, hint_merge(next.bindings.lookup(k) ?? HINT_UNSEEN, hint_at(s, val)))
+                }
+                hint_step(prog, known, func, mut s, inst)
+            }
+        }
+    }
+    next
+}
+
+priv const HINT_ROUNDS: u32 = 3
+
+/// Collects field and binding hints from the stores of every user function.
+pub fn collect_value_hints(prog: MirProgram) -> ValueHints {
+    let known = ValueHints { fields: std.Map.new<u32, u8>(), bindings: std.Map.new<u64, u8>() }
+    for _ in 0u32..HINT_ROUNDS { known = hint_round(prog, known) }
+    known
+}
+
+/// Expected shape of values stored under property name `sid`.
+pub fn field_hint(known: ValueHints, sid: u32) -> u8 {
+    access_hint(known.fields.lookup(sid) ?? HINT_ANY)
+}
+
+/// Expected shape of a module binding's value.
+pub fn binding_hint(known: ValueHints, mod_id: u32, slot: u32) -> u8 {
+    access_hint(known.bindings.lookup(binding_key(ModId { raw: mod_id }, slot)) ?? HINT_ANY)
+}

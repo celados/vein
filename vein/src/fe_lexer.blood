@@ -1,0 +1,1645 @@
+namespace vein.fe
+
+/// Token category emitted by the single-pass flat TypeScript/JavaScript lexer.
+@derive(Copy, Eq, Show)
+pub enum TokenKind {
+    Eof
+    Ident
+    PrivateIdent
+    Number
+    StringLit
+    RegexLit
+    NoSubTemplate
+    TemplateHead
+    TemplateMiddle
+    TemplateTail
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Semicolon
+    Comma
+    Colon
+    Question
+    QuestionDot
+    QuestionQuestion
+    QuestionQuestionEq
+    Dot
+    Ellipsis
+    Arrow
+    At
+    Plus
+    PlusPlus
+    PlusEq
+    Minus
+    MinusMinus
+    MinusEq
+    Star
+    StarStar
+    StarEq
+    StarStarEq
+    Slash
+    SlashEq
+    Percent
+    PercentEq
+    Lt
+    Le
+    LtLt
+    LtLtEq
+    Gt
+    Ge
+    GtGt
+    GtGtEq
+    GtGtGt
+    GtGtGtEq
+    Eq
+    EqEq
+    EqEqEq
+    Bang
+    BangEq
+    BangEqEq
+    Amp
+    AmpAmp
+    AmpEq
+    AmpAmpEq
+    Pipe
+    PipePipe
+    PipeEq
+    PipePipeEq
+    Caret
+    CaretEq
+    Tilde
+    KwBreak
+    KwCase
+    KwCatch
+    KwClass
+    KwConst
+    KwContinue
+    KwDefault
+    KwDelete
+    KwDo
+    KwElse
+    KwEnum
+    KwExport
+    KwExtends
+    KwFalse
+    KwFinally
+    KwFor
+    KwFunction
+    KwIf
+    KwImport
+    KwIn
+    KwInstanceof
+    KwLet
+    KwNew
+    KwNull
+    KwReturn
+    KwSuper
+    KwSwitch
+    KwThis
+    KwThrow
+    KwTrue
+    KwTry
+    KwTypeof
+    KwVar
+    KwVoid
+    KwWhile
+    KwWith
+}
+
+/// Single materialized token stored in a flat `Vec<Token>` for O(1) cursor checkpoints.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub extra: str
+    pub num_bits: u64
+    pub line: u32
+    pub col: u32
+    pub line_before: bool
+    pub dynamic_before: bool
+}
+
+/// Returns true if the module path should be lexed/parsed in TypeScript mode.
+pub fn is_ts_path(path: str) -> bool {
+    !(path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs"))
+}
+
+@derive(Copy, Eq)
+priv enum ParenCtx {
+    Expr
+    StmtHeader
+    BlockHeader
+}
+
+@derive(Copy, Eq)
+priv enum BraceCtx {
+    Block
+    ObjectExpr
+    ExprBody
+    TemplateExpr
+}
+
+@derive(Copy, Eq)
+priv struct PendingExprBody {
+    is_fn: bool
+    saw_params: bool
+    paren_depth: u64
+    brace_depth: u64
+}
+
+priv struct LexState {
+    file: str
+    src: str
+    is_ts: bool
+    pos: u64
+    len: u64
+    line: u32
+    col: u32
+    line_before: bool
+    dynamic_before: bool
+    prev_allows_regex: bool
+    prev_kind: TokenKind
+    prev_text: str
+    prev_was_prop_dot: bool
+    after_for_kw: bool
+    prev_async_was_expr: bool
+    pending_ternary: u32
+    last_colon_was_expr: bool
+    paren_stack: Vec<ParenCtx>
+    brace_stack: Vec<BraceCtx>
+    pending_expr_bodies: Vec<PendingExprBody>
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_i32()
+    }
+    if b >= 65 && b <= 70 {
+        return (b - 65 + 10).to_i32()
+    }
+    if b >= 97 && b <= 102 {
+        return (b - 97 + 10).to_i32()
+    }
+    -1
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95 || b == 36 || b >= 128
+}
+
+priv fn is_ident_part(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+priv fn lex_peek(st: LexState) -> u8 {
+    if st.pos < st.len {
+        std.text.byte(st.src, st.pos)
+    } else {
+        0u8
+    }
+}
+
+priv fn lex_peek_at(st: LexState, offset: u64) -> u8 {
+    let idx = st.pos + offset
+    if idx < st.len {
+        std.text.byte(st.src, idx)
+    } else {
+        0u8
+    }
+}
+
+priv fn lex_advance(mut st: LexState) -> u8 {
+    if st.pos >= st.len {
+        return 0u8
+    }
+    let b = std.text.byte(st.src, st.pos)
+    st.pos = st.pos + 1
+    if b == 10 {
+        st.line = st.line + 1
+        st.col = 1
+    } else {
+        st.col = st.col + 1
+    }
+    b
+}
+
+priv fn slice_utf8(src: str, start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let b = std.text.Builder.with_capacity(end - start)
+    b.push_str_range(src, start, end - start)
+    b.finish()
+}
+
+priv fn keyword_kind(word: str) -> TokenKind {
+    match word {
+        "break" => .KwBreak,
+        "case" => .KwCase,
+        "catch" => .KwCatch,
+        "class" => .KwClass,
+        "const" => .KwConst,
+        "continue" => .KwContinue,
+        "default" => .KwDefault,
+        "delete" => .KwDelete,
+        "do" => .KwDo,
+        "else" => .KwElse,
+        "enum" => .KwEnum,
+        "export" => .KwExport,
+        "extends" => .KwExtends,
+        "false" => .KwFalse,
+        "finally" => .KwFinally,
+        "for" => .KwFor,
+        "function" => .KwFunction,
+        "if" => .KwIf,
+        "import" => .KwImport,
+        "in" => .KwIn,
+        "instanceof" => .KwInstanceof,
+        "let" => .KwLet,
+        "new" => .KwNew,
+        "null" => .KwNull,
+        "return" => .KwReturn,
+        "super" => .KwSuper,
+        "switch" => .KwSwitch,
+        "this" => .KwThis,
+        "throw" => .KwThrow,
+        "true" => .KwTrue,
+        "try" => .KwTry,
+        "typeof" => .KwTypeof,
+        "var" => .KwVar,
+        "void" => .KwVoid,
+        "while" => .KwWhile,
+        "with" => .KwWith,
+        _ => .Ident,
+    }
+}
+
+priv fn allows_regex_after(kind: TokenKind) -> bool {
+    match kind {
+        .Ident => false,
+        .PrivateIdent => false,
+        .Number => false,
+        .StringLit => false,
+        .RegexLit => false,
+        .NoSubTemplate => false,
+        .TemplateTail => false,
+        .RParen => false,
+        .RBracket => false,
+        .PlusPlus => false,
+        .MinusMinus => false,
+        .KwTrue => false,
+        .KwFalse => false,
+        .KwNull => false,
+        .KwThis => false,
+        .KwSuper => false,
+        _ => true,
+    }
+}
+
+priv fn is_object_brace_context(st: LexState, prev_kind: TokenKind, prev_text: str) -> bool {
+    match prev_kind {
+        .Eq => true,
+        .PlusEq => true,
+        .MinusEq => true,
+        .StarEq => true,
+        .SlashEq => true,
+        .PercentEq => true,
+        .StarStarEq => true,
+        .LtLtEq => true,
+        .GtGtEq => true,
+        .GtGtGtEq => true,
+        .AmpEq => true,
+        .PipeEq => true,
+        .CaretEq => true,
+        .AmpAmpEq => true,
+        .PipePipeEq => true,
+        .QuestionQuestionEq => true,
+        .Plus => true,
+        .Minus => true,
+        .Star => true,
+        .Slash => true,
+        .Percent => true,
+        .StarStar => true,
+        .Lt => true,
+        .Le => true,
+        .Gt => true,
+        .Ge => true,
+        .LtLt => true,
+        .GtGt => true,
+        .GtGtGt => true,
+        .EqEq => true,
+        .EqEqEq => true,
+        .BangEq => true,
+        .BangEqEq => true,
+        .Amp => true,
+        .AmpAmp => true,
+        .Pipe => true,
+        .PipePipe => true,
+        .Caret => true,
+        .Bang => true,
+        .Tilde => true,
+        .Question => true,
+        .QuestionQuestion => true,
+        .LParen => true,
+        .LBracket => true,
+        .Comma => true,
+        .Ellipsis => true,
+        .TemplateHead => true,
+        .TemplateMiddle => true,
+        .KwReturn => true,
+        .KwThrow => true,
+        .KwTypeof => true,
+        .KwVoid => true,
+        .KwDelete => true,
+        .KwIn => true,
+        .KwInstanceof => true,
+        .KwNew => true,
+        .KwCase => true,
+        .Colon => st.last_colon_was_expr,
+        .Ident => prev_text == "await" || prev_text == "yield" || prev_text == "of",
+        _ => false,
+    }
+}
+
+priv fn is_expr_prefix_context(st: LexState, prev_kind: TokenKind, prev_text: str) -> bool {
+    is_object_brace_context(st, prev_kind, prev_text) || prev_kind == .Arrow
+}
+
+priv fn emit_tok(
+    mut st: LexState,
+    mut out: Vec<Token>,
+    kind: TokenKind,
+    text: str,
+    extra: str,
+    num_bits: u64,
+    line: u32,
+    col: u32,
+) {
+    let was_line_before = st.line_before
+    let was_allowing_regex = st.prev_allows_regex
+    let was_prev_kind = st.prev_kind
+    let was_prev_text = st.prev_text.clone()
+    let was_prop_dot = st.prev_was_prop_dot
+    let was_after_for = st.after_for_kw
+    let was_async_expr = st.prev_async_was_expr
+
+    out.push(Token {
+        kind,
+        text: text.clone(),
+        extra: extra.clone(),
+        num_bits,
+        line,
+        col,
+        line_before: st.line_before,
+        dynamic_before: st.dynamic_before,
+    })
+    st.line_before = false
+    st.dynamic_before = false
+
+    let is_expr_pos = !was_prop_dot && is_expr_prefix_context(st, was_prev_kind, was_prev_text)
+    if kind == .KwFunction && !was_prop_dot {
+        let after_expr_async = was_async_expr && !was_line_before && was_prev_kind == .Ident && was_prev_text == "async"
+        if is_expr_pos || after_expr_async {
+            st.pending_expr_bodies.push(PendingExprBody {
+                is_fn: true,
+                saw_params: false,
+                paren_depth: st.paren_stack.len(),
+                brace_depth: st.brace_stack.len(),
+            })
+        }
+    } else if kind == .KwClass && is_expr_pos {
+        st.pending_expr_bodies.push(PendingExprBody {
+            is_fn: false,
+            saw_params: true,
+            paren_depth: st.paren_stack.len(),
+            brace_depth: st.brace_stack.len(),
+        })
+    }
+
+    let next_allows_regex = if kind == .LParen {
+        let pctx = if !was_prop_dot && (was_prev_kind == .KwIf || was_prev_kind == .KwWhile || was_prev_kind == .KwFor || was_prev_kind == .KwWith) {
+            ParenCtx.StmtHeader
+        } else if was_after_for && was_prev_kind == .Ident && was_prev_text == "await" {
+            ParenCtx.StmtHeader
+        } else if !was_prop_dot && (was_prev_kind == .KwSwitch || was_prev_kind == .KwCatch) {
+            ParenCtx.BlockHeader
+        } else {
+            ParenCtx.Expr
+        }
+        st.paren_stack.push(pctx)
+        true
+    } else if kind == .RParen {
+        let pctx = try { st.paren_stack.pop()? } catch { std.NotFound {} => ParenCtx.Expr }
+        let cur_pdepth = st.paren_stack.len()
+        let cur_bdepth = st.brace_stack.len()
+        loop {
+            if st.pending_expr_bodies.len() == 0 {
+                break
+            }
+            let top_idx = st.pending_expr_bodies.len() - 1
+            let top = st.pending_expr_bodies[top_idx]
+            if top.paren_depth > cur_pdepth {
+                st.pending_expr_bodies.truncate(top_idx)
+                continue
+            }
+            if top.is_fn && !top.saw_params && top.paren_depth == cur_pdepth && top.brace_depth == cur_bdepth {
+                st.pending_expr_bodies[top_idx].saw_params = true
+            }
+            break
+        }
+        pctx == .StmtHeader || pctx == .BlockHeader
+    } else if kind == .LBrace {
+        let cur_pdepth = st.paren_stack.len()
+        let cur_bdepth = st.brace_stack.len()
+        let is_expr_body = if st.pending_expr_bodies.len() > 0 {
+            let top_idx = st.pending_expr_bodies.len() - 1
+            let top = st.pending_expr_bodies[top_idx]
+            if top.saw_params && top.paren_depth == cur_pdepth && top.brace_depth == cur_bdepth && (!top.is_fn || was_prev_kind != .Colon) && (top.is_fn || was_prev_kind != .KwExtends) {
+                st.pending_expr_bodies.truncate(top_idx)
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        let bctx = if is_expr_body {
+            BraceCtx.ExprBody
+        } else if is_object_brace_context(st, was_prev_kind, was_prev_text) {
+            BraceCtx.ObjectExpr
+        } else {
+            BraceCtx.Block
+        }
+        st.brace_stack.push(bctx)
+        true
+    } else if kind == .RBrace {
+        let bctx = try { st.brace_stack.pop()? } catch { std.NotFound {} => BraceCtx.Block }
+        let cur_bdepth = st.brace_stack.len()
+        loop {
+            if st.pending_expr_bodies.len() == 0 {
+                break
+            }
+            let top_idx = st.pending_expr_bodies.len() - 1
+            if st.pending_expr_bodies[top_idx].brace_depth > cur_bdepth {
+                st.pending_expr_bodies.truncate(top_idx)
+                continue
+            }
+            break
+        }
+        if bctx == .Block {
+            st.pending_ternary = 0
+        }
+        bctx == .Block
+    } else if kind == .Bang {
+        if st.is_ts && !was_line_before && !was_allowing_regex {
+            false
+        } else {
+            true
+        }
+    } else if kind == .TemplateHead || kind == .TemplateMiddle {
+        true
+    } else {
+        allows_regex_after(kind)
+    }
+
+    if kind == .Question {
+        st.pending_ternary = st.pending_ternary + 1
+    } else if kind == .Colon {
+        let in_obj = st.brace_stack.len() > 0 && st.brace_stack[st.brace_stack.len() - 1] == .ObjectExpr
+        if st.pending_ternary > 0 {
+            st.pending_ternary = st.pending_ternary - 1
+            st.last_colon_was_expr = true
+        } else {
+            st.last_colon_was_expr = in_obj
+        }
+    } else if kind == .Semicolon {
+        st.pending_ternary = 0
+        st.last_colon_was_expr = false
+        let cur_pdepth = st.paren_stack.len()
+        let cur_bdepth = st.brace_stack.len()
+        loop {
+            if st.pending_expr_bodies.len() == 0 {
+                break
+            }
+            let top_idx = st.pending_expr_bodies.len() - 1
+            let top = st.pending_expr_bodies[top_idx]
+            if top.paren_depth == cur_pdepth && top.brace_depth == cur_bdepth {
+                st.pending_expr_bodies.truncate(top_idx)
+                continue
+            }
+            break
+        }
+    } else {
+        st.last_colon_was_expr = false
+    }
+
+    st.prev_async_was_expr = kind == .Ident && text == "async" && is_expr_pos
+    st.after_for_kw = kind == .KwFor && !was_prop_dot
+    st.prev_was_prop_dot = kind == .Dot || kind == .QuestionDot
+    st.prev_kind = kind
+    st.prev_text = text.clone()
+    st.prev_allows_regex = next_allows_regex
+}
+
+priv fn skip_ws_and_comments(mut st: LexState) -> Result<(), FeDiagnostic> {
+    loop {
+        if st.pos >= st.len {
+            return .Ok(())
+        }
+        let b = lex_peek(st)
+        if b == 32 || b == 9 || b == 11 || b == 12 {
+            let _ = lex_advance(mut st)
+            continue
+        }
+        if b == 10 {
+            let _ = lex_advance(mut st)
+            st.line_before = true
+            continue
+        }
+        if b == 13 {
+            let _ = lex_advance(mut st)
+            if lex_peek(st) == 10 {
+                let _ = lex_advance(mut st)
+            } else {
+                st.line = st.line + 1
+                st.col = 1
+            }
+            st.line_before = true
+            continue
+        }
+        if b == 0xE2 && lex_peek_at(st, 1) == 0x80 {
+            let b2 = lex_peek_at(st, 2)
+            if b2 == 0xA8 || b2 == 0xA9 {
+                st.pos = st.pos + 3
+                st.line = st.line + 1
+                st.col = 1
+                st.line_before = true
+                continue
+            }
+        }
+        if b == 47 && lex_peek_at(st, 1) == 47 {
+            let start = st.pos
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            loop {
+                if st.pos >= st.len {
+                    break
+                }
+                let c = lex_peek(st)
+                if c == 10 || c == 13 {
+                    break
+                }
+                let _ = lex_advance(mut st)
+            }
+            let comment_text = slice_utf8(st.src, start, st.pos)
+            if comment_text.contains("@dynamic") {
+                st.dynamic_before = true
+            }
+            continue
+        }
+        if b == 47 && lex_peek_at(st, 1) == 42 {
+            let start = st.pos
+            let start_line = st.line
+            let start_col = st.col
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            let closed = false
+            loop {
+                if st.pos >= st.len {
+                    break
+                }
+                let c = lex_peek(st)
+                if c == 42 && lex_peek_at(st, 1) == 47 {
+                    let _ = lex_advance(mut st)
+                    let _ = lex_advance(mut st)
+                    closed = true
+                    break
+                }
+                if c == 10 || c == 13 {
+                    st.line_before = true
+                }
+                let _ = lex_advance(mut st)
+            }
+            if !closed {
+                return .Err(make_diag(
+                    .LexError,
+                    st.file,
+                    start_line,
+                    start_col,
+                    "unterminated block comment",
+                    "close the comment with `*/`",
+                ))
+            }
+            let comment_text = slice_utf8(st.src, start, st.pos)
+            if comment_text.contains("@dynamic") {
+                st.dynamic_before = true
+            }
+            continue
+        }
+        return .Ok(())
+    }
+}
+
+priv fn push_unicode_scalar(mut out: std.text.Builder, cp: u32) {
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        let _ = out.push_scalar(0xFFFD)
+    } else if cp > 0x10FFFF {
+        let _ = out.push_scalar(0xFFFD)
+    } else {
+        let _ = out.push_scalar(cp)
+    }
+}
+
+priv fn read_hex_escape(mut st: LexState, count: u32, err_line: u32, err_col: u32) -> Result<u32, FeDiagnostic> {
+    let val = 0u32
+    let i = 0u32
+    loop {
+        if i >= count {
+            return .Ok(val)
+        }
+        if st.pos >= st.len {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                err_line,
+                err_col,
+                "incomplete hexadecimal escape sequence",
+                "provide all required hex digits",
+            ))
+        }
+        let d = hex_val(lex_peek(st))
+        if d < 0 {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                err_line,
+                err_col,
+                "invalid hexadecimal digit in escape sequence",
+                "use hex digits 0-9 or a-f",
+            ))
+        }
+        let _ = lex_advance(mut st)
+        val = (val << 4) | d.to_u32()
+        i = i + 1
+    }
+}
+
+priv fn read_unicode_escape(mut st: LexState, err_line: u32, err_col: u32) -> Result<u32, FeDiagnostic> {
+    if lex_peek(st) == 123 {
+        let _ = lex_advance(mut st)
+        let val = 0u32
+        let digits = 0u32
+        loop {
+            if st.pos >= st.len {
+                return .Err(make_diag(
+                    .LexError,
+                    st.file,
+                    err_line,
+                    err_col,
+                    "unterminated unicode code point escape",
+                    "close with `}`",
+                ))
+            }
+            let c = lex_peek(st)
+            if c == 125 {
+                let _ = lex_advance(mut st)
+                if digits == 0 || val > 0x10FFFF {
+                    return .Err(make_diag(
+                        .LexError,
+                        st.file,
+                        err_line,
+                        err_col,
+                        "invalid unicode code point escape",
+                        "code point must be in range 0..10FFFF",
+                    ))
+                }
+                return .Ok(val)
+            }
+            let d = hex_val(c)
+            if d < 0 {
+                return .Err(make_diag(
+                    .LexError,
+                    st.file,
+                    err_line,
+                    err_col,
+                    "invalid hex digit in unicode escape",
+                    "use hex digits 0-9 or a-f",
+                ))
+            }
+            let _ = lex_advance(mut st)
+            if val <= 0x10FFFF {
+                val = (val << 4) | d.to_u32()
+            }
+            digits = digits + 1
+        }
+    }
+    read_hex_escape(mut st, 4, err_line, err_col)
+}
+
+priv fn skip_line_continuations(mut st: LexState) {
+    loop {
+        if lex_peek(st) != 92 {
+            return
+        }
+        let next = lex_peek_at(st, 1)
+        if next == 10 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            continue
+        }
+        if next == 13 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            if lex_peek(st) == 10 {
+                let _ = lex_advance(mut st)
+            } else {
+                st.line = st.line + 1
+                st.col = 1
+            }
+            continue
+        }
+        if next == 0xE2 && lex_peek_at(st, 2) == 0x80 {
+            let b3 = lex_peek_at(st, 3)
+            if b3 == 0xA8 || b3 == 0xA9 {
+                let _ = lex_advance(mut st)
+                st.pos = st.pos + 3
+                st.line = st.line + 1
+                st.col = 1
+                continue
+            }
+        }
+        return
+    }
+}
+
+priv fn read_escaped_char(mut st: LexState, mut out: std.text.Builder, err_line: u32, err_col: u32) -> Result<(), FeDiagnostic> {
+    if st.pos >= st.len {
+        return .Err(make_diag(
+            .LexError,
+            st.file,
+            err_line,
+            err_col,
+            "unterminated escape sequence",
+            "complete the escape sequence",
+        ))
+    }
+    let esc = lex_advance(mut st)
+    if esc == 10 {
+        return .Ok(())
+    }
+    if esc == 13 {
+        if lex_peek(st) == 10 {
+            let _ = lex_advance(mut st)
+        } else {
+            st.line = st.line + 1
+            st.col = 1
+        }
+        return .Ok(())
+    }
+    if esc == 0xE2 && lex_peek(st) == 0x80 {
+        let b2 = lex_peek_at(st, 1)
+        if b2 == 0xA8 || b2 == 0xA9 {
+            st.pos = st.pos + 2
+            st.line = st.line + 1
+            st.col = 1
+            return .Ok(())
+        }
+    }
+    if esc == 110 {
+        out.push_byte(10)
+        return .Ok(())
+    }
+    if esc == 114 {
+        out.push_byte(13)
+        return .Ok(())
+    }
+    if esc == 116 {
+        out.push_byte(9)
+        return .Ok(())
+    }
+    if esc == 98 {
+        out.push_byte(8)
+        return .Ok(())
+    }
+    if esc == 102 {
+        out.push_byte(12)
+        return .Ok(())
+    }
+    if esc == 118 {
+        out.push_byte(11)
+        return .Ok(())
+    }
+    if esc == 48 {
+        let next = lex_peek(st)
+        if is_ascii_digit(next) {
+            return .Err(make_diag(
+                .LegacyOctalUnsupported,
+                st.file,
+                err_line,
+                err_col,
+                "legacy octal escape sequence is forbidden in strict mode",
+                "use hexadecimal \\xHH or unicode \\uHHHH escape instead",
+            ))
+        }
+        out.push_byte(0)
+        return .Ok(())
+    }
+    if esc >= 49 && esc <= 57 {
+        return .Err(make_diag(
+            .LegacyOctalUnsupported,
+            st.file,
+            err_line,
+            err_col,
+            "legacy octal/decimal escape sequence is forbidden in strict mode",
+            "use hexadecimal \\xHH or unicode \\uHHHH escape instead",
+        ))
+    }
+    if esc == 120 {
+        let cp = match read_hex_escape(mut st, 2, err_line, err_col) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        push_unicode_scalar(mut out, cp)
+        return .Ok(())
+    }
+    if esc == 117 {
+        let cp = match read_unicode_escape(mut st, err_line, err_col) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        if cp >= 0xD800 && cp <= 0xDBFF {
+            let save_pos = st.pos
+            let save_line = st.line
+            let save_col = st.col
+            skip_line_continuations(mut st)
+            if lex_peek(st) == 92 && lex_peek_at(st, 1) == 117 {
+                let _ = lex_advance(mut st)
+                let _ = lex_advance(mut st)
+                let lo_res = read_unicode_escape(mut st, err_line, err_col)
+                if lo_res is .Ok(lo) && lo >= 0xDC00 && lo <= 0xDFFF {
+                    let combined = 0x10000u32 + ((cp - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                    push_unicode_scalar(mut out, combined)
+                    return .Ok(())
+                }
+            }
+            st.pos = save_pos
+            st.line = save_line
+            st.col = save_col
+            push_unicode_scalar(mut out, 0xFFFD)
+            return .Ok(())
+        }
+        if cp >= 0xDC00 && cp <= 0xDFFF {
+            push_unicode_scalar(mut out, 0xFFFD)
+            return .Ok(())
+        }
+        push_unicode_scalar(mut out, cp)
+        return .Ok(())
+    }
+    if esc < 128 {
+        out.push_byte(esc)
+        return .Ok(())
+    }
+    let start = st.pos - 1
+    loop {
+        if st.pos >= st.len {
+            break
+        }
+        let nb = lex_peek(st)
+        if (nb & 0xC0) != 0x80 {
+            break
+        }
+        let _ = lex_advance(mut st)
+    }
+    out.push_str_range(st.src, start, st.pos - start)
+    .Ok(())
+}
+
+priv fn read_string_lit(mut st: LexState, quote: u8) -> Result<str, FeDiagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let _ = lex_advance(mut st)
+    let out = std.text.Builder.new()
+    let chunk_start = st.pos
+    loop {
+        if st.pos >= st.len {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                start_line,
+                start_col,
+                "unterminated string literal",
+                "add matching closing quote",
+            ))
+        }
+        let b = lex_peek(st)
+        if b == quote {
+            if st.pos > chunk_start {
+                out.push_str_range(st.src, chunk_start, st.pos - chunk_start)
+            }
+            let _ = lex_advance(mut st)
+            return .Ok(out.finish())
+        }
+        if b == 10 || b == 13 {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                st.line,
+                st.col,
+                "unterminated string literal before newline",
+                "use a template literal or escape the newline",
+            ))
+        }
+        if b == 92 {
+            if st.pos > chunk_start {
+                out.push_str_range(st.src, chunk_start, st.pos - chunk_start)
+            }
+            let esc_line = st.line
+            let esc_col = st.col
+            let _ = lex_advance(mut st)
+            if read_escaped_char(mut st, mut out, esc_line, esc_col) is .Err(e) {
+                return .Err(e)
+            }
+            chunk_start = st.pos
+            continue
+        }
+        let _ = lex_advance(mut st)
+    }
+}
+
+priv fn read_template_chunk(mut st: LexState, is_start: bool) -> Result<(TokenKind, str), FeDiagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let _ = lex_advance(mut st)
+    let out = std.text.Builder.new()
+    let chunk_start = st.pos
+    loop {
+        if st.pos >= st.len {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                start_line,
+                start_col,
+                "unterminated template literal",
+                "close the template literal with a backtick",
+            ))
+        }
+        let b = lex_peek(st)
+        if b == 96 {
+            if st.pos > chunk_start {
+                out.push_str_range(st.src, chunk_start, st.pos - chunk_start)
+            }
+            let _ = lex_advance(mut st)
+            let kind = if is_start { TokenKind.NoSubTemplate } else { TokenKind.TemplateTail }
+            return .Ok((kind, out.finish()))
+        }
+        if b == 36 && lex_peek_at(st, 1) == 123 {
+            if st.pos > chunk_start {
+                out.push_str_range(st.src, chunk_start, st.pos - chunk_start)
+            }
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            st.brace_stack.push(.TemplateExpr)
+            let kind = if is_start { TokenKind.TemplateHead } else { TokenKind.TemplateMiddle }
+            return .Ok((kind, out.finish()))
+        }
+        if b == 13 {
+            if st.pos > chunk_start {
+                out.push_str_range(st.src, chunk_start, st.pos - chunk_start)
+            }
+            let _ = lex_advance(mut st)
+            if lex_peek(st) == 10 {
+                let _ = lex_advance(mut st)
+            } else {
+                st.line = st.line + 1
+                st.col = 1
+            }
+            out.push_byte(10)
+            chunk_start = st.pos
+            continue
+        }
+        if b == 92 {
+            if st.pos > chunk_start {
+                out.push_str_range(st.src, chunk_start, st.pos - chunk_start)
+            }
+            let esc_line = st.line
+            let esc_col = st.col
+            let _ = lex_advance(mut st)
+            if read_escaped_char(mut st, mut out, esc_line, esc_col) is .Err(e) {
+                return .Err(e)
+            }
+            chunk_start = st.pos
+            continue
+        }
+        let _ = lex_advance(mut st)
+    }
+}
+
+priv fn read_regex_lit(mut st: LexState) -> Result<(str, str), FeDiagnostic> {
+    let start_line = st.line
+    let start_col = st.col
+    let _ = lex_advance(mut st)
+    let pat_start = st.pos
+    let in_class = false
+    loop {
+        if st.pos >= st.len {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                start_line,
+                start_col,
+                "unterminated regular expression literal",
+                "close the regex with `/`",
+            ))
+        }
+        let b = lex_peek(st)
+        if b == 10 || b == 13 {
+            return .Err(make_diag(
+                .LexError,
+                st.file,
+                start_line,
+                start_col,
+                "unterminated regular expression literal before newline",
+                "close the regex with `/` on the same line",
+            ))
+        }
+        if b == 92 {
+            let _ = lex_advance(mut st)
+            if st.pos < st.len {
+                let _ = lex_advance(mut st)
+            }
+            continue
+        }
+        if b == 91 {
+            in_class = true
+            let _ = lex_advance(mut st)
+            continue
+        }
+        if b == 93 {
+            in_class = false
+            let _ = lex_advance(mut st)
+            continue
+        }
+        if b == 47 && !in_class {
+            let pat = slice_utf8(st.src, pat_start, st.pos)
+            let _ = lex_advance(mut st)
+            let flag_start = st.pos
+            loop {
+                if st.pos >= st.len || !is_ascii_alpha(lex_peek(st)) {
+                    break
+                }
+                let _ = lex_advance(mut st)
+            }
+            let flags = slice_utf8(st.src, flag_start, st.pos)
+            return .Ok((pat, flags))
+        }
+        let _ = lex_advance(mut st)
+    }
+}
+
+priv fn parse_radix_digits(digits: str, radix: u32) -> f64 {
+    let acc = 0.0f64
+    let base = radix.to_f64()
+    let i = 0u64
+    let n = digits.len()
+    loop {
+        if i >= n {
+            return acc
+        }
+        let b = std.text.byte(digits, i)
+        if b != 95 {
+            let d = hex_val(b)
+            if d >= 0 {
+                acc = acc * base + d.to_f64()
+            }
+        }
+        i = i + 1
+    }
+}
+
+priv fn strip_underscores(raw: str) -> str {
+    let b = std.text.Builder.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    loop {
+        if i >= n {
+            return b.finish()
+        }
+        let c = std.text.byte(raw, i)
+        if c != 95 && c < 128 {
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+}
+
+priv fn read_number_lit(mut st: LexState) -> Result<(str, u64), FeDiagnostic> {
+    let start = st.pos
+    let start_line = st.line
+    let start_col = st.col
+    let first = lex_peek(st)
+    if first == 48 {
+        let next = lex_peek_at(st, 1)
+        if next == 120 || next == 88 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            let dig_start = st.pos
+            let count = 0u32
+            loop {
+                if st.pos >= st.len {
+                    break
+                }
+                let c = lex_peek(st)
+                if hex_val(c) >= 0 || c == 95 {
+                    if c != 95 { count = count + 1 }
+                    let _ = lex_advance(mut st)
+                } else {
+                    break
+                }
+            }
+            if count == 0 {
+                return .Err(make_diag(.LexError, st.file, start_line, start_col, "invalid hexadecimal literal", "add hex digits after 0x"))
+            }
+            let raw = slice_utf8(st.src, start, st.pos)
+            let body = slice_utf8(st.src, dig_start, st.pos)
+            let val = parse_radix_digits(body, 16)
+            return .Ok((raw, std.f64.to_bits(val)))
+        }
+        if next == 98 || next == 66 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            let dig_start = st.pos
+            let count = 0u32
+            loop {
+                if st.pos >= st.len {
+                    break
+                }
+                let c = lex_peek(st)
+                if c == 48 || c == 49 || c == 95 {
+                    if c != 95 { count = count + 1 }
+                    let _ = lex_advance(mut st)
+                } else {
+                    break
+                }
+            }
+            if count == 0 {
+                return .Err(make_diag(.LexError, st.file, start_line, start_col, "invalid binary literal", "add 0/1 digits after 0b"))
+            }
+            let raw = slice_utf8(st.src, start, st.pos)
+            let body = slice_utf8(st.src, dig_start, st.pos)
+            let val = parse_radix_digits(body, 2)
+            return .Ok((raw, std.f64.to_bits(val)))
+        }
+        if next == 111 || next == 79 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            let dig_start = st.pos
+            let count = 0u32
+            loop {
+                if st.pos >= st.len {
+                    break
+                }
+                let c = lex_peek(st)
+                if (c >= 48 && c <= 55) || c == 95 {
+                    if c != 95 { count = count + 1 }
+                    let _ = lex_advance(mut st)
+                } else {
+                    break
+                }
+            }
+            if count == 0 {
+                return .Err(make_diag(.LexError, st.file, start_line, start_col, "invalid octal literal", "add digits 0-7 after 0o"))
+            }
+            let raw = slice_utf8(st.src, start, st.pos)
+            let body = slice_utf8(st.src, dig_start, st.pos)
+            let val = parse_radix_digits(body, 8)
+            return .Ok((raw, std.f64.to_bits(val)))
+        }
+        if is_ascii_digit(next) {
+            return .Err(make_diag(
+                .LegacyOctalUnsupported,
+                st.file,
+                start_line,
+                start_col,
+                "legacy octal numeric literal is forbidden in strict mode",
+                "use explicit 0o... octal syntax or remove the leading zero",
+            ))
+        }
+    }
+
+    loop {
+        if st.pos >= st.len {
+            break
+        }
+        let c = lex_peek(st)
+        if is_ascii_digit(c) || c == 95 {
+            let _ = lex_advance(mut st)
+        } else {
+            break
+        }
+    }
+    if lex_peek(st) == 46 {
+        let _ = lex_advance(mut st)
+        loop {
+            if st.pos >= st.len {
+                break
+            }
+            let c = lex_peek(st)
+            if is_ascii_digit(c) || c == 95 {
+                let _ = lex_advance(mut st)
+            } else {
+                break
+            }
+        }
+    }
+    let exp_ch = lex_peek(st)
+    if exp_ch == 101 || exp_ch == 69 {
+        let _ = lex_advance(mut st)
+        let sign = lex_peek(st)
+        if sign == 43 || sign == 45 {
+            let _ = lex_advance(mut st)
+        }
+        let exp_digits = 0u32
+        loop {
+            if st.pos >= st.len {
+                break
+            }
+            let c = lex_peek(st)
+            if is_ascii_digit(c) || c == 95 {
+                if c != 95 { exp_digits = exp_digits + 1 }
+                let _ = lex_advance(mut st)
+            } else {
+                break
+            }
+        }
+        if exp_digits == 0 {
+            return .Err(make_diag(.LexError, st.file, start_line, start_col, "missing exponent digits in numeric literal", "add digits after `e`"))
+        }
+    }
+    let raw = slice_utf8(st.src, start, st.pos)
+    let clean = strip_underscores(raw)
+    let normalized = if clean.starts_with(".") { "0$clean" } else { clean }
+    let parsed = try {
+        std.num.parse_f64(normalized)?
+    } catch {
+        std.Malformed { .. } => {
+            return .Err(make_diag(.LexError, st.file, start_line, start_col, "malformed numeric literal `$raw`", "check numeric syntax"))
+        }
+    }
+    .Ok((raw, std.f64.to_bits(parsed)))
+}
+
+/// Tokenizes a single TypeScript/JavaScript source string into a flat token vector.
+pub fn lex_source(file: str, src: str) -> Result<Vec<Token>, FeDiagnostic> {
+    lex_source_with_mode(file, src, is_ts_path(file))
+}
+
+/// Tokenizes a source string with explicit TypeScript (`is_ts = true`) or JavaScript (`is_ts = false`) mode.
+pub fn lex_source_with_mode(file: str, src: str, is_ts: bool) -> Result<Vec<Token>, FeDiagnostic> {
+    let st = LexState {
+        file: file.clone(),
+        src: src.clone(),
+        is_ts,
+        pos: 0,
+        len: src.len(),
+        line: 1,
+        col: 1,
+        line_before: true,
+        dynamic_before: false,
+        prev_allows_regex: true,
+        prev_kind: .Eof,
+        prev_text: "",
+        prev_was_prop_dot: false,
+        after_for_kw: false,
+        prev_async_was_expr: false,
+        pending_ternary: 0,
+        last_colon_was_expr: false,
+        paren_stack: [],
+        brace_stack: [],
+        pending_expr_bodies: [],
+    }
+    let out: Vec<Token> = []
+
+    if st.len >= 2 && lex_peek(st) == 35 && lex_peek_at(st, 1) == 33 {
+        loop {
+            if st.pos >= st.len {
+                break
+            }
+            let c = lex_advance(mut st)
+            if c == 10 {
+                break
+            }
+        }
+    }
+
+    loop {
+        if skip_ws_and_comments(mut st) is .Err(e) {
+            return .Err(e)
+        }
+        if st.pos >= st.len {
+            emit_tok(mut st, mut out, .Eof, "", "", 0, st.line, st.col)
+            return .Ok(out)
+        }
+
+        let line = st.line
+        let col = st.col
+        let b = lex_peek(st)
+
+        if b == 34 || b == 39 {
+            let decoded = match read_string_lit(mut st, b) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            emit_tok(mut st, mut out, .StringLit, decoded, "", 0, line, col)
+            continue
+        }
+
+        if b == 96 {
+            let (kind, text) = match read_template_chunk(mut st, true) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+            emit_tok(mut st, mut out, kind, text, "", 0, line, col)
+            continue
+        }
+
+        if b == 125 && st.brace_stack.len() > 0 && st.brace_stack[st.brace_stack.len() - 1] == .TemplateExpr {
+            let _ = try { st.brace_stack.pop()? } catch { std.NotFound {} => BraceCtx.Block }
+            let (kind, text) = match read_template_chunk(mut st, false) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+            emit_tok(mut st, mut out, kind, text, "", 0, line, col)
+            continue
+        }
+
+        if is_ascii_digit(b) || (b == 46 && is_ascii_digit(lex_peek_at(st, 1))) {
+            let (raw, bits) = match read_number_lit(mut st) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+            emit_tok(mut st, mut out, .Number, raw, "", bits, line, col)
+            continue
+        }
+
+        if b == 35 {
+            let _ = lex_advance(mut st)
+            if st.pos >= st.len || !is_ident_start(lex_peek(st)) {
+                return .Err(make_diag(.LexError, st.file, line, col, "expected private identifier after `#`", "provide a valid identifier name"))
+            }
+            let id_start = st.pos
+            loop {
+                if st.pos >= st.len || !is_ident_part(lex_peek(st)) {
+                    break
+                }
+                let _ = lex_advance(mut st)
+            }
+            let name = slice_utf8(st.src, id_start, st.pos)
+            emit_tok(mut st, mut out, .PrivateIdent, "#$name", "", 0, line, col)
+            continue
+        }
+
+        if is_ident_start(b) {
+            let id_start = st.pos
+            loop {
+                if st.pos >= st.len || !is_ident_part(lex_peek(st)) {
+                    break
+                }
+                let _ = lex_advance(mut st)
+            }
+            let word = slice_utf8(st.src, id_start, st.pos)
+            let kind = keyword_kind(word)
+            emit_tok(mut st, mut out, kind, word, "", 0, line, col)
+            continue
+        }
+
+        if b == 47 && st.prev_allows_regex {
+            let (pat, flags) = match read_regex_lit(mut st) {
+                .Ok(pair) => pair,
+                .Err(e) => return .Err(e),
+            }
+            emit_tok(mut st, mut out, .RegexLit, pat, flags, 0, line, col)
+            continue
+        }
+
+        let b1 = lex_peek_at(st, 1)
+        let b2 = lex_peek_at(st, 2)
+        let b3 = lex_peek_at(st, 3)
+
+        if b == 62 && b1 == 62 && b2 == 62 && b3 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .GtGtGtEq, ">>>=", "", 0, line, col)
+            continue
+        }
+        if b == 46 && b1 == 46 && b2 == 46 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .Ellipsis, "...", "", 0, line, col)
+            continue
+        }
+        if b == 61 && b1 == 61 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .EqEqEq, "===", "", 0, line, col)
+            continue
+        }
+        if b == 33 && b1 == 61 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .BangEqEq, "!==", "", 0, line, col)
+            continue
+        }
+        if b == 62 && b1 == 62 && b2 == 62 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .GtGtGt, ">>>", "", 0, line, col)
+            continue
+        }
+        if b == 62 && b1 == 62 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .GtGtEq, ">>=", "", 0, line, col)
+            continue
+        }
+        if b == 60 && b1 == 60 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .LtLtEq, "<<=", "", 0, line, col)
+            continue
+        }
+        if b == 42 && b1 == 42 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .StarStarEq, "**=", "", 0, line, col)
+            continue
+        }
+        if b == 38 && b1 == 38 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .AmpAmpEq, "&&=", "", 0, line, col)
+            continue
+        }
+        if b == 124 && b1 == 124 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .PipePipeEq, "||=", "", 0, line, col)
+            continue
+        }
+        if b == 63 && b1 == 63 && b2 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .QuestionQuestionEq, "??=", "", 0, line, col)
+            continue
+        }
+
+        if b == 61 && b1 == 62 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .Arrow, "=>", "", 0, line, col)
+            continue
+        }
+        if b == 61 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .EqEq, "==", "", 0, line, col)
+            continue
+        }
+        if b == 33 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .BangEq, "!=", "", 0, line, col)
+            continue
+        }
+        if b == 60 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .Le, "<=", "", 0, line, col)
+            continue
+        }
+        if b == 60 && b1 == 60 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .LtLt, "<<", "", 0, line, col)
+            continue
+        }
+        if b == 62 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .Ge, ">=", "", 0, line, col)
+            continue
+        }
+        if b == 62 && b1 == 62 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .GtGt, ">>", "", 0, line, col)
+            continue
+        }
+        if b == 43 && b1 == 43 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .PlusPlus, "++", "", 0, line, col)
+            continue
+        }
+        if b == 43 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .PlusEq, "+=", "", 0, line, col)
+            continue
+        }
+        if b == 45 && b1 == 45 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .MinusMinus, "--", "", 0, line, col)
+            continue
+        }
+        if b == 45 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .MinusEq, "-=", "", 0, line, col)
+            continue
+        }
+        if b == 42 && b1 == 42 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .StarStar, "**", "", 0, line, col)
+            continue
+        }
+        if b == 42 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .StarEq, "*=", "", 0, line, col)
+            continue
+        }
+        if b == 47 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .SlashEq, "/=", "", 0, line, col)
+            continue
+        }
+        if b == 37 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .PercentEq, "%=", "", 0, line, col)
+            continue
+        }
+        if b == 38 && b1 == 38 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .AmpAmp, "&&", "", 0, line, col)
+            continue
+        }
+        if b == 38 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .AmpEq, "&=", "", 0, line, col)
+            continue
+        }
+        if b == 124 && b1 == 124 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .PipePipe, "||", "", 0, line, col)
+            continue
+        }
+        if b == 124 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .PipeEq, "|=", "", 0, line, col)
+            continue
+        }
+        if b == 94 && b1 == 61 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .CaretEq, "^=", "", 0, line, col)
+            continue
+        }
+        if b == 63 && b1 == 63 {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .QuestionQuestion, "??", "", 0, line, col)
+            continue
+        }
+        if b == 63 && b1 == 46 && !is_ascii_digit(b2) {
+            let _ = lex_advance(mut st); let _ = lex_advance(mut st)
+            emit_tok(mut st, mut out, .QuestionDot, "?.", "", 0, line, col)
+            continue
+        }
+
+        let _ = lex_advance(mut st)
+        match b {
+            40 => emit_tok(mut st, mut out, .LParen, "(", "", 0, line, col),
+            41 => emit_tok(mut st, mut out, .RParen, ")", "", 0, line, col),
+            123 => emit_tok(mut st, mut out, .LBrace, "{", "", 0, line, col),
+            125 => emit_tok(mut st, mut out, .RBrace, "}", "", 0, line, col),
+            91 => emit_tok(mut st, mut out, .LBracket, "[", "", 0, line, col),
+            93 => emit_tok(mut st, mut out, .RBracket, "]", "", 0, line, col),
+            59 => emit_tok(mut st, mut out, .Semicolon, ";", "", 0, line, col),
+            44 => emit_tok(mut st, mut out, .Comma, ",", "", 0, line, col),
+            58 => emit_tok(mut st, mut out, .Colon, ":", "", 0, line, col),
+            63 => emit_tok(mut st, mut out, .Question, "?", "", 0, line, col),
+            46 => emit_tok(mut st, mut out, .Dot, ".", "", 0, line, col),
+            64 => emit_tok(mut st, mut out, .At, "@", "", 0, line, col),
+            43 => emit_tok(mut st, mut out, .Plus, "+", "", 0, line, col),
+            45 => emit_tok(mut st, mut out, .Minus, "-", "", 0, line, col),
+            42 => emit_tok(mut st, mut out, .Star, "*", "", 0, line, col),
+            47 => emit_tok(mut st, mut out, .Slash, "/", "", 0, line, col),
+            37 => emit_tok(mut st, mut out, .Percent, "%", "", 0, line, col),
+            60 => emit_tok(mut st, mut out, .Lt, "<", "", 0, line, col),
+            62 => emit_tok(mut st, mut out, .Gt, ">", "", 0, line, col),
+            61 => emit_tok(mut st, mut out, .Eq, "=", "", 0, line, col),
+            33 => emit_tok(mut st, mut out, .Bang, "!", "", 0, line, col),
+            38 => emit_tok(mut st, mut out, .Amp, "&", "", 0, line, col),
+            124 => emit_tok(mut st, mut out, .Pipe, "|", "", 0, line, col),
+            94 => emit_tok(mut st, mut out, .Caret, "^", "", 0, line, col),
+            126 => emit_tok(mut st, mut out, .Tilde, "~", "", 0, line, col),
+            _ => {
+                return .Err(make_diag(
+                    .LexError,
+                    st.file,
+                    line,
+                    col,
+                    "unexpected byte $b in source",
+                    "remove or escape the unexpected character",
+                ))
+            }
+        }
+    }
+}

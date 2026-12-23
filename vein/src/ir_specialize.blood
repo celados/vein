@@ -1,0 +1,1485 @@
+namespace vein.ir
+
+/// Per-class closed-world CHA metadata, Cohen Display ancestors, and static vtable slots (`R04`).
+pub struct ClassSpec {
+    pub class_id: u32
+    pub specializable: bool
+    pub depth: u32
+    pub display: Vec<u32>
+    pub is_leaf: bool
+    pub vtable_fns: Vec<Option<u32>>
+}
+
+/// `FieldSpec.root_class_id` of a field name owned by several unrelated hierarchies; its slot is per class.
+pub const FIELD_ANY_ROOT: u32 = 0xffff_ffff
+
+/// Fixed-slot field access specialization proven by closed-world CHA (`R04`).
+@derive(Copy, Eq, Show)
+pub struct FieldSpec {
+    pub root_class_id: u32
+    pub root_depth: u32
+    pub slot_idx: u32
+    pub exact_only: bool
+}
+
+/// `Vtable.root_class_id` of a method name declared by several unrelated hierarchies: any sealed instance
+/// may dispatch through its class vtable, and classes without the method carry a null slot.
+pub const VTABLE_ANY_ROOT: u32 = 0xffff_ffff
+
+/// Closed-world CHA method dispatch decision for a constant property name (`R04`).
+@derive(Copy, Eq, Show)
+pub enum MethodDispatchSpec {
+    Direct { root_class_id: u32, root_depth: u32, is_leaf: bool, fn_id: u32, param_count: u32 }
+    Vtable { root_class_id: u32, root_depth: u32, vslot: u32, param_count: u32 }
+}
+
+/// 256-bit register bitset used for per-block and per-instruction liveness tracking.
+@derive(Copy, Eq)
+pub struct RegMask {
+    pub w0: u64
+    pub w1: u64
+    pub w2: u64
+    pub w3: u64
+}
+
+/// Returns an empty `RegMask`.
+pub fn reg_mask_zero() -> RegMask {
+    RegMask { w0: 0, w1: 0, w2: 0, w3: 0 }
+}
+
+/// Returns true iff no register bits are set in `m`.
+pub fn reg_mask_is_zero(m: RegMask) -> bool {
+    m.w0 == 0 && m.w1 == 0 && m.w2 == 0 && m.w3 == 0
+}
+
+/// Returns a `RegMask` with only `r` set (if `r.raw < 256`).
+pub fn reg_mask_bit(r: RegId) -> RegMask {
+    if r.raw < 64 {
+        RegMask { w0: 1u64 << r.raw.to_u64(), w1: 0, w2: 0, w3: 0 }
+    } else if r.raw < 128 {
+        RegMask { w0: 0, w1: 1u64 << (r.raw - 64).to_u64(), w2: 0, w3: 0 }
+    } else if r.raw < 192 {
+        RegMask { w0: 0, w1: 0, w2: 1u64 << (r.raw - 128).to_u64(), w3: 0 }
+    } else if r.raw < 256 {
+        RegMask { w0: 0, w1: 0, w2: 0, w3: 1u64 << (r.raw - 192).to_u64() }
+    } else {
+        reg_mask_zero()
+    }
+}
+
+/// Bitwise union of two `RegMask`s.
+pub fn reg_mask_or(a: RegMask, b: RegMask) -> RegMask {
+    RegMask { w0: a.w0 | b.w0, w1: a.w1 | b.w1, w2: a.w2 | b.w2, w3: a.w3 | b.w3 }
+}
+
+/// Bitwise difference `a & ~b`.
+pub fn reg_mask_and_not(a: RegMask, b: RegMask) -> RegMask {
+    let all = 0xffff_ffff_ffff_ffffu64
+    RegMask {
+        w0: a.w0 & (all ^ b.w0),
+        w1: a.w1 & (all ^ b.w1),
+        w2: a.w2 & (all ^ b.w2),
+        w3: a.w3 & (all ^ b.w3),
+    }
+}
+
+/// Returns true iff register `r` is set in `m`.
+pub fn reg_mask_has(m: RegMask, r: u32) -> bool {
+    if r < 64 {
+        ((m.w0 >> r.to_u64()) & 1u64) != 0
+    } else if r < 128 {
+        ((m.w1 >> (r - 64).to_u64()) & 1u64) != 0
+    } else if r < 192 {
+        ((m.w2 >> (r - 128).to_u64()) & 1u64) != 0
+    } else if r < 256 {
+        ((m.w3 >> (r - 192).to_u64()) & 1u64) != 0
+    } else {
+        false
+    }
+}
+
+/// Per-function specialization facts computed by `analyze_program_spec`.
+pub struct FnSpec {
+    pub fn_id: u32
+    pub owner_class_id: Option<u32>
+    pub needs_callee_env: bool
+    pub can_fast_args: bool
+    /// Takes arguments in registers, including functions that also need their closure's environment.
+    pub has_fast_entry: bool
+    pub is_class_ctor: bool
+    pub is_pure_num_fn: bool
+    pub use_local_shadow: bool
+    pub shadow_slot_count: u32
+    pub shadow_slot_map: Vec<u32>
+    pub block_live_in: Vec<RegMask>
+    pub block_live_out: Vec<RegMask>
+    /// Expected register shapes at block entry; empty for prelude functions.
+    pub block_hints: Vec<Vec<u8>>
+}
+
+/// Complete closed-world specialization analysis for a `MirProgram` (`R04, R05, T6`).
+pub struct ProgramSpec {
+    pub classes: Vec<ClassSpec>
+    pub vtable_slot_count: u32
+    pub field_specs: std.Map<u32, FieldSpec>
+    pub shared_fields: Vec<u32>
+    pub method_specs: std.Map<u32, MethodDispatchSpec>
+    pub fn_specs: Vec<FnSpec>
+    pub direct_esm_fns: std.Map<u64, u32>
+    pub prelude_math_slot: Option<(u32, u32)>
+    pub hints: ValueHints
+}
+
+priv fn reg_mask_add(mut m: RegMask, r: RegId) {
+    if r.raw < 64 {
+        m.w0 |= 1u64 << r.raw.to_u64()
+    } else if r.raw < 128 {
+        m.w1 |= 1u64 << (r.raw - 64).to_u64()
+    } else if r.raw < 192 {
+        m.w2 |= 1u64 << (r.raw - 128).to_u64()
+    } else if r.raw < 256 {
+        m.w3 |= 1u64 << (r.raw - 192).to_u64()
+    }
+}
+
+priv fn inst_def_reg(inst: MirInst) -> Option<RegId> {
+    match inst {
+        .ConstF64 { dst, .. } => .Some(dst),
+        .ConstBool { dst, .. } => .Some(dst),
+        .ConstNull { dst } => .Some(dst),
+        .ConstUndefined { dst } => .Some(dst),
+        .ConstStr { dst, .. } => .Some(dst),
+        .ConstArrayHole { dst } => .Some(dst),
+        .ConstTdzUninit { dst } => .Some(dst),
+        .ConstSymbol { dst, .. } => .Some(dst),
+        .Copy { dst, .. } => .Some(dst),
+        .LoadParam { dst, .. } => .Some(dst),
+        .LoadParamCount { dst } => .Some(dst),
+        .LoadRestParams { dst, .. } => .Some(dst),
+        .LoadThis { dst } => .Some(dst),
+        .LoadCalleeEnv { dst } => .Some(dst),
+        .BinOp { dst, .. } => .Some(dst),
+        .UnaryOp { dst, .. } => .Some(dst),
+        .MakeEnv { dst, .. } => .Some(dst),
+        .EnvLoad { dst, .. } => .Some(dst),
+        .MakeClosure { dst, .. } => .Some(dst),
+        .NewObject { dst, .. } => .Some(dst),
+        .NewClassInstance { dst, .. } => .Some(dst),
+        .GetSlot { dst, .. } => .Some(dst),
+        .GetProp { dst, .. } => .Some(dst),
+        .GetPropReceiver { dst, .. } => .Some(dst),
+        .SetPropReceiver { dst, .. } => .Some(dst),
+        .DeleteProp { dst, .. } => .Some(dst),
+        .GetPrototypeOf { dst, .. } => .Some(dst),
+        .HasOwn { dst, .. } => .Some(dst),
+        .OwnKeys { dst, .. } => .Some(dst),
+        .IsArray { dst, .. } => .Some(dst),
+        .IsPristineArray { dst, .. } => .Some(dst),
+        .IsClassDirect { dst, .. } => .Some(dst),
+        .IsObject { dst, .. } => .Some(dst),
+        .IsCallable { dst, .. } => .Some(dst),
+        .GetRealmProto { dst, .. } => .Some(dst),
+        .NewArray { dst, .. } => .Some(dst),
+        .ArrayGet { dst, .. } => .Some(dst),
+        .ArrayGetRaw { dst, .. } => .Some(dst),
+        .ArrayLen { dst, .. } => .Some(dst),
+        .Call { dst, .. } => .Some(dst),
+        .CallSpread { dst, .. } => .Some(dst),
+        .Construct { dst, .. } => .Some(dst),
+        .ConstructSpread { dst, .. } => .Some(dst),
+        .ConstructWithThis { dst, .. } => .Some(dst),
+        .ConstructWithThisSpread { dst, .. } => .Some(dst),
+        .EsmGetBinding { dst, .. } => .Some(dst),
+        .CjsRequire { dst, .. } => .Some(dst),
+        .PromiseNew { dst } => .Some(dst),
+        .PromiseResolve { dst, .. } => .Some(dst),
+        .PromiseReject { dst, .. } => .Some(dst),
+        .PromiseThen { dst, .. } => .Some(dst),
+        .JsonParse { dst, .. } => .Some(dst),
+        .JsonStringify { dst, .. } => .Some(dst),
+        .StrOp { dst, .. } => .Some(dst),
+        .MathOp { dst, .. } => .Some(dst),
+        .TaOp { dst, .. } => .Some(dst),
+        .HostCall { dst, .. } => .Some(dst),
+        .SymbolNew { dst, .. } => .Some(dst),
+        .MakeError { dst, .. } => .Some(dst),
+        .GetArgv { dst } => .Some(dst),
+        .RegexNew { dst, .. } => .Some(dst),
+        .RegexExec { dst, .. } => .Some(dst),
+        .RegexAdvance { dst, .. } => .Some(dst),
+        .IoOp { dst, .. } => .Some(dst),
+        _ => .None,
+    }
+}
+
+priv fn inst_def_mask(inst: MirInst) -> RegMask {
+    match inst {
+        .PromiseMakeResolvers { dst_resolve, dst_reject, .. } => reg_mask_or(reg_mask_bit(dst_resolve), reg_mask_bit(dst_reject)),
+        .PushTry { catch_reg, .. } => reg_mask_bit(catch_reg),
+        _ => if inst_def_reg(inst) is .Some(d) { reg_mask_bit(d) } else { reg_mask_zero() },
+    }
+}
+
+/// Computes the 128-bit register use mask of a MIR instruction for liveness analysis.
+pub fn mir_inst_use_mask(inst: MirInst) -> RegMask {
+    let m = reg_mask_zero()
+    match inst {
+        .CheckTdz { val } => reg_mask_add(mut m, val),
+        .Copy { src, .. } => reg_mask_add(mut m, src),
+        .BinOp { lhs, rhs, .. } => { reg_mask_add(mut m, lhs); reg_mask_add(mut m, rhs) }
+        .UnaryOp { src, .. } => reg_mask_add(mut m, src),
+        .MakeEnv { parent, .. } => if parent is .Some(p) { reg_mask_add(mut m, p) },
+        .EnvLoad { env, .. } => reg_mask_add(mut m, env),
+        .EnvStore { env, val, .. } => { reg_mask_add(mut m, env); reg_mask_add(mut m, val) }
+        .MakeClosure { env, .. } => if env is .Some(e) { reg_mask_add(mut m, e) },
+        .NewObject { proto, .. } => if proto is .Some(p) { reg_mask_add(mut m, p) },
+        .NewClassInstance { proto, .. } => if proto is .Some(p) { reg_mask_add(mut m, p) },
+        .MarkInitDone { obj } => reg_mask_add(mut m, obj),
+        .SealObject { obj, .. } => reg_mask_add(mut m, obj),
+        .GetSlot { obj, .. } => reg_mask_add(mut m, obj),
+        .SetSlot { obj, val, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, val) }
+        .GetProp { obj, key, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key) }
+        .SetProp { obj, key, val } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key); reg_mask_add(mut m, val) }
+        .GetPropReceiver { target, key, receiver, .. } => { reg_mask_add(mut m, target); reg_mask_add(mut m, key); reg_mask_add(mut m, receiver) }
+        .SetPropReceiver { target, key, val, receiver, .. } => { reg_mask_add(mut m, target); reg_mask_add(mut m, key); reg_mask_add(mut m, val); reg_mask_add(mut m, receiver) }
+        .DefineDataProp { obj, key, val, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key); reg_mask_add(mut m, val) }
+        .DefineAccessor { obj, key, getter, setter, .. } => {
+            reg_mask_add(mut m, obj)
+            reg_mask_add(mut m, key)
+            if getter is .Some(g) { reg_mask_add(mut m, g) }
+            if setter is .Some(s) { reg_mask_add(mut m, s) }
+        }
+        .DefinePropDesc { obj, key, val, getter, setter, .. } => {
+            reg_mask_add(mut m, obj)
+            reg_mask_add(mut m, key)
+            reg_mask_add(mut m, val)
+            if getter is .Some(g) { reg_mask_add(mut m, g) }
+            if setter is .Some(s) { reg_mask_add(mut m, s) }
+        }
+        .DeleteProp { obj, key, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key) }
+        .SetPrototypeOf { obj, proto } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, proto) }
+        .GetPrototypeOf { obj, .. } => reg_mask_add(mut m, obj),
+        .HasOwn { obj, key, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key) }
+        .OwnKeys { obj, .. } => reg_mask_add(mut m, obj),
+        .IsArray { val, .. } => reg_mask_add(mut m, val),
+        .IsPristineArray { val, .. } => reg_mask_add(mut m, val),
+        .IsClassDirect { val, .. } => reg_mask_add(mut m, val),
+        .IsObject { val, .. } => reg_mask_add(mut m, val),
+        .IsCallable { val, .. } => reg_mask_add(mut m, val),
+        .SetRealmProto { proto, .. } => reg_mask_add(mut m, proto),
+        .PatchRealmProto { obj, key, val, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key); reg_mask_add(mut m, val) }
+        .NewArray { elems, .. } => for e in elems { reg_mask_add(mut m, e) },
+        .ArrayPush { arr, val } => { reg_mask_add(mut m, arr); reg_mask_add(mut m, val) }
+        .ArrayGet { arr, idx, .. } => { reg_mask_add(mut m, arr); reg_mask_add(mut m, idx) }
+        .ArrayGetRaw { arr, idx, .. } => { reg_mask_add(mut m, arr); reg_mask_add(mut m, idx) }
+        .ArraySet { arr, idx, val } => { reg_mask_add(mut m, arr); reg_mask_add(mut m, idx); reg_mask_add(mut m, val) }
+        .ArrayLen { arr, .. } => reg_mask_add(mut m, arr),
+        .ArraySetLen { arr, new_len } => { reg_mask_add(mut m, arr); reg_mask_add(mut m, new_len) }
+        .Call { callee, this_arg, args, .. } => {
+            reg_mask_add(mut m, callee)
+            reg_mask_add(mut m, this_arg)
+            for a in args { reg_mask_add(mut m, a) }
+        }
+        .CallSpread { callee, this_arg, args_arr, .. } => { reg_mask_add(mut m, callee); reg_mask_add(mut m, this_arg); reg_mask_add(mut m, args_arr) }
+        .Construct { ctor, proto, args, .. } => {
+            reg_mask_add(mut m, ctor)
+            if proto is .Some(p) { reg_mask_add(mut m, p) }
+            for a in args { reg_mask_add(mut m, a) }
+        }
+        .ConstructSpread { ctor, proto, args_arr, .. } => {
+            reg_mask_add(mut m, ctor)
+            reg_mask_add(mut m, args_arr)
+            if proto is .Some(p) { reg_mask_add(mut m, p) }
+        }
+        .ConstructWithThis { ctor, this_obj, args, .. } => {
+            reg_mask_add(mut m, ctor)
+            reg_mask_add(mut m, this_obj)
+            for a in args { reg_mask_add(mut m, a) }
+        }
+        .ConstructWithThisSpread { ctor, this_obj, args_arr, .. } => { reg_mask_add(mut m, ctor); reg_mask_add(mut m, this_obj); reg_mask_add(mut m, args_arr) }
+        .EsmSetBinding { val, .. } => reg_mask_add(mut m, val),
+        .IteratorClose { iter, active_comp } => { reg_mask_add(mut m, iter); reg_mask_add(mut m, active_comp.val_reg) }
+        .EnqueueJob { callee, this_arg, args } => {
+            reg_mask_add(mut m, callee)
+            reg_mask_add(mut m, this_arg)
+            for a in args { reg_mask_add(mut m, a) }
+        }
+        .PromiseResolve { val, .. } => reg_mask_add(mut m, val),
+        .PromiseReject { reason, .. } => reg_mask_add(mut m, reason),
+        .PromiseResolveExisting { promise, val } => { reg_mask_add(mut m, promise); reg_mask_add(mut m, val) }
+        .PromiseRejectExisting { promise, reason } => { reg_mask_add(mut m, promise); reg_mask_add(mut m, reason) }
+        .PromiseMakeResolvers { promise, .. } => reg_mask_add(mut m, promise),
+        .PromiseThen { promise, on_fulfilled, on_rejected, .. } => {
+            reg_mask_add(mut m, promise)
+            if on_fulfilled is .Some(r) { reg_mask_add(mut m, r) }
+            if on_rejected is .Some(r) { reg_mask_add(mut m, r) }
+        }
+        .JsonParse { text, reviver, .. } => {
+            reg_mask_add(mut m, text)
+            if reviver is .Some(r) { reg_mask_add(mut m, r) }
+        }
+        .JsonStringify { val, replacer, space, .. } => {
+            reg_mask_add(mut m, val)
+            if replacer is .Some(r) { reg_mask_add(mut m, r) }
+            if space is .Some(r) { reg_mask_add(mut m, r) }
+        }
+        .StrOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        .MathOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        .TaOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        .HostCall { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        .SymbolNew { desc, .. } => reg_mask_add(mut m, desc),
+        .MakeError { msg, .. } => reg_mask_add(mut m, msg),
+        .Log { val } => reg_mask_add(mut m, val),
+        .LogArgs { args_arr } => reg_mask_add(mut m, args_arr),
+        .RegexNew { pattern, flags, .. } => { reg_mask_add(mut m, pattern); reg_mask_add(mut m, flags) }
+        .RegexExec { re, str_val, last_index, .. } => {
+            reg_mask_add(mut m, re)
+            reg_mask_add(mut m, str_val)
+            reg_mask_add(mut m, last_index)
+        }
+        .RegexAdvance { str_val, index, unicode, .. } => {
+            reg_mask_add(mut m, str_val)
+            reg_mask_add(mut m, index)
+            reg_mask_add(mut m, unicode)
+        }
+        .IoOp { args, .. } => for a in args { reg_mask_add(mut m, a) },
+        _ => {}
+    }
+    m
+}
+
+/// Computes the 128-bit register use mask of a MIR block terminator.
+pub fn mir_term_use_mask(term: MirTerm) -> RegMask {
+    match term {
+        .Branch { cond, .. } => reg_mask_bit(cond),
+        .Complete { comp } => reg_mask_bit(comp.val_reg),
+        _ => reg_mask_zero(),
+    }
+}
+
+priv fn fn_uses_callee_env(func: MirFn) -> bool {
+    let env_regs: Vec<RegId> = []
+    for blk in func.blocks {
+        for inst in blk.insts {
+            if inst is .LoadCalleeEnv { dst } {
+                env_regs.push(dst)
+            }
+        }
+    }
+    if env_regs.len() == 0 {
+        return false
+    }
+    let home_regs: Vec<RegId> = []
+    for blk in func.blocks {
+        for inst in blk.insts {
+            let uses = mir_inst_use_mask(inst)
+            let touches_env = for er in env_regs {
+                if reg_mask_has(uses, er.raw) || (er.raw >= 256 && inst_mentions_reg_slow(inst, er)) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if touches_env {
+                if inst is .EnvLoad { dst, depth: 0, slot, .. } && (slot == 0 || slot == 2) {
+                    home_regs.push(dst)
+                } else {
+                    return true
+                }
+            }
+        }
+        for er in env_regs {
+            if term_mentions_reg(blk.term, er) {
+                return true
+            }
+        }
+    }
+    for blk in func.blocks {
+        for inst in blk.insts {
+            let iuses = mir_inst_use_mask(inst)
+            for hr in home_regs {
+                if reg_mask_has(iuses, hr.raw) || (hr.raw >= 256 && inst_mentions_reg_slow(inst, hr)) {
+                    return true
+                }
+            }
+        }
+        for hr in home_regs {
+            if term_mentions_reg(blk.term, hr) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn term_mentions_reg(term: MirTerm, reg: RegId) -> bool {
+    match term {
+        .Branch { cond, .. } => cond == reg,
+        .Complete { comp } => comp.val_reg == reg,
+        _ => false,
+    }
+}
+
+priv fn inst_mentions_reg_slow(inst: MirInst, reg: RegId) -> bool {
+    match inst {
+        .Copy { src, .. } => src == reg,
+        .EnvLoad { env, .. } => env == reg,
+        .EnvStore { env, val, .. } => env == reg || val == reg,
+        .MakeEnv { parent, .. } => parent == .Some(reg),
+        .MakeClosure { env, .. } => env == .Some(reg),
+        .GetPrototypeOf { obj, .. } => obj == reg,
+        .GetProp { obj, key, .. } => obj == reg || key == reg,
+        .GetPropReceiver { target, key, receiver, .. } => target == reg || key == reg || receiver == reg,
+        .SetPropReceiver { target, key, val, receiver, .. } => target == reg || key == reg || val == reg || receiver == reg,
+        .Call { callee, this_arg, args, .. } => {
+            if callee == reg || this_arg == reg { return true }
+            for a in args { if a == reg { return true } }
+            false
+        }
+        _ => true,
+    }
+}
+
+priv fn is_prelude_or_init_fn_name(name: str) -> bool {
+    name.starts_with("String.")
+        || name.starts_with("Array.")
+        || name.starts_with("Object.")
+        || name.starts_with("RegExp.")
+        || name.starts_with("Promise.")
+        || name.starts_with("JSON.")
+        || name.starts_with("Reflect.")
+        || name.starts_with("vein:")
+        || name.starts_with("esm:")
+        || name.starts_with("console.")
+        || name.starts_with("Database.")
+        || name.starts_with("HttpServer.")
+}
+
+priv fn fn_can_fast_args(prog: MirProgram, func: MirFn, needs_env: bool) -> bool {
+    if func.param_count > 8 || needs_env {
+        return false
+    }
+    let fname = prog.strings[func.name.raw.to_u64()]
+    if is_prelude_or_init_fn_name(fname) {
+        return false
+    }
+    for blk in func.blocks {
+        for inst in blk.insts {
+            match inst {
+                .LoadParamCount { .. } => return false,
+                .LoadRestParams { .. } => return false,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Computes the control-flow successors of every block, including the edges a completion takes
+/// through the dynamic label/try stack: `break`/`continue` to their label targets, handler exits
+/// to their join blocks, and an exceptional edge from every block to every `try` handler.
+pub fn mir_block_succs(func: MirFn) -> Vec<Vec<u64>> {
+    let nb = func.blocks.len()
+    let handlers: Vec<u64> = []
+    let joins: Vec<u64> = []
+    let break_to: Vec<(u32, u64)> = []
+    let continue_to: Vec<(u32, u64)> = []
+    for blk in func.blocks {
+        for inst in blk.insts {
+            match inst {
+                .PushTry { catch_block, finally_block, after_block, .. } => {
+                    if catch_block is .Some(cb) { push_succ(mut handlers, cb, nb) }
+                    if finally_block is .Some(fb) { push_succ(mut handlers, fb, nb) }
+                    push_succ(mut joins, after_block, nb)
+                }
+                .PushLabel { label, break_block, continue_block } => {
+                    break_to.push((label, break_block.raw.to_u64()))
+                    continue_to.push((label, (continue_block ?? break_block).raw.to_u64()))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let out: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nb)
+    for blk in func.blocks {
+        let sc: Vec<u64> = []
+        match blk.term {
+            .Jump { target } => push_succ(mut sc, target, nb),
+            .Branch { then_block, else_block, .. } => {
+                push_succ(mut sc, then_block, nb)
+                push_succ(mut sc, else_block, nb)
+            }
+            .Complete { comp } => {
+                match comp.kind {
+                    .Break { label } => push_label_succs(mut sc, break_to, label, nb),
+                    .Continue { label } => push_label_succs(mut sc, continue_to, label, nb),
+                    _ => {}
+                }
+            }
+            .LeaveTry | .LeaveCatch => {
+                for j in joins { sc.push(j) }
+            }
+            .FinallyEnd => {
+                for j in joins { sc.push(j) }
+                for (_, t) in break_to { if t < nb { sc.push(t) } }
+                for (_, t) in continue_to { if t < nb { sc.push(t) } }
+            }
+        }
+        for h in handlers { sc.push(h) }
+        out.push(move sc)
+    }
+    out
+}
+
+priv fn push_succ(mut out: Vec<u64>, target: BlockId, nb: u64) {
+    if target.raw.to_u64() < nb {
+        out.push(target.raw.to_u64())
+    }
+}
+
+priv fn push_label_succs(mut out: Vec<u64>, targets: Vec<(u32, u64)>, label: u32, nb: u64) {
+    for (l, t) in targets {
+        if l == label && t < nb {
+            out.push(t)
+        }
+    }
+}
+
+priv fn compute_block_liveness(func: MirFn) -> (Vec<RegMask>, Vec<RegMask>) {
+    let nb = func.blocks.len()
+    let live_in: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
+    let live_out: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
+    let blk_use: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
+    let blk_def: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
+    let succs = mir_block_succs(func)
+
+    for bi in 0u64..nb {
+        live_in.push(reg_mask_zero())
+        live_out.push(reg_mask_zero())
+        let blk = func.blocks[bi]
+        let u = reg_mask_zero()
+        let d = reg_mask_zero()
+        for inst in blk.insts {
+            let iu = mir_inst_use_mask(inst)
+            u = reg_mask_or(u, reg_mask_and_not(iu, d))
+            d = reg_mask_or(d, inst_def_mask(inst))
+        }
+        let tu = mir_term_use_mask(blk.term)
+        u = reg_mask_or(u, reg_mask_and_not(tu, d))
+        blk_use.push(u)
+        blk_def.push(d)
+    }
+
+    let changed = true
+    let iter: u32 = 0
+    while changed && iter < 64 {
+        changed = false
+        iter += 1
+        let bi = nb
+        while bi > 0 {
+            bi -= 1
+            let out_m = reg_mask_zero()
+            for s in succs[bi] {
+                out_m = reg_mask_or(out_m, live_in[s])
+            }
+            let in_m = reg_mask_or(blk_use[bi], reg_mask_and_not(out_m, blk_def[bi]))
+            if out_m != live_out[bi] || in_m != live_in[bi] {
+                live_out[bi] = out_m
+                live_in[bi] = in_m
+                changed = true
+            }
+        }
+    }
+    (live_in, live_out)
+}
+
+priv fn compute_shadow_slots(func: MirFn, live_in: Vec<RegMask>) -> (u32, Vec<u32>) {
+    let rc = func.reg_count.to_u64()
+    if rc <= 32 {
+        let direct: Vec<u32> = Vec.with_capacity<u32>(rc)
+        for r in 0u64..rc {
+            direct.push(r.to_u32())
+        }
+        return (func.reg_count, direct)
+    }
+
+    let multi = reg_mask_zero()
+    for m in live_in {
+        multi = reg_mask_or(multi, m)
+    }
+    let reg_blks: Vec<i64> = Vec.with_capacity<i64>(rc)
+    for _ in 0u64..rc { reg_blks.push(-1i64) }
+    for bi in 0u64..func.blocks.len() {
+        let blk = func.blocks[bi]
+        let touched = reg_mask_zero()
+        for inst in blk.insts {
+            touched = reg_mask_or(touched, reg_mask_or(mir_inst_use_mask(inst), inst_def_mask(inst)))
+        }
+        touched = reg_mask_or(touched, mir_term_use_mask(blk.term))
+        let lim = if func.reg_count < 256 { func.reg_count } else { 256u32 }
+        for r in 0u32..lim {
+            if reg_mask_has(touched, r) {
+                let cur_b = reg_blks[r.to_u64()]
+                if cur_b == -1i64 {
+                    reg_blks[r.to_u64()] = bi.to_i64()
+                } else if cur_b != bi.to_i64() {
+                    reg_mask_add(mut multi, RegId { raw: r })
+                }
+            }
+        }
+    }
+
+    let slot_map: Vec<u32> = Vec.with_capacity<u32>(rc)
+    for _ in 0u64..rc { slot_map.push(0u32) }
+    let next_multi: u32 = 0
+    for r in 0u32..func.reg_count {
+        if reg_mask_has(multi, r) {
+            slot_map[r.to_u64()] = next_multi
+            next_multi += 1
+        }
+    }
+
+    let max_slots: u32 = next_multi
+    for bi in 0u64..func.blocks.len() {
+        let blk = func.blocks[bi]
+        let n = blk.insts.len()
+        let first_pos: Vec<u32> = Vec.with_capacity<u32>(rc)
+        let last_pos: Vec<u32> = Vec.with_capacity<u32>(rc)
+        let has_pos: Vec<bool> = Vec.with_capacity<bool>(rc)
+        for _ in 0u64..rc {
+            first_pos.push(0u32)
+            last_pos.push(0u32)
+            has_pos.push(false)
+        }
+        let lim = if func.reg_count < 256 { func.reg_count } else { 256u32 }
+        for ii in 0u64..n {
+            let m = reg_mask_or(mir_inst_use_mask(blk.insts[ii]), inst_def_mask(blk.insts[ii]))
+            let pos = ii.to_u32()
+            for r in 0u32..lim {
+                if !reg_mask_has(multi, r) && reg_mask_has(m, r) {
+                    let ri = r.to_u64()
+                    if !has_pos[ri] {
+                        first_pos[ri] = pos
+                        has_pos[ri] = true
+                    }
+                    last_pos[ri] = pos
+                }
+            }
+        }
+        let tm = mir_term_use_mask(blk.term)
+        let tpos = n.to_u32()
+        for r in 0u32..lim {
+            if !reg_mask_has(multi, r) && reg_mask_has(tm, r) {
+                let ri = r.to_u64()
+                if !has_pos[ri] {
+                    first_pos[ri] = tpos
+                    has_pos[ri] = true
+                }
+                last_pos[ri] = tpos
+            }
+        }
+
+        let local_regs: Vec<u32> = []
+        for r in 0u32..lim {
+            if has_pos[r.to_u64()] {
+                local_regs.push(r)
+            }
+        }
+        let m_loc = local_regs.len()
+        let slot_ends: Vec<u32> = []
+        for ii_ord in 0u64..m_loc {
+            let best_k = ii_ord
+            for k in (ii_ord + 1)..m_loc {
+                if first_pos[local_regs[k].to_u64()] < first_pos[local_regs[best_k].to_u64()] {
+                    best_k = k
+                }
+            }
+            if best_k != ii_ord {
+                let tmp = local_regs[ii_ord]
+                local_regs[ii_ord] = local_regs[best_k]
+                local_regs[best_k] = tmp
+            }
+            let r = local_regs[ii_ord]
+            let fs = first_pos[r.to_u64()]
+            let ls = last_pos[r.to_u64()]
+            let chosen: Option<u32> = .None
+            for si in 0u64..slot_ends.len() {
+                if slot_ends[si] < fs {
+                    slot_ends[si] = ls
+                    chosen = .Some(next_multi + si.to_u32())
+                    break
+                }
+            }
+            let assigned = if chosen is .Some(cs) {
+                cs
+            } else {
+                let ns = next_multi + slot_ends.len().to_u32()
+                slot_ends.push(ls)
+                ns
+            }
+            slot_map[r.to_u64()] = assigned
+            if assigned + 1 > max_slots {
+                max_slots = assigned + 1
+            }
+        }
+    }
+    (max_slots, slot_map)
+}
+
+priv fn analyze_direct_esm_fns(prog: MirProgram, fast_ok: Vec<bool>) -> (std.Map<u64, u32>, Option<(u32, u32)>) {
+    let write_counts = std.Map.new<u64, u32>()
+    let write_targets = std.Map.new<u64, u32>()
+    let math_slot: Option<(u32, u32)> = .None
+
+    for fi in 0u64..prog.functions.len() {
+        let func = prog.functions[fi]
+        let fname = if func.name.raw.to_u64() < prog.strings.len() {
+            prog.strings[func.name.raw.to_u64()]
+        } else {
+            ""
+        }
+        let is_hoist_fn = fname.starts_with("esm:hoist:") || fname == "vein:prelude:init"
+        for blk in func.blocks {
+            let reg_closure = std.Map.new<u32, u32>()
+            let reg_is_math_obj = std.Set.new<u32>()
+            for inst in blk.insts {
+                match inst {
+                    .MakeClosure { dst, fn_id, env } => {
+                        if env is .None {
+                            reg_closure.insert(dst.raw, fn_id.raw)
+                        } else {
+                            let _ = reg_closure.remove(dst.raw)
+                        }
+                    }
+                    .SealObject { obj, sealed_builtin, .. } => {
+                        if sealed_builtin && fname == "vein:prelude:init" {
+                            let _ = reg_is_math_obj.insert(obj.raw)
+                        }
+                    }
+                    .EsmSetBinding { mod_id, slot, val } => {
+                        let key = (mod_id.raw.to_u64() << 32) | slot.to_u64()
+                        let cur_c = write_counts.lookup(key) ?? 0u32
+                        write_counts.insert(key, cur_c + 1)
+                        if is_hoist_fn && reg_closure.lookup(val.raw) is .Some(tfid) {
+                            write_targets.insert(key, tfid)
+                        } else {
+                            let _ = write_targets.remove(key)
+                        }
+                        if fname == "vein:prelude:init" && reg_is_math_obj.contains(val.raw) {
+                            let mi = mod_id.raw.to_u64()
+                            if mi < prog.modules.len() && (slot.to_u64()) < prog.modules[mi].esm_bindings.len() {
+                                let bsid = prog.modules[mi].esm_bindings[slot.to_u64()].raw.to_u64()
+                                if bsid < prog.strings.len() && prog.strings[bsid] == "Math" {
+                                    math_slot = .Some((mod_id.raw, slot))
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if inst_def_reg(inst) is .Some(d) {
+                            let _ = reg_closure.remove(d.raw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out = std.Map.new<u64, u32>()
+    for k in write_targets.keys_view() {
+        let cnt = write_counts.lookup(k) ?? 0u32
+        if cnt == 1 {
+            if write_targets.lookup(k) is .Some(tfid) {
+                if (tfid.to_u64()) < fast_ok.len() && fast_ok[tfid.to_u64()] {
+                    out.insert(k, tfid)
+                }
+            }
+        }
+    }
+    (out, math_slot)
+}
+
+priv fn is_pure_num_binop(op: MirBinOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .Div | .Mod
+        | .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe
+        | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => true,
+        _ => false,
+    }
+}
+
+priv fn is_pure_num_unary(op: MirUnaryOp) -> bool {
+    match op {
+        .Neg | .Pos | .BitNot | .LogNot => true,
+        _ => false,
+    }
+}
+
+priv fn is_pure_num_math(op: MirMathOp) -> bool {
+    match op {
+        .Abs | .Floor | .Ceil | .Trunc | .Sqrt | .Imul | .ToNumber
+        | .Sin | .Cos | .Tan | .Asin | .Acos | .Atan | .Exp | .Log | .Atan2 => true,
+        _ => false,
+    }
+}
+
+priv fn is_pure_num_cmp_binop(op: MirBinOp) -> bool {
+    match op {
+        .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe => true,
+        _ => false,
+    }
+}
+
+/// Computes per-block entry masks of registers that may still hold `VAL_TDZ_UNINIT`.
+pub fn compute_block_may_be_tdz(func: MirFn) -> Vec<RegMask> {
+    let nb = func.blocks.len()
+    let tdz_in: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
+    let tdz_out: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
+    for _ in 0u64..nb {
+        tdz_in.push(reg_mask_zero())
+        tdz_out.push(reg_mask_zero())
+    }
+    let succs = mir_block_succs(func)
+    let changed = true
+    let iter: u32 = 0
+    while changed && iter < 64 {
+        changed = false
+        iter += 1
+        for bi in 0u64..nb {
+            let cur = tdz_in[bi]
+            let blk = func.blocks[bi]
+            for inst in blk.insts {
+                match inst {
+                    .ConstTdzUninit { dst } => {
+                        cur = reg_mask_or(cur, reg_mask_bit(dst))
+                    }
+                    .Copy { dst, src } => {
+                        if reg_mask_has(cur, src.raw) {
+                            cur = reg_mask_or(cur, reg_mask_bit(dst))
+                        } else {
+                            cur = reg_mask_and_not(cur, reg_mask_bit(dst))
+                        }
+                    }
+                    _ => {
+                        let dm = inst_def_mask(inst)
+                        if !reg_mask_is_zero(dm) {
+                            cur = reg_mask_and_not(cur, dm)
+                        }
+                    }
+                }
+            }
+            if cur != tdz_out[bi] {
+                tdz_out[bi] = cur
+                changed = true
+            }
+            for ti in succs[bi] {
+                let ni = reg_mask_or(tdz_in[ti], cur)
+                if ni != tdz_in[ti] {
+                    tdz_in[ti] = ni
+                    changed = true
+                }
+            }
+        }
+    }
+    tdz_in
+}
+
+priv fn compute_pure_num_fns(
+    prog: MirProgram,
+    fast_ok: Vec<bool>,
+    direct_esm: std.Map<u64, u32>,
+) -> Vec<bool> {
+    let nf = prog.functions.len()
+    let pure: Vec<bool> = Vec.with_capacity<bool>(nf)
+    for fi in 0u64..nf {
+        let func = prog.functions[fi]
+        let ok = fast_ok[fi] && func.param_count >= 1 && func.param_count <= 4 && func.reg_count <= 96
+        pure.push(ok)
+    }
+
+    let changed = true
+    let iter: u32 = 0
+    while changed && iter < 16 {
+        changed = false
+        iter += 1
+        for fi in 0u64..nf {
+            if !pure[fi] {
+                continue
+            }
+            let func = prog.functions[fi]
+            let tdz_in = compute_block_may_be_tdz(func)
+            let ok = true
+            let reg_is_bool = std.Set.new<u32>()
+            for bi in 0u64..func.blocks.len() {
+                let blk = func.blocks[bi]
+                let reg_esm_fn = std.Map.new<u32, u32>()
+                let reg_is_undef = std.Set.new<u32>()
+                let cur_tdz = tdz_in[bi]
+                for inst in blk.insts {
+                    match inst {
+                        .ConstF64 { dst, .. } => {
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            let _ = reg_is_bool.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                        }
+                        .ConstBool { dst, .. } => {
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            let _ = reg_is_bool.insert(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                        }
+                        .ConstTdzUninit { dst } => {
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.insert(dst.raw)
+                            let _ = reg_is_bool.remove(dst.raw)
+                            cur_tdz = reg_mask_or(cur_tdz, reg_mask_bit(dst))
+                        }
+                        .CheckTdz { val } => {
+                            if reg_mask_has(cur_tdz, val.raw) {
+                                ok = false
+                                break
+                            }
+                        }
+                        .ConstUndefined { dst } | .LoadCalleeEnv { dst } => {
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.insert(dst.raw)
+                            let _ = reg_is_bool.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                        }
+                        .PushLabel { .. } | .PopLabel { .. } => {}
+                        .Copy { dst, src } => {
+                            if reg_is_undef.contains(src.raw) || reg_mask_has(cur_tdz, src.raw) { ok = false; break }
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                            if reg_is_bool.contains(src.raw) {
+                                let _ = reg_is_bool.insert(dst.raw)
+                            } else {
+                                let _ = reg_is_bool.remove(dst.raw)
+                            }
+                        }
+                        .LoadParam { dst, .. } => {
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            let _ = reg_is_bool.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                        }
+                        .BinOp { dst, op, lhs, rhs } => {
+                            if !is_pure_num_binop(op)
+                                || reg_is_undef.contains(lhs.raw)
+                                || reg_is_undef.contains(rhs.raw)
+                                || reg_mask_has(cur_tdz, lhs.raw)
+                                || reg_mask_has(cur_tdz, rhs.raw)
+                                || reg_is_bool.contains(lhs.raw)
+                                || reg_is_bool.contains(rhs.raw)
+                            {
+                                ok = false
+                                break
+                            }
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                            if is_pure_num_cmp_binop(op) {
+                                let _ = reg_is_bool.insert(dst.raw)
+                            } else {
+                                let _ = reg_is_bool.remove(dst.raw)
+                            }
+                        }
+                        .UnaryOp { dst, op, src } => {
+                            if !is_pure_num_unary(op) || reg_is_undef.contains(src.raw) || reg_mask_has(cur_tdz, src.raw) { ok = false; break }
+                            if op != .LogNot && reg_is_bool.contains(src.raw) { ok = false; break }
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                            if op == .LogNot {
+                                let _ = reg_is_bool.insert(dst.raw)
+                            } else {
+                                let _ = reg_is_bool.remove(dst.raw)
+                            }
+                        }
+                        .MathOp { dst, op, args } => {
+                            if !is_pure_num_math(op) || args.len() == 0 { ok = false; break }
+                            for a in args {
+                                if reg_is_undef.contains(a.raw) || reg_mask_has(cur_tdz, a.raw) || reg_is_bool.contains(a.raw) { ok = false; break }
+                            }
+                            if !ok { break }
+                            let _ = reg_esm_fn.remove(dst.raw)
+                            let _ = reg_is_undef.remove(dst.raw)
+                            let _ = reg_is_bool.remove(dst.raw)
+                            cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                        }
+                        .EsmGetBinding { dst, mod_id, slot } => {
+                            let key = (mod_id.raw.to_u64() << 32) | slot.to_u64()
+                            if direct_esm.lookup(key) is .Some(tfid) {
+                                reg_esm_fn.insert(dst.raw, tfid)
+                                let _ = reg_is_undef.remove(dst.raw)
+                                let _ = reg_is_bool.remove(dst.raw)
+                                cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                            } else {
+                                ok = false
+                                break
+                            }
+                        }
+                        .Call { dst, callee, args, .. } => {
+                            if reg_esm_fn.lookup(callee.raw) is .Some(tfid)
+                                && (tfid.to_u64()) < nf
+                                && pure[tfid.to_u64()]
+                                && args.len().to_u32() == prog.functions[tfid.to_u64()].param_count
+                            {
+                                for a in args {
+                                    if reg_is_undef.contains(a.raw) || reg_mask_has(cur_tdz, a.raw) || reg_is_bool.contains(a.raw) { ok = false; break }
+                                }
+                                if !ok { break }
+                                let _ = reg_esm_fn.remove(dst.raw)
+                                let _ = reg_is_undef.remove(dst.raw)
+                                let _ = reg_is_bool.remove(dst.raw)
+                                cur_tdz = reg_mask_and_not(cur_tdz, reg_mask_bit(dst))
+                            } else {
+                                ok = false
+                                break
+                            }
+                        }
+                        _ => {
+                            ok = false
+                            break
+                        }
+                    }
+                }
+                if !ok { break }
+                match blk.term {
+                    .Jump { .. } => {}
+                    .Branch { cond, .. } => {
+                        if reg_is_undef.contains(cond.raw) || reg_mask_has(cur_tdz, cond.raw) { ok = false; break }
+                    }
+                    .Complete { comp } => {
+                        if !(comp.kind is .Return || comp.kind is .Normal) {
+                            ok = false
+                            break
+                        }
+                        if reg_is_bool.contains(comp.val_reg.raw) || reg_mask_has(cur_tdz, comp.val_reg.raw) {
+                            ok = false
+                            break
+                        }
+                        if reg_is_undef.contains(comp.val_reg.raw) && blk.insts.len() > 1 {
+                            ok = false
+                            break
+                        }
+                    }
+                    _ => {
+                        ok = false
+                        break
+                    }
+                }
+            }
+            if !ok {
+                pure[fi] = false
+                changed = true
+            }
+        }
+    }
+    pure
+}
+
+/// Returns true iff class `sub` is `anc` or derives from it.
+pub fn class_is_ancestor(classes: Vec<ClassSpec>, anc: u32, sub: u32) -> bool {
+    let si = sub.to_u64()
+    if si >= classes.len() { return false }
+    for cid in classes[si].display {
+        if cid == anc { return true }
+    }
+    false
+}
+
+priv fn class_has_slot_name(prog: MirProgram, cid: u32, name_sid: StrId) -> Option<u32> {
+    let ci = cid.to_u64()
+    if ci >= prog.classes.len() { return .None }
+    let slots = prog.classes[ci].slot_names
+    for i in 0u64..slots.len() {
+        if slots[i] == name_sid {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn class_find_own_method(prog: MirProgram, cid: u32, name_sid: StrId) -> Option<MirClassMethod> {
+    let ci = cid.to_u64()
+    if ci >= prog.classes.len() { return .None }
+    for m in prog.classes[ci].methods {
+        if !m.is_static && m.name == name_sid {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+priv fn resolve_multi_root_method(
+    prog: MirProgram,
+    classes: Vec<ClassSpec>,
+    fn_specs: Vec<FnSpec>,
+    msid: StrId,
+) -> Option<(Vec<Option<u32>>, u32)> {
+    let nc = classes.len()
+    let resolved: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(nc)
+    let by_arity: Vec<u32> = []
+    for _ in 0u32..9 { by_arity.push(0) }
+    for ci in 0u64..nc {
+        let target: Option<u32> = .None
+        if classes[ci].specializable && class_has_slot_name(prog, ci.to_u32(), msid) is .None {
+            let disp = classes[ci].display
+            let di = disp.len()
+            while di > 0 {
+                di -= 1
+                if class_find_own_method(prog, disp[di], msid) is .Some(m) {
+                    let fi = m.fn_id.raw.to_u64()
+                    if !m.is_accessor && fi < fn_specs.len() && fn_specs[fi].can_fast_args {
+                        target = .Some(m.fn_id.raw)
+                        by_arity[prog.functions[fi].param_count.to_u64()] += 1
+                    }
+                    break
+                }
+            }
+        }
+        resolved.push(target)
+    }
+    let best: u64 = 0
+    for ai in 1u64..by_arity.len() {
+        if by_arity[ai] > by_arity[best] { best = ai }
+    }
+    if by_arity[best] == 0 {
+        return .None
+    }
+    for ci in 0u64..nc {
+        if resolved[ci] is .Some(fid) && prog.functions[fid.to_u64()].param_count.to_u64() != best {
+            resolved[ci] = .None
+        }
+    }
+    .Some((resolved, best.to_u32()))
+}
+
+/// Runs closed-world Class Hierarchy Analysis (CHA), Cohen Display & static vtable construction,
+/// direct top-level function call discovery, pure-numeric function classification, and 64-bit
+/// per-block register liveness analysis (`docs/architecture.md`, `R04, R05, T6`).
+pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
+    let nf = prog.functions.len()
+    let nc = prog.classes.len()
+
+    let owner_class: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(nf)
+    for _ in 0u64..nf { owner_class.push(.None) }
+    for ci in 0u64..nc {
+        let c = prog.classes[ci]
+        if c.sealed && !c.has_unknown_super {
+            for m in c.methods {
+                if !m.is_static && (m.fn_id.raw.to_u64()) < nf {
+                    owner_class[m.fn_id.raw.to_u64()] = .Some(c.id.raw)
+                }
+            }
+        }
+    }
+
+    let needs_env_list: Vec<bool> = Vec.with_capacity<bool>(nf)
+    let fast_ok_list: Vec<bool> = Vec.with_capacity<bool>(nf)
+    for fi in 0u64..nf {
+        let func = prog.functions[fi]
+        let ne = fn_uses_callee_env(func)
+        needs_env_list.push(ne)
+        fast_ok_list.push(fn_can_fast_args(prog, func, ne))
+    }
+
+    let (direct_esm_fns, prelude_math_slot) = analyze_direct_esm_fns(prog, fast_ok_list)
+    let pure_num_list = compute_pure_num_fns(prog, fast_ok_list, direct_esm_fns)
+
+    let ctor_fns = std.Set.new<u64>()
+    for c in prog.classes {
+        if c.ctor_fn is .Some(cf) { let _ = ctor_fns.insert(cf.raw.to_u64()) }
+    }
+    let hints = collect_value_hints(prog)
+    let fn_specs: Vec<FnSpec> = Vec.with_capacity<FnSpec>(nf)
+    for fi in 0u64..nf {
+        let func = prog.functions[fi]
+        let (lin, lout, s_cnt, s_map, use_shadow) = if func.reg_count <= 256 {
+            let (li, lo) = compute_block_liveness(func)
+            let (sc, sm) = compute_shadow_slots(func, li)
+            (li, lo, sc, sm, sc <= 122)
+        } else {
+            (Vec.new<RegMask>(), Vec.new<RegMask>(), 0u32, Vec.new<u32>(), false)
+        }
+        fn_specs.push(FnSpec {
+            fn_id: fi.to_u32(),
+            owner_class_id: owner_class[fi],
+            needs_callee_env: needs_env_list[fi],
+            can_fast_args: fast_ok_list[fi],
+            has_fast_entry: fn_can_fast_args(prog, func, false),
+            is_class_ctor: ctor_fns.contains(fi),
+            is_pure_num_fn: pure_num_list[fi],
+            use_local_shadow: use_shadow,
+            shadow_slot_count: s_cnt,
+            shadow_slot_map: s_map,
+            block_live_in: lin,
+            block_live_out: lout,
+            block_hints: if fi >= prog.prelude_fn_end && func.reg_count <= 256 { fn_hints(prog, hints, func) } else { [] },
+        })
+    }
+
+    let class_specs: Vec<ClassSpec> = Vec.with_capacity<ClassSpec>(nc)
+    for ci in 0u64..nc {
+        let c = prog.classes[ci]
+        let chain_rev: Vec<u32> = [c.id.raw]
+        let spec_ok = c.sealed && !c.has_unknown_super
+        let cur_parent = c.parent
+        let guard_steps: u32 = 0
+        while cur_parent is .Some(pid) && guard_steps < 64 {
+            guard_steps += 1
+            let pi = pid.raw.to_u64()
+            if pi >= nc {
+                spec_ok = false
+                break
+            }
+            let pc = prog.classes[pi]
+            if !pc.sealed || pc.has_unknown_super {
+                spec_ok = false
+            }
+            chain_rev.push(pc.id.raw)
+            cur_parent = pc.parent
+        }
+        let disp: Vec<u32> = Vec.with_capacity<u32>(chain_rev.len())
+        let ri = chain_rev.len()
+        while ri > 0 {
+            ri -= 1
+            disp.push(chain_rev[ri])
+        }
+        let depth = if disp.len() > 0 { (disp.len() - 1).to_u32() } else { 0u32 }
+        class_specs.push(ClassSpec {
+            class_id: c.id.raw,
+            specializable: spec_ok,
+            depth,
+            display: disp,
+            is_leaf: true,
+            vtable_fns: [],
+        })
+    }
+
+    for ci in 0u64..nc {
+        let disp = class_specs[ci].display
+        for di in 0u64..disp.len() {
+            let anc = disp[di]
+            if anc != ci.to_u32() && (anc.to_u64()) < nc {
+                class_specs[anc.to_u64()].is_leaf = false
+            }
+        }
+    }
+
+    let field_specs = std.Map.new<u32, FieldSpec>()
+    let field_conflicts = std.Set.new<u32>()
+    for ci in 0u64..nc {
+        if !class_specs[ci].specializable { continue }
+        let c = prog.classes[ci]
+        for si in 0u64..c.slot_names.len() {
+            let name_sid = c.slot_names[si]
+            let key = name_sid.raw
+            if field_conflicts.contains(key) { continue }
+
+            let shadowed_in_subtree = false
+            for sub_i in 0u64..nc {
+                if class_is_ancestor(class_specs, c.id.raw, sub_i.to_u32()) {
+                    if !class_specs[sub_i].specializable {
+                        shadowed_in_subtree = true
+                    } else if class_find_own_method(prog, sub_i.to_u32(), name_sid) is .Some(_) {
+                        shadowed_in_subtree = true
+                    } else if class_has_slot_name(prog, sub_i.to_u32(), name_sid) != .Some(si.to_u32()) {
+                        shadowed_in_subtree = true
+                    }
+                }
+            }
+
+            let cand = FieldSpec {
+                root_class_id: c.id.raw,
+                root_depth: class_specs[ci].depth,
+                slot_idx: si.to_u32(),
+                exact_only: class_specs[ci].is_leaf || shadowed_in_subtree,
+            }
+            if field_specs.lookup(key) is .Some(prev) {
+                if class_is_ancestor(class_specs, prev.root_class_id, c.id.raw) && prev.slot_idx == si.to_u32() {
+                    if shadowed_in_subtree {
+                        field_specs.insert(key, FieldSpec {
+                            root_class_id: prev.root_class_id,
+                            root_depth: prev.root_depth,
+                            slot_idx: prev.slot_idx,
+                            exact_only: true,
+                        })
+                    }
+                } else {
+                    let _ = field_specs.remove(key)
+                    let _ = field_conflicts.insert(key)
+                }
+            } else {
+                field_specs.insert(key, cand)
+            }
+        }
+    }
+
+    let shared_fields: Vec<u32> = []
+    for key in 0u32..prog.strings.len().to_u32() {
+        if !field_conflicts.contains(key) { continue }
+        shared_fields.push(key)
+        field_specs.insert(key, FieldSpec { root_class_id: FIELD_ANY_ROOT, root_depth: 0, slot_idx: 0, exact_only: false })
+    }
+
+    let method_names: Vec<u32> = []
+    let seen_mnames = std.Set.new<u32>()
+    for ci in 0u64..nc {
+        if !class_specs[ci].specializable { continue }
+        for m in prog.classes[ci].methods {
+            if !m.is_static && !m.is_accessor {
+                if seen_mnames.insert(m.name.raw) {
+                    method_names.push(m.name.raw)
+                }
+            }
+        }
+    }
+
+    let method_specs = std.Map.new<u32, MethodDispatchSpec>()
+    let next_vslot: u32 = 0
+    for msid_raw in method_names {
+        let msid = StrId { raw: msid_raw }
+        let root_cands: Vec<u32> = []
+        for ci in 0u64..nc {
+            if !class_specs[ci].specializable { continue }
+            if class_find_own_method(prog, ci.to_u32(), msid) is .Some(m) && !m.is_accessor {
+                let has_anc_def = for di in 0u64..class_specs[ci].display.len() {
+                    let anc = class_specs[ci].display[di]
+                    if anc != ci.to_u32() && class_find_own_method(prog, anc, msid) is .Some(_) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_anc_def {
+                    root_cands.push(ci.to_u32())
+                }
+            }
+        }
+        if root_cands.len() == 0 {
+            continue
+        }
+        if root_cands.len() > 1 {
+            if resolve_multi_root_method(prog, class_specs, fn_specs, msid) is .Some((resolved, pc)) {
+                let vslot = next_vslot
+                next_vslot += 1
+                for ci in 0u64..nc {
+                    class_specs[ci].vtable_fns.push(resolved[ci])
+                }
+                method_specs.insert(msid_raw, .Vtable {
+                    root_class_id: VTABLE_ANY_ROOT,
+                    root_depth: 0,
+                    vslot,
+                    param_count: pc,
+                })
+            }
+            continue
+        }
+        let root_cid = root_cands[0]
+        let all_valid = true
+        let unique_fn: Option<u32> = .None
+        let multiple_fns = false
+        let common_params: Option<u32> = .None
+        let resolved_per_class: Vec<Option<u32>> = Vec.with_capacity<Option<u32>>(nc)
+        for _ in 0u64..nc { resolved_per_class.push(.None) }
+
+        for sub_i in 0u64..nc {
+            if !class_is_ancestor(class_specs, root_cid, sub_i.to_u32()) {
+                continue
+            }
+            if !class_specs[sub_i].specializable {
+                all_valid = false
+                break
+            }
+            if class_has_slot_name(prog, sub_i.to_u32(), msid) is .Some(_) {
+                all_valid = false
+                break
+            }
+            let disp = class_specs[sub_i].display
+            let found_m: Option<MirClassMethod> = .None
+            let di = disp.len()
+            while di > 0 {
+                di -= 1
+                if class_find_own_method(prog, disp[di], msid) is .Some(mm) {
+                    found_m = .Some(mm)
+                    break
+                }
+            }
+            let .Some(eff_m) = found_m else {
+                all_valid = false
+                break
+            }
+            if eff_m.is_accessor {
+                all_valid = false
+                break
+            }
+            let fid = eff_m.fn_id.raw
+            if (fid.to_u64()) >= nf || !fn_specs[fid.to_u64()].can_fast_args {
+                all_valid = false
+                break
+            }
+            let pc = prog.functions[fid.to_u64()].param_count
+            if common_params is .Some(cp) {
+                if cp != pc {
+                    all_valid = false
+                    break
+                }
+            } else {
+                common_params = .Some(pc)
+            }
+            resolved_per_class[sub_i] = .Some(fid)
+            if unique_fn is .Some(uf) {
+                if uf != fid {
+                    multiple_fns = true
+                }
+            } else {
+                unique_fn = .Some(fid)
+            }
+        }
+
+        if !all_valid {
+            continue
+        }
+        let .Some(pc) = common_params else { continue }
+        if !multiple_fns {
+            if unique_fn is .Some(uf) {
+                method_specs.insert(msid_raw, .Direct {
+                    root_class_id: root_cid,
+                    root_depth: class_specs[root_cid.to_u64()].depth,
+                    is_leaf: class_specs[root_cid.to_u64()].is_leaf,
+                    fn_id: uf,
+                    param_count: pc,
+                })
+            }
+        } else {
+            let vslot = next_vslot
+            next_vslot += 1
+            for ci in 0u64..nc {
+                class_specs[ci].vtable_fns.push(resolved_per_class[ci])
+            }
+            method_specs.insert(msid_raw, .Vtable {
+                root_class_id: root_cid,
+                root_depth: class_specs[root_cid.to_u64()].depth,
+                vslot,
+                param_count: pc,
+            })
+        }
+    }
+
+    ProgramSpec {
+        classes: class_specs,
+        vtable_slot_count: next_vslot,
+        field_specs,
+        shared_fields,
+        method_specs,
+        fn_specs,
+        direct_esm_fns,
+        prelude_math_slot,
+        hints,
+    }
+}

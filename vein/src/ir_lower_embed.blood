@@ -1,0 +1,186 @@
+namespace vein.ir
+
+/// One `export function` reachable from C, bound to the entry module's live binding.
+pub struct EmbedExport {
+    pub sig: vein.fe.EmbedFn
+    pub mod_id: ModId
+    pub slot: u32
+    /// Statically known target; `None` when the binding is reassigned after hoisting.
+    pub fn_id: Option<FnId>
+}
+
+/// C boundary of a program lowered for `--staticlib`; `MirInst.HostCall.host_idx` indexes `callbacks`.
+pub struct EmbedProgram {
+    pub callbacks: Vec<vein.fe.EmbedFn>
+    pub exports: Vec<EmbedExport>
+    /// Fires at most one due timer per call without blocking; `f(true)` returns the armed timer count.
+    pub timer_step_fn: Option<FnId>
+}
+
+@derive(Copy)
+priv struct HostSlot {
+    priv mod_id: ModId
+    priv slot: u32
+    priv argc: u64
+    priv host_idx: u32
+}
+
+priv fn embed_lower_err(path: str, f: vein.fe.EmbedFn, message: str) -> str {
+    "$path:${f.line}:${f.col}: error[VEIN_EMBED_BOUNDARY]: $message"
+}
+
+priv fn embed_append_host_decls(mut linked: vein.fe.LinkedProgram, boundary: vein.fe.EmbedBoundary) -> Result<(), str> {
+    let ei = linked.entry_mod_id.to_u64()
+    if ei >= linked.modules.len() || linked.modules[ei].kind == .Cjs {
+        return .Err("--staticlib requires an ES module entry")
+    }
+    let path = linked.modules[ei].path.clone()
+    let bound: Vec<str> = []
+    {
+        let pm = linked.modules[ei].module
+        let (vars, fns) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
+        for v in vars { bound.push(v.clone()) }
+        for did in fns {
+            if pm.decls[did.idx.to_u64()] is .Func { decl } { bound.push(decl.name.clone()) }
+        }
+        for (n, _) in collect_block_lexicals(pm, pm.top_stmts) { bound.push(n.clone()) }
+        for imp in pm.manifest.value_imports { bound.push(imp.local_name.clone()) }
+    }
+    for hi in 0u64..boundary.callbacks.len() {
+        let cb = boundary.callbacks[hi]
+        for n in bound {
+            if n == cb.name {
+                return .Err(embed_lower_err(path, cb, "host callback `${cb.name}` collides with another top-level binding"))
+            }
+        }
+        let params: Vec<vein.fe.HirParam> = []
+        for p in cb.params {
+            params.push(vein.fe.HirParam {
+                name: p.name.clone(),
+                pattern: .None,
+                type_hint: .Any,
+                default_val: .None,
+                is_rest: false,
+            })
+        }
+        let did = vein.fe.DeclId { idx: linked.modules[ei].module.decls.len().to_u32() }
+        linked.modules[ei].module.decls.push(.Func {
+            decl: vein.fe.HirFnDecl {
+                name: cb.name.clone(),
+                params,
+                return_hint: .Any,
+                body: [],
+                is_async: false,
+                is_arrow: false,
+                host_idx: .Some(hi.to_u32()),
+                line: cb.line,
+                col: cb.col,
+            },
+        })
+        let sid = vein.fe.StmtId { idx: linked.modules[ei].module.stmts.len().to_u32() }
+        linked.modules[ei].module.stmts.push(.DeclStmt { decl: did })
+        linked.modules[ei].module.top_stmts.push(sid)
+    }
+    .Ok(())
+}
+
+priv fn embed_view_kinds(boundary: vein.fe.EmbedBoundary) -> u32 {
+    let bits: u32 = 0
+    for f in boundary.callbacks {
+        for p in f.params {
+            if p.ty is .View { elem_kind } { bits |= ta_kind_bit(elem_kind) }
+        }
+    }
+    for f in boundary.exports {
+        for p in f.params {
+            if p.ty is .View { elem_kind } { bits |= ta_kind_bit(elem_kind) }
+        }
+    }
+    bits
+}
+
+priv fn emit_host_fn(mut prog: MirProgram, fd: vein.fe.HirFnDecl, host_idx: u32) -> FnId {
+    let b = mb_new(mut prog, fd.name, fd.params.len().to_u32())
+    let r_argc = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParamCount { dst: r_argc })
+    let r_want = mb_const_f64(mut prog, mut b, fd.params.len().to_f64())
+    let r_ok = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_ok, op: .StrictEq, lhs: r_argc, rhs: r_want })
+    let b_call = mb_new_block(mut prog, b)
+    let b_bad = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_ok, then_block: b_call, else_block: b_bad })
+    mb_switch_block(mut b, b_bad)
+    mb_throw_err(mut prog, mut b, .TypeError, "invalid host call: ${fd.name} expects ${fd.params.len()} arguments")
+    mb_switch_block(mut b, b_call)
+    let args: Vec<RegId> = []
+    for i in 0u32..fd.params.len().to_u32() {
+        let r = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadParam { dst: r, index: i })
+        args.push(r)
+    }
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .HostCall { dst, host_idx, args: move args })
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
+    b.fn_id
+}
+
+priv fn collect_host_slots(linked: vein.fe.LinkedProgram, metas: Vec<ModMeta>) -> Vec<HostSlot> {
+    let out: Vec<HostSlot> = []
+    let ei = linked.entry_mod_id.to_u64()
+    for d in linked.modules[ei].module.decls {
+        if d is .Func { decl } && decl.host_idx is .Some(hi) && metas[ei].esm_slots.lookup_str(decl.name) is .Some(sl) {
+            out.push(HostSlot { mod_id: metas[ei].mir_mod_id, slot: sl, argc: decl.params.len(), host_idx: hi })
+        }
+    }
+    out
+}
+
+priv fn resolve_embed_exports(
+    prog: MirProgram,
+    meta: ModMeta,
+    hoist_fn: FnId,
+    boundary: vein.fe.EmbedBoundary,
+) -> Result<Vec<EmbedExport>, str> {
+    let out: Vec<EmbedExport> = []
+    for f in boundary.exports {
+        let .Some(slot) = meta.esm_slots.lookup_str(f.name) else {
+            return .Err("--staticlib export `${f.name}` has no module binding")
+        }
+        let target: Option<FnId> = .None
+        for blk in prog.functions[hoist_fn.raw.to_u64()].blocks {
+            for i in 0u64..blk.insts.len() {
+                if blk.insts[i] is .EsmSetBinding { mod_id, slot: s, val } && mod_id == meta.mir_mod_id && s == slot {
+                    for j in 0u64..i {
+                        if blk.insts[j] is .MakeClosure { dst, fn_id, env } && dst == val && env is .None {
+                            target = .Some(fn_id)
+                        }
+                    }
+                }
+            }
+        }
+        for fi in 0u64..prog.functions.len() {
+            if fi == hoist_fn.raw.to_u64() { continue }
+            for blk in prog.functions[fi].blocks {
+                for inst in blk.insts {
+                    if inst is .EsmSetBinding { mod_id, slot: s, .. } && mod_id == meta.mir_mod_id && s == slot {
+                        target = .None
+                    }
+                }
+            }
+        }
+        out.push(EmbedExport { sig: f.clone(), mod_id: meta.mir_mod_id, slot, fn_id: target })
+    }
+    .Ok(out)
+}
+
+/// Lowers a linked program for in-process embedding: module evaluation is synchronous, nothing is drained,
+/// and the C boundary is recorded in `MirProgram.embed`.
+pub fn lower_embed_program(
+    move linked: vein.fe.LinkedProgram,
+    move boundary: vein.fe.EmbedBoundary,
+) -> Result<MirProgram, str> {
+    if embed_append_host_decls(mut linked, boundary) is .Err(e) {
+        return .Err(e)
+    }
+    lower_program(move linked, .Some(move boundary))
+}
