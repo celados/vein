@@ -122,9 +122,29 @@ pub struct Token {
     pub dynamic_before: bool
 }
 
+/// Returns true if the module path should be lexed/parsed in TypeScript mode.
+pub fn is_ts_path(path: str) -> bool {
+    !(path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs"))
+}
+
+@derive(Copy, Eq)
+priv enum ParenCtx {
+    Expr
+    StmtHeader
+    BlockHeader
+}
+
+@derive(Copy, Eq)
+priv enum BraceCtx {
+    Block
+    ObjectExpr
+    TemplateExpr
+}
+
 priv struct LexState {
     file: str
     src: str
+    is_ts: bool
     pos: u64
     len: u64
     line: u32
@@ -132,8 +152,14 @@ priv struct LexState {
     line_before: bool
     dynamic_before: bool
     prev_allows_regex: bool
-    brace_depth: u32
-    template_depths: Vec<u32>
+    prev_kind: TokenKind
+    prev_text: str
+    prev_was_prop_dot: bool
+    after_for_kw: bool
+    pending_ternary: u32
+    last_colon_was_expr: bool
+    paren_stack: Vec<ParenCtx>
+    brace_stack: Vec<BraceCtx>
 }
 
 priv fn is_ascii_alpha(b: u8) -> bool {
@@ -270,6 +296,71 @@ priv fn allows_regex_after(kind: TokenKind) -> bool {
     }
 }
 
+priv fn is_object_brace_context(st: LexState, prev_kind: TokenKind, prev_text: str) -> bool {
+    match prev_kind {
+        .Eq => true,
+        .PlusEq => true,
+        .MinusEq => true,
+        .StarEq => true,
+        .SlashEq => true,
+        .PercentEq => true,
+        .StarStarEq => true,
+        .LtLtEq => true,
+        .GtGtEq => true,
+        .GtGtGtEq => true,
+        .AmpEq => true,
+        .PipeEq => true,
+        .CaretEq => true,
+        .AmpAmpEq => true,
+        .PipePipeEq => true,
+        .QuestionQuestionEq => true,
+        .Plus => true,
+        .Minus => true,
+        .Star => true,
+        .Slash => true,
+        .Percent => true,
+        .StarStar => true,
+        .Lt => true,
+        .Le => true,
+        .Gt => true,
+        .Ge => true,
+        .LtLt => true,
+        .GtGt => true,
+        .GtGtGt => true,
+        .EqEq => true,
+        .EqEqEq => true,
+        .BangEq => true,
+        .BangEqEq => true,
+        .Amp => true,
+        .AmpAmp => true,
+        .Pipe => true,
+        .PipePipe => true,
+        .Caret => true,
+        .Bang => true,
+        .Tilde => true,
+        .Question => true,
+        .QuestionQuestion => true,
+        .LParen => true,
+        .LBracket => true,
+        .Comma => true,
+        .Ellipsis => true,
+        .TemplateHead => true,
+        .TemplateMiddle => true,
+        .KwReturn => true,
+        .KwThrow => true,
+        .KwTypeof => true,
+        .KwVoid => true,
+        .KwDelete => true,
+        .KwIn => true,
+        .KwInstanceof => true,
+        .KwNew => true,
+        .KwCase => true,
+        .Colon => st.last_colon_was_expr,
+        .Ident => prev_text == "await" || prev_text == "yield" || prev_text == "of",
+        _ => false,
+    }
+}
+
 priv fn emit_tok(
     mut st: LexState,
     mut out: Vec<Token>,
@@ -280,6 +371,13 @@ priv fn emit_tok(
     line: u32,
     col: u32,
 ) {
+    let was_line_before = st.line_before
+    let was_allowing_regex = st.prev_allows_regex
+    let was_prev_kind = st.prev_kind
+    let was_prev_text = st.prev_text.clone()
+    let was_prop_dot = st.prev_was_prop_dot
+    let was_after_for = st.after_for_kw
+
     out.push(Token {
         kind,
         text: text.clone(),
@@ -292,7 +390,70 @@ priv fn emit_tok(
     })
     st.line_before = false
     st.dynamic_before = false
-    st.prev_allows_regex = allows_regex_after(kind)
+
+    let next_allows_regex = if kind == .LParen {
+        let pctx = if !was_prop_dot && (was_prev_kind == .KwIf || was_prev_kind == .KwWhile || was_prev_kind == .KwFor || was_prev_kind == .KwWith) {
+            ParenCtx.StmtHeader
+        } else if was_after_for && was_prev_kind == .Ident && was_prev_text == "await" {
+            ParenCtx.StmtHeader
+        } else if !was_prop_dot && (was_prev_kind == .KwSwitch || was_prev_kind == .KwCatch) {
+            ParenCtx.BlockHeader
+        } else {
+            ParenCtx.Expr
+        }
+        st.paren_stack.push(pctx)
+        true
+    } else if kind == .RParen {
+        let pctx = try { st.paren_stack.pop()? } catch { std.NotFound {} => ParenCtx.Expr }
+        pctx == .StmtHeader || pctx == .BlockHeader
+    } else if kind == .LBrace {
+        let bctx = if is_object_brace_context(st, was_prev_kind, was_prev_text) {
+            BraceCtx.ObjectExpr
+        } else {
+            BraceCtx.Block
+        }
+        st.brace_stack.push(bctx)
+        true
+    } else if kind == .RBrace {
+        let bctx = try { st.brace_stack.pop()? } catch { std.NotFound {} => BraceCtx.Block }
+        if bctx == .Block {
+            st.pending_ternary = 0
+        }
+        bctx != .ObjectExpr
+    } else if kind == .Bang {
+        if st.is_ts && !was_line_before && !was_allowing_regex {
+            false
+        } else {
+            true
+        }
+    } else if kind == .TemplateHead || kind == .TemplateMiddle {
+        true
+    } else {
+        allows_regex_after(kind)
+    }
+
+    if kind == .Question {
+        st.pending_ternary = st.pending_ternary + 1
+    } else if kind == .Colon {
+        let in_obj = st.brace_stack.len() > 0 && st.brace_stack[st.brace_stack.len() - 1] == .ObjectExpr
+        if st.pending_ternary > 0 {
+            st.pending_ternary = st.pending_ternary - 1
+            st.last_colon_was_expr = true
+        } else {
+            st.last_colon_was_expr = in_obj
+        }
+    } else if kind == .Semicolon {
+        st.pending_ternary = 0
+        st.last_colon_was_expr = false
+    } else {
+        st.last_colon_was_expr = false
+    }
+
+    st.after_for_kw = kind == .KwFor && !was_prop_dot
+    st.prev_was_prop_dot = kind == .Dot || kind == .QuestionDot
+    st.prev_kind = kind
+    st.prev_text = text.clone()
+    st.prev_allows_regex = next_allows_regex
 }
 
 priv fn skip_ws_and_comments(mut st: LexState) -> Result<(), FeDiagnostic> {
@@ -490,6 +651,42 @@ priv fn read_unicode_escape(mut st: LexState, err_line: u32, err_col: u32) -> Re
     read_hex_escape(mut st, 4, err_line, err_col)
 }
 
+priv fn skip_line_continuations(mut st: LexState) {
+    loop {
+        if lex_peek(st) != 92 {
+            return
+        }
+        let next = lex_peek_at(st, 1)
+        if next == 10 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            continue
+        }
+        if next == 13 {
+            let _ = lex_advance(mut st)
+            let _ = lex_advance(mut st)
+            if lex_peek(st) == 10 {
+                let _ = lex_advance(mut st)
+            } else {
+                st.line = st.line + 1
+                st.col = 1
+            }
+            continue
+        }
+        if next == 0xE2 && lex_peek_at(st, 2) == 0x80 {
+            let b3 = lex_peek_at(st, 3)
+            if b3 == 0xA8 || b3 == 0xA9 {
+                let _ = lex_advance(mut st)
+                st.pos = st.pos + 3
+                st.line = st.line + 1
+                st.col = 1
+                continue
+            }
+        }
+        return
+    }
+}
+
 priv fn read_escaped_char(mut st: LexState, mut out: std.text.Builder, err_line: u32, err_col: u32) -> Result<(), FeDiagnostic> {
     if st.pos >= st.len {
         return .Err(make_diag(
@@ -508,8 +705,20 @@ priv fn read_escaped_char(mut st: LexState, mut out: std.text.Builder, err_line:
     if esc == 13 {
         if lex_peek(st) == 10 {
             let _ = lex_advance(mut st)
+        } else {
+            st.line = st.line + 1
+            st.col = 1
         }
         return .Ok(())
+    }
+    if esc == 0xE2 && lex_peek(st) == 0x80 {
+        let b2 = lex_peek_at(st, 1)
+        if b2 == 0xA8 || b2 == 0xA9 {
+            st.pos = st.pos + 2
+            st.line = st.line + 1
+            st.col = 1
+            return .Ok(())
+        }
     }
     if esc == 110 {
         out.push_byte(10)
@@ -574,10 +783,11 @@ priv fn read_escaped_char(mut st: LexState, mut out: std.text.Builder, err_line:
             .Err(e) => return .Err(e),
         }
         if cp >= 0xD800 && cp <= 0xDBFF {
+            let save_pos = st.pos
+            let save_line = st.line
+            let save_col = st.col
+            skip_line_continuations(mut st)
             if lex_peek(st) == 92 && lex_peek_at(st, 1) == 117 {
-                let save_pos = st.pos
-                let save_line = st.line
-                let save_col = st.col
                 let _ = lex_advance(mut st)
                 let _ = lex_advance(mut st)
                 let lo_res = read_unicode_escape(mut st, err_line, err_col)
@@ -586,10 +796,10 @@ priv fn read_escaped_char(mut st: LexState, mut out: std.text.Builder, err_line:
                     push_unicode_scalar(mut out, combined)
                     return .Ok(())
                 }
-                st.pos = save_pos
-                st.line = save_line
-                st.col = save_col
             }
+            st.pos = save_pos
+            st.line = save_line
+            st.col = save_col
             push_unicode_scalar(mut out, 0xFFFD)
             return .Ok(())
         }
@@ -703,8 +913,7 @@ priv fn read_template_chunk(mut st: LexState, is_start: bool) -> Result<(TokenKi
             }
             let _ = lex_advance(mut st)
             let _ = lex_advance(mut st)
-            st.brace_depth = st.brace_depth + 1
-            st.template_depths.push(st.brace_depth)
+            st.brace_stack.push(.TemplateExpr)
             let kind = if is_start { TokenKind.TemplateHead } else { TokenKind.TemplateMiddle }
             return .Ok((kind, out.finish()))
         }
@@ -996,9 +1205,15 @@ priv fn read_number_lit(mut st: LexState) -> Result<(str, u64), FeDiagnostic> {
 
 /// Tokenizes a single TypeScript/JavaScript source string into a flat token vector.
 pub fn lex_source(file: str, src: str) -> Result<Vec<Token>, FeDiagnostic> {
+    lex_source_with_mode(file, src, is_ts_path(file))
+}
+
+/// Tokenizes a source string with explicit TypeScript (`is_ts = true`) or JavaScript (`is_ts = false`) mode.
+pub fn lex_source_with_mode(file: str, src: str, is_ts: bool) -> Result<Vec<Token>, FeDiagnostic> {
     let st = LexState {
         file: file.clone(),
         src: src.clone(),
+        is_ts,
         pos: 0,
         len: src.len(),
         line: 1,
@@ -1006,8 +1221,14 @@ pub fn lex_source(file: str, src: str) -> Result<Vec<Token>, FeDiagnostic> {
         line_before: true,
         dynamic_before: false,
         prev_allows_regex: true,
-        brace_depth: 0,
-        template_depths: [],
+        prev_kind: .Eof,
+        prev_text: "",
+        prev_was_prop_dot: false,
+        after_for_kw: false,
+        pending_ternary: 0,
+        last_colon_was_expr: false,
+        paren_stack: [],
+        brace_stack: [],
     }
     let out: Vec<Token> = []
 
@@ -1054,11 +1275,8 @@ pub fn lex_source(file: str, src: str) -> Result<Vec<Token>, FeDiagnostic> {
             continue
         }
 
-        if b == 125 && st.template_depths.len() > 0 && st.template_depths[st.template_depths.len() - 1] == st.brace_depth {
-            let _ = try { st.template_depths.pop()? } catch { std.NotFound {} => 0u32 }
-            if st.brace_depth > 0 {
-                st.brace_depth = st.brace_depth - 1
-            }
+        if b == 125 && st.brace_stack.len() > 0 && st.brace_stack[st.brace_stack.len() - 1] == .TemplateExpr {
+            let _ = try { st.brace_stack.pop()? } catch { std.NotFound {} => BraceCtx.Block }
             let (kind, text) = match read_template_chunk(mut st, false) {
                 .Ok(pair) => pair,
                 .Err(e) => return .Err(e),
@@ -1291,16 +1509,8 @@ pub fn lex_source(file: str, src: str) -> Result<Vec<Token>, FeDiagnostic> {
         match b {
             40 => emit_tok(mut st, mut out, .LParen, "(", "", 0, line, col),
             41 => emit_tok(mut st, mut out, .RParen, ")", "", 0, line, col),
-            123 => {
-                st.brace_depth = st.brace_depth + 1
-                emit_tok(mut st, mut out, .LBrace, "{", "", 0, line, col)
-            }
-            125 => {
-                if st.brace_depth > 0 {
-                    st.brace_depth = st.brace_depth - 1
-                }
-                emit_tok(mut st, mut out, .RBrace, "}", "", 0, line, col)
-            }
+            123 => emit_tok(mut st, mut out, .LBrace, "{", "", 0, line, col),
+            125 => emit_tok(mut st, mut out, .RBrace, "}", "", 0, line, col),
             91 => emit_tok(mut st, mut out, .LBracket, "[", "", 0, line, col),
             93 => emit_tok(mut st, mut out, .RBracket, "]", "", 0, line, col),
             59 => emit_tok(mut st, mut out, .Semicolon, ";", "", 0, line, col),
