@@ -33,8 +33,11 @@ priv const REALM_PATCH_PROTOS: u32 = 16
 priv const REALM_PATCH_KEYS: u32 = 17
 priv const REALM_PATCH_VALS: u32 = 18
 priv const REALM_IC_VALS: u32 = 19
-priv const REALM_PROTO_TARGETS: u32 = 20
-priv const REALM_SLOT_COUNT: u32 = 21
+priv const REALM_SLOT_COUNT: u32 = 20
+
+/// Sign-bit sticky marker on `ctx.proto_epoch` indicating built-in prototype or custom array prototype mutation.
+pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
+priv const OBJ_FLAG_IS_PROTO: u8 = 32
 
 priv const AOT_ERR_ERROR: u32 = 0
 priv const AOT_ERR_TYPE: u32 = 1
@@ -119,30 +122,22 @@ priv fn aot_is_sealed_class(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool nee
 }
 
 priv fn aot_is_proto_target(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
-    if id.raw == 0 {
+    if id.raw == 0 || id.raw < ctx.static_end_id {
         return false
     }
-    let .Some(aid) = aot_realm_get(ctx, REALM_PROTO_TARGETS).as_obj() else {
-        return false
-    }
-    let n = array_len(ctx, aid)
-    if n == 0 {
-        return false
-    }
-    for i in 0u32..n {
-        if array_get(ctx, aid, i).as_obj() is .Some(pid) && pid == id {
-            return true
-        }
-    }
-    false
+    let hdr = raw_read_header(ctx.heap_base, id)
+    (hdr.flags() & OBJ_FLAG_IS_PROTO) != 0
 }
 
-priv fn aot_register_proto_target(mut ctx: vein.abi.VmCtx, proto_root: vein.abi.RootIdx) needs { SysMem, std.Unsafe } {
+priv fn aot_register_proto_target(ctx: vein.abi.VmCtx, proto_root: vein.abi.RootIdx) needs { std.Unsafe } {
     let .Some(pid) = root_get(ctx, proto_root).as_obj() else { return }
-    if pid.raw == 0 || aot_is_sealed_builtin(ctx, pid) || aot_is_proto_target(ctx, pid) {
+    if pid.raw == 0 || pid.raw < ctx.static_end_id || aot_is_sealed_builtin(ctx, pid) {
         return
     }
-    let _ = aot_realm_push_arr(mut ctx, REALM_PROTO_TARGETS, proto_root)
+    let hdr = raw_read_header(ctx.heap_base, pid)
+    if (hdr.flags() & OBJ_FLAG_IS_PROTO) == 0 {
+        raw_write_header(ctx.heap_base, pid, hdr.with_flags(hdr.flags() | OBJ_FLAG_IS_PROTO))
+    }
 }
 
 priv fn aot_class_order_seed_if_needed(
@@ -602,9 +597,6 @@ pub fn rt_aot_realm_init(
 
         let .Some(ic_id) = js_alloc_array_cap(mut ctx, 16) else { return 0 }
         aot_realm_set(mut ctx, REALM_IC_VALS, vein.abi.Val.from_obj(ic_id))
-
-        let .Some(pt_id) = js_alloc_array_cap(mut ctx, 8) else { return 0 }
-        aot_realm_set(mut ctx, REALM_PROTO_TARGETS, vein.abi.Val.from_obj(pt_id))
 
         aot_realm_set(mut ctx, REALM_L2_MODE, vein.abi.Val.bool_val(l2_mode != 0))
         ctx.next_symbol_id = 16
@@ -1734,7 +1726,7 @@ pub fn rt_aot_new_object(
             vein.abi.OBJ_FLAG_INIT_DONE
         }
         if has_proto != 0 {
-            aot_register_proto_target(mut ctx, vein.abi.RootIdx { raw: proto_root_raw })
+            aot_register_proto_target(ctx, vein.abi.RootIdx { raw: proto_root_raw })
         }
         if js_alloc_dyn_object(mut ctx, p_opt, flags) is .Some(id) {
             vein.abi.Val.from_obj(id).bits
@@ -1761,7 +1753,7 @@ pub fn rt_aot_new_class_inst(
             .None
         }
         if has_proto != 0 {
-            aot_register_proto_target(mut ctx, vein.abi.RootIdx { raw: proto_root_raw })
+            aot_register_proto_target(ctx, vein.abi.RootIdx { raw: proto_root_raw })
         }
         let flags: u8 = if sealed != 0 { vein.abi.OBJ_FLAG_SEALED_CLASS } else { 0 }
         let shape = (SHAPE_CLASS_INST_BASE.to_u32() + class_id).to_u16()
@@ -2283,7 +2275,7 @@ pub fn rt_aot_set_proto(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, proto_root_r
             pv.as_obj() ?? vein.abi.ObjId.null()
         }
         if pid.raw != 0 {
-            aot_register_proto_target(mut ctx, r_proto)
+            aot_register_proto_target(ctx, r_proto)
         }
         let .Some(live_oid_sp) = root_get(ctx, r_obj).as_obj() else { return 0 }
         let pv_live = root_get(ctx, r_proto)
@@ -2296,7 +2288,7 @@ pub fn rt_aot_set_proto(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, proto_root_r
         if hdr.kind() == vein.abi.KIND_ARRAY {
             let _ = aot_realm_push_arr(mut ctx, REALM_ARR_PROTO_OBJS, r_obj)
             let _ = aot_realm_push_arr(mut ctx, REALM_ARR_PROTO_VALS, r_proto)
-            ctx.proto_epoch += 1
+            ctx.proto_epoch = (ctx.proto_epoch + 1) | ARR_PROTO_TAINT_BIT
             return 1
         }
         if !js_set_prototype_of(mut ctx, live_oid_sp, pid_live) {
