@@ -1,0 +1,226 @@
+namespace vein.abi
+
+pub const LOS_THRESHOLD_BYTES: u64 = 8192
+pub const LOS_THRESHOLD_WORDS: u64 = 1024
+
+/// Forwarding bit in `HeapHeader.tag_word` bit 0 (`1` iff evacuated to `new_id` in bits `32..64`).
+pub const HDR_FWD_BIT: u64 = 1
+
+pub const KIND_RECORD: u8 = 1
+pub const KIND_ARRAY: u8 = 2
+pub const KIND_STRING: u8 = 3
+pub const KIND_ARRAY_BUFFER: u8 = 4
+pub const KIND_TYPED_VIEW: u8 = 5
+
+pub const OBJ_FLAG_INIT_DONE: u8 = 1
+pub const OBJ_FLAG_SEALED_BUILTIN: u8 = 2
+pub const OBJ_FLAG_SEALED_CLASS: u8 = 4
+pub const OBJ_FLAG_LOS_MARKED: u8 = 8
+pub const OBJ_FLAG_LOS_DIRTY: u8 = 16
+pub const OBJ_FLAG_IS_PROTO: u8 = 32
+pub const OBJ_FLAG_ARR_HAS_NAMED: u8 = 64
+pub const OBJ_FLAG_NURSERY_AGED: u8 = 128
+
+pub const VIEW_ELEM_U8: u32 = 1
+pub const VIEW_ELEM_I8: u32 = 2
+pub const VIEW_ELEM_U8C: u32 = 3
+pub const VIEW_ELEM_I32: u32 = 4
+pub const VIEW_ELEM_U16: u32 = 5
+pub const VIEW_ELEM_I16: u32 = 6
+pub const VIEW_ELEM_U32: u32 = 7
+pub const VIEW_ELEM_F64: u32 = 8
+pub const VIEW_ELEM_F32: u32 = 9
+pub const VIEW_ELEM_KIND_COUNT: u32 = 9
+
+/// Element width as a power of two (`bytes == 1 << shift`) for a `VIEW_ELEM_*` tag.
+pub fn view_elem_shift(kind: u32) -> u32 {
+    if kind == VIEW_ELEM_F64 {
+        3
+    } else if kind == VIEW_ELEM_I32 || kind == VIEW_ELEM_U32 || kind == VIEW_ELEM_F32 {
+        2
+    } else if kind == VIEW_ELEM_I16 || kind == VIEW_ELEM_U16 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Element width in bytes for a `VIEW_ELEM_*` tag.
+pub fn view_elem_size(kind: u32) -> u64 {
+    1u64 << view_elem_shift(kind)
+}
+
+/// ECMAScript constructor name for a `VIEW_ELEM_*` tag.
+pub fn view_elem_ctor_name(kind: u32) -> str {
+    if kind == VIEW_ELEM_I8 {
+        "Int8Array"
+    } else if kind == VIEW_ELEM_U8C {
+        "Uint8ClampedArray"
+    } else if kind == VIEW_ELEM_I16 {
+        "Int16Array"
+    } else if kind == VIEW_ELEM_U16 {
+        "Uint16Array"
+    } else if kind == VIEW_ELEM_I32 {
+        "Int32Array"
+    } else if kind == VIEW_ELEM_U32 {
+        "Uint32Array"
+    } else if kind == VIEW_ELEM_F32 {
+        "Float32Array"
+    } else if kind == VIEW_ELEM_F64 {
+        "Float64Array"
+    } else {
+        "Uint8Array"
+    }
+}
+
+/// Inverse of `view_elem_ctor_name`; `.None` for any other identifier.
+pub fn view_elem_from_ctor_name(name: str) -> Option<u32> {
+    for k in 1u32..(VIEW_ELEM_KIND_COUNT + 1) {
+        if view_elem_ctor_name(k) == name {
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+/// `KIND_ARRAY` outer handle whose slot 0 holds the backing array and slot 1 mirrors its length.
+pub const ARRAY_SHAPE_INDIRECT: u16 = 1
+
+/// Element-bearing `KIND_ARRAY` whose every slot in `0..aux_len` is a canonical boxed `f64`:
+/// no holes, no object references. The shape is a promise that may be dropped at any time (`0`) and
+/// must be dropped before or together with the first store that breaks it.
+pub const ARRAY_SHAPE_PACKED_F64: u16 = 2
+
+/// 16-byte aligned object header at `heap_base + (zext(id) << 3)`.
+///
+/// Layout when live (`tag_word & 1 == 0`):
+/// - `tag_word` bits `1..8`: `kind: u8`
+/// - `tag_word` bits `8..16`: `flags: u8`
+/// - `tag_word` bits `16..32`: `shape_id: u16`
+/// - `tag_word` bits `32..64`: `aux_len: u32`
+///   - `KIND_RECORD`: `slot_count` (`Val` slots following header)
+///   - `KIND_ARRAY`: logical `len` (`Val` slots up to `cap` in `meta_word >> 32`); `shape_id` is
+///     `0` (any element), `ARRAY_SHAPE_INDIRECT` or `ARRAY_SHAPE_PACKED_F64`
+///   - `KIND_STRING`: `byte_len` (UTF-8 payload bytes following header, padded to 8B)
+///   - `KIND_ARRAY_BUFFER`: `slab_idx` into external `SlabTable`; payload word 2 mirrors the
+///     live slab pointer (`0` once detached) for the inline element fast path
+///   - `KIND_TYPED_VIEW`: strong parent `buffer_id: u32` (`ObjId`); `shape_id` holds `VIEW_ELEM_*`
+///
+/// Layout when forwarded (`tag_word & 1 == 1`):
+/// - `tag_word` bits `32..64`: forwarded `new_id: u32` (`ObjId`).
+@repr(C) @derive(Copy, Eq, Show, abi.C)
+pub struct HeapHeader {
+    pub tag_word: u64
+    pub meta_word: u64
+}
+
+pub fn HeapHeader.make(kind: u8, flags: u8, shape_id: u16, aux_len: u32, meta_word: u64) -> HeapHeader {
+    let w0: u64 = (kind.to_u64() << 1)
+        | (flags.to_u64() << 8)
+        | (shape_id.to_u64() << 16)
+        | (aux_len.to_u64() << 32)
+    HeapHeader { tag_word: w0, meta_word }
+}
+
+pub fn HeapHeader.make_forwarded(new_id: ObjId, prev_meta: u64) -> HeapHeader {
+    HeapHeader {
+        tag_word: HDR_FWD_BIT | (new_id.raw.to_u64() << 32),
+        meta_word: prev_meta,
+    }
+}
+
+pub fn HeapHeader.is_forwarded(h: HeapHeader) -> bool {
+    (h.tag_word & HDR_FWD_BIT) != 0
+}
+
+pub fn HeapHeader.forwarded_id(h: HeapHeader) -> ObjId {
+    ObjId { raw: (h.tag_word >> 32).to_u32() }
+}
+
+pub fn HeapHeader.kind(h: HeapHeader) -> u8 {
+    ((h.tag_word >> 1) & 0x7f).to_u8()
+}
+
+pub fn HeapHeader.flags(h: HeapHeader) -> u8 {
+    ((h.tag_word >> 8) & 0xff).to_u8()
+}
+
+pub fn HeapHeader.with_flags(h: HeapHeader, flags: u8) -> HeapHeader {
+    let cleared = h.tag_word & 0xffff_ffff_ffff_00ff
+    HeapHeader {
+        tag_word: cleared | (flags.to_u64() << 8),
+        meta_word: h.meta_word,
+    }
+}
+
+pub fn HeapHeader.shape_id(h: HeapHeader) -> u16 {
+    ((h.tag_word >> 16) & 0xffff).to_u16()
+}
+
+pub fn HeapHeader.with_shape_id(h: HeapHeader, shape_id: u16) -> HeapHeader {
+    let cleared = h.tag_word & 0xffff_ffff_0000_ffff
+    HeapHeader {
+        tag_word: cleared | (shape_id.to_u64() << 16),
+        meta_word: h.meta_word,
+    }
+}
+
+pub fn HeapHeader.aux_len(h: HeapHeader) -> u32 {
+    (h.tag_word >> 32).to_u32()
+}
+
+pub fn HeapHeader.with_aux_len(h: HeapHeader, aux_len: u32) -> HeapHeader {
+    let low = h.tag_word & 0x0000_0000_ffff_ffff
+    HeapHeader {
+        tag_word: low | (aux_len.to_u64() << 32),
+        meta_word: h.meta_word,
+    }
+}
+
+pub fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+pub fn unpack_lo_u32(word: u64) -> u32 {
+    (word & 0xffff_ffff).to_u32()
+}
+
+pub fn unpack_hi_u32(word: u64) -> u32 {
+    (word >> 32).to_u32()
+}
+
+/// Computes the exact 8-byte word footprint (header + payload) of a live heap object.
+pub fn HeapHeader.total_words(h: HeapHeader) -> u64 {
+    let k = h.kind()
+    if k == KIND_RECORD {
+        return 2 + h.aux_len().to_u64()
+    }
+    if k == KIND_ARRAY {
+        let cap = unpack_hi_u32(h.meta_word).to_u64()
+        return 2 + cap
+    }
+    if k == KIND_STRING {
+        let bytes = h.aux_len().to_u64()
+        let payload_words = (bytes + 7) >> 3
+        return 2 + payload_words
+    }
+    if k == KIND_ARRAY_BUFFER {
+        return 3
+    }
+    if k == KIND_TYPED_VIEW {
+        return 4
+    }
+    2
+}
+
+/// Realm root record slot holding the per-module ESM binding tables read directly by generated code.
+pub const REALM_SLOT_ESM_TABLES: u32 = 0
+/// Realm root record slot holding the interned program string table read directly by generated code.
+pub const REALM_SLOT_STRINGS: u32 = 7
+/// Realm root record slot holding GC-rooted inline-cache values read directly by generated code.
+pub const REALM_SLOT_IC_VALS: u32 = 19
+/// Shape of a closure record: slot 0 is the boxed function id, slot 1 the captured environment.
+pub const SHAPE_CLOSURE_RECORD: u16 = 0x5603
+
+/// Shape id of class `n`'s instances is `SHAPE_CLASS_INST_BASE + n`.
+pub const SHAPE_CLASS_INST_BASE: u16 = 0x6000
