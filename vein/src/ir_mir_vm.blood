@@ -26,6 +26,7 @@ priv struct VmPropEntry {
     pub key: str
     pub prop: VmProp
     pub sealed: bool
+    pub configurable: bool
     pub order: u64
 }
 
@@ -70,6 +71,7 @@ priv enum VmBuiltinFn {
 priv struct VmErrorObj {
     pub kind: MirErrorKind
     pub message: str
+    pub is_sealed_violation: bool
 }
 
 @derive(Copy, Eq)
@@ -208,7 +210,8 @@ priv struct StringifyTask {
 }
 
 priv enum ReviveStep {
-    Enter { holder: vein.abi.ObjId, key: str, val: vein.abi.Val, is_arr: bool, arr_idx: u64 }
+    Enter { holder: vein.abi.ObjId, key: str, is_arr: bool, arr_idx: u64 }
+    AfterGet { holder: vein.abi.ObjId, key: str, is_arr: bool, arr_idx: u64 }
     CallReviver { holder: vein.abi.ObjId, key: str, val: vein.abi.Val, is_arr: bool, arr_idx: u64 }
     ApplyResult { holder: vein.abi.ObjId, key: str, is_arr: bool, arr_idx: u64 }
 }
@@ -241,11 +244,51 @@ priv struct IterCloseTask {
 }
 
 @derive(Copy, Eq)
+priv enum ToPrimPhase {
+    Start
+    AfterSymGet
+    AfterSymCall
+    TryMethod1
+    AfterMethod1Get
+    AfterMethod1Call
+    TryMethod2
+    AfterMethod2Get
+    AfterMethod2Call
+}
+
+@derive(Copy, Eq)
+priv enum ToPrimAction {
+    BinOp { dst: RegId, op: MirBinOp, lhs_done: bool, lhs_val: vein.abi.Val, rhs_orig: vein.abi.Val, rhs_hint: u8 }
+    UnaryOp { dst: RegId, op: MirUnaryOp }
+    ToStr { dst: RegId }
+    ToNumber { dst: RegId }
+    PropGet { dst: RegId, target: vein.abi.Val, receiver: vein.abi.Val }
+    PropSet { target: vein.abi.Val, val: vein.abi.Val }
+    PropSetRecv { dst: RegId, target: vein.abi.Val, val: vein.abi.Val, receiver: vein.abi.Val }
+    PropDelete { dst: RegId, target: vein.abi.Val }
+    PropHasOwn { dst: RegId, target: vein.abi.Val }
+    PropDefineData { target: vein.abi.Val, val: vein.abi.Val, writable: bool, allow_sealed_setup: bool }
+    PropDefineAccessor { target: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, allow_sealed_setup: bool }
+    PropDefineDesc { target: vein.abi.Val, val: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, is_accessor: bool, writable: i32, configurable: i32 }
+}
+
+@derive(Eq)
+priv struct ToPrimitiveTask {
+    pub target_call_depth: u64
+    pub val: vein.abi.Val
+    pub hint: u8
+    pub phase: ToPrimPhase
+    pub action: ToPrimAction
+    pub last_result: Option<vein.abi.Val>
+}
+
+@derive(Copy, Eq)
 priv enum TaskRef {
     Stringify(u64)
     Revive(u64)
     PromiseThen(u64)
     IterClose(u64)
+    ToPrimitive(u64)
 }
 
 /// Pure Blood zero-`Unsafe` register VM executing `MirProgram` with managed typed heap tables.
@@ -266,12 +309,15 @@ pub struct MirVm {
     priv revive_tasks: Vec<ReviveTask>
     priv promise_tasks: Vec<PromiseThenLookupTask>
     priv iter_tasks: Vec<IterCloseTask>
+    priv to_prim_tasks: Vec<ToPrimitiveTask>
     priv microtasks: Vec<MicrotaskRef>
     priv call_jobs: Vec<CallJobData>
     priv microtask_head: u64
     priv esm_bindings: Vec<Vec<vein.abi.Val>>
     priv cjs_states: Vec<CjsModState>
     priv logs: Vec<vein.abi.Val>
+    priv realm_protos: Vec<Option<vein.abi.ObjId>>
+    priv next_symbol_id: u32
     priv step_count: u64
     priv max_call_depth: u64
     priv max_steps: u64
@@ -290,6 +336,7 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         esm.push(move slots)
         cjs.push(.Unloaded)
     }
+    let protos: Vec<Option<vein.abi.ObjId>> = [.None, .None, .None, .None, .None, .None]
     MirVm {
         heap_refs: [],
         strs: [],
@@ -307,12 +354,15 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         revive_tasks: [],
         promise_tasks: [],
         iter_tasks: [],
+        to_prim_tasks: [],
         microtasks: [],
         call_jobs: [],
         microtask_head: 0,
         esm_bindings: esm,
         cjs_states: cjs,
         logs: [],
+        realm_protos: protos,
+        next_symbol_id: 16,
         step_count: 0,
         max_call_depth: DEFAULT_MAX_CALL_DEPTH,
         max_steps: DEFAULT_MAX_STEPS,
@@ -352,10 +402,32 @@ priv fn alloc_str_val(mut vm: MirVm, move s: str) -> vein.abi.Val {
     vein.abi.Val.from_obj(push_heap_ref(mut vm, .Str(idx)))
 }
 
+/// Returns `true` iff `v` is a `TypeError` caused by a `T2` sealed violation (`EXIT_CODE_SEALED_VIOLATION`).
+pub fn MirVm.is_sealed_violation_val(vm: MirVm, v: vein.abi.Val) -> bool {
+    if v.as_obj() is .Some(eid) && get_heap_ref(vm, eid) is .Some(.Err(ei)) {
+        return vm.errs[ei].is_sealed_violation
+    }
+    false
+}
+
 priv fn alloc_error_val(mut vm: MirVm, kind: MirErrorKind, move msg: str) -> vein.abi.Val {
     let idx = vm.errs.len()
-    vm.errs.push(VmErrorObj { kind, message: move msg })
+    vm.errs.push(VmErrorObj { kind, message: move msg, is_sealed_violation: false })
     vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+}
+
+priv fn alloc_sealed_error_val(mut vm: MirVm, move msg: str) -> vein.abi.Val {
+    let idx = vm.errs.len()
+    vm.errs.push(VmErrorObj { kind: .TypeError, message: move msg, is_sealed_violation: true })
+    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+}
+
+priv fn alloc_type_or_sealed_err(mut vm: MirVm, msg: str) -> vein.abi.Val {
+    if msg.contains("sealed") {
+        alloc_sealed_error_val(mut vm, msg.clone())
+    } else {
+        alloc_error_val(mut vm, .TypeError, msg.clone())
+    }
 }
 
 priv fn alloc_plain_obj(mut vm: MirVm, proto: Option<vein.abi.ObjId>, sealed_builtin: bool) -> vein.abi.ObjId {
@@ -863,14 +935,278 @@ priv enum PropLookupResult {
     FoundAccessor { holder: vein.abi.ObjId, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val> }
 }
 
+priv fn realm_proto_idx(kind: RealmProtoKind) -> u64 {
+    match kind {
+        .Object => 0,
+        .Array => 1,
+        .String => 2,
+        .Function => 3,
+        .Promise => 4,
+        .Error => 5,
+    }
+}
+
+priv fn prop_key_from_val(vm: MirVm, v: vein.abi.Val) -> str {
+    if v.classify() is .Symbol(sym) {
+        let k = std.text.from_utf8_lossy([1u8])
+        k.push("sym:${sym.raw}")
+        return k
+    }
+    val_to_str(vm, v)
+}
+
+priv fn is_hidden_prop_key(key: str) -> bool {
+    if key.len() == 0 {
+        return false
+    }
+    let b0 = key.byte(0)
+    b0 == 1u8 || b0 == 2u8
+}
+
+priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    let sc = if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { 0xfffd } else { cp }
+    if sc < 0x80 {
+        out.push(sc.to_u8())
+    } else if sc < 0x800 {
+        out.push((0xc0 | (sc >> 6)).to_u8())
+        out.push((0x80 | (sc & 0x3f)).to_u8())
+    } else if sc < 0x10000 {
+        out.push((0xe0 | (sc >> 12)).to_u8())
+        out.push((0x80 | ((sc >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (sc & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0 | (sc >> 18)).to_u8())
+        out.push((0x80 | ((sc >> 12) & 0x3f)).to_u8())
+        out.push((0x80 | ((sc >> 6) & 0x3f)).to_u8())
+        out.push((0x80 | (sc & 0x3f)).to_u8())
+    }
+}
+
+priv fn str_to_utf16_units(s: str) -> Vec<u16> {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let pos: u64 = 0
+    let units: Vec<u16> = []
+    while pos < n {
+        let (cp, step) = decode_utf8_scalar(bytes, pos)
+        if step == 0 {
+            break
+        }
+        if cp < 0x10000 {
+            units.push(cp.to_u16())
+        } else {
+            let adj = cp - 0x10000
+            units.push((0xd800 + (adj >> 10)).to_u16())
+            units.push((0xdc00 + (adj & 0x3ff)).to_u16())
+        }
+        pos += step
+    }
+    units
+}
+
+priv fn utf16_units_to_usv_str(units: [u16]) -> str {
+    let out: Vec<u8> = []
+    let n = units.len()
+    let i: u64 = 0
+    while i < n {
+        let u = units[i].to_u32()
+        if u >= 0xd800 && u <= 0xdbff && i + 1 < n {
+            let lo = units[i + 1].to_u32()
+            if lo >= 0xdc00 && lo <= 0xdfff {
+                let cp = 0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                push_utf8_cp(mut out, cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xd800 && u <= 0xdfff {
+            push_utf8_cp(mut out, 0xfffd)
+        } else {
+            push_utf8_cp(mut out, u)
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn str_slice_utf16_vm(s: str, start_i64: i64, end_i64: i64) -> str {
+    let units = str_to_utf16_units(s)
+    let len_i64 = units.len().to_i64()
+    let st: u64 = if start_i64 < 0 {
+        if start_i64 <= 0i64 - len_i64 { 0 } else { (len_i64 + start_i64).to_u64() }
+    } else if start_i64 >= len_i64 {
+        len_i64.to_u64()
+    } else {
+        start_i64.to_u64()
+    }
+    let en: u64 = if end_i64 < 0 {
+        if end_i64 <= 0i64 - len_i64 { 0 } else { (len_i64 + end_i64).to_u64() }
+    } else if end_i64 >= len_i64 {
+        len_i64.to_u64()
+    } else {
+        end_i64.to_u64()
+    }
+    if st >= en {
+        return ""
+    }
+    utf16_units_to_usv_str(units.view_of()[st..en])
+}
+
+priv fn is_js_ws_scalar(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0a || cp == 0x0d || cp == 0x0b || cp == 0x0c
+        || cp == 0xa0 || cp == 0xfeff || cp == 0x2028 || cp == 0x2029
+}
+
+priv fn js_trim_str(s: str) -> str {
+    let bytes: [u8] = s
+    let n = bytes.len()
+    let lo: u64 = 0
+    while lo < n {
+        let (cp, step) = decode_utf8_scalar(bytes, lo)
+        if step == 0 || !is_js_ws_scalar(cp) {
+            break
+        }
+        lo += step
+    }
+    let end = lo
+    let cur = lo
+    while cur < n {
+        let (cp, step) = decode_utf8_scalar(bytes, cur)
+        if step == 0 {
+            break
+        }
+        cur += step
+        if !is_js_ws_scalar(cp) {
+            end = cur
+        }
+    }
+    std.text.from_utf8_lossy(bytes[lo..end])
+}
+
+priv fn js_parse_int(s: str, radix_opt: Option<f64>) -> f64 {
+    let trimmed = js_trim_str(s)
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    if n == 0 {
+        return std.f64.NAN
+    }
+    let pos: u64 = 0
+    let sign: f64 = 1.0
+    if bytes[pos] == 0x2d {
+        sign = -1.0
+        pos += 1
+    } else if bytes[pos] == 0x2b {
+        pos += 1
+    }
+    let r: i32 = if radix_opt is .Some(rf) { to_int32_js(rf) } else { 0 }
+    let strip_prefix = true
+    if r != 0 {
+        if r < 2 || r > 36 {
+            return std.f64.NAN
+        }
+        if r != 16 {
+            strip_prefix = false
+        }
+    } else {
+        r = 10
+    }
+    if strip_prefix && pos + 1 < n && bytes[pos] == 0x30 && (bytes[pos + 1] == 0x78 || bytes[pos + 1] == 0x58) {
+        pos += 2
+        r = 16
+    }
+    let acc: f64 = 0.0
+    let any = false
+    let rf = r.to_f64()
+    while pos < n {
+        let b = bytes[pos]
+        let digit: i32 = if b >= 0x30 && b <= 0x39 {
+            (b - 0x30).to_i32()
+        } else if b >= 0x41 && b <= 0x5a {
+            (b - 0x41).to_i32() + 10
+        } else if b >= 0x61 && b <= 0x7a {
+            (b - 0x61).to_i32() + 10
+        } else {
+            -1
+        }
+        if digit < 0 || digit >= r {
+            break
+        }
+        acc = (acc * rf) + digit.to_f64()
+        any = true
+        pos += 1
+    }
+    if !any {
+        return std.f64.NAN
+    }
+    let out = sign * acc
+    if out == 0.0 { 0.0 } else { out }
+}
+
+priv fn js_parse_float(s: str) -> f64 {
+    let trimmed = js_trim_str(s)
+    let bytes: [u8] = trimmed
+    let n = bytes.len()
+    if n == 0 {
+        return std.f64.NAN
+    }
+    if trimmed.starts_with("Infinity") || trimmed.starts_with("+Infinity") {
+        return std.f64.INFINITY
+    }
+    if trimmed.starts_with("-Infinity") {
+        return std.f64.NEG_INFINITY
+    }
+    let pos: u64 = 0
+    if bytes[pos] == 0x2b || bytes[pos] == 0x2d {
+        pos += 1
+    }
+    let saw_digit = false
+    while pos < n && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 {
+        saw_digit = true
+        pos += 1
+    }
+    if pos < n && bytes[pos] == 0x2e {
+        pos += 1
+        while pos < n && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 {
+            saw_digit = true
+            pos += 1
+        }
+    }
+    if !saw_digit {
+        return std.f64.NAN
+    }
+    let end = pos
+    if pos < n && (bytes[pos] == 0x65 || bytes[pos] == 0x45) {
+        let ep = pos + 1
+        if ep < n && (bytes[ep] == 0x2b || bytes[ep] == 0x2d) {
+            ep += 1
+        }
+        let exp_digits = false
+        while ep < n && bytes[ep] >= 0x30 && bytes[ep] <= 0x39 {
+            exp_digits = true
+            ep += 1
+        }
+        if exp_digits {
+            end = ep
+        }
+    }
+    try {
+        std.num.parse_f64_bytes(bytes[0..end])?
+    } catch {
+        std.Malformed { .. } => std.f64.NAN,
+    }
+}
+
 priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
     let .Some(href) = get_heap_ref(vm, id) else {
         return .None
     }
     match href {
         .Obj(oi) => vm.objs[oi].proto,
-        .Arr(ai) => vm.arrs[ai].proto,
-        .Closure(ci) => vm.closures[ci].proto,
+        .Arr(ai) => if vm.arrs[ai].proto is .Some(p) { .Some(p) } else { vm.realm_protos[1] },
+        .Closure(ci) => if vm.closures[ci].proto is .Some(p) { .Some(p) } else { vm.realm_protos[3] },
+        .Str(_) => vm.realm_protos[2],
+        .Promise(_) => vm.realm_protos[4],
+        .Err(_) => vm.realm_protos[5],
         _ => .None,
     }
 }
@@ -933,7 +1269,7 @@ priv fn lookup_prop_chain(
                         return .FoundData { holder: cur, val: el, writable: true }
                     }
                 }
-                next_proto = vm.arrs[ai].proto
+                next_proto = if vm.arrs[ai].proto is .Some(p) { .Some(p) } else { vm.realm_protos[1] }
             }
             .Closure(ci) => {
                 let p_len = vm.closures[ci].props.len()
@@ -945,7 +1281,7 @@ priv fn lookup_prop_chain(
                         }
                     }
                 }
-                next_proto = vm.closures[ci].proto
+                next_proto = if vm.closures[ci].proto is .Some(p) { .Some(p) } else { vm.realm_protos[3] }
             }
             .Str(si) => {
                 if key == "length" {
@@ -955,6 +1291,18 @@ priv fn lookup_prop_chain(
                         writable: false,
                     }
                 }
+                if parse_array_index(key) is .Some(idx) {
+                    let slen = str_utf16_len(vm.strs[si]).to_u64()
+                    if idx < slen {
+                        let ch = str_slice_utf16_vm(vm.strs[si], idx.to_i64(), (idx + 1).to_i64())
+                        let sv = alloc_str_val(mut vm, move ch)
+                        return .FoundData { holder: cur, val: sv, writable: false }
+                    }
+                }
+                next_proto = vm.realm_protos[2]
+            }
+            .Promise(_) => {
+                next_proto = vm.realm_protos[4]
             }
             .Err(ei) => {
                 if key == "name" {
@@ -967,6 +1315,7 @@ priv fn lookup_prop_chain(
                     let sv = alloc_str_val(mut vm, move s)
                     return .FoundData { holder: cur, val: sv, writable: true }
                 }
+                next_proto = vm.realm_protos[5]
             }
             _ => {}
         }
@@ -1124,6 +1473,7 @@ priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.V
     for si in 0u64..vm.objs[oi].class_slot_names.len() {
         if si < vm.objs[oi].class_slots.len()
             && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
+            && !is_hidden_prop_key(vm.objs[oi].class_slot_names[si])
         {
             raw_keys.push(vm.objs[oi].class_slot_names[si].clone())
             let ord = if si < vm.objs[oi].class_slot_orders.len() {
@@ -1136,6 +1486,9 @@ priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.V
         }
     }
     for pi in 0u64..vm.objs[oi].props.len() {
+        if is_hidden_prop_key(vm.objs[oi].props[pi].key) {
+            continue
+        }
         match vm.objs[oi].props[pi].prop {
             .Data { val: pv, .. } => {
                 if pv.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
@@ -1163,14 +1516,25 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
             let (keys, _) = collect_obj_own_entries(vm, oi)
             keys
         }
+        .Arr(ai) => {
+            let keys: Vec<str> = []
+            for i in 0u64..vm.arrs[ai].elems.len() {
+                if vm.arrs[ai].elems[i].bits != vein.abi.VAL_ARRAY_HOLE_BITS {
+                    keys.push("$i")
+                }
+            }
+            keys
+        }
         .Closure(ci) => {
             let raw_keys: Vec<str> = []
             let raw_ords: Vec<u64> = []
             let raw_vals: Vec<vein.abi.Val> = []
             for pi in 0u64..vm.closures[ci].props.len() {
-                raw_keys.push(vm.closures[ci].props[pi].key.clone())
-                raw_ords.push(vm.closures[ci].props[pi].order)
-                raw_vals.push(vein.abi.Val.undefined())
+                if !is_hidden_prop_key(vm.closures[ci].props[pi].key) {
+                    raw_keys.push(vm.closures[ci].props[pi].key.clone())
+                    raw_ords.push(vm.closures[ci].props[pi].order)
+                    raw_vals.push(vein.abi.Val.undefined())
+                }
             }
             let (keys, _) = sort_entries_ordinary(move raw_keys, move raw_ords, move raw_vals)
             keys
@@ -1179,12 +1543,14 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
     }
 }
 
-priv fn define_own_prop_inner(
+priv fn define_own_prop_desc_inner(
     mut vm: MirVm,
     target_id: vein.abi.ObjId,
     key: str,
     prop: VmProp,
     allow_sealed_setup: bool,
+    writable_code: i32,
+    configurable_code: i32,
 ) -> Result<(), str> {
     let .Some(href) = get_heap_ref(vm, target_id) else {
         return .Err("Cannot define property on null")
@@ -1215,11 +1581,58 @@ priv fn define_own_prop_inner(
                     if !allow_sealed_setup && vm.objs[oi].props[pi].sealed {
                         return .Err("Cannot redefine sealed class property")
                     }
-                    let was_tdz = match vm.objs[oi].props[pi].prop {
+                    let old_conf = vm.objs[oi].props[pi].configurable
+                    let old_prop = vm.objs[oi].props[pi].prop
+                    if !allow_sealed_setup && !old_conf {
+                        if configurable_code == 1 {
+                            return .Err("Cannot redefine non-configurable property")
+                        }
+                        match (old_prop, prop) {
+                            (.Data { val: old_v, writable: old_w }, .Data { val: new_v, .. }) => {
+                                if !old_w {
+                                    if writable_code == 1 || new_v.bits != old_v.bits {
+                                        return .Err("Cannot redefine non-configurable property")
+                                    }
+                                    return .Ok(())
+                                }
+                            }
+                            (.Accessor { .. }, .Accessor { .. }) => {
+                                if configurable_code == 2 {
+                                    return .Err("Cannot redefine non-configurable property")
+                                }
+                            }
+                            _ => return .Err("Cannot redefine non-configurable property"),
+                        }
+                    }
+                    let next_prop = match prop {
+                        .Data { val, writable } => {
+                            let eff_w = if writable_code == 1 {
+                                true
+                            } else if writable_code == 0 {
+                                false
+                            } else {
+                                match old_prop {
+                                    .Data { writable: ow, .. } => ow,
+                                    .Accessor { .. } => writable,
+                                }
+                            }
+                            VmProp.Data { val, writable: eff_w }
+                        }
+                        .Accessor { getter, setter } => VmProp.Accessor { getter, setter },
+                    }
+                    let next_conf = if configurable_code == 1 {
+                        true
+                    } else if configurable_code == 0 {
+                        false
+                    } else {
+                        old_conf
+                    }
+                    let was_tdz = match old_prop {
                         .Data { val, .. } => val.bits == vein.abi.VAL_TDZ_UNINIT_BITS,
                         .Accessor { .. } => false,
                     }
-                    vm.objs[oi].props[pi].prop = prop
+                    vm.objs[oi].props[pi].prop = next_prop
+                    vm.objs[oi].props[pi].configurable = next_conf
                     if was_tdz {
                         let ord = vm.objs[oi].next_prop_order
                         vm.objs[oi].next_prop_order = ord + 1
@@ -1234,7 +1647,21 @@ priv fn define_own_prop_inner(
             let ord = vm.objs[oi].next_prop_order
             vm.objs[oi].next_prop_order = ord + 1
             let mark_sealed = allow_sealed_setup && vm.objs[oi].sealed_class
-            vm.objs[oi].props.push(VmPropEntry { key: key.clone(), prop, sealed: mark_sealed, order: ord })
+            let init_conf = configurable_code == 1 || configurable_code == 2
+            let init_prop = match prop {
+                .Data { val, writable } => {
+                    let eff_w = if writable_code == 1 { true } else if writable_code == 0 { false } else if writable_code == -1 { false } else { writable }
+                    VmProp.Data { val, writable: eff_w }
+                }
+                .Accessor { getter, setter } => VmProp.Accessor { getter, setter },
+            }
+            vm.objs[oi].props.push(VmPropEntry {
+                key: key.clone(),
+                prop: init_prop,
+                sealed: mark_sealed,
+                configurable: init_conf,
+                order: ord,
+            })
             .Ok(())
         }
         .Closure(ci) => {
@@ -1246,7 +1673,7 @@ priv fn define_own_prop_inner(
             }
             let ord = vm.closures[ci].next_prop_order
             vm.closures[ci].next_prop_order = ord + 1
-            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop, sealed: false, order: ord })
+            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
             .Ok(())
         }
         .Arr(ai) => {
@@ -1266,6 +1693,20 @@ priv fn define_own_prop_inner(
         }
         _ => .Err("Target is not an object"),
     }
+}
+
+priv fn define_own_prop_inner(
+    mut vm: MirVm,
+    target_id: vein.abi.ObjId,
+    key: str,
+    prop: VmProp,
+    allow_sealed_setup: bool,
+) -> Result<(), str> {
+    let wcode = match prop {
+        .Data { writable, .. } => if writable { 1 } else { 0 },
+        .Accessor { .. } => -1,
+    }
+    define_own_prop_desc_inner(mut vm, target_id, key, prop, allow_sealed_setup, wcode, 1)
 }
 
 priv fn set_own_data_prop(
@@ -1290,6 +1731,9 @@ priv fn set_own_data_prop(
             }
             for pi in 0u64..vm.objs[oi].props.len() {
                 if vm.objs[oi].props[pi].key == key {
+                    if vm.objs[oi].props[pi].sealed {
+                        return .Err("Cannot write sealed class property")
+                    }
                     match vm.objs[oi].props[pi].prop {
                         .Data { val: prev_val, writable } => {
                             if !writable {
@@ -1315,6 +1759,7 @@ priv fn set_own_data_prop(
                 key: key.clone(),
                 prop: .Data { val, writable: true },
                 sealed: false,
+                configurable: true,
                 order: ord,
             })
             .Ok(())
@@ -1352,6 +1797,7 @@ priv fn set_own_data_prop(
                 key: key.clone(),
                 prop: .Data { val, writable: true },
                 sealed: false,
+                configurable: true,
                 order: ord,
             })
             .Ok(())
@@ -1388,6 +1834,9 @@ priv fn delete_own_prop(
                     if vm.objs[oi].props[pi].sealed {
                         return .Err("Cannot delete sealed class property")
                     }
+                    if !vm.objs[oi].props[pi].configurable {
+                        return .Ok(false)
+                    }
                     found_idx = .Some(pi)
                     break
                 }
@@ -1401,6 +1850,7 @@ priv fn delete_own_prop(
                             key: vm.objs[oi].props[i].key.clone(),
                             prop: vm.objs[oi].props[i].prop,
                             sealed: vm.objs[oi].props[i].sealed,
+                            configurable: vm.objs[oi].props[i].configurable,
                             order: vm.objs[oi].props[i].order,
                         })
                     }
@@ -1769,6 +2219,9 @@ priv fn deliver_task_result(mut vm: MirVm, val: vein.abi.Val) {
         }
         .IterClose(ii) => {
             vm.iter_tasks[ii].last_result = .Some(val)
+        }
+        .ToPrimitive(tpi) => {
+            vm.to_prim_tasks[tpi].last_result = .Some(val)
         }
     }
 }
@@ -2241,25 +2694,55 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
         }
 
         match step {
-            .Enter { holder, key, val, is_arr, arr_idx } => {
+            .Enter { holder, key, is_arr, arr_idx } => {
+                let live_val = vein.abi.Val.undefined()
+                if is_arr {
+                    if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
+                        let el = vm.arrs[ai].elems[arr_idx]
+                        live_val = if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el }
+                    }
+                } else {
+                    match lookup_prop_chain(mut vm, holder, key) {
+                        .FoundData { val: v, .. } => {
+                            live_val = v
+                        }
+                        .FoundAccessor { getter, .. } => {
+                            if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                                vm.revive_tasks[task_idx].stack.push(.AfterGet {
+                                    holder,
+                                    key: move key,
+                                    is_arr,
+                                    arr_idx,
+                                })
+                                return push_call_val(
+                                    mut vm,
+                                    prog,
+                                    gfn,
+                                    vein.abi.Val.from_obj(holder),
+                                    move [],
+                                    .ResumeTask,
+                                )
+                            }
+                        }
+                        .NotFound => {}
+                    }
+                }
                 vm.revive_tasks[task_idx].stack.push(.CallReviver {
                     holder,
                     key: move key,
-                    val,
+                    val: live_val,
                     is_arr,
                     arr_idx,
                 })
-                if val.as_obj() is .Some(vid) && get_heap_ref(vm, vid) is .Some(href) {
+                if live_val.as_obj() is .Some(vid) && get_heap_ref(vm, vid) is .Some(href) {
                     match href {
                         .Arr(ai) => {
                             let ci = vm.arrs[ai].elems.len()
                             while ci > 0 {
                                 ci -= 1
-                                let el = vm.arrs[ai].elems[ci]
                                 vm.revive_tasks[task_idx].stack.push(.Enter {
                                     holder: vid,
                                     key: "$ci",
-                                    val: el,
                                     is_arr: true,
                                     arr_idx: ci,
                                 })
@@ -2267,21 +2750,52 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
                         }
                         .Obj(_) => {
                             let ks = obj_own_enumerable_keys(vm, vid)
-                            let vals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(ks.len())
-                            for i in 0u64..ks.len() {
-                                let pv = match lookup_prop_chain(mut vm, vid, ks[i].clone()) {
-                                    .FoundData { val: v, .. } => v,
-                                    _ => vein.abi.Val.undefined(),
-                                }
-                                vals.push(pv)
-                            }
                             let ci = ks.len()
                             while ci > 0 {
                                 ci -= 1
                                 vm.revive_tasks[task_idx].stack.push(.Enter {
                                     holder: vid,
                                     key: ks[ci].clone(),
-                                    val: vals[ci],
+                                    is_arr: false,
+                                    arr_idx: 0,
+                                })
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .AfterGet { holder, key, is_arr, arr_idx } => {
+                let live_val = last_res ?? vein.abi.Val.undefined()
+                vm.revive_tasks[task_idx].stack.push(.CallReviver {
+                    holder,
+                    key: move key,
+                    val: live_val,
+                    is_arr,
+                    arr_idx,
+                })
+                if live_val.as_obj() is .Some(vid) && get_heap_ref(vm, vid) is .Some(href) {
+                    match href {
+                        .Arr(ai) => {
+                            let ci = vm.arrs[ai].elems.len()
+                            while ci > 0 {
+                                ci -= 1
+                                vm.revive_tasks[task_idx].stack.push(.Enter {
+                                    holder: vid,
+                                    key: "$ci",
+                                    is_arr: true,
+                                    arr_idx: ci,
+                                })
+                            }
+                        }
+                        .Obj(_) => {
+                            let ks = obj_own_enumerable_keys(vm, vid)
+                            let ci = ks.len()
+                            while ci > 0 {
+                                ci -= 1
+                                vm.revive_tasks[task_idx].stack.push(.Enter {
+                                    holder: vid,
+                                    key: ks[ci].clone(),
                                     is_arr: false,
                                     arr_idx: 0,
                                 })
@@ -2314,17 +2828,343 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
                 if new_val.bits == vein.abi.VAL_UNDEFINED_BITS {
                     if is_arr {
                         if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
-                            vm.arrs[ai].elems[arr_idx] = vein.abi.Val.undefined()
+                            vm.arrs[ai].elems[arr_idx] = vein.abi.Val.array_hole()
                         }
                     } else {
                         let _ = delete_own_prop(mut vm, holder, key)
                     }
                 } else if is_arr {
-                    if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
+                    if get_heap_ref(vm, holder) is .Some(.Arr(ai)) {
+                        while vm.arrs[ai].elems.len() <= arr_idx {
+                            vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
+                        }
                         vm.arrs[ai].elems[arr_idx] = new_val
                     }
                 } else {
-                    let _ = define_own_prop_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, false)
+                    let _ = define_own_prop_desc_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, false, 1, 2)
+                }
+            }
+        }
+    }
+}
+
+priv fn to_prim_hint_str(hint: u8) -> str {
+    if hint == 1u8 { "number" } else if hint == 2u8 { "string" } else { "default" }
+}
+
+priv fn to_prim_sym_key() -> str {
+    let s = std.text.from_utf8_lossy([1u8])
+    s.push("sym:2")
+    s
+}
+
+priv fn push_to_prim_task(
+    mut vm: MirVm,
+    val: vein.abi.Val,
+    hint: u8,
+    action: ToPrimAction,
+) {
+    let ti = vm.to_prim_tasks.len()
+    let target_depth = vm.frames.len()
+    vm.to_prim_tasks.push(ToPrimitiveTask {
+        target_call_depth: target_depth,
+        val,
+        hint,
+        phase: .Start,
+        action,
+        last_result: .None,
+    })
+    vm.tasks.push(.ToPrimitive(ti))
+}
+
+priv fn finish_to_prim_action(
+    mut vm: MirVm,
+    prog: MirProgram,
+    task_idx: u64,
+    prim: vein.abi.Val,
+) -> Option<vein.abi.Val> {
+    let action = vm.to_prim_tasks[task_idx].action
+    match action {
+        .BinOp { dst, op, lhs_done, lhs_val, rhs_orig, rhs_hint } => {
+            if !lhs_done {
+                if rhs_hint != 255u8 && is_object_val(vm, rhs_orig) {
+                    vm.to_prim_tasks[task_idx].val = rhs_orig
+                    vm.to_prim_tasks[task_idx].hint = rhs_hint
+                    vm.to_prim_tasks[task_idx].phase = .Start
+                    vm.to_prim_tasks[task_idx].action = .BinOp {
+                        dst,
+                        op,
+                        lhs_done: true,
+                        lhs_val: prim,
+                        rhs_orig,
+                        rhs_hint,
+                    }
+                    vm.to_prim_tasks[task_idx].last_result = .None
+                    return .None
+                }
+                vm.tasks.truncate(vm.tasks.len() - 1)
+                return exec_binop_prim(mut vm, dst, op, prim, rhs_orig)
+            }
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            exec_binop_prim(mut vm, dst, op, lhs_val, prim)
+        }
+        .UnaryOp { dst, op } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            exec_unaryop_prim(mut vm, dst, op, prim)
+        }
+        .ToStr { dst } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            if prim.as_symbol() is .Some(_) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a string"))
+            }
+            let out = val_to_str(vm, prim)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .ToNumber { dst } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            if prim.as_symbol() is .Some(_) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a number"))
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, prim)))
+            .None
+        }
+        .PropGet { dst, target, receiver } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            exec_prop_get_with_key(mut vm, prog, dst, target, prop_key_from_val(vm, prim), receiver)
+        }
+        .PropSet { target, val } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            exec_prop_set_with_key(mut vm, prog, target, prop_key_from_val(vm, prim), val)
+        }
+        .PropSetRecv { dst, target, val, receiver } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            exec_prop_set_recv_with_key(mut vm, prog, dst, target, prop_key_from_val(vm, prim), val, receiver)
+        }
+        .PropDelete { dst, target } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot delete property on non-object"))
+            }
+            match delete_own_prop(mut vm, oid, prop_key_from_val(vm, prim)) {
+                .Ok(b) => { frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b)); .None }
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+        .PropHasOwn { dst, target } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let res = if target.as_obj() is .Some(oid) {
+                obj_has_own(vm, oid, prop_key_from_val(vm, prim))
+            } else {
+                false
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(res))
+            .None
+        }
+        .PropDefineData { target, val, writable, allow_sealed_setup } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Data { val, writable }, allow_sealed_setup) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+        .PropDefineAccessor { target, getter, setter, allow_sealed_setup } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Accessor { getter, setter }, allow_sealed_setup) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+        .PropDefineDesc { target, val, getter, setter, is_accessor, writable, configurable } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            let prop_v = if is_accessor {
+                VmProp.Accessor { getter, setter }
+            } else {
+                VmProp.Data { val, writable: writable == 1 }
+            }
+            match define_own_prop_desc_inner(mut vm, oid, prop_key_from_val(vm, prim), prop_v, false, writable, configurable) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+    }
+}
+
+priv fn step_to_prim_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Option<vein.abi.Val> {
+    loop {
+        let last_res = vm.to_prim_tasks[task_idx].last_result
+        vm.to_prim_tasks[task_idx].last_result = .None
+        let val = vm.to_prim_tasks[task_idx].val
+        let hint = vm.to_prim_tasks[task_idx].hint
+        let phase = vm.to_prim_tasks[task_idx].phase
+        if !is_object_val(vm, val) {
+            return finish_to_prim_action(mut vm, prog, task_idx, val)
+        }
+        let .Some(oid) = val.as_obj() else {
+            return finish_to_prim_action(mut vm, prog, task_idx, val)
+        }
+        match phase {
+            .Start => {
+                match lookup_prop_chain(mut vm, oid, to_prim_sym_key()) {
+                    .NotFound => {
+                        vm.to_prim_tasks[task_idx].phase = .TryMethod1
+                    }
+                    .FoundData { val: exo, .. } => {
+                        vm.to_prim_tasks[task_idx].phase = .AfterSymGet
+                        vm.to_prim_tasks[task_idx].last_result = .Some(exo)
+                    }
+                    .FoundAccessor { getter, .. } => {
+                        if getter is .Some(gfn) {
+                            if is_callable_val(vm, gfn) {
+                                vm.to_prim_tasks[task_idx].phase = .AfterSymGet
+                                return push_call_val(mut vm, prog, gfn, val, move [], .ResumeTask)
+                            }
+                            vm.to_prim_tasks[task_idx].phase = .TryMethod1
+                        } else {
+                            vm.to_prim_tasks[task_idx].phase = .TryMethod1
+                        }
+                    }
+                }
+            }
+            .AfterSymGet => {
+                let exo = last_res ?? vein.abi.Val.undefined()
+                if exo.bits == vein.abi.VAL_UNDEFINED_BITS || exo.bits == vein.abi.VAL_NULL_BITS {
+                    vm.to_prim_tasks[task_idx].phase = .TryMethod1
+                } else if !is_callable_val(vm, exo) {
+                    vm.tasks.truncate(vm.tasks.len() - 1)
+                    return .Some(alloc_error_val(mut vm, .TypeError, "Symbol.toPrimitive is not a function"))
+                } else {
+                    vm.to_prim_tasks[task_idx].phase = .AfterSymCall
+                    let hstr = alloc_str_val(mut vm, to_prim_hint_str(hint))
+                    return push_call_val(mut vm, prog, exo, val, move [hstr], .ResumeTask)
+                }
+            }
+            .AfterSymCall => {
+                let res = last_res ?? vein.abi.Val.undefined()
+                if is_object_val(vm, res) {
+                    vm.tasks.truncate(vm.tasks.len() - 1)
+                    return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert object to primitive value"))
+                }
+                if finish_to_prim_action(mut vm, prog, task_idx, res) is .Some(err) {
+                    return .Some(err)
+                }
+                if vm.tasks.len() == 0 || !(vm.tasks[vm.tasks.len() - 1] is .ToPrimitive(t) && t == task_idx) {
+                    return .None
+                }
+            }
+            .TryMethod1 => {
+                let m1 = if hint == 2u8 { "toString" } else { "valueOf" }
+                match lookup_prop_chain(mut vm, oid, m1) {
+                    .NotFound => {
+                        vm.to_prim_tasks[task_idx].phase = .TryMethod2
+                    }
+                    .FoundData { val: mfn, .. } => {
+                        vm.to_prim_tasks[task_idx].phase = .AfterMethod1Get
+                        vm.to_prim_tasks[task_idx].last_result = .Some(mfn)
+                    }
+                    .FoundAccessor { getter, .. } => {
+                        if getter is .Some(gfn) {
+                            if is_callable_val(vm, gfn) {
+                                vm.to_prim_tasks[task_idx].phase = .AfterMethod1Get
+                                return push_call_val(mut vm, prog, gfn, val, move [], .ResumeTask)
+                            }
+                            vm.to_prim_tasks[task_idx].phase = .TryMethod2
+                        } else {
+                            vm.to_prim_tasks[task_idx].phase = .TryMethod2
+                        }
+                    }
+                }
+            }
+            .AfterMethod1Get => {
+                let mfn = last_res ?? vein.abi.Val.undefined()
+                if is_callable_val(vm, mfn) {
+                    vm.to_prim_tasks[task_idx].phase = .AfterMethod1Call
+                    return push_call_val(mut vm, prog, mfn, val, move [], .ResumeTask)
+                }
+                vm.to_prim_tasks[task_idx].phase = .TryMethod2
+            }
+            .AfterMethod1Call => {
+                let res = last_res ?? vein.abi.Val.undefined()
+                if !is_object_val(vm, res) {
+                    if finish_to_prim_action(mut vm, prog, task_idx, res) is .Some(err) {
+                        return .Some(err)
+                    }
+                    if vm.tasks.len() == 0 || !(vm.tasks[vm.tasks.len() - 1] is .ToPrimitive(t) && t == task_idx) {
+                        return .None
+                    }
+                } else {
+                    vm.to_prim_tasks[task_idx].phase = .TryMethod2
+                }
+            }
+            .TryMethod2 => {
+                let m2 = if hint == 2u8 { "valueOf" } else { "toString" }
+                match lookup_prop_chain(mut vm, oid, m2) {
+                    .NotFound => {
+                        vm.to_prim_tasks[task_idx].phase = .AfterMethod2Call
+                        vm.to_prim_tasks[task_idx].last_result = .Some(val)
+                    }
+                    .FoundData { val: mfn, .. } => {
+                        vm.to_prim_tasks[task_idx].phase = .AfterMethod2Get
+                        vm.to_prim_tasks[task_idx].last_result = .Some(mfn)
+                    }
+                    .FoundAccessor { getter, .. } => {
+                        if getter is .Some(gfn) {
+                            if is_callable_val(vm, gfn) {
+                                vm.to_prim_tasks[task_idx].phase = .AfterMethod2Get
+                                return push_call_val(mut vm, prog, gfn, val, move [], .ResumeTask)
+                            }
+                            vm.to_prim_tasks[task_idx].phase = .AfterMethod2Call
+                            vm.to_prim_tasks[task_idx].last_result = .Some(val)
+                        } else {
+                            vm.to_prim_tasks[task_idx].phase = .AfterMethod2Call
+                            vm.to_prim_tasks[task_idx].last_result = .Some(val)
+                        }
+                    }
+                }
+            }
+            .AfterMethod2Get => {
+                let mfn = last_res ?? vein.abi.Val.undefined()
+                if is_callable_val(vm, mfn) {
+                    vm.to_prim_tasks[task_idx].phase = .AfterMethod2Call
+                    return push_call_val(mut vm, prog, mfn, val, move [], .ResumeTask)
+                }
+                vm.to_prim_tasks[task_idx].phase = .AfterMethod2Call
+                vm.to_prim_tasks[task_idx].last_result = .Some(val)
+            }
+            .AfterMethod2Call => {
+                let res = last_res ?? vein.abi.Val.undefined()
+                if !is_object_val(vm, res) {
+                    if finish_to_prim_action(mut vm, prog, task_idx, res) is .Some(err) {
+                        return .Some(err)
+                    }
+                    if vm.tasks.len() == 0 || !(vm.tasks[vm.tasks.len() - 1] is .ToPrimitive(t) && t == task_idx) {
+                        return .None
+                    }
+                } else {
+                    if get_heap_ref(vm, oid) is .Some(hr) {
+                        if hr is .Closure(_) || hr is .BuiltinFn(_) || hr is .Err(_) {
+                            let fb = alloc_str_val(mut vm, val_to_str(vm, val))
+                            if finish_to_prim_action(mut vm, prog, task_idx, fb) is .Some(err) {
+                                return .Some(err)
+                            }
+                            if vm.tasks.len() == 0 || !(vm.tasks[vm.tasks.len() - 1] is .ToPrimitive(t) && t == task_idx) {
+                                return .None
+                            }
+                            continue
+                        }
+                    }
+                    vm.tasks.truncate(vm.tasks.len() - 1)
+                    return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert object to primitive value"))
                 }
             }
         }
@@ -2339,6 +3179,7 @@ priv fn step_top_protocol_task(mut vm: MirVm, prog: MirProgram) -> Option<vein.a
     match tref {
         .Stringify(si) => step_stringify_task(mut vm, prog, si),
         .Revive(ri) => step_revive_task(mut vm, prog, ri),
+        .ToPrimitive(tpi) => step_to_prim_task(mut vm, prog, tpi),
         .PromiseThen(pi) => {
             let pt = vm.promise_tasks[pi]
             vm.tasks.truncate(vm.tasks.len() - 1)
@@ -2924,6 +3765,968 @@ priv fn unwind_completion(
     }
 }
 
+priv fn to_int_trunc_js(x: f64) -> i64 {
+    if x.is_nan() || x == 0.0 {
+        return 0
+    }
+    if x == std.f64.INFINITY {
+        return 2_147_483_647
+    }
+    if x == std.f64.NEG_INFINITY {
+        return -2_147_483_648
+    }
+    let t = x.trunc()
+    if t > 2_147_483_647.0 {
+        2_147_483_647
+    } else if t < -2_147_483_648.0 {
+        -2_147_483_648
+    } else {
+        t.to_i64()
+    }
+}
+
+priv fn str_find_utf16(hay: str, needle: str, from_u16: i64) -> i64 {
+    let hu = str_to_utf16_units(hay)
+    let nu = str_to_utf16_units(needle)
+    let hl = hu.len()
+    let nl = nu.len()
+    let start: u64 = if from_u16 <= 0 { 0 } else if from_u16.to_u64() > hl { hl } else { from_u16.to_u64() }
+    if nl == 0 {
+        return start.to_i64()
+    }
+    if nl > hl {
+        return -1
+    }
+    let max_i = hl - nl
+    let i = start
+    while i <= max_i {
+        let ok = for j in 0u64..nl {
+            if hu[i + j] != nu[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn ascii_case_convert(s: str, to_upper: bool) -> str {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if to_upper && b >= 0x61 && b <= 0x7a {
+            out.push(b - 32)
+        } else if !to_upper && b >= 0x41 && b <= 0x5a {
+            out.push(b + 32)
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn clz32_u32(v: u32) -> u32 {
+    if v == 0 {
+        return 32
+    }
+    let count: u32 = 0
+    let x = v
+    while (x & 0x8000_0000) == 0 {
+        count += 1
+        x = x << 1
+    }
+    count
+}
+
+@overflow(wrap)
+priv fn imul_u32(a: u32, b: u32) -> i32 {
+    (a * b).to_i32()
+}
+
+priv fn exec_str_op(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirStrOp,
+    args: Vec<RegId>,
+) -> Option<vein.abi.Val> {
+    let a0 = if args.len() > 0 { frame_read_reg(vm, args[0]) } else { vein.abi.Val.undefined() }
+    let a1 = if args.len() > 1 { frame_read_reg(vm, args[1]) } else { vein.abi.Val.undefined() }
+    let a2 = if args.len() > 2 { frame_read_reg(vm, args[2]) } else { vein.abi.Val.undefined() }
+    match op {
+        .Utf16Len => {
+            let s = val_to_str(vm, a0)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(str_utf16_len(s).to_f64()))
+            .None
+        }
+        .CharCodeAt => {
+            let s = val_to_str(vm, a0)
+            let idx = to_int_trunc_js(val_to_number(vm, a1))
+            let units = str_to_utf16_units(s)
+            if idx < 0 || idx.to_u64() >= units.len() {
+                frame_write_reg(mut vm, dst, vein.abi.Val { bits: vein.abi.CANON_NAN_BITS })
+            } else {
+                frame_write_reg(mut vm, dst, vein.abi.box_f64(units[idx.to_u64()].to_f64()))
+            }
+            .None
+        }
+        .CodePointAt => {
+            let s = val_to_str(vm, a0)
+            let idx = to_int_trunc_js(val_to_number(vm, a1))
+            let units = str_to_utf16_units(s)
+            if idx < 0 || idx.to_u64() >= units.len() {
+                frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+            } else {
+                let ui = idx.to_u64()
+                let u0 = units[ui].to_u32()
+                let cp = if u0 >= 0xd800 && u0 <= 0xdbff && ui + 1 < units.len() {
+                    let u1 = units[ui + 1].to_u32()
+                    if u1 >= 0xdc00 && u1 <= 0xdfff {
+                        0x10000 + ((u0 - 0xd800) << 10) + (u1 - 0xdc00)
+                    } else {
+                        u0
+                    }
+                } else {
+                    u0
+                }
+                frame_write_reg(mut vm, dst, vein.abi.box_f64(cp.to_f64()))
+            }
+            .None
+        }
+        .Slice => {
+            let s = val_to_str(vm, a0)
+            let len_i64 = str_utf16_len(s).to_i64()
+            let st = if args.len() > 1 && a1.bits != vein.abi.VAL_UNDEFINED_BITS {
+                to_int_trunc_js(val_to_number(vm, a1))
+            } else {
+                0
+            }
+            let en = if args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                to_int_trunc_js(val_to_number(vm, a2))
+            } else {
+                len_i64
+            }
+            let out = str_slice_utf16_vm(s, st, en)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .Substring => {
+            let s = val_to_str(vm, a0)
+            let len_i64 = str_utf16_len(s).to_i64()
+            let st_raw = if args.len() > 1 && a1.bits != vein.abi.VAL_UNDEFINED_BITS {
+                to_int_trunc_js(val_to_number(vm, a1))
+            } else {
+                0
+            }
+            let en_raw = if args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                to_int_trunc_js(val_to_number(vm, a2))
+            } else {
+                len_i64
+            }
+            let st = if st_raw < 0 { 0 } else if st_raw > len_i64 { len_i64 } else { st_raw }
+            let en = if en_raw < 0 { 0 } else if en_raw > len_i64 { len_i64 } else { en_raw }
+            let lo = if st <= en { st } else { en }
+            let hi = if st <= en { en } else { st }
+            let out = str_slice_utf16_vm(s, lo, hi)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .CharAt => {
+            let s = val_to_str(vm, a0)
+            let len_i64 = str_utf16_len(s).to_i64()
+            let idx = to_int_trunc_js(val_to_number(vm, a1))
+            let out = if idx < 0 || idx >= len_i64 { "" } else { str_slice_utf16_vm(s, idx, idx + 1) }
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .FromCharCode => {
+            let units: Vec<u16> = []
+            if a0.as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems {
+                    let u = (to_uint32_js(val_to_number(vm, el)) & 0xffff).to_u16()
+                    units.push(u)
+                }
+            } else {
+                for r in args {
+                    let u = (to_uint32_js(val_to_number(vm, frame_read_reg(vm, r))) & 0xffff).to_u16()
+                    units.push(u)
+                }
+            }
+            let out = utf16_units_to_usv_str(units.view_of())
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .FromCodePoint => {
+            let out: Vec<u8> = []
+            let src_vals: Vec<vein.abi.Val> = []
+            if a0.as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems {
+                    src_vals.push(el)
+                }
+            } else {
+                for r in args {
+                    src_vals.push(frame_read_reg(vm, r))
+                }
+            }
+            for sv_item in src_vals {
+                let f = val_to_number(vm, sv_item)
+                if !f.is_finite() || f.trunc() != f || f < 0.0 || f > 1_114_111.0 {
+                    return .Some(alloc_error_val(mut vm, .RangeError, "Invalid code point"))
+                }
+                push_utf8_cp(mut out, f.to_u32())
+            }
+            let s = std.text.from_utf8_lossy(out.view_of())
+            let sv = alloc_str_val(mut vm, move s)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .IndexOf => {
+            let s = val_to_str(vm, a0)
+            let needle = val_to_str(vm, a1)
+            let from_idx = if args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                to_int_trunc_js(val_to_number(vm, a2))
+            } else {
+                0
+            }
+            let found = str_find_utf16(s, needle, from_idx)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(found.to_f64()))
+            .None
+        }
+        .Includes => {
+            let s = val_to_str(vm, a0)
+            let needle = val_to_str(vm, a1)
+            let from_idx = if args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                to_int_trunc_js(val_to_number(vm, a2))
+            } else {
+                0
+            }
+            let found = str_find_utf16(s, needle, from_idx) >= 0
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(found))
+            .None
+        }
+        .StartsWith => {
+            let s = val_to_str(vm, a0)
+            let needle = val_to_str(vm, a1)
+            let pos = if args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                let p = to_int_trunc_js(val_to_number(vm, a2))
+                if p < 0 { 0i64 } else { p }
+            } else {
+                0
+            }
+            let hu = str_to_utf16_units(s)
+            let nu = str_to_utf16_units(needle)
+            let start = pos.to_u64()
+            let ok = if start + nu.len() > hu.len() {
+                false
+            } else {
+                for j in 0u64..nu.len() {
+                    if hu[start + j] != nu[j] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        .EndsWith => {
+            let s = val_to_str(vm, a0)
+            let needle = val_to_str(vm, a1)
+            let hu = str_to_utf16_units(s)
+            let nu = str_to_utf16_units(needle)
+            let end_pos: u64 = if args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                let p = to_int_trunc_js(val_to_number(vm, a2))
+                if p < 0 { 0 } else if p.to_u64() > hu.len() { hu.len() } else { p.to_u64() }
+            } else {
+                hu.len()
+            }
+            let ok = if nu.len() > end_pos {
+                false
+            } else {
+                let start = end_pos - nu.len()
+                for j in 0u64..nu.len() {
+                    if hu[start + j] != nu[j] {
+                        break false
+                    }
+                } else {
+                    true
+                }
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        .Trim => {
+            let out = js_trim_str(val_to_str(vm, a0))
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .Split => {
+            let s = val_to_str(vm, a0)
+            let has_limit = args.len() > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS
+            let limit: u64 = if has_limit { to_uint32_js(val_to_number(vm, a2)).to_u64() } else { std.u32.MAX.to_u64() }
+            let elems: Vec<vein.abi.Val> = []
+            if limit == 0 {
+                let aid = alloc_arr(mut vm, .None, move elems)
+                frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+                return .None
+            }
+            if args.len() <= 1 || a1.bits == vein.abi.VAL_UNDEFINED_BITS {
+                elems.push(alloc_str_val(mut vm, move s))
+                let aid = alloc_arr(mut vm, .None, move elems)
+                frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+                return .None
+            }
+            let sep = val_to_str(vm, a1)
+            let hu = str_to_utf16_units(s)
+            let su = str_to_utf16_units(sep)
+            if su.len() == 0 {
+                let i: u64 = 0
+                while i < hu.len() && elems.len() < limit {
+                    let ch = utf16_units_to_usv_str(hu.view_of()[i..(i + 1)])
+                    elems.push(alloc_str_val(mut vm, move ch))
+                    i += 1
+                }
+            } else {
+                let pos: u64 = 0
+                let hl = hu.len()
+                let sl = su.len()
+                while elems.len() < limit {
+                    let found_opt: Option<u64> = .None
+                    if pos + sl <= hl {
+                        let scan = pos
+                        while scan + sl <= hl {
+                            let m = for j in 0u64..sl {
+                                if hu[scan + j] != su[j] {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if m {
+                                found_opt = .Some(scan)
+                                break
+                            }
+                            scan += 1
+                        }
+                    }
+                    if found_opt is .Some(fi) {
+                        let part = utf16_units_to_usv_str(hu.view_of()[pos..fi])
+                        elems.push(alloc_str_val(mut vm, move part))
+                        pos = fi + sl
+                    } else {
+                        let part = utf16_units_to_usv_str(hu.view_of()[pos..hl])
+                        elems.push(alloc_str_val(mut vm, move part))
+                        break
+                    }
+                }
+            }
+            let aid = alloc_arr(mut vm, .None, move elems)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+        .Repeat => {
+            let s = val_to_str(vm, a0)
+            let cnt_f = val_to_number(vm, a1)
+            if cnt_f == std.f64.INFINITY || cnt_f < 0.0 || cnt_f > 1_000_000.0 {
+                return .Some(alloc_error_val(mut vm, .RangeError, "Invalid count value for repeat"))
+            }
+            let n: u64 = if cnt_f.is_nan() { 0 } else { cnt_f.trunc().to_u64() }
+            let out = ""
+            for _ in 0u64..n {
+                out.push(s)
+            }
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .ToLower => {
+            let out = ascii_case_convert(val_to_str(vm, a0), false)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .ToUpper => {
+            let out = ascii_case_convert(val_to_str(vm, a0), true)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .ToStr => {
+            if a0.as_symbol() is .Some(_) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a string"))
+            }
+            let out = val_to_str(vm, a0)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .SymToStr => {
+            let out = val_to_str(vm, a0)
+            let sv = alloc_str_val(mut vm, move out)
+            frame_write_reg(mut vm, dst, sv)
+            .None
+        }
+        .IterStep => {
+            let s = val_to_str(vm, a0)
+            let pos = to_int_trunc_js(val_to_number(vm, a1))
+            let bytes: [u8] = s
+            if pos < 0 || pos.to_u64() >= bytes.len() {
+                frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                return .None
+            }
+            let pu = pos.to_u64()
+            let (_, step) = decode_utf8_scalar(bytes, pu)
+            let next_pos = pu + (if step == 0 { 1 } else { step })
+            let piece = std.text.from_utf8_lossy(bytes[pu..next_pos])
+            let pval = alloc_str_val(mut vm, move piece)
+            let nval = vein.abi.box_f64(next_pos.to_f64())
+            let aid = alloc_arr(mut vm, .None, move [pval, nval])
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+    }
+}
+
+priv fn exec_math_op(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirMathOp,
+    args: Vec<RegId>,
+) -> Option<vein.abi.Val> {
+    let a0 = if args.len() > 0 { frame_read_reg(vm, args[0]) } else { vein.abi.Val.undefined() }
+    let a1 = if args.len() > 1 { frame_read_reg(vm, args[1]) } else { vein.abi.Val.undefined() }
+    match op {
+        .Abs => {
+            let x = val_to_number(vm, a0)
+            let r = if x == 0.0 { 0.0 } else { x.abs() }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Floor => {
+            let x = val_to_number(vm, a0)
+            let r = if x.to_bits() == NEG_ZERO_BITS { std.f64.from_bits(NEG_ZERO_BITS) } else { x.floor() }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Ceil => {
+            let x = val_to_number(vm, a0)
+            let r = if x < 0.0 && x > -1.0 { std.f64.from_bits(NEG_ZERO_BITS) } else { x.ceil() }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Round => {
+            let x = val_to_number(vm, a0)
+            let r = if x.is_nan() || x.is_infinite() || x == 0.0 {
+                x
+            } else if x < 0.0 && x >= -0.5 {
+                std.f64.from_bits(NEG_ZERO_BITS)
+            } else {
+                (x + 0.5).floor()
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Trunc => {
+            let x = val_to_number(vm, a0)
+            let r = if x < 0.0 && x > -1.0 { std.f64.from_bits(NEG_ZERO_BITS) } else { x.trunc() }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Sqrt => {
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0).sqrt()))
+        }
+        .Sign => {
+            let x = val_to_number(vm, a0)
+            let r = if x.is_nan() || x == 0.0 { x } else if x > 0.0 { 1.0 } else { -1.0 }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r))
+        }
+        .Clz32 => {
+            let u = to_uint32_js(val_to_number(vm, a0))
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(clz32_u32(u).to_f64()))
+        }
+        .Pow => {
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(js_pow(val_to_number(vm, a0), val_to_number(vm, a1))))
+        }
+        .Imul => {
+            let u0 = to_uint32_js(val_to_number(vm, a0))
+            let u1 = to_uint32_js(val_to_number(vm, a1))
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(imul_u32(u0, u1).to_f64()))
+        }
+        .Min => {
+            let vals: Vec<vein.abi.Val> = []
+            if a0.as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems { vals.push(el) }
+            } else {
+                for r in args { vals.push(frame_read_reg(vm, r)) }
+            }
+            let acc: f64 = std.f64.INFINITY
+            for v in vals {
+                let x = val_to_number(vm, v)
+                if x.is_nan() {
+                    acc = std.f64.NAN
+                } else if !acc.is_nan() {
+                    if x < acc || (x == 0.0 && acc == 0.0 && x.to_bits() == NEG_ZERO_BITS) {
+                        acc = x
+                    }
+                }
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(acc))
+        }
+        .Max => {
+            let vals: Vec<vein.abi.Val> = []
+            if a0.as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems { vals.push(el) }
+            } else {
+                for r in args { vals.push(frame_read_reg(vm, r)) }
+            }
+            let acc: f64 = std.f64.NEG_INFINITY
+            for v in vals {
+                let x = val_to_number(vm, v)
+                if x.is_nan() {
+                    acc = std.f64.NAN
+                } else if !acc.is_nan() {
+                    if x > acc || (x == 0.0 && acc == 0.0 && acc.to_bits() == NEG_ZERO_BITS && x.to_bits() == 0) {
+                        acc = x
+                    }
+                }
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(acc))
+        }
+        .ParseInt => {
+            let s = val_to_str(vm, a0)
+            let rad_opt: Option<f64> = if args.len() > 1 && a1.bits != vein.abi.VAL_UNDEFINED_BITS {
+                .Some(val_to_number(vm, a1))
+            } else {
+                .None
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(js_parse_int(s, rad_opt)))
+        }
+        .ParseFloat => {
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(js_parse_float(val_to_str(vm, a0))))
+        }
+        .IsNaN => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(val_to_number(vm, a0).is_nan()))
+        }
+        .IsFinite => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(val_to_number(vm, a0).is_finite()))
+        }
+        .NumIsNaN => {
+            let b = a0.is_f64() && (a0.as_f64() ?? 0.0).is_nan()
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+        }
+        .NumIsFinite => {
+            let b = a0.is_f64() && (a0.as_f64() ?? 0.0).is_finite()
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+        }
+        .NumIsInteger => {
+            let b = if a0.as_f64() is .Some(f) { f.is_finite() && f.trunc() == f } else { false }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+        }
+        .NumIsSafeInteger => {
+            let b = if a0.as_f64() is .Some(f) {
+                f.is_finite() && f.trunc() == f && f.abs() <= 9_007_199_254_740_991.0
+            } else {
+                false
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+        }
+        .ToNumber => {
+            if a0.as_symbol() is .Some(_) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a number"))
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, a0)))
+        }
+        .ToBoolean => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(val_to_boolean(vm, a0)))
+        }
+    }
+    .None
+}
+
+priv fn val_to_num_checked(mut vm: MirVm, v: vein.abi.Val) -> Result<f64, vein.abi.Val> {
+    if v.as_symbol() is .Some(_) {
+        return .Err(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a number"))
+    }
+    .Ok(val_to_number(vm, v))
+}
+
+priv fn val_to_str_checked(mut vm: MirVm, v: vein.abi.Val) -> Result<str, vein.abi.Val> {
+    if v.as_symbol() is .Some(_) {
+        return .Err(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a string"))
+    }
+    .Ok(val_to_str(vm, v))
+}
+
+priv fn exec_binop_prim(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirBinOp,
+    lv: vein.abi.Val,
+    rv: vein.abi.Val,
+) -> Option<vein.abi.Val> {
+    match op {
+        .Add => {
+            if get_str_value(vm, lv) is .Some(_) || get_str_value(vm, rv) is .Some(_) {
+                let ls = match val_to_str_checked(mut vm, lv) { .Ok(s) => s, .Err(e) => return .Some(e) }
+                let rs = match val_to_str_checked(mut vm, rv) { .Ok(s) => s, .Err(e) => return .Some(e) }
+                let out = ls
+                out.push(rs)
+                let sv = alloc_str_val(mut vm, move out)
+                frame_write_reg(mut vm, dst, sv)
+            } else {
+                let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                frame_write_reg(mut vm, dst, vein.abi.box_f64(ln + rn))
+            }
+            .None
+        }
+        .Sub => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(ln - rn))
+            .None
+        }
+        .Mul => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(ln * rn))
+            .None
+        }
+        .Div => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(ln / rn))
+            .None
+        }
+        .Mod => {
+            let a = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let b = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let res = if a.is_nan() || b.is_nan() || a.is_infinite() || b == 0.0 {
+                std.f64.NAN
+            } else if b.is_infinite() {
+                a
+            } else {
+                a % b
+            }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(res))
+            .None
+        }
+        .Pow => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(js_pow(ln, rn)))
+            .None
+        }
+        .Shl => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let a = to_int32_js(ln)
+            let sh = to_uint32_js(rn) & 31
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(shl_i32(a, sh).to_f64()))
+            .None
+        }
+        .Shr => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let a = to_int32_js(ln)
+            let sh = to_uint32_js(rn) & 31
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(shr_i32(a, sh).to_f64()))
+            .None
+        }
+        .UShr => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let a = to_uint32_js(ln)
+            let sh = to_uint32_js(rn) & 31
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(ushr_u32(a, sh).to_f64()))
+            .None
+        }
+        .BitAnd => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let r = to_int32_js(ln) & to_int32_js(rn)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
+            .None
+        }
+        .BitOr => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let r = to_int32_js(ln) | to_int32_js(rn)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
+            .None
+        }
+        .BitXor => {
+            let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+            let r = to_int32_js(ln) ^ to_int32_js(rn)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
+            .None
+        }
+        .Lt => {
+            let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                cmp_str_utf16(sa, sb) is .Less
+            } else {
+                let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                ln < rn
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+            .None
+        }
+        .Le => {
+            let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                !(cmp_str_utf16(sa, sb) is .Greater)
+            } else {
+                let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                ln <= rn
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+            .None
+        }
+        .Gt => {
+            let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                cmp_str_utf16(sa, sb) is .Greater
+            } else {
+                let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                ln > rn
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+            .None
+        }
+        .Ge => {
+            let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
+                !(cmp_str_utf16(sa, sb) is .Less)
+            } else {
+                let ln = match val_to_num_checked(mut vm, lv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                let rn = match val_to_num_checked(mut vm, rv) { .Ok(n) => n, .Err(e) => return .Some(e) }
+                ln >= rn
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+            .None
+        }
+        .StrictEq => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(js_strict_eq(vm, lv, rv)))
+            .None
+        }
+        .StrictNe => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!js_strict_eq(vm, lv, rv)))
+            .None
+        }
+        .LooseEq => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(js_loose_eq(vm, lv, rv)))
+            .None
+        }
+        .LooseNe => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!js_loose_eq(vm, lv, rv)))
+            .None
+        }
+        .In => {
+            if !is_object_val(vm, rv) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot use 'in' operator on non-object"))
+            }
+            let key = prop_key_from_val(vm, lv)
+            let .Some(oid) = rv.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot use 'in' operator on non-object"))
+            }
+            let has = !(lookup_prop_chain(mut vm, oid, key) is .NotFound)
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(has))
+            .None
+        }
+        .InstanceOf => {
+            match check_instanceof(vm, lv, rv) {
+                .Ok(b) => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
+                    .None
+                }
+                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+            }
+        }
+    }
+}
+
+priv fn exec_unaryop_prim(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirUnaryOp,
+    v: vein.abi.Val,
+) -> Option<vein.abi.Val> {
+    match op {
+        .Neg => {
+            let n = match val_to_num_checked(mut vm, v) { .Ok(x) => x, .Err(e) => return .Some(e) }
+            let neg = if n.is_nan() { n } else { std.f64.from_bits(n.to_bits() ^ NEG_ZERO_BITS) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(neg))
+        }
+        .Pos => {
+            let n = match val_to_num_checked(mut vm, v) { .Ok(x) => x, .Err(e) => return .Some(e) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(n))
+        }
+        .BitNot => {
+            let n = match val_to_num_checked(mut vm, v) { .Ok(x) => x, .Err(e) => return .Some(e) }
+            let i = to_int32_js(n)
+            frame_write_reg(mut vm, dst, vein.abi.box_f64((i ^ -1i32).to_f64()))
+        }
+        .LogNot => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!val_to_boolean(vm, v))),
+        .TypeOf => {
+            let ts = js_typeof(vm, v)
+            let sv = alloc_str_val(mut vm, move ts)
+            frame_write_reg(mut vm, dst, sv)
+        }
+        .Void => frame_write_reg(mut vm, dst, vein.abi.Val.undefined()),
+    }
+    .None
+}
+
+priv fn exec_prop_get_with_key(
+    mut vm: MirVm,
+    prog: MirProgram,
+    dst: RegId,
+    target: vein.abi.Val,
+    kstr: str,
+    receiver: vein.abi.Val,
+) -> Option<vein.abi.Val> {
+    if target.bits == vein.abi.VAL_NULL_BITS || target.bits == vein.abi.VAL_UNDEFINED_BITS {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot read properties of null or undefined"))
+    }
+    let start_id_opt: Option<vein.abi.ObjId> = if target.as_obj() is .Some(oid) {
+        .Some(oid)
+    } else {
+        vm.realm_protos[0]
+    }
+    let .Some(oid) = start_id_opt else {
+        frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+        return .None
+    }
+    match lookup_prop_chain(mut vm, oid, kstr) {
+        .NotFound => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+            .None
+        }
+        .FoundData { val, .. } => {
+            frame_write_reg(mut vm, dst, val)
+            .None
+        }
+        .FoundAccessor { getter, .. } => {
+            if getter is .Some(gfn) && is_callable_val(vm, gfn) {
+                push_call_val(mut vm, prog, gfn, receiver, move [], .WriteReg { dst })
+            } else {
+                frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                .None
+            }
+        }
+    }
+}
+
+priv fn exec_prop_set_with_key(
+    mut vm: MirVm,
+    prog: MirProgram,
+    receiver: vein.abi.Val,
+    kstr: str,
+    v: vein.abi.Val,
+) -> Option<vein.abi.Val> {
+    let .Some(oid) = receiver.as_obj() else {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot set properties of non-object"))
+    }
+    match lookup_prop_chain(mut vm, oid, kstr) {
+        .FoundAccessor { setter, .. } => {
+            if setter is .Some(sfn) && is_callable_val(vm, sfn) {
+                push_call_val(mut vm, prog, sfn, receiver, move [v], .Discard)
+            } else {
+                .Some(alloc_error_val(mut vm, .TypeError, "Cannot set property with only a getter"))
+            }
+        }
+        .FoundData { writable, .. } => {
+            if !writable {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot assign to read only property"))
+            }
+            match set_own_data_prop(mut vm, oid, kstr, v) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+        .NotFound => {
+            match set_own_data_prop(mut vm, oid, kstr, v) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+    }
+}
+
+priv fn exec_prop_set_recv_with_key(
+    mut vm: MirVm,
+    prog: MirProgram,
+    dst: RegId,
+    tval: vein.abi.Val,
+    kstr: str,
+    v: vein.abi.Val,
+    recv: vein.abi.Val,
+) -> Option<vein.abi.Val> {
+    let .Some(tid) = tval.as_obj() else {
+        return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+    }
+    match lookup_prop_chain(mut vm, tid, kstr) {
+        .FoundAccessor { setter, .. } => {
+            if setter is .Some(sfn) && is_callable_val(vm, sfn) {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true))
+                push_call_val(mut vm, prog, sfn, recv, move [v], .Discard)
+            } else {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+                .None
+            }
+        }
+        .FoundData { writable, .. } => {
+            if !writable {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+                return .None
+            }
+            let .Some(rid) = recv.as_obj() else {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+                return .None
+            }
+            if get_heap_ref(vm, rid) is .Some(.Obj(roi)) && vm.objs[roi].sealed_builtin {
+                return .Some(alloc_sealed_error_val(mut vm, "Cannot write property on sealed builtin object"))
+            }
+            match set_own_data_prop(mut vm, rid, kstr, v) {
+                .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
+                .Err(msg) => {
+                    if msg.contains("sealed") {
+                        return .Some(alloc_sealed_error_val(mut vm, move msg))
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+                }
+            }
+            .None
+        }
+        .NotFound => {
+            let .Some(rid) = recv.as_obj() else {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+                return .None
+            }
+            if get_heap_ref(vm, rid) is .Some(.Obj(roi)) && vm.objs[roi].sealed_builtin {
+                return .Some(alloc_sealed_error_val(mut vm, "Cannot write property on sealed builtin object"))
+            }
+            match set_own_data_prop(mut vm, rid, kstr, v) {
+                .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
+                .Err(msg) => {
+                    if msg.contains("sealed") {
+                        return .Some(alloc_sealed_error_val(mut vm, move msg))
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+                }
+            }
+            .None
+        }
+    }
+}
+
 priv fn exec_inst(
     mut vm: MirVm,
     prog: MirProgram,
@@ -2960,6 +4763,16 @@ priv fn exec_inst(
             frame_write_reg(mut vm, dst, vein.abi.Val.tdz_uninit())
             .None
         }
+        .ConstSymbol { dst, sym_id } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: sym_id }))
+            .None
+        }
+        .CheckTdz { val } => {
+            if frame_read_reg(vm, val).bits == vein.abi.VAL_TDZ_UNINIT_BITS {
+                return .Some(alloc_error_val(mut vm, .ReferenceError, "Cannot access lexical binding before initialization"))
+            }
+            .None
+        }
         .Copy { dst, src } => {
             let v = frame_read_reg(vm, src)
             frame_write_reg(mut vm, dst, v)
@@ -2974,6 +4787,25 @@ priv fn exec_inst(
                 vein.abi.Val.undefined()
             }
             frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .LoadParamCount { dst } => {
+            let fi = vm.frames.len() - 1
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(vm.frames[fi].params.len().to_f64()))
+            .None
+        }
+        .LoadRestParams { dst, start_idx } => {
+            let fi = vm.frames.len() - 1
+            let st = start_idx.to_u64()
+            let n = vm.frames[fi].params.len()
+            let elems: Vec<vein.abi.Val> = []
+            let i = st
+            while i < n {
+                elems.push(vm.frames[fi].params[i])
+                i += 1
+            }
+            let aid = alloc_arr(mut vm, .None, move elems)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
             .None
         }
         .LoadThis { dst } => {
@@ -2995,174 +4827,59 @@ priv fn exec_inst(
         .BinOp { dst, op, lhs, rhs } => {
             let lv = frame_read_reg(vm, lhs)
             let rv = frame_read_reg(vm, rhs)
+            let l_obj = is_object_val(vm, lv)
+            let r_obj = is_object_val(vm, rv)
             match op {
                 .Add => {
-                    if get_str_value(vm, lv) is .Some(_) || get_str_value(vm, rv) is .Some(_) {
-                        let out = val_to_str(vm, lv)
-                        out.push(val_to_str(vm, rv))
-                        let sv = alloc_str_val(mut vm, move out)
-                        frame_write_reg(mut vm, dst, sv)
-                    } else {
-                        let res = val_to_number(vm, lv) + val_to_number(vm, rv)
-                        frame_write_reg(mut vm, dst, vein.abi.box_f64(res))
+                    if l_obj {
+                        push_to_prim_task(mut vm, lv, 0u8, .BinOp { dst, op, lhs_done: false, lhs_val: lv, rhs_orig: rv, rhs_hint: 0u8 })
+                        return .None
                     }
-                    .None
-                }
-                .Sub => {
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, lv) - val_to_number(vm, rv)))
-                    .None
-                }
-                .Mul => {
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, lv) * val_to_number(vm, rv)))
-                    .None
-                }
-                .Div => {
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, lv) / val_to_number(vm, rv)))
-                    .None
-                }
-                .Mod => {
-                    let a = val_to_number(vm, lv)
-                    let b = val_to_number(vm, rv)
-                    let res = if a.is_nan() || b.is_nan() || a.is_infinite() || b == 0.0 {
-                        std.f64.NAN
-                    } else if b.is_infinite() {
-                        a
-                    } else {
-                        a % b
+                    if r_obj {
+                        push_to_prim_task(mut vm, rv, 0u8, .BinOp { dst, op, lhs_done: true, lhs_val: lv, rhs_orig: rv, rhs_hint: 0u8 })
+                        return .None
                     }
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(res))
-                    .None
                 }
-                .Pow => {
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(js_pow(val_to_number(vm, lv), val_to_number(vm, rv))))
-                    .None
-                }
-                .Shl => {
-                    let a = to_int32_js(val_to_number(vm, lv))
-                    let sh = to_uint32_js(val_to_number(vm, rv)) & 31
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(shl_i32(a, sh).to_f64()))
-                    .None
-                }
-                .Shr => {
-                    let a = to_int32_js(val_to_number(vm, lv))
-                    let sh = to_uint32_js(val_to_number(vm, rv)) & 31
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(shr_i32(a, sh).to_f64()))
-                    .None
-                }
-                .UShr => {
-                    let a = to_uint32_js(val_to_number(vm, lv))
-                    let sh = to_uint32_js(val_to_number(vm, rv)) & 31
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(ushr_u32(a, sh).to_f64()))
-                    .None
-                }
-                .BitAnd => {
-                    let r = to_int32_js(val_to_number(vm, lv)) & to_int32_js(val_to_number(vm, rv))
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
-                    .None
-                }
-                .BitOr => {
-                    let r = to_int32_js(val_to_number(vm, lv)) | to_int32_js(val_to_number(vm, rv))
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
-                    .None
-                }
-                .BitXor => {
-                    let r = to_int32_js(val_to_number(vm, lv)) ^ to_int32_js(val_to_number(vm, rv))
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64(r.to_f64()))
-                    .None
-                }
-                .Lt => {
-                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
-                        cmp_str_utf16(sa, sb) is .Less
-                    } else {
-                        val_to_number(vm, lv) < val_to_number(vm, rv)
+                .Sub | .Mul | .Div | .Mod | .Pow | .Shl | .Shr | .UShr | .BitAnd | .BitOr | .BitXor | .Lt | .Le | .Gt | .Ge => {
+                    if l_obj {
+                        push_to_prim_task(mut vm, lv, 1u8, .BinOp { dst, op, lhs_done: false, lhs_val: lv, rhs_orig: rv, rhs_hint: 1u8 })
+                        return .None
                     }
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
-                    .None
-                }
-                .Le => {
-                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
-                        !(cmp_str_utf16(sa, sb) is .Greater)
-                    } else {
-                        val_to_number(vm, lv) <= val_to_number(vm, rv)
+                    if r_obj {
+                        push_to_prim_task(mut vm, rv, 1u8, .BinOp { dst, op, lhs_done: true, lhs_val: lv, rhs_orig: rv, rhs_hint: 1u8 })
+                        return .None
                     }
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
-                    .None
                 }
-                .Gt => {
-                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
-                        cmp_str_utf16(sa, sb) is .Greater
-                    } else {
-                        val_to_number(vm, lv) > val_to_number(vm, rv)
+                .LooseEq | .LooseNe => {
+                    if l_obj && !r_obj && rv.bits != vein.abi.VAL_NULL_BITS && rv.bits != vein.abi.VAL_UNDEFINED_BITS {
+                        push_to_prim_task(mut vm, lv, 0u8, .BinOp { dst, op, lhs_done: false, lhs_val: lv, rhs_orig: rv, rhs_hint: 255u8 })
+                        return .None
                     }
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
-                    .None
-                }
-                .Ge => {
-                    let b = if get_str_value(vm, lv) is .Some(sa) && get_str_value(vm, rv) is .Some(sb) {
-                        !(cmp_str_utf16(sa, sb) is .Less)
-                    } else {
-                        val_to_number(vm, lv) >= val_to_number(vm, rv)
+                    if !l_obj && r_obj && lv.bits != vein.abi.VAL_NULL_BITS && lv.bits != vein.abi.VAL_UNDEFINED_BITS {
+                        push_to_prim_task(mut vm, rv, 0u8, .BinOp { dst, op, lhs_done: true, lhs_val: lv, rhs_orig: rv, rhs_hint: 0u8 })
+                        return .None
                     }
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
-                    .None
-                }
-                .StrictEq => {
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(js_strict_eq(vm, lv, rv)))
-                    .None
-                }
-                .StrictNe => {
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!js_strict_eq(vm, lv, rv)))
-                    .None
-                }
-                .LooseEq => {
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(js_loose_eq(vm, lv, rv)))
-                    .None
-                }
-                .LooseNe => {
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!js_loose_eq(vm, lv, rv)))
-                    .None
                 }
                 .In => {
                     if !is_object_val(vm, rv) {
                         return .Some(alloc_error_val(mut vm, .TypeError, "Cannot use 'in' operator on non-object"))
                     }
-                    let key = val_to_str(vm, lv)
-                    let .Some(oid) = rv.as_obj() else {
-                        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot use 'in' operator on non-object"))
-                    }
-                    let has = !(lookup_prop_chain(mut vm, oid, key) is .NotFound)
-                    frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(has))
-                    .None
-                }
-                .InstanceOf => {
-                    match check_instanceof(vm, lv, rv) {
-                        .Ok(b) => {
-                            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
-                            .None
-                        }
-                        .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                    if l_obj {
+                        push_to_prim_task(mut vm, lv, 2u8, .BinOp { dst, op, lhs_done: false, lhs_val: lv, rhs_orig: rv, rhs_hint: 255u8 })
+                        return .None
                     }
                 }
+                _ => {}
             }
+            exec_binop_prim(mut vm, dst, op, lv, rv)
         }
         .UnaryOp { dst, op, src } => {
             let v = frame_read_reg(vm, src)
-            match op {
-                .Neg => frame_write_reg(mut vm, dst, vein.abi.box_f64(0.0 - val_to_number(vm, v))),
-                .Pos => frame_write_reg(mut vm, dst, vein.abi.box_f64(val_to_number(vm, v))),
-                .BitNot => {
-                    let i = to_int32_js(val_to_number(vm, v))
-                    frame_write_reg(mut vm, dst, vein.abi.box_f64((i ^ -1i32).to_f64()))
-                }
-                .LogNot => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(!val_to_boolean(vm, v))),
-                .TypeOf => {
-                    let ts = js_typeof(vm, v)
-                    let sv = alloc_str_val(mut vm, move ts)
-                    frame_write_reg(mut vm, dst, sv)
-                }
-                .Void => frame_write_reg(mut vm, dst, vein.abi.Val.undefined()),
+            if (op == .Neg || op == .Pos || op == .BitNot) && is_object_val(vm, v) {
+                push_to_prim_task(mut vm, v, 1u8, .UnaryOp { dst, op })
+                return .None
             }
-            .None
+            exec_unaryop_prim(mut vm, dst, op, v)
         }
         .MakeEnv { dst, parent, slot_count } => {
             let p_id: Option<vein.abi.ObjId> = if parent is .Some(pr) {
@@ -3304,94 +5021,110 @@ priv fn exec_inst(
         .GetProp { dst, obj, key } => {
             let receiver = frame_read_reg(vm, obj)
             let kval = frame_read_reg(vm, key)
-            let kstr = val_to_str(vm, kval)
-            if receiver.bits == vein.abi.VAL_NULL_BITS || receiver.bits == vein.abi.VAL_UNDEFINED_BITS {
-                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot read properties of null or undefined"))
-            }
-            let .Some(oid) = receiver.as_obj() else {
-                frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropGet { dst, target: receiver, receiver })
                 return .None
             }
-            match lookup_prop_chain(mut vm, oid, kstr) {
-                .NotFound => {
-                    frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
-                    .None
-                }
-                .FoundData { val, .. } => {
-                    frame_write_reg(mut vm, dst, val)
-                    .None
-                }
-                .FoundAccessor { getter, .. } => {
-                    if getter is .Some(gfn) && is_callable_val(vm, gfn) {
-                        push_call_val(mut vm, prog, gfn, receiver, move [], .WriteReg { dst })
-                    } else {
-                        frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
-                        .None
-                    }
-                }
-            }
+            exec_prop_get_with_key(mut vm, prog, dst, receiver, prop_key_from_val(vm, kval), receiver)
         }
         .SetProp { obj, key, val } => {
             let receiver = frame_read_reg(vm, obj)
             let kval = frame_read_reg(vm, key)
             let v = frame_read_reg(vm, val)
-            let kstr = val_to_str(vm, kval)
-            let .Some(oid) = receiver.as_obj() else {
-                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot set properties of non-object"))
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropSet { target: receiver, val: v })
+                return .None
             }
-            match lookup_prop_chain(mut vm, oid, kstr) {
-                .FoundAccessor { setter, .. } => {
-                    if setter is .Some(sfn) && is_callable_val(vm, sfn) {
-                        push_call_val(mut vm, prog, sfn, receiver, move [v], .Discard)
-                    } else {
-                        .Some(alloc_error_val(mut vm, .TypeError, "Cannot set property with only a getter"))
-                    }
-                }
-                .FoundData { writable, .. } => {
-                    if !writable {
-                        return .Some(alloc_error_val(mut vm, .TypeError, "Cannot assign to read only property"))
-                    }
-                    match set_own_data_prop(mut vm, oid, kstr, v) {
-                        .Ok(()) => .None,
-                        .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
-                    }
-                }
-                .NotFound => {
-                    match set_own_data_prop(mut vm, oid, kstr, v) {
-                        .Ok(()) => .None,
-                        .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
-                    }
-                }
+            exec_prop_set_with_key(mut vm, prog, receiver, prop_key_from_val(vm, kval), v)
+        }
+        .GetPropReceiver { dst, target, key, receiver } => {
+            let tval = frame_read_reg(vm, target)
+            let kval = frame_read_reg(vm, key)
+            let recv = frame_read_reg(vm, receiver)
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropGet { dst, target: tval, receiver: recv })
+                return .None
             }
+            exec_prop_get_with_key(mut vm, prog, dst, tval, prop_key_from_val(vm, kval), recv)
+        }
+        .SetPropReceiver { dst, target, key, val, receiver } => {
+            let tval = frame_read_reg(vm, target)
+            let kval = frame_read_reg(vm, key)
+            let v = frame_read_reg(vm, val)
+            let recv = frame_read_reg(vm, receiver)
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropSetRecv { dst, target: tval, val: v, receiver: recv })
+                return .None
+            }
+            exec_prop_set_recv_with_key(mut vm, prog, dst, tval, prop_key_from_val(vm, kval), v, recv)
         }
         .DefineDataProp { obj, key, val, writable, allow_sealed_setup } => {
             let target = frame_read_reg(vm, obj)
-            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let kval = frame_read_reg(vm, key)
             let v = frame_read_reg(vm, val)
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropDefineData { target, val: v, writable, allow_sealed_setup })
+                return .None
+            }
+            let kstr = prop_key_from_val(vm, kval)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
             match define_own_prop_inner(mut vm, oid, kstr, .Data { val: v, writable }, allow_sealed_setup) {
                 .Ok(()) => .None,
-                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
         .DefineAccessor { obj, key, getter, setter, allow_sealed_setup } => {
             let target = frame_read_reg(vm, obj)
-            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let kval = frame_read_reg(vm, key)
             let gv: Option<vein.abi.Val> = if getter is .Some(gr) { .Some(frame_read_reg(vm, gr)) } else { .None }
             let sv: Option<vein.abi.Val> = if setter is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropDefineAccessor { target, getter: gv, setter: sv, allow_sealed_setup })
+                return .None
+            }
+            let kstr = prop_key_from_val(vm, kval)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
             match define_own_prop_inner(mut vm, oid, kstr, .Accessor { getter: gv, setter: sv }, allow_sealed_setup) {
                 .Ok(()) => .None,
-                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
+        .DefinePropDesc { obj, key, val, getter, setter, is_accessor, writable, configurable } => {
+            let target = frame_read_reg(vm, obj)
+            let kval = frame_read_reg(vm, key)
+            let v = frame_read_reg(vm, val)
+            let gv: Option<vein.abi.Val> = if getter is .Some(gr) { .Some(frame_read_reg(vm, gr)) } else { .None }
+            let sv: Option<vein.abi.Val> = if setter is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropDefineDesc { target, val: v, getter: gv, setter: sv, is_accessor, writable, configurable })
+                return .None
+            }
+            let kstr = prop_key_from_val(vm, kval)
+            let .Some(oid) = target.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
+            }
+            let prop_v = if is_accessor {
+                VmProp.Accessor { getter: gv, setter: sv }
+            } else {
+                VmProp.Data { val: v, writable: writable == 1 }
+            }
+            match define_own_prop_desc_inner(mut vm, oid, kstr, prop_v, false, writable, configurable) {
+                .Ok(()) => .None,
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
         .DeleteProp { dst, obj, key } => {
             let target = frame_read_reg(vm, obj)
-            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let kval = frame_read_reg(vm, key)
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropDelete { dst, target })
+                return .None
+            }
+            let kstr = prop_key_from_val(vm, kval)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot delete property on non-object"))
             }
@@ -3400,7 +5133,7 @@ priv fn exec_inst(
                     frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
                     .None
                 }
-                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
         .SetPrototypeOf { obj, proto } => {
@@ -3416,18 +5149,87 @@ priv fn exec_inst(
             }
             match set_object_proto(mut vm, oid, new_proto) {
                 .Ok(()) => .None,
-                .Err(msg) => .Some(alloc_error_val(mut vm, .TypeError, move msg)),
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
+        }
+        .GetPrototypeOf { dst, obj } => {
+            let target = frame_read_reg(vm, obj)
+            if target.bits == vein.abi.VAL_NULL_BITS || target.bits == vein.abi.VAL_UNDEFINED_BITS {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert undefined or null to object"))
+            }
+            let p_opt: Option<vein.abi.ObjId> = if target.as_obj() is .Some(oid) {
+                get_obj_proto(vm, oid)
+            } else {
+                .None
+            }
+            let out = if p_opt is .Some(pid) { vein.abi.Val.from_obj(pid) } else { vein.abi.Val.null() }
+            frame_write_reg(mut vm, dst, out)
+            .None
         }
         .HasOwn { dst, obj, key } => {
             let target = frame_read_reg(vm, obj)
-            let kstr = val_to_str(vm, frame_read_reg(vm, key))
+            let kval = frame_read_reg(vm, key)
+            if is_object_val(vm, kval) {
+                push_to_prim_task(mut vm, kval, 2u8, .PropHasOwn { dst, target })
+                return .None
+            }
+            let kstr = prop_key_from_val(vm, kval)
             let res = if target.as_obj() is .Some(oid) {
                 obj_has_own(vm, oid, kstr)
             } else {
                 false
             }
             frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(res))
+            .None
+        }
+        .OwnKeys { dst, obj } => {
+            let target = frame_read_reg(vm, obj)
+            if target.bits == vein.abi.VAL_NULL_BITS || target.bits == vein.abi.VAL_UNDEFINED_BITS {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert undefined or null to object"))
+            }
+            let elems: Vec<vein.abi.Val> = []
+            if target.as_obj() is .Some(oid) {
+                let ks = obj_own_enumerable_keys(vm, oid)
+                for k in ks {
+                    elems.push(alloc_str_val(mut vm, k.clone()))
+                }
+            }
+            let aid = alloc_arr(mut vm, .None, move elems)
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+        .IsArray { dst, val } => {
+            let v = frame_read_reg(vm, val)
+            let res = if v.as_obj() is .Some(id) {
+                get_heap_ref(vm, id) is .Some(.Arr(_))
+            } else {
+                false
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(res))
+            .None
+        }
+        .IsObject { dst, val } => {
+            let v = frame_read_reg(vm, val)
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(is_object_val(vm, v)))
+            .None
+        }
+        .IsCallable { dst, val } => {
+            let v = frame_read_reg(vm, val)
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(is_callable_val(vm, v)))
+            .None
+        }
+        .SetRealmProto { kind, proto } => {
+            let pval = frame_read_reg(vm, proto)
+            vm.realm_protos[realm_proto_idx(kind)] = pval.as_obj()
+            .None
+        }
+        .GetRealmProto { dst, kind } => {
+            let out = if vm.realm_protos[realm_proto_idx(kind)] is .Some(pid) {
+                vein.abi.Val.from_obj(pid)
+            } else {
+                vein.abi.Val.null()
+            }
+            frame_write_reg(mut vm, dst, out)
             .None
         }
         .NewArray { dst, elems } => {
@@ -3465,6 +5267,20 @@ priv fn exec_inst(
             frame_write_reg(mut vm, dst, out)
             .None
         }
+        .ArrayGetRaw { dst, arr, idx } => {
+            let i_f = val_to_number(vm, frame_read_reg(vm, idx))
+            let out = vein.abi.Val.array_hole()
+            if i_f >= 0.0 && i_f.trunc() == i_f {
+                let ii = i_f.to_u64()
+                if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                    if ii < vm.arrs[ai].elems.len() {
+                        out = vm.arrs[ai].elems[ii]
+                    }
+                }
+            }
+            frame_write_reg(mut vm, dst, out)
+            .None
+        }
         .ArraySet { arr, idx, val } => {
             let i_f = val_to_number(vm, frame_read_reg(vm, idx))
             let v = frame_read_reg(vm, val)
@@ -3490,12 +5306,36 @@ priv fn exec_inst(
             frame_write_reg(mut vm, dst, vein.abi.box_f64(len.to_f64()))
             .None
         }
+        .ArraySetLen { arr, new_len } => {
+            let nl = to_uint32_js(val_to_number(vm, frame_read_reg(vm, new_len))).to_u64()
+            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                if nl < vm.arrs[ai].elems.len() {
+                    vm.arrs[ai].elems.truncate(nl)
+                } else {
+                    while vm.arrs[ai].elems.len() < nl {
+                        vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
+                    }
+                }
+            }
+            .None
+        }
         .Call { dst, callee, this_arg, args } => {
             let cval = frame_read_reg(vm, callee)
             let tval = frame_read_reg(vm, this_arg)
             let avals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(args.len())
             for r in args {
                 avals.push(frame_read_reg(vm, r))
+            }
+            push_call_val(mut vm, prog, cval, tval, move avals, .WriteReg { dst })
+        }
+        .CallSpread { dst, callee, this_arg, args_arr } => {
+            let cval = frame_read_reg(vm, callee)
+            let tval = frame_read_reg(vm, this_arg)
+            let avals: Vec<vein.abi.Val> = []
+            if frame_read_reg(vm, args_arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems {
+                    avals.push(if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el })
+                }
             }
             push_call_val(mut vm, prog, cval, tval, move avals, .WriteReg { dst })
         }
@@ -3537,15 +5377,57 @@ priv fn exec_inst(
                 .ConstructFinish { dst, allocated_this: this_id, mark_init_done: class_id is .Some(_) },
             )
         }
+        .ConstructSpread { dst, ctor, class_id, proto, args_arr } => {
+            let cval = frame_read_reg(vm, ctor)
+            let proto_id: Option<vein.abi.ObjId> = if proto is .Some(pr) {
+                frame_read_reg(vm, pr).as_obj()
+            } else {
+                .None
+            }
+            let avals: Vec<vein.abi.Val> = []
+            if frame_read_reg(vm, args_arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems {
+                    avals.push(if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el })
+                }
+            }
+            let this_id = if class_id is .Some(cid) {
+                let ci = cid.raw.to_u64()
+                let names: Vec<str> = []
+                let sealed = false
+                if ci < prog.classes.len() {
+                    sealed = prog.classes[ci].sealed
+                    for sid in prog.classes[ci].slot_names {
+                        names.push(prog.strings[sid.raw.to_u64()].clone())
+                    }
+                }
+                let slots: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(names.len())
+                for _ in 0u64..names.len() {
+                    slots.push(vein.abi.Val.tdz_uninit())
+                }
+                alloc_class_obj(mut vm, proto_id, cid, sealed, move names, move slots)
+            } else {
+                alloc_plain_obj(mut vm, proto_id, false)
+            }
+            push_call_val(
+                mut vm,
+                prog,
+                cval,
+                vein.abi.Val.from_obj(this_id),
+                move avals,
+                .ConstructFinish { dst, allocated_this: this_id, mark_init_done: class_id is .Some(_) },
+            )
+        }
         .ConstructWithThis { dst, ctor, this_obj, args } => {
             let cval = frame_read_reg(vm, ctor)
             let tval = frame_read_reg(vm, this_obj)
-            let .Some(this_id) = tval.as_obj() else {
-                return .Some(alloc_error_val(mut vm, .TypeError, "ConstructWithThis requires object this"))
-            }
             let avals: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(args.len())
             for r in args {
                 avals.push(frame_read_reg(vm, r))
+            }
+            let ret_act = if tval.as_obj() is .Some(this_id) {
+                FrameReturnAction.ConstructFinish { dst, allocated_this: this_id, mark_init_done: false }
+            } else {
+                FrameReturnAction.WriteReg { dst }
             }
             push_call_val(
                 mut vm,
@@ -3553,7 +5435,30 @@ priv fn exec_inst(
                 cval,
                 tval,
                 move avals,
-                .ConstructFinish { dst, allocated_this: this_id, mark_init_done: false },
+                ret_act,
+            )
+        }
+        .ConstructWithThisSpread { dst, ctor, this_obj, args_arr } => {
+            let cval = frame_read_reg(vm, ctor)
+            let tval = frame_read_reg(vm, this_obj)
+            let avals: Vec<vein.abi.Val> = []
+            if frame_read_reg(vm, args_arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems {
+                    avals.push(if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el })
+                }
+            }
+            let ret_act = if tval.as_obj() is .Some(this_id) {
+                FrameReturnAction.ConstructFinish { dst, allocated_this: this_id, mark_init_done: false }
+            } else {
+                FrameReturnAction.WriteReg { dst }
+            }
+            push_call_val(
+                mut vm,
+                prog,
+                cval,
+                tval,
+                move avals,
+                ret_act,
             )
         }
         .EsmGetBinding { dst, mod_id, slot } => {
@@ -3715,6 +5620,35 @@ priv fn exec_inst(
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(pid))
             .None
         }
+        .PromiseResolveExisting { promise, val } => {
+            let pval = frame_read_reg(vm, promise)
+            let v = frame_read_reg(vm, val)
+            if pval.as_obj() is .Some(pid) {
+                return resolve_promise_with_val(mut vm, prog, pid, v, .None)
+            }
+            .None
+        }
+        .PromiseRejectExisting { promise, reason } => {
+            let pval = frame_read_reg(vm, promise)
+            let r = frame_read_reg(vm, reason)
+            if pval.as_obj() is .Some(pid) {
+                settle_promise_reject(mut vm, pid, r)
+            }
+            .None
+        }
+        .PromiseMakeResolvers { dst_resolve, dst_reject, promise } => {
+            let pval = frame_read_reg(vm, promise)
+            let .Some(pid) = pval.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "PromiseMakeResolvers requires a Promise"))
+            }
+            let guard_id = vm.resolve_guards.len()
+            vm.resolve_guards.push(false)
+            let res_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseResolveCb { promise_id: pid, guard_id }))
+            let rej_fn = vein.abi.Val.from_obj(alloc_builtin_fn(mut vm, .PromiseRejectCb { promise_id: pid, guard_id }))
+            frame_write_reg(mut vm, dst_resolve, res_fn)
+            frame_write_reg(mut vm, dst_reject, rej_fn)
+            .None
+        }
         .PromiseThen { dst, promise, on_fulfilled, on_rejected } => {
             let pval = frame_read_reg(vm, promise)
             let of_val: Option<vein.abi.Val> = if on_fulfilled is .Some(r) { .Some(frame_read_reg(vm, r)) } else { .None }
@@ -3774,7 +5708,6 @@ priv fn exec_inst(
                                 stack: [ReviveStep.Enter {
                                     holder: root_holder,
                                     key: "",
-                                    val: parsed,
                                     is_arr: false,
                                     arr_idx: 0,
                                 }],
@@ -3850,14 +5783,49 @@ priv fn exec_inst(
             vm.tasks.push(.Stringify(si))
             .None
         }
+        .StrOp { dst, op, args } => {
+            if op == .ToStr && args.len() > 0 {
+                let a0 = frame_read_reg(vm, args[0])
+                if is_object_val(vm, a0) {
+                    push_to_prim_task(mut vm, a0, 2u8, .ToStr { dst })
+                    return .None
+                }
+            }
+            exec_str_op(mut vm, dst, op, args)
+        }
+        .MathOp { dst, op, args } => {
+            if op == .ToNumber && args.len() > 0 {
+                let a0 = frame_read_reg(vm, args[0])
+                if is_object_val(vm, a0) {
+                    push_to_prim_task(mut vm, a0, 1u8, .ToNumber { dst })
+                    return .None
+                }
+            }
+            exec_math_op(mut vm, dst, op, args)
+        }
+        .SymbolNew { dst, .. } => {
+            let id = vm.next_symbol_id
+            vm.next_symbol_id = id + 1
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: id }))
+            .None
+        }
         .MakeError { dst, kind, msg } => {
-            let mstr = val_to_str(vm, frame_read_reg(vm, msg))
+            let mval = frame_read_reg(vm, msg)
+            let mstr = if mval.bits == vein.abi.VAL_UNDEFINED_BITS { "" } else { val_to_str(vm, mval) }
             let ev = alloc_error_val(mut vm, kind, move mstr)
             frame_write_reg(mut vm, dst, ev)
             .None
         }
         .Log { val } => {
             vm.logs.push(frame_read_reg(vm, val))
+            .None
+        }
+        .LogArgs { args_arr } => {
+            if frame_read_reg(vm, args_arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                for el in vm.arrs[ai].elems {
+                    vm.logs.push(if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el })
+                }
+            }
             .None
         }
         .PushLabel { label, break_block, continue_block } => {
@@ -3999,6 +5967,7 @@ priv fn top_task_target_depth(vm: MirVm) -> u64 {
         .Revive(ri) => vm.revive_tasks[ri].target_call_depth,
         .PromiseThen(pi) => vm.promise_tasks[pi].target_call_depth,
         .IterClose(ii) => vm.iter_tasks[ii].target_call_depth,
+        .ToPrimitive(tpi) => vm.to_prim_tasks[tpi].target_call_depth,
     }
 }
 
@@ -4080,11 +6049,19 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
                             vm.frames[cfi].ip = cip + 1
                             let cinst = prog.functions[cfn].blocks[cblk].insts[cip]
                             if exec_inst(mut vm, prog, cinst) is .Some(ev) {
-                                let _ = unwind_completion(mut vm, prog, .Throw, ev)
+                                if unwind_completion(mut vm, prog, .Throw, ev) is .Some(uout) {
+                                    if uout is .UncaughtThrow(_) {
+                                        return uout
+                                    }
+                                }
                             }
                         } else {
                             let cterm = prog.functions[cfn].blocks[cblk].term
-                            let _ = exec_term(mut vm, prog, cterm)
+                            if exec_term(mut vm, prog, cterm) is .Some(uout) {
+                                if uout is .UncaughtThrow(_) {
+                                    return uout
+                                }
+                            }
                         }
                     }
                     return saved_ok
@@ -4288,8 +6265,9 @@ pub fn format_l2_observation(vm: MirVm, outcome: VmRunOutcome) -> str {
     let out = "{"
     match outcome {
         .Ok(v) => {
+            let out_v = if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { vein.abi.Val.undefined() } else { v }
             out.push("\"status\":\"ok\",\"value\":")
-            format_l2_val_into(vm, v, mut seen, mut out)
+            format_l2_val_into(vm, out_v, mut seen, mut out)
         }
         .UncaughtThrow(ev) => {
             let err_kind = "UserThrow"
