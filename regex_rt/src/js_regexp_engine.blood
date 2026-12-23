@@ -1,0 +1,1659 @@
+namespace vein.rt
+
+/// Per-attempt backtracking step budget matching `pkg/regex` (`10_000_000`).
+pub const JS_VM_STEP_BUDGET: u64 = 10_000_000
+
+/// Per-attempt executed instruction budget matching `pkg/regex` (`33_554_432`).
+pub const JS_VM_INSN_BUDGET: u64 = 33_554_432
+
+/// Maximum undo trail records per backtracking attempt (`2_097_152`).
+pub const JS_VM_MAX_TRAIL: u64 = 2_097_152
+
+priv const JS_VM_SEARCH_STEP_BASE: u64 = 40_000_000
+priv const JS_VM_SEARCH_INSN_BASE: u64 = 134_217_728
+priv const JS_VM_SEARCH_PER_BYTE: u64 = 64
+priv const JS_VM_MAX_LOOK_DEPTH: u64 = MAX_REGEXP_NESTING
+priv const UNSET_POS: u64 = std.u64.MAX
+
+priv const VM_OP_MATCH: u8 = 0
+priv const VM_OP_FAIL: u8 = 1
+priv const VM_OP_CHAR: u8 = 2
+priv const VM_OP_DOT: u8 = 3
+priv const VM_OP_SET: u8 = 4
+priv const VM_OP_ANCHOR_START: u8 = 5
+priv const VM_OP_ANCHOR_END: u8 = 6
+priv const VM_OP_WORD_BOUND: u8 = 7
+priv const VM_OP_JUMP: u8 = 8
+priv const VM_OP_SPLIT: u8 = 9
+priv const VM_OP_CAP_OPEN: u8 = 10
+priv const VM_OP_CAP_CLOSE: u8 = 11
+priv const VM_OP_BACKREF: u8 = 12
+priv const VM_OP_NAMED_BACKREF: u8 = 13
+priv const VM_OP_LOOP_INIT: u8 = 14
+priv const VM_OP_LOOP_BRANCH: u8 = 15
+priv const VM_OP_LOOP_STEP_BEGIN: u8 = 16
+priv const VM_OP_LOOP_STEP_END: u8 = 17
+priv const VM_OP_LOOK: u8 = 18
+
+priv const VM_FLAG_BACKWARD: u8 = 1
+priv const VM_FLAG_ICASE: u8 = 2
+priv const VM_FLAG_DOTALL: u8 = 2
+priv const VM_FLAG_MULTILINE: u8 = 2
+priv const VM_FLAG_NEGATE: u8 = 1
+priv const VM_FLAG_UNBOUNDED: u8 = 1
+priv const VM_FLAG_GREEDY: u8 = 2
+
+/// Flat 16-byte `@repr(C)` bytecode instruction for the bounded-step JS `/u` backtracking VM.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct JsVmOp {
+    pub op: u8
+    pub flags: u8
+    pub a: u16
+    pub b: u32
+    pub c: u32
+    pub d: u32
+}
+
+/// Flat `@repr(C)` descriptor of a compiled character class indexing into `JsVmProg.ranges`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct JsVmSetDesc {
+    pub ascii_lo: u64
+    pub ascii_hi: u64
+    pub range_start: u32
+    pub range_len: u32
+}
+
+/// Flat `@repr(C)` Unicode simple case-folding entry sorted by `plain`.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct JsFoldEntry {
+    pub plain: u32
+    pub folded: u32
+}
+
+/// Compiled pure-Blood bytecode program for JS `/u` patterns requiring backreferences,
+/// lookarounds, multiline JS line terminators, JS word boundaries, or loop-reset captures.
+pub struct JsVmProg {
+    pub ops: Vec<JsVmOp>
+    pub sets: Vec<JsVmSetDesc>
+    pub ranges: Vec<JsCharRange>
+    pub named_ref_groups: Vec<u32>
+    pub folds: Vec<JsFoldEntry>
+    pub num_captures: u32
+    pub num_loops: u32
+    pub flags: u32
+}
+
+@derive(Copy)
+priv struct JsVmChoice {
+    pub pc: u32
+    pub pos: u64
+    pub trail_len: u32
+}
+
+@derive(Copy)
+priv struct JsVmTrail {
+    pub kind: u8
+    pub pad: u8
+    pub slot: u16
+    pub prev: u64
+}
+
+priv const TRAIL_CAP: u8 = 0
+priv const TRAIL_OPEN_CAP: u8 = 1
+priv const TRAIL_LOOP_COUNT: u8 = 2
+priv const TRAIL_LOOP_POS: u8 = 3
+
+@derive(Copy)
+priv struct JsVmLookFrame {
+    pub next_pc: u32
+    pub saved_pos: u64
+    pub choice_base: u64
+    pub trail_mark: u64
+    pub negative: bool
+}
+
+/// Reusable scratch buffers for zero-reallocation warm `JsVmProg` execution.
+pub struct JsVmScratch {
+    pub caps: Vec<u64>
+    pub open_caps: Vec<u64>
+    pub loop_counts: Vec<u32>
+    pub loop_pos: Vec<u64>
+    pub choices: Vec<JsVmChoice>
+    pub trail: Vec<JsVmTrail>
+    pub look_stack: Vec<JsVmLookFrame>
+    pub steps: u64
+    pub insns: u64
+    pub total_steps: u64
+    pub total_insns: u64
+    pub step_ceiling: u64
+    pub insn_ceiling: u64
+}
+
+/// UTF-16 code unit half-open match span (`start_u16..end_u16`), or `matched == false` for unmatched groups.
+@derive(Copy, Eq, Show)
+pub struct JsCaptureSpanU16 {
+    pub matched: bool
+    pub start_u16: u32
+    pub end_u16: u32
+}
+
+/// Outcome of a single-step `RegExp` execution at a UTF-16 `lastIndex`.
+pub enum JsExecResult {
+    Match { groups: Vec<JsCaptureSpanU16> }
+    NoMatch
+    BudgetExceeded
+}
+
+/// Compiled JS `/u` regular expression owning its selected backend, metadata, and named groups.
+pub struct CompiledRegExp {
+    pub flags: u32
+    pub num_captures: u32
+    pub named_groups: Vec<JsNamedGroup>
+    pub rewritten: str
+    pub uses_pike: bool
+    pub pike: Option<regex.Pike>
+    pub pike_work: Option<regex.PikeWork>
+    pub vm_prog: Option<JsVmProg>
+    pub vm_scratch: Option<JsVmScratch>
+}
+
+/// Persistent Blood-owned compiled-RegExp table with 1-based handle IDs and freed-slot reuse.
+pub struct RegExpTable {
+    pub slots: Vec<Option<CompiledRegExp>>
+    pub free_slots: Vec<u32>
+}
+
+/// Creates an empty persistent `RegExpTable`.
+pub fn RegExpTable.new() -> RegExpTable {
+    RegExpTable {
+        slots: [],
+        free_slots: [],
+    }
+}
+
+priv fn vm_scratch_new(num_captures: u32, num_loops: u32) -> JsVmScratch {
+    let cap_slots = (num_captures.to_u64() + 1) * 2
+    let open_slots = num_captures.to_u64() + 1
+    let loops = num_loops.to_u64()
+    JsVmScratch {
+        caps: Vec.filled<u64>(cap_slots, UNSET_POS),
+        open_caps: Vec.filled<u64>(open_slots, UNSET_POS),
+        loop_counts: Vec.filled<u32>(loops, 0),
+        loop_pos: Vec.filled<u64>(loops, 0),
+        choices: [],
+        trail: [],
+        look_stack: [],
+        steps: 0,
+        insns: 0,
+        total_steps: 0,
+        total_insns: 0,
+        step_ceiling: JS_VM_SEARCH_STEP_BASE,
+        insn_ceiling: JS_VM_SEARCH_INSN_BASE,
+    }
+}
+
+priv fn build_sorted_folds() -> Vec<JsFoldEntry> {
+    let raw = regex.ucd.simple_folds()
+    let out: Vec<JsFoldEntry> = Vec.with_capacity<JsFoldEntry>(raw.len())
+    for i in 0u64..raw.len() {
+        let f = raw.get(i)
+        out.push(JsFoldEntry {
+            plain: f.plain.to_u32(),
+            folded: f.folded.to_u32(),
+        })
+    }
+    let n = out.len()
+    let gap = n >> 1
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = out[i]
+            let j = i
+            while j >= gap && out[j - gap].plain > tmp.plain {
+                out[j] = out[j - gap]
+                j -= gap
+            }
+            out[j] = tmp
+        }
+        gap >>= 1
+    }
+    out
+}
+
+/// Canonicalizes scalar `cp` under ECMA-262 `/iu` simple case folding.
+pub fn js_fold_scalar(folds: [JsFoldEntry], cp: u32) -> u32 {
+    if cp < 128 {
+        if cp >= 0x41 && cp <= 0x5a {
+            return cp + 32
+        }
+        return cp
+    }
+    let lo: u64 = 0
+    let hi: u64 = folds.len()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let e = folds[mid]
+        if cp < e.plain {
+            hi = mid
+        } else if cp > e.plain {
+            lo = mid + 1
+        } else {
+            return e.folded
+        }
+    }
+    cp
+}
+
+@derive(Copy)
+priv enum CompileTask {
+    EmitNode { id: u32, backward: bool }
+    PatchJump { op_idx: u32 }
+    EmitOp { op: JsVmOp }
+    EmitAltEndJump
+    AltArm {
+        start: u32
+        len: u32
+        idx: u32
+        backward: bool
+        end_jumps_base: u32
+    }
+    AltFinish { end_jumps_base: u32 }
+    QuantBegin {
+        child: u32
+        min: u32
+        max: u32
+        unbounded: bool
+        greedy: bool
+        cap_lo: u32
+        cap_hi: u32
+        backward: bool
+    }
+    QuantEnd {
+        slot: u16
+        min: u32
+        head_pc: u32
+        branch_op_idx: u32
+    }
+}
+
+@derive(Copy)
+priv struct PendingLook {
+    pub op_idx: u32
+    pub child: u32
+    pub backward: bool
+}
+
+/// Compiles a parsed JS `/u` AST into flat `JsVmProg` bytecode without recursion.
+pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
+    let needs_folds = for i in 0u64..parsed.nodes.len() {
+        match parsed.nodes[i] {
+            .Literal { icase, .. } | .WordBound { icase, .. } | .Backref { icase, .. } | .NamedBackref { icase, .. } => {
+                if icase {
+                    break true
+                }
+            }
+            _ => {}
+        }
+    } else { false }
+    let folds = if needs_folds { build_sorted_folds() } else { [] }
+
+    let sets: Vec<JsVmSetDesc> = Vec.with_capacity<JsVmSetDesc>(parsed.sets.len())
+    let ranges: Vec<JsCharRange> = []
+    for i in 0u64..parsed.sets.len() {
+        let s = parsed.sets[i]
+        let rstart = ranges.len().to_u32()
+        for k in 0u64..s.ranges.len() {
+            ranges.push(s.ranges[k])
+        }
+        sets.push(JsVmSetDesc {
+            ascii_lo: s.ascii_lo,
+            ascii_hi: s.ascii_hi,
+            range_start: rstart,
+            range_len: s.ranges.len().to_u32(),
+        })
+    }
+
+    let ops: Vec<JsVmOp> = []
+    let named_ref_groups: Vec<u32> = []
+    let pending_looks: Vec<PendingLook> = []
+    let alt_jumps: Vec<u32> = []
+    let num_loops: u32 = 0
+
+    let sub_roots: Vec<(u32, bool, i64)> = [(parsed.root, false, -1i64)]
+    let sub_idx: u64 = 0
+
+    while sub_idx < sub_roots.len() {
+        let (root_node, root_back, patch_look_op) = sub_roots[sub_idx]
+        sub_idx += 1
+        let entry_pc = ops.len().to_u32()
+        if patch_look_op >= 0 {
+            let lop = ops[patch_look_op.to_u64()]
+            ops[patch_look_op.to_u64()] = JsVmOp {
+                op: lop.op,
+                flags: lop.flags,
+                a: lop.a,
+                b: entry_pc,
+                c: lop.c,
+                d: lop.d,
+            }
+        }
+        let stack: Vec<CompileTask> = [.EmitNode { id: root_node, backward: root_back }]
+        while stack.len() > 0 {
+            let top = stack.len() - 1
+            let task = stack[top]
+            stack.truncate(top)
+            match task {
+                .EmitOp { op } => {
+                    ops.push(op)
+                }
+                .EmitAltEndJump => {
+                    let jidx = ops.len().to_u32()
+                    ops.push(JsVmOp { op: VM_OP_JUMP, flags: 0, a: 0, b: 0, c: 0, d: 0 })
+                    alt_jumps.push(jidx)
+                }
+                .PatchJump { op_idx } => {
+                    let target = ops.len().to_u32()
+                    let old = ops[op_idx.to_u64()]
+                    if old.op == VM_OP_SPLIT {
+                        ops[op_idx.to_u64()] = JsVmOp {
+                            op: old.op,
+                            flags: old.flags,
+                            a: old.a,
+                            b: old.b,
+                            c: target,
+                            d: old.d,
+                        }
+                    } else {
+                        ops[op_idx.to_u64()] = JsVmOp {
+                            op: old.op,
+                            flags: old.flags,
+                            a: old.a,
+                            b: target,
+                            c: old.c,
+                            d: old.d,
+                        }
+                    }
+                }
+                .AltFinish { end_jumps_base } => {
+                    let end_pc = ops.len().to_u32()
+                    let base = end_jumps_base.to_u64()
+                    for k in base..alt_jumps.len() {
+                        let jidx = alt_jumps[k].to_u64()
+                        let old = ops[jidx]
+                        ops[jidx] = JsVmOp {
+                            op: old.op,
+                            flags: old.flags,
+                            a: old.a,
+                            b: end_pc,
+                            c: old.c,
+                            d: old.d,
+                        }
+                    }
+                    alt_jumps.truncate(base)
+                }
+                .AltArm { start, len, idx, backward, end_jumps_base } => {
+                    let arm_node = parsed.children[(start + idx).to_u64()]
+                    if idx + 1 < len {
+                        let split_idx = ops.len().to_u32()
+                        ops.push(JsVmOp {
+                            op: VM_OP_SPLIT,
+                            flags: 0,
+                            a: 0,
+                            b: split_idx + 1,
+                            c: 0,
+                            d: 0,
+                        })
+                        stack.push(.AltArm {
+                            start,
+                            len,
+                            idx: idx + 1,
+                            backward,
+                            end_jumps_base,
+                        })
+                        stack.push(.PatchJump { op_idx: split_idx })
+                        stack.push(.EmitAltEndJump)
+                        stack.push(.EmitNode { id: arm_node, backward })
+                    } else {
+                        stack.push(.EmitNode { id: arm_node, backward })
+                    }
+                }
+                .QuantBegin { child, min, max, unbounded, greedy, cap_lo, cap_hi, backward } => {
+                    let slot = num_loops.to_u16()
+                    num_loops += 1
+                    ops.push(JsVmOp { op: VM_OP_LOOP_INIT, flags: 0, a: slot, b: 0, c: 0, d: 0 })
+                    let head_pc = ops.len().to_u32()
+                    let bflags: u8 = (if unbounded { VM_FLAG_UNBOUNDED } else { 0u8 })
+                        | (if greedy { VM_FLAG_GREEDY } else { 0u8 })
+                    let branch_idx = ops.len().to_u32()
+                    ops.push(JsVmOp {
+                        op: VM_OP_LOOP_BRANCH,
+                        flags: bflags,
+                        a: slot,
+                        b: min,
+                        c: max,
+                        d: 0,
+                    })
+                    ops.push(JsVmOp {
+                        op: VM_OP_LOOP_STEP_BEGIN,
+                        flags: 0,
+                        a: slot,
+                        b: cap_lo,
+                        c: cap_hi,
+                        d: 0,
+                    })
+                    stack.push(.QuantEnd { slot, min, head_pc, branch_op_idx: branch_idx })
+                    stack.push(.EmitNode { id: child, backward })
+                }
+                .QuantEnd { slot, min, head_pc, branch_op_idx } => {
+                    ops.push(JsVmOp {
+                        op: VM_OP_LOOP_STEP_END,
+                        flags: 0,
+                        a: slot,
+                        b: min,
+                        c: head_pc,
+                        d: 0,
+                    })
+                    let exit_pc = ops.len().to_u32()
+                    let old = ops[branch_op_idx.to_u64()]
+                    ops[branch_op_idx.to_u64()] = JsVmOp {
+                        op: old.op,
+                        flags: old.flags,
+                        a: old.a,
+                        b: old.b,
+                        c: old.c,
+                        d: exit_pc,
+                    }
+                }
+                .EmitNode { id, backward } => {
+                    let bflag: u8 = if backward { VM_FLAG_BACKWARD } else { 0u8 }
+                    match parsed.nodes[id.to_u64()] {
+                        .Empty => {}
+                        .Literal { cp, icase } => {
+                            if cp >= 0xd800 && cp <= 0xdfff {
+                                ops.push(JsVmOp { op: VM_OP_FAIL, flags: 0, a: 0, b: 0, c: 0, d: 0 })
+                            } else {
+                                let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
+                                let target = if icase { js_fold_scalar(folds.view_of(), cp) } else { cp }
+                                ops.push(JsVmOp { op: VM_OP_CHAR, flags: bflag | iflag, a: 0, b: target, c: 0, d: 0 })
+                            }
+                        }
+                        .Dot { dot_all } => {
+                            let dflag: u8 = if dot_all { VM_FLAG_DOTALL } else { 0u8 }
+                            ops.push(JsVmOp { op: VM_OP_DOT, flags: bflag | dflag, a: 0, b: 0, c: 0, d: 0 })
+                        }
+                        .CharSet { set_idx } => {
+                            if sets[set_idx.to_u64()].range_len == 0 {
+                                ops.push(JsVmOp { op: VM_OP_FAIL, flags: 0, a: 0, b: 0, c: 0, d: 0 })
+                            } else {
+                                ops.push(JsVmOp { op: VM_OP_SET, flags: bflag, a: 0, b: set_idx, c: 0, d: 0 })
+                            }
+                        }
+                        .AnchorStart { multiline } => {
+                            let mflag: u8 = if multiline { VM_FLAG_MULTILINE } else { 0u8 }
+                            ops.push(JsVmOp { op: VM_OP_ANCHOR_START, flags: mflag, a: 0, b: 0, c: 0, d: 0 })
+                        }
+                        .AnchorEnd { multiline } => {
+                            let mflag: u8 = if multiline { VM_FLAG_MULTILINE } else { 0u8 }
+                            ops.push(JsVmOp { op: VM_OP_ANCHOR_END, flags: mflag, a: 0, b: 0, c: 0, d: 0 })
+                        }
+                        .WordBound { negate, icase } => {
+                            let nflag: u8 = if negate { VM_FLAG_NEGATE } else { 0u8 }
+                            let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
+                            ops.push(JsVmOp { op: VM_OP_WORD_BOUND, flags: nflag | iflag, a: 0, b: 0, c: 0, d: 0 })
+                        }
+                        .Backref { group, icase } => {
+                            let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
+                            ops.push(JsVmOp {
+                                op: VM_OP_BACKREF,
+                                flags: bflag | iflag,
+                                a: group.to_u16(),
+                                b: 0,
+                                c: 0,
+                                d: 0,
+                            })
+                        }
+                        .NamedBackref { name_idx, icase } => {
+                            let iflag: u8 = if icase { VM_FLAG_ICASE } else { 0u8 }
+                            let nm = parsed.backref_names[name_idx.to_u64()]
+                            let gstart = named_ref_groups.len().to_u32()
+                            for g in 0u64..parsed.named_groups.len() {
+                                if parsed.named_groups[g].name == nm {
+                                    named_ref_groups.push(parsed.named_groups[g].group_idx)
+                                }
+                            }
+                            let glen = named_ref_groups.len().to_u32() - gstart
+                            ops.push(JsVmOp {
+                                op: VM_OP_NAMED_BACKREF,
+                                flags: bflag | iflag,
+                                a: 0,
+                                b: gstart,
+                                c: glen,
+                                d: 0,
+                            })
+                        }
+                        .Seq { start, len } => {
+                            let s = start.to_u64()
+                            let l = len.to_u64()
+                            if !backward {
+                                for k in 0u64..l {
+                                    stack.push(.EmitNode { id: parsed.children[s + l - 1 - k], backward: false })
+                                }
+                            } else {
+                                for k in 0u64..l {
+                                    stack.push(.EmitNode { id: parsed.children[s + k], backward: true })
+                                }
+                            }
+                        }
+                        .Alt { start, len } => {
+                            let base = alt_jumps.len().to_u32()
+                            stack.push(.AltFinish { end_jumps_base: base })
+                            stack.push(.AltArm {
+                                start,
+                                len,
+                                idx: 0,
+                                backward,
+                                end_jumps_base: base,
+                            })
+                        }
+                        .Group { group_idx, child } => {
+                            if group_idx == 0 {
+                                stack.push(.EmitNode { id: child, backward })
+                            } else {
+                                stack.push(.EmitOp {
+                                    op: JsVmOp {
+                                        op: VM_OP_CAP_CLOSE,
+                                        flags: bflag,
+                                        a: group_idx.to_u16(),
+                                        b: 0,
+                                        c: 0,
+                                        d: 0,
+                                    },
+                                })
+                                stack.push(.EmitNode { id: child, backward })
+                                stack.push(.EmitOp {
+                                    op: JsVmOp {
+                                        op: VM_OP_CAP_OPEN,
+                                        flags: bflag,
+                                        a: group_idx.to_u16(),
+                                        b: 0,
+                                        c: 0,
+                                        d: 0,
+                                    },
+                                })
+                            }
+                        }
+                        .Look { kind, child } => {
+                            let neg = (kind is .NegAhead) || (kind is .NegBehind)
+                            let lback = (kind is .PosBehind) || (kind is .NegBehind)
+                            let op_idx = ops.len().to_u32()
+                            ops.push(JsVmOp {
+                                op: VM_OP_LOOK,
+                                flags: if neg { VM_FLAG_NEGATE } else { 0u8 },
+                                a: 0,
+                                b: 0,
+                                c: 0,
+                                d: 0,
+                            })
+                            pending_looks.push(PendingLook { op_idx, child, backward: lback })
+                        }
+                        .Quant { child, min, max, unbounded, greedy, cap_lo, cap_hi } => {
+                            stack.push(.QuantBegin {
+                                child,
+                                min,
+                                max,
+                                unbounded,
+                                greedy,
+                                cap_lo,
+                                cap_hi,
+                                backward,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        ops.push(JsVmOp { op: VM_OP_MATCH, flags: 0, a: 0, b: 0, c: 0, d: 0 })
+        while pending_looks.len() > 0 {
+            let last = pending_looks.len() - 1
+            let pl = pending_looks[last]
+            pending_looks.truncate(last)
+            sub_roots.push((pl.child, pl.backward, pl.op_idx.to_i64()))
+        }
+    }
+
+    JsVmProg {
+        ops,
+        sets,
+        ranges,
+        named_ref_groups,
+        folds,
+        num_captures: parsed.num_captures,
+        num_loops,
+        flags: parsed.flags,
+    }
+}
+
+priv fn is_js_line_term(cp: u32) -> bool {
+    cp == 0x0a || cp == 0x0d || cp == 0x2028 || cp == 0x2029
+}
+
+priv fn is_js_word_cp(cp: u32, icase: bool) -> bool {
+    if cp < 128 {
+        (cp >= 0x30 && cp <= 0x39)
+            || (cp >= 0x41 && cp <= 0x5a)
+            || (cp >= 0x61 && cp <= 0x7a)
+            || cp == 0x5f
+    } else {
+        icase && (cp == 0x017f || cp == 0x212a)
+    }
+}
+
+priv fn vm_decode_fwd(hay: [u8], pos: u64) -> (u32, u64) {
+    let n = hay.len()
+    if pos >= n {
+        return (0, 0)
+    }
+    let b0 = hay[pos]
+    if b0 < 0x80 {
+        return (b0.to_u32(), 1)
+    }
+    if b0 < 0xe0 && pos + 1 < n {
+        let cp = ((b0.to_u32() & 0x1f) << 6) | (hay[pos + 1].to_u32() & 0x3f)
+        return (cp, 2)
+    }
+    if b0 < 0xf0 && pos + 2 < n {
+        let cp = ((b0.to_u32() & 0x0f) << 12)
+            | ((hay[pos + 1].to_u32() & 0x3f) << 6)
+            | (hay[pos + 2].to_u32() & 0x3f)
+        return (cp, 3)
+    }
+    if pos + 3 < n {
+        let cp = ((b0.to_u32() & 0x07) << 18)
+            | ((hay[pos + 1].to_u32() & 0x3f) << 12)
+            | ((hay[pos + 2].to_u32() & 0x3f) << 6)
+            | (hay[pos + 3].to_u32() & 0x3f)
+        return (cp, 4)
+    }
+    (0, 0)
+}
+
+priv fn vm_decode_bwd(hay: [u8], pos: u64) -> (u32, u64) {
+    if pos == 0 {
+        return (0, 0)
+    }
+    let b_last = hay[pos - 1]
+    if b_last < 0x80 {
+        return (b_last.to_u32(), 1)
+    }
+    let p = pos - 1
+    let steps: u64 = 0
+    while p > 0 && steps < 3 && (hay[p] & 0xc0) == 0x80 {
+        p -= 1
+        steps += 1
+    }
+    let (cp, w) = vm_decode_fwd(hay, p)
+    if w > 0 && p + w == pos {
+        (cp, w)
+    } else {
+        (0, 0)
+    }
+}
+
+priv fn vm_set_holds(desc: JsVmSetDesc, ranges: [JsCharRange], cp: u32) -> bool {
+    if cp < 64 {
+        return ((desc.ascii_lo >> cp.to_u64()) & 1u64) != 0
+    }
+    if cp < 128 {
+        return ((desc.ascii_hi >> (cp - 64).to_u64()) & 1u64) != 0
+    }
+    let lo: u64 = 0
+    let hi: u64 = desc.range_len.to_u64()
+    let base = desc.range_start.to_u64()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let r = ranges[base + mid]
+        if cp < r.lo {
+            hi = mid
+        } else if cp > r.hi {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn vm_trail_push(mut sc: JsVmScratch, t: JsVmTrail) -> bool {
+    if sc.trail.len() >= JS_VM_MAX_TRAIL {
+        return false
+    }
+    sc.trail.push(t)
+    true
+}
+
+priv fn vm_unwind(mut sc: JsVmScratch, target_len: u64) {
+    while sc.trail.len() > target_len {
+        let last = sc.trail.len() - 1
+        let t = sc.trail[last]
+        sc.trail.truncate(last)
+        let idx = t.slot.to_u64()
+        if t.kind == TRAIL_CAP {
+            sc.caps[idx] = t.prev
+        } else if t.kind == TRAIL_OPEN_CAP {
+            sc.open_caps[idx] = t.prev
+        } else if t.kind == TRAIL_LOOP_COUNT {
+            sc.loop_counts[idx] = t.prev.to_u32()
+        } else {
+            sc.loop_pos[idx] = t.prev
+        }
+    }
+}
+
+priv fn vm_match_backref(
+    hay: [u8],
+    pos: u64,
+    cap_lo: u64,
+    cap_hi: u64,
+    backward: bool,
+    icase: bool,
+    folds: [JsFoldEntry],
+    mut sc: JsVmScratch,
+) -> i64 {
+    if cap_lo == UNSET_POS || cap_hi == UNSET_POS || cap_hi < cap_lo {
+        return pos.to_i64()
+    }
+    let len = cap_hi - cap_lo
+    if len == 0 {
+        return pos.to_i64()
+    }
+    if !icase {
+        if !backward {
+            if pos + len > hay.len() {
+                return -1
+            }
+            for k in 0u64..len {
+                sc.insns += 1
+                if sc.insns >= JS_VM_INSN_BUDGET {
+                    return -2
+                }
+                if hay[cap_lo + k] != hay[pos + k] {
+                    return -1
+                }
+            }
+            return (pos + len).to_i64()
+        } else {
+            if pos < len {
+                return -1
+            }
+            let start = pos - len
+            for k in 0u64..len {
+                sc.insns += 1
+                if sc.insns >= JS_VM_INSN_BUDGET {
+                    return -2
+                }
+                if hay[cap_lo + k] != hay[start + k] {
+                    return -1
+                }
+            }
+            return start.to_i64()
+        }
+    }
+    if !backward {
+        let p1 = cap_lo
+        let p2 = pos
+        while p1 < cap_hi {
+            sc.insns += 1
+            if sc.insns >= JS_VM_INSN_BUDGET {
+                return -2
+            }
+            if p2 >= hay.len() {
+                return -1
+            }
+            let (c1, w1) = vm_decode_fwd(hay, p1)
+            let (c2, w2) = vm_decode_fwd(hay, p2)
+            if w1 == 0 || w2 == 0 || p1 + w1 > cap_hi {
+                return -1
+            }
+            if js_fold_scalar(folds, c1) != js_fold_scalar(folds, c2) {
+                return -1
+            }
+            p1 += w1
+            p2 += w2
+        }
+        return p2.to_i64()
+    } else {
+        let p1 = cap_hi
+        let p2 = pos
+        while p1 > cap_lo {
+            sc.insns += 1
+            if sc.insns >= JS_VM_INSN_BUDGET {
+                return -2
+            }
+            if p2 == 0 {
+                return -1
+            }
+            let (c1, w1) = vm_decode_bwd(hay, p1)
+            let (c2, w2) = vm_decode_bwd(hay, p2)
+            if w1 == 0 || w2 == 0 || p1 < cap_lo + w1 {
+                return -1
+            }
+            if js_fold_scalar(folds, c1) != js_fold_scalar(folds, c2) {
+                return -1
+            }
+            p1 -= w1
+            p2 -= w2
+        }
+        return p2.to_i64()
+    }
+}
+
+priv fn vm_ensure_scratch(num_captures: u32, num_loops: u32, mut sc: JsVmScratch) {
+    let cap_slots = (num_captures.to_u64() + 1) * 2
+    let open_slots = num_captures.to_u64() + 1
+    let loops = num_loops.to_u64()
+    if sc.caps.len() < cap_slots {
+        sc.caps = Vec.filled<u64>(cap_slots, UNSET_POS)
+    }
+    if sc.open_caps.len() < open_slots {
+        sc.open_caps = Vec.filled<u64>(open_slots, UNSET_POS)
+    }
+    if sc.loop_counts.len() < loops {
+        sc.loop_counts = Vec.filled<u32>(loops, 0)
+    }
+    if sc.loop_pos.len() < loops {
+        sc.loop_pos = Vec.filled<u64>(loops, 0)
+    }
+}
+
+/// Outcome of a single anchored or unanchored JS backtracking VM search.
+@derive(Copy, Eq)
+pub enum VmAttemptOutcome {
+    Matched
+    NoMatch
+    BudgetExceeded
+}
+
+/// Runs one anchored attempt of the JS backtracking VM starting at `start_pos`.
+pub fn js_vm_run_attempt(
+    ops: [JsVmOp],
+    sets: [JsVmSetDesc],
+    ranges: [JsCharRange],
+    named_ref_groups: [u32],
+    folds: [JsFoldEntry],
+    num_captures: u32,
+    num_loops: u32,
+    hay: [u8],
+    start_pos: u64,
+    mut sc: JsVmScratch,
+) -> VmAttemptOutcome {
+    vm_ensure_scratch(num_captures, num_loops, mut sc)
+    let cap_slots = (num_captures.to_u64() + 1) * 2
+    for i in 0u64..cap_slots {
+        sc.caps[i] = UNSET_POS
+    }
+    for i in 0u64..(num_captures.to_u64() + 1) {
+        sc.open_caps[i] = UNSET_POS
+    }
+    for i in 0u64..num_loops.to_u64() {
+        sc.loop_counts[i] = 0
+        sc.loop_pos[i] = 0
+    }
+    sc.choices.clear()
+    sc.trail.clear()
+    sc.look_stack.clear()
+    sc.steps = 0
+    sc.insns = 0
+
+    let pc: u32 = 0
+    let pos: u64 = start_pos
+
+    loop {
+        sc.insns += 1
+        if sc.insns >= JS_VM_INSN_BUDGET {
+            return .BudgetExceeded
+        }
+        let inst = ops[pc.to_u64()]
+        let ok = true
+        let op = inst.op
+
+        if op == VM_OP_MATCH {
+            if sc.look_stack.len() == 0 {
+                sc.caps[0] = start_pos
+                sc.caps[1] = pos
+                return .Matched
+            }
+            let ltop = sc.look_stack.len() - 1
+            let lf = sc.look_stack[ltop]
+            sc.look_stack.truncate(ltop)
+            sc.choices.truncate(lf.choice_base)
+            if !lf.negative {
+                pos = lf.saved_pos
+                pc = lf.next_pc
+                continue
+            } else {
+                vm_unwind(mut sc, lf.trail_mark)
+                ok = false
+            }
+        } else if op == VM_OP_FAIL {
+            ok = false
+        } else if op == VM_OP_CHAR {
+            let backward = (inst.flags & VM_FLAG_BACKWARD) != 0
+            let icase = (inst.flags & VM_FLAG_ICASE) != 0
+            let (cp, w) = if backward { vm_decode_bwd(hay, pos) } else { vm_decode_fwd(hay, pos) }
+            if w == 0 {
+                ok = false
+            } else {
+                let cmp_cp = if icase { js_fold_scalar(folds, cp) } else { cp }
+                if cmp_cp == inst.b {
+                    pos = if backward { pos - w } else { pos + w }
+                    pc += 1
+                } else {
+                    ok = false
+                }
+            }
+        } else if op == VM_OP_DOT {
+            let backward = (inst.flags & VM_FLAG_BACKWARD) != 0
+            let dot_all = (inst.flags & VM_FLAG_DOTALL) != 0
+            let (cp, w) = if backward { vm_decode_bwd(hay, pos) } else { vm_decode_fwd(hay, pos) }
+            if w > 0 && (dot_all || !is_js_line_term(cp)) {
+                pos = if backward { pos - w } else { pos + w }
+                pc += 1
+            } else {
+                ok = false
+            }
+        } else if op == VM_OP_SET {
+            let backward = (inst.flags & VM_FLAG_BACKWARD) != 0
+            let (cp, w) = if backward { vm_decode_bwd(hay, pos) } else { vm_decode_fwd(hay, pos) }
+            if w > 0 && vm_set_holds(sets[inst.b.to_u64()], ranges, cp) {
+                pos = if backward { pos - w } else { pos + w }
+                pc += 1
+            } else {
+                ok = false
+            }
+        } else if op == VM_OP_ANCHOR_START {
+            let multiline = (inst.flags & VM_FLAG_MULTILINE) != 0
+            let hit = if pos == 0 {
+                true
+            } else if multiline {
+                let (cp, w) = vm_decode_bwd(hay, pos)
+                w > 0 && is_js_line_term(cp)
+            } else {
+                false
+            }
+            if hit {
+                pc += 1
+            } else {
+                ok = false
+            }
+        } else if op == VM_OP_ANCHOR_END {
+            let multiline = (inst.flags & VM_FLAG_MULTILINE) != 0
+            let hit = if pos == hay.len() {
+                true
+            } else if multiline {
+                let (cp, w) = vm_decode_fwd(hay, pos)
+                w > 0 && is_js_line_term(cp)
+            } else {
+                false
+            }
+            if hit {
+                pc += 1
+            } else {
+                ok = false
+            }
+        } else if op == VM_OP_WORD_BOUND {
+            let negate = (inst.flags & VM_FLAG_NEGATE) != 0
+            let icase = (inst.flags & VM_FLAG_ICASE) != 0
+            let left_w = if pos == 0 {
+                false
+            } else {
+                let (lcp, lw) = vm_decode_bwd(hay, pos)
+                lw > 0 && is_js_word_cp(lcp, icase)
+            }
+            let right_w = if pos >= hay.len() {
+                false
+            } else {
+                let (rcp, rw) = vm_decode_fwd(hay, pos)
+                rw > 0 && is_js_word_cp(rcp, icase)
+            }
+            let is_bound = left_w != right_w
+            if is_bound != negate {
+                pc += 1
+            } else {
+                ok = false
+            }
+        } else if op == VM_OP_JUMP {
+            pc = inst.b
+        } else if op == VM_OP_SPLIT {
+            if sc.steps >= JS_VM_STEP_BUDGET {
+                return .BudgetExceeded
+            }
+            sc.steps += 1
+            sc.choices.push(JsVmChoice { pc: inst.c, pos, trail_len: sc.trail.len().to_u32() })
+            pc = inst.b
+        } else if op == VM_OP_CAP_OPEN {
+            let g = inst.a.to_u64()
+            if sc.choices.len() > 0 || sc.look_stack.len() > 0 {
+                if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_OPEN_CAP, pad: 0, slot: inst.a, prev: sc.open_caps[g] }) {
+                    return .BudgetExceeded
+                }
+            }
+            sc.open_caps[g] = pos
+            pc += 1
+        } else if op == VM_OP_CAP_CLOSE {
+            let g = inst.a.to_u64()
+            let base = g * 2
+            let backward = (inst.flags & VM_FLAG_BACKWARD) != 0
+            let new_lo = if backward { pos } else { sc.open_caps[g] }
+            let new_hi = if backward { sc.open_caps[g] } else { pos }
+            if sc.choices.len() > 0 || sc.look_stack.len() > 0 {
+                if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_CAP, pad: 0, slot: base.to_u16(), prev: sc.caps[base] }) {
+                    return .BudgetExceeded
+                }
+                if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_CAP, pad: 0, slot: (base + 1).to_u16(), prev: sc.caps[base + 1] }) {
+                    return .BudgetExceeded
+                }
+            }
+            sc.caps[base] = new_lo
+            sc.caps[base + 1] = new_hi
+            pc += 1
+        } else if op == VM_OP_BACKREF {
+            let backward = (inst.flags & VM_FLAG_BACKWARD) != 0
+            let icase = (inst.flags & VM_FLAG_ICASE) != 0
+            let base = inst.a.to_u64() * 2
+            let res = vm_match_backref(hay, pos, sc.caps[base], sc.caps[base + 1], backward, icase, folds, mut sc)
+            if res == -2 {
+                return .BudgetExceeded
+            }
+            if res < 0 {
+                ok = false
+            } else {
+                pos = res.to_u64()
+                pc += 1
+            }
+        } else if op == VM_OP_NAMED_BACKREF {
+            let backward = (inst.flags & VM_FLAG_BACKWARD) != 0
+            let icase = (inst.flags & VM_FLAG_ICASE) != 0
+            let lo = UNSET_POS
+            let hi = UNSET_POS
+            let gstart = inst.b.to_u64()
+            let glen = inst.c.to_u64()
+            for k in 0u64..glen {
+                let g = named_ref_groups[gstart + k].to_u64()
+                let gb = g * 2
+                if sc.caps[gb] != UNSET_POS && sc.caps[gb + 1] != UNSET_POS {
+                    lo = sc.caps[gb]
+                    hi = sc.caps[gb + 1]
+                    break
+                }
+            }
+            let res = vm_match_backref(hay, pos, lo, hi, backward, icase, folds, mut sc)
+            if res == -2 {
+                return .BudgetExceeded
+            }
+            if res < 0 {
+                ok = false
+            } else {
+                pos = res.to_u64()
+                pc += 1
+            }
+        } else if op == VM_OP_LOOP_INIT {
+            let s = inst.a.to_u64()
+            if sc.choices.len() > 0 || sc.look_stack.len() > 0 {
+                if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_LOOP_COUNT, pad: 0, slot: inst.a, prev: sc.loop_counts[s].to_u64() }) {
+                    return .BudgetExceeded
+                }
+                if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_LOOP_POS, pad: 0, slot: inst.a, prev: sc.loop_pos[s] }) {
+                    return .BudgetExceeded
+                }
+            }
+            sc.loop_counts[s] = 0
+            sc.loop_pos[s] = pos
+            pc += 1
+        } else if op == VM_OP_LOOP_BRANCH {
+            let s = inst.a.to_u64()
+            let cnt = sc.loop_counts[s]
+            let unbounded = (inst.flags & VM_FLAG_UNBOUNDED) != 0
+            let greedy = (inst.flags & VM_FLAG_GREEDY) != 0
+            if cnt < inst.b {
+                pc += 1
+            } else if !unbounded && cnt >= inst.c {
+                pc = inst.d
+            } else {
+                if sc.steps >= JS_VM_STEP_BUDGET {
+                    return .BudgetExceeded
+                }
+                sc.steps += 1
+                if greedy {
+                    sc.choices.push(JsVmChoice { pc: inst.d, pos, trail_len: sc.trail.len().to_u32() })
+                    pc += 1
+                } else {
+                    sc.choices.push(JsVmChoice { pc: pc + 1, pos, trail_len: sc.trail.len().to_u32() })
+                    pc = inst.d
+                }
+            }
+        } else if op == VM_OP_LOOP_STEP_BEGIN {
+            let s = inst.a.to_u64()
+            let need_trail = sc.choices.len() > 0 || sc.look_stack.len() > 0
+            if need_trail {
+                if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_LOOP_POS, pad: 0, slot: inst.a, prev: sc.loop_pos[s] }) {
+                    return .BudgetExceeded
+                }
+            }
+            sc.loop_pos[s] = pos
+            if inst.b <= inst.c {
+                let g = inst.b
+                while g <= inst.c {
+                    let base = g.to_u64() * 2
+                    if sc.caps[base] != UNSET_POS || sc.caps[base + 1] != UNSET_POS {
+                        if need_trail {
+                            if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_CAP, pad: 0, slot: base.to_u16(), prev: sc.caps[base] }) {
+                                return .BudgetExceeded
+                            }
+                            if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_CAP, pad: 0, slot: (base + 1).to_u16(), prev: sc.caps[base + 1] }) {
+                                return .BudgetExceeded
+                            }
+                        }
+                        sc.caps[base] = UNSET_POS
+                        sc.caps[base + 1] = UNSET_POS
+                    }
+                    g += 1
+                }
+            }
+            pc += 1
+        } else if op == VM_OP_LOOP_STEP_END {
+            let s = inst.a.to_u64()
+            let cnt = sc.loop_counts[s]
+            if cnt >= inst.b && pos == sc.loop_pos[s] {
+                ok = false
+            } else {
+                if sc.choices.len() > 0 || sc.look_stack.len() > 0 {
+                    if !vm_trail_push(mut sc, JsVmTrail { kind: TRAIL_LOOP_COUNT, pad: 0, slot: inst.a, prev: cnt.to_u64() }) {
+                        return .BudgetExceeded
+                    }
+                }
+                sc.loop_counts[s] = cnt + 1
+                pc = inst.c
+            }
+        } else if op == VM_OP_LOOK {
+            if sc.look_stack.len() >= JS_VM_MAX_LOOK_DEPTH {
+                return .BudgetExceeded
+            }
+            if sc.steps >= JS_VM_STEP_BUDGET {
+                return .BudgetExceeded
+            }
+            sc.steps += 1
+            sc.look_stack.push(JsVmLookFrame {
+                next_pc: pc + 1,
+                saved_pos: pos,
+                choice_base: sc.choices.len(),
+                trail_mark: sc.trail.len(),
+                negative: (inst.flags & VM_FLAG_NEGATE) != 0,
+            })
+            pc = inst.b
+        } else {
+            ok = false
+        }
+
+        if !ok {
+            loop {
+                let cbase: u64 = if sc.look_stack.len() > 0 {
+                    sc.look_stack[sc.look_stack.len() - 1].choice_base
+                } else {
+                    0
+                }
+                if sc.choices.len() > cbase {
+                    if sc.steps >= JS_VM_STEP_BUDGET {
+                        return .BudgetExceeded
+                    }
+                    sc.steps += 1
+                    let ctop = sc.choices.len() - 1
+                    let ch = sc.choices[ctop]
+                    sc.choices.truncate(ctop)
+                    vm_unwind(mut sc, ch.trail_len.to_u64())
+                    pc = ch.pc
+                    pos = ch.pos
+                    break
+                }
+                if sc.look_stack.len() == 0 {
+                    return .NoMatch
+                }
+                let ltop = sc.look_stack.len() - 1
+                let lf = sc.look_stack[ltop]
+                sc.look_stack.truncate(ltop)
+                vm_unwind(mut sc, lf.trail_mark)
+                if lf.negative {
+                    pos = lf.saved_pos
+                    pc = lf.next_pc
+                    break
+                }
+            }
+        }
+    }
+}
+
+/// Executes a single-step search of the JS backtracking VM at or after `start_byte` (`sticky` anchors to `start_byte`).
+pub fn js_vm_search_at(
+    ops: [JsVmOp],
+    sets: [JsVmSetDesc],
+    ranges: [JsCharRange],
+    named_ref_groups: [u32],
+    folds: [JsFoldEntry],
+    num_captures: u32,
+    num_loops: u32,
+    hay: [u8],
+    start_byte: u64,
+    sticky: bool,
+    mut sc: JsVmScratch,
+) -> VmAttemptOutcome {
+    if start_byte > hay.len() {
+        return .NoMatch
+    }
+    sc.total_steps = 0
+    sc.total_insns = 0
+    sc.step_ceiling = JS_VM_SEARCH_STEP_BASE + hay.len() * JS_VM_SEARCH_PER_BYTE
+    sc.insn_ceiling = JS_VM_SEARCH_INSN_BASE + hay.len() * JS_VM_SEARCH_PER_BYTE
+
+    let pos = start_byte
+    loop {
+        let res = js_vm_run_attempt(
+            ops,
+            sets,
+            ranges,
+            named_ref_groups,
+            folds,
+            num_captures,
+            num_loops,
+            hay,
+            pos,
+            mut sc,
+        )
+        sc.total_steps += sc.steps
+        sc.total_insns += sc.insns
+        match res {
+            .Matched => return .Matched,
+            .BudgetExceeded => return .BudgetExceeded,
+            .NoMatch => {}
+        }
+        if sc.total_steps >= sc.step_ceiling || sc.total_insns >= sc.insn_ceiling {
+            return .BudgetExceeded
+        }
+        if sticky || pos >= hay.len() {
+            return .NoMatch
+        }
+        let (_, w) = vm_decode_fwd(hay, pos)
+        pos += if w > 0 { w } else { 1 }
+    }
+}
+
+/// Computes the UTF-16 code unit length of valid USV UTF-8 bytes.
+pub fn utf8_bytes_utf16_len(hay: [u8]) -> u32 {
+    let n = hay.len()
+    let pos: u64 = 0
+    let u16_len: u32 = 0
+    while pos < n {
+        let b0 = hay[pos]
+        if b0 < 0x80 {
+            pos += 1
+            u16_len += 1
+        } else if b0 < 0xe0 {
+            pos += 2
+            u16_len += 1
+        } else if b0 < 0xf0 {
+            pos += 3
+            u16_len += 1
+        } else {
+            pos += 4
+            u16_len += 2
+        }
+    }
+    u16_len
+}
+
+/// Maps a UTF-16 `lastIndex` in valid USV UTF-8 bytes to the starting scalar byte offset per ECMA-262 `/u`.
+/// Mid-surrogate indices snap backward to the lead byte of the enclosing 4-byte scalar.
+pub fn utf16_index_to_utf8_scalar_start(hay: [u8], u16_len: u32, u16_idx: u32) -> Option<u64> {
+    if u16_idx > u16_len {
+        return .None
+    }
+    if u16_idx == u16_len {
+        return .Some(hay.len())
+    }
+    if hay.len() == u16_len.to_u64() {
+        return .Some(u16_idx.to_u64())
+    }
+    let pos: u64 = 0
+    let cur_u16: u32 = 0
+    let n = hay.len()
+    while pos < n {
+        let b0 = hay[pos]
+        let seq_len: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
+        if cur_u16 == u16_idx || (u16_step == 2 && cur_u16 + 1 == u16_idx) {
+            return .Some(pos)
+        }
+        pos += seq_len
+        cur_u16 += u16_step
+    }
+    .Some(n)
+}
+
+/// Converts a UTF-8 byte boundary offset in valid USV UTF-8 bytes into its UTF-16 code unit offset.
+pub fn utf8_byte_to_utf16_offset(hay: [u8], u16_len: u32, byte_off: u64) -> u32 {
+    if hay.len() == u16_len.to_u64() {
+        return byte_off.to_u32()
+    }
+    let pos: u64 = 0
+    let cur_u16: u32 = 0
+    let limit = if byte_off < hay.len() { byte_off } else { hay.len() }
+    while pos < limit {
+        let b0 = hay[pos]
+        if b0 < 0x80 {
+            pos += 1
+            cur_u16 += 1
+        } else if b0 < 0xe0 {
+            pos += 2
+            cur_u16 += 1
+        } else if b0 < 0xf0 {
+            pos += 3
+            cur_u16 += 1
+        } else {
+            pos += 4
+            cur_u16 += 2
+        }
+    }
+    cur_u16
+}
+
+/// Implements ECMA-262 `AdvanceStringIndex(S, index, unicode)` on valid USV UTF-8 bytes (`R06`).
+pub fn advance_string_index_utf8(hay: [u8], u16_len: u32, u16_index: u32, unicode: bool) -> u32 {
+    if !unicode {
+        return u16_index + 1
+    }
+    if u16_index >= u16_len {
+        return u16_index + 1
+    }
+    if hay.len() == u16_len.to_u64() {
+        return u16_index + 1
+    }
+    let pos: u64 = 0
+    let cur_u16: u32 = 0
+    let n = hay.len()
+    while pos < n {
+        let b0 = hay[pos]
+        let seq_len: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
+        if cur_u16 == u16_index {
+            return u16_index + u16_step
+        }
+        if u16_step == 2 && cur_u16 + 1 == u16_index {
+            return u16_index + 1
+        }
+        pos += seq_len
+        cur_u16 += u16_step
+    }
+    u16_index + 1
+}
+
+/// Implements ECMA-262 `AdvanceStringIndex(S, index, unicode)` on a cage `KIND_STRING` (`NoGC`, `R06`).
+pub fn js_advance_string_index_utf16(
+    ctx: vein.abi.VmCtx,
+    str_id: vein.abi.ObjId,
+    u16_index: u32,
+    unicode: bool,
+) -> u32 needs { std.Unsafe } {
+    if !unicode || ctx.heap_base == 0 || str_id.raw == 0 {
+        return u16_index + 1
+    }
+    let hdr = raw_read_header(ctx.heap_base, str_id)
+    if hdr.kind() != vein.abi.KIND_STRING {
+        return u16_index + 1
+    }
+    let u16_len = string_utf16_len(ctx, str_id)
+    if u16_index >= u16_len {
+        return u16_index + 1
+    }
+    let byte_len = string_byte_len(ctx, str_id)
+    if byte_len == u16_len {
+        return u16_index + 1
+    }
+    let .Some(pos) = string_locate_utf16(ctx, str_id, u16_index) else {
+        return u16_index + 1
+    }
+    if pos.in_surrogate_mid {
+        return u16_index + 1
+    }
+    let payload_addr = vein.abi.cage_addr(ctx.heap_base, str_id) + 16
+    let lead = raw_read_u8(payload_addr, pos.scalar_byte_idx.to_u64())
+    if lead >= 0xf0 {
+        u16_index + 2
+    } else {
+        u16_index + 1
+    }
+}
+
+/// Compiles a JS `/u` RegExp pattern and flags, routing the linear-time subset to `pkg/regex` `pike_unicode`
+/// and backref/lookaround/JS-semantic patterns to the bounded-step pure-Blood JS backtracking VM (`R06`).
+pub fn compile_js_regexp(pattern: str, flags: str) -> Result<CompiledRegExp, JsRegExpError> {
+    let parsed = parse_and_rewrite_js_regexp(pattern, flags)?
+    if parsed.features.can_use_pike {
+        let pike_res = try {
+            let p = regex.pike_unicode(parsed.rewritten)?
+            Option<regex.Pike>.Some(move p)
+        } catch {
+            regex.Refused { .. } => Option<regex.Pike>.None,
+        }
+        if pike_res is .Some(pike_prog) {
+            let work = pike_prog.work()
+            return .Ok(CompiledRegExp {
+                flags: parsed.flags,
+                num_captures: parsed.num_captures,
+                named_groups: parsed.named_groups,
+                rewritten: parsed.rewritten,
+                uses_pike: true,
+                pike: .Some(move pike_prog),
+                pike_work: .Some(move work),
+                vm_prog: .None,
+                vm_scratch: .None,
+            })
+        }
+    }
+    let vm_prog = compile_ast_to_js_vm(parsed)
+    let scratch = vm_scratch_new(vm_prog.num_captures, vm_prog.num_loops)
+    .Ok(CompiledRegExp {
+        flags: parsed.flags,
+        num_captures: parsed.num_captures,
+        named_groups: parsed.named_groups,
+        rewritten: parsed.rewritten,
+        uses_pike: false,
+        pike: .None,
+        pike_work: .None,
+        vm_prog: .Some(move vm_prog),
+        vm_scratch: .Some(move scratch),
+    })
+}
+
+/// Executes a single-step `captures_at` search from UTF-16 `last_index_u16` on valid USV UTF-8 bytes (`R06`).
+pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    let u16_len = utf8_bytes_utf16_len(hay)
+    let .Some(start_byte) = utf16_index_to_utf8_scalar_start(hay, u16_len, last_index_u16) else {
+        return .NoMatch
+    }
+    let sticky = (re.flags & REGEXP_FLAG_Y) != 0
+    let total_groups = re.num_captures.to_u64() + 1
+
+    if re.uses_pike {
+        let .Some(prog) = std.mem.take(mut re.pike) else {
+            return .NoMatch
+        }
+        let .Some(work) = std.mem.take(mut re.pike_work) else {
+            re.pike = .Some(move prog)
+            return .NoMatch
+        }
+        let cap_opt = regex.captures_bytes(prog, mut work, hay, start_byte)
+        re.pike = .Some(move prog)
+        re.pike_work = .Some(move work)
+        let .Some(caps) = cap_opt else {
+            return .NoMatch
+        }
+        let .Some(sp0) = caps.get(0) else {
+            return .NoMatch
+        }
+        if sticky && sp0.lo != start_byte {
+            return .NoMatch
+        }
+        let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
+        for g in 0u64..total_groups {
+            if caps.get(g) is .Some(sp) {
+                out.push(JsCaptureSpanU16 {
+                    matched: true,
+                    start_u16: utf8_byte_to_utf16_offset(hay, u16_len, sp.lo),
+                    end_u16: utf8_byte_to_utf16_offset(hay, u16_len, sp.hi),
+                })
+            } else {
+                out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
+            }
+        }
+        return .Match { groups: out }
+    }
+
+    let .Some(prog) = std.mem.take(mut re.vm_prog) else {
+        return .NoMatch
+    }
+    let .Some(scratch) = std.mem.take(mut re.vm_scratch) else {
+        re.vm_prog = .Some(move prog)
+        return .NoMatch
+    }
+    let outcome = js_vm_search_at(
+        prog.ops.view_of(),
+        prog.sets.view_of(),
+        prog.ranges.view_of(),
+        prog.named_ref_groups.view_of(),
+        prog.folds.view_of(),
+        prog.num_captures,
+        prog.num_loops,
+        hay,
+        start_byte,
+        sticky,
+        mut scratch,
+    )
+    let result: JsExecResult = match outcome {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched => {
+            let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
+            for g in 0u64..total_groups {
+                let lo = scratch.caps[g * 2]
+                let hi = scratch.caps[g * 2 + 1]
+                if lo != UNSET_POS && hi != UNSET_POS && lo <= hi {
+                    out.push(JsCaptureSpanU16 {
+                        matched: true,
+                        start_u16: utf8_byte_to_utf16_offset(hay, u16_len, lo),
+                        end_u16: utf8_byte_to_utf16_offset(hay, u16_len, hi),
+                    })
+                } else {
+                    out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
+                }
+            }
+            .Match { groups: out }
+        }
+    }
+    re.vm_prog = .Some(move prog)
+    re.vm_scratch = .Some(move scratch)
+    result
+}
+
+/// Implements ECMA-262 `RegExpBuiltinExec` single-step matching (`!g && !y` starts at `0`, `R06`).
+pub fn exec_js_regexp_builtin(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    let effective_start = if (re.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) == 0 {
+        0u32
+    } else {
+        last_index_u16
+    }
+    exec_js_regexp_at(mut re, hay, effective_start)
+}
+
+/// Inserts a compiled `CompiledRegExp` into `tbl`, reusing freed slots, returning a 1-based handle ID.
+pub fn RegExpTable.compile(mut tbl: RegExpTable, pattern: str, flags: str) -> Result<u32, JsRegExpError> {
+    let compiled = compile_js_regexp(pattern, flags)?
+    if tbl.free_slots.len() > 0 {
+        let last = tbl.free_slots.len() - 1
+        let idx = tbl.free_slots[last]
+        tbl.free_slots.truncate(last)
+        tbl.slots[idx.to_u64()] = .Some(move compiled)
+        return .Ok(idx + 1)
+    }
+    let idx = tbl.slots.len().to_u32()
+    tbl.slots.push(.Some(move compiled))
+    .Ok(idx + 1)
+}
+
+/// Frees a 1-based handle ID in `tbl` and returns its slot to the free list.
+pub fn RegExpTable.free(mut tbl: RegExpTable, handle_id: u32) -> bool {
+    if handle_id == 0 {
+        return false
+    }
+    let idx = (handle_id - 1).to_u64()
+    if idx >= tbl.slots.len() || tbl.slots[idx] is .None {
+        return false
+    }
+    tbl.slots[idx] = .None
+    tbl.free_slots.push(handle_id - 1)
+    true
+}
+
+/// Returns the explicit capture group count of compiled handle `handle_id` (`0` if invalid).
+pub fn RegExpTable.group_count(tbl: RegExpTable, handle_id: u32) -> u32 {
+    if handle_id == 0 {
+        return 0
+    }
+    let idx = (handle_id - 1).to_u64()
+    if idx >= tbl.slots.len() {
+        return 0
+    }
+    if tbl.slots[idx] is .Some(re) { re.num_captures } else { 0 }
+}
+
+/// Returns the parsed flag bitmask of compiled handle `handle_id` (`0` if invalid).
+pub fn RegExpTable.flags_mask(tbl: RegExpTable, handle_id: u32) -> u32 {
+    if handle_id == 0 {
+        return 0
+    }
+    let idx = (handle_id - 1).to_u64()
+    if idx >= tbl.slots.len() {
+        return 0
+    }
+    if tbl.slots[idx] is .Some(re) { re.flags } else { 0 }
+}
+
+/// Executes compiled handle `handle_id` at `last_index_u16` on `hay`.
+pub fn RegExpTable.exec_at(mut tbl: RegExpTable, handle_id: u32, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    if handle_id == 0 {
+        return .NoMatch
+    }
+    let idx = (handle_id - 1).to_u64()
+    if idx >= tbl.slots.len() {
+        return .NoMatch
+    }
+    let .Some(re) = std.mem.take(mut tbl.slots[idx]) else {
+        return .NoMatch
+    }
+    let res = exec_js_regexp_at(mut re, hay, last_index_u16)
+    tbl.slots[idx] = .Some(move re)
+    res
+}
+
+/// Executes compiled handle `handle_id` with ECMA-262 `RegExpBuiltinExec` `lastIndex` rules on `hay`.
+pub fn RegExpTable.exec_builtin(mut tbl: RegExpTable, handle_id: u32, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    if handle_id == 0 {
+        return .NoMatch
+    }
+    let idx = (handle_id - 1).to_u64()
+    if idx >= tbl.slots.len() {
+        return .NoMatch
+    }
+    let .Some(re) = std.mem.take(mut tbl.slots[idx]) else {
+        return .NoMatch
+    }
+    let res = exec_js_regexp_builtin(mut re, hay, last_index_u16)
+    tbl.slots[idx] = .Some(move re)
+    res
+}
