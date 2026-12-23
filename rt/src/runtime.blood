@@ -85,8 +85,40 @@ pub struct LosBlock {
     pub alive: u32
 }
 
-/// Per-Realm persistent side tables stored at `VmCtx.runtime_handle` outside Blood's scratch arena.
+/// Slab & I/O request tables (`<= 64B` cache-line friendly `Copy` slice 0 at `runtime_handle + 0`).
 @repr(C) @derive(Copy)
+pub struct RtSlabTables {
+    pub slabs: RawTable<SlabRecord>
+    pub io_reqs: RawTable<IoReqRecord>
+}
+
+/// I/O pin & LOS tables (`<= 64B` `Copy` slice 1 at `runtime_handle + 48`).
+@repr(C) @derive(Copy)
+pub struct RtGcTables {
+    pub io_pins: RawTable<IoPinSlot>
+    pub los_blocks: RawTable<LosBlock>
+}
+
+/// Worklists, shadow call-site stack, and Realm metrics (`<= 64B` `Copy` slice 2 at `runtime_handle + 96`).
+@repr(C) @derive(Copy)
+pub struct RtAuxTables {
+    pub los_worklist: RawTable<u32>
+    pub call_sites: RawTable<u32>
+}
+
+/// Scalar Realm counters (`<= 64B` `Copy` slice 3 at `runtime_handle + 144`).
+@repr(C) @derive(Copy)
+pub struct RtRealmStats {
+    pub reserve_bytes: u64
+    pub static_top_id: u32
+    pub static_sealed: u32
+    pub next_req_gen: u32
+    pub pad0: u32
+    pub external_slab_bytes: u64
+    pub moved_objects_total: u64
+}
+
+/// Per-Realm persistent side tables stored at `VmCtx.runtime_handle` outside Blood's scratch arena.
 pub struct RtSideState {
     pub slabs: RawTable<SlabRecord>
     pub io_reqs: RawTable<IoReqRecord>
@@ -103,12 +135,57 @@ pub struct RtSideState {
     pub moved_objects_total: u64
 }
 
+priv const SIDE_ALLOC_BYTES: u64 = 184
+
 priv fn load_side(ctx: vein.abi.VmCtx) -> RtSideState needs { std.Unsafe } {
-    std.ffi.Ptr.from_raw<RtSideState>(ctx.runtime_handle).read()
+    let base = ctx.runtime_handle
+    let s0 = std.ffi.Ptr.from_raw<RtSlabTables>(base).read()
+    let s1 = std.ffi.Ptr.from_raw<RtGcTables>(base + 48).read()
+    let s2 = std.ffi.Ptr.from_raw<RtAuxTables>(base + 96).read()
+    let s3 = std.ffi.Ptr.from_raw<RtRealmStats>(base + 144).read()
+    RtSideState {
+        slabs: s0.slabs,
+        io_reqs: s0.io_reqs,
+        io_pins: s1.io_pins,
+        los_blocks: s1.los_blocks,
+        los_worklist: s2.los_worklist,
+        call_sites: s2.call_sites,
+        reserve_bytes: s3.reserve_bytes,
+        static_top_id: s3.static_top_id,
+        static_sealed: s3.static_sealed,
+        next_req_gen: s3.next_req_gen,
+        pad0: s3.pad0,
+        external_slab_bytes: s3.external_slab_bytes,
+        moved_objects_total: s3.moved_objects_total,
+    }
+}
+
+priv fn store_side_raw(base: u64, side: RtSideState) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<RtSlabTables>(base).write(RtSlabTables {
+        slabs: side.slabs,
+        io_reqs: side.io_reqs,
+    })
+    std.ffi.MutPtr.from_raw<RtGcTables>(base + 48).write(RtGcTables {
+        io_pins: side.io_pins,
+        los_blocks: side.los_blocks,
+    })
+    std.ffi.MutPtr.from_raw<RtAuxTables>(base + 96).write(RtAuxTables {
+        los_worklist: side.los_worklist,
+        call_sites: side.call_sites,
+    })
+    std.ffi.MutPtr.from_raw<RtRealmStats>(base + 144).write(RtRealmStats {
+        reserve_bytes: side.reserve_bytes,
+        static_top_id: side.static_top_id,
+        static_sealed: side.static_sealed,
+        next_req_gen: side.next_req_gen,
+        pad0: side.pad0,
+        external_slab_bytes: side.external_slab_bytes,
+        moved_objects_total: side.moved_objects_total,
+    })
 }
 
 priv fn store_side(ctx: vein.abi.VmCtx, side: RtSideState) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<RtSideState>(ctx.runtime_handle).write(side)
+    store_side_raw(ctx.runtime_handle, side)
 }
 
 pub fn set_error(mut ctx: vein.abi.VmCtx, err_kind: u32, exc_val: vein.abi.Val) {
@@ -143,7 +220,7 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
         let _ = munmap_region(cage_base, reserve_b)
         return false
     }
-    let side_ptr = SysMem.c_malloc(std.ffi.CSize.from_u64(std.mem.size_of<RtSideState>()))
+    let side_ptr = SysMem.c_malloc(std.ffi.CSize.from_u64(SIDE_ALLOC_BYTES))
     if side_ptr == 0 {
         let _ = munmap_region(roots_base, roots_b)
         let _ = munmap_region(cage_base, reserve_b)
@@ -180,7 +257,7 @@ pub fn init_vm(mut ctx: vein.abi.VmCtx, cfg: CageConfig) -> bool needs { SysMem,
         external_slab_bytes: 0,
         moved_objects_total: 0,
     }
-    std.ffi.MutPtr.from_raw<RtSideState>(side_ptr).write(side)
+    store_side_raw(side_ptr, side)
 
     ctx.heap_base = cage_base
     ctx.cage_words = reserve_b >> 3

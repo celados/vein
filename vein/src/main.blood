@@ -10,21 +10,104 @@ pub const IR_STAGE: u32 = 0
 
 namespace vein.emit
 
-/// Vein CLI entry point.
-pub fn main() -> u8 needs { std.sys.Stdio } {
+/// Compiles and runs a minimal native PIE smoke binary, returning its stripped byte size.
+pub fn run_doctor_smoke(workspace_dir: str, out_dir: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    let (lib_path, _) = match build_runtime_staticlib(workspace_dir, out_dir) {
+        .Ok(pair) => pair,
+        .Err(e) => return .Err(e),
+    }
+    let fb = IrFnBuilder.new("doctor_smoke", 1)
+    fb.emit_nonleaf_prologue()
+    if fb.emit_checked_alloca("%local_word", "i64", 8, 8) is .Err(_) {
+        return .Err("unexpected alloca check failure")
+    }
+    fb.emit_rt_call(
+        .Some("%rec"),
+        "call i64 @vein_rt_alloc_record(ptr %ctx, i16 1, i8 1, i32 1)",
+        .Some(.SameFrameCatch { label: "on_err" }),
+    )
+    fb.push_line("  store i64 %rec, ptr %local_word, align 8")
+    fb.emit_frame_return("%rec")
+    fb.emit_same_frame_catch_landing("on_err", "%caught", 0)
+    fb.emit_frame_return("%caught")
+    fb.emit_frame_unwind_block()
+
+    let main_fn = IrFnBuilder.new("main", 0)
+    main_fn.push_line("entry:")
+    main_fn.push_line("  %ctx = alloca %VmCtx, align 8")
+    main_fn.emit_rt_call(.Some("%ok"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
+    main_fn.emit_rt_call(.Some("%r"), "call i64 @doctor_smoke(ptr %ctx)", .None)
+    main_fn.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+    main_fn.push_line("  ret i32 0")
+
+    let ir = emit_module_preamble()
+    ir.push("\n")
+    ir.push(fb.finish("define i64 @doctor_smoke(ptr %ctx) noinline"))
+    ir.push("\n")
+    ir.push(main_fn.finish("define i32 @main()"))
+
+    let ll_path = std.path.join(out_dir, "doctor_smoke.ll")
+    let bin_path = std.path.join(out_dir, "doctor_smoke")
+    try {
+        std.sys.write_text(ll_path, ir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write doctor_smoke.ll")
+    }
+    let size_bytes = match link_native_pie([ll_path], lib_path, out_dir, bin_path, true) {
+        .Ok(sz) => sz,
+        .Err(e) => return .Err(e),
+    }
+    let syms = match dump_binary_symbols(bin_path) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    if syms.contains("__Unwind_Resume") || syms.contains("gxx_personality") {
+        return .Err("unexpected C++ unwind symbol linked into doctor_smoke")
+    }
+    let run = match run_native_binary(bin_path, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    if run.exit_code != 0 || run.signaled != 0 {
+        return .Err("doctor_smoke exited with status ${run.exit_code} signal ${run.signaled}")
+    }
+    .Ok(size_bytes)
+}
+
+/// Vein CLI entry point (`vein [--version | doctor]`).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "doctor" {
+        let tmp = try {
+            std.r#test.TempDir.with_prefix("vein_doc_")?
+        } catch {
+            std.sys.IoError { .. } => return 1
+        }
+        let dir = tmp.path()
+        let res = run_doctor_smoke(".", dir)
+        std.r#test.TempDir.close_quiet(move tmp)
+        return match res {
+            .Ok(sz) => {
+                let wrote = try {
+                    std.sys.Stdio.write_out("vein doctor: ok (stripped PIE = $sz bytes, stages fe=${vein.fe.FRONTEND_STAGE} ir=${vein.ir.IR_STAGE})\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                if wrote { 0 } else { 1 }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("vein doctor failed: $msg")
+                1
+            }
+        }
+    }
+
     let ok = try {
-        std.sys.Stdio.write_out("vein 0.1.0 (m0 bootstrap)\n")?
+        std.sys.Stdio.write_out("vein 0.1.0 (m0 foundation, canon_nan=${vein.rt.canon_nan()})\n")?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
-    if ok {
-        if vein.fe.FRONTEND_STAGE == 0 && vein.ir.IR_STAGE == 0 && vein.rt.canon_nan() == vein.abi.CANON_NAN_BITS {
-            0
-        } else {
-            2
-        }
-    } else {
-        1
-    }
+    if ok { 0 } else { 1 }
 }
