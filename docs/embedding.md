@@ -53,7 +53,7 @@ rustc -O host.rs -L . -l static=frame -o frame
 | 9 种数值 `TypedArray` | `const T *data, size_t count` | 不支持 |
 | `void` | 无 | 无 |
 
-- `VeinHandle` 是宿主资源的不透明编号。值必须是 `0` 到 `4294967295` 的整数，`-1`、`0.5`、`NaN` 都会失败。为了让同一个文件也能用 tsn 编译，`type TsnHandle = number` 同样有效。
+- `VeinHandle` 是宿主资源的不透明编号。值必须是 `0` 到 `4294967295` 的整数，`-1`、`0.5`、`NaN` 都会失败。`-0` 会转换为 `0`，和 JS 的 `-0 === 0` 一致；`TsnHandle` 相同。为了让同一个文件也能用 tsn 编译，`type TsnHandle = number` 同样有效。
 - 传给导出函数的数组会被**复制**到新的 `ArrayBuffer`，TypeScript 可以保留它。`NULL` 只能和长度 `0` 一起使用。
 - 传给回调的数组是**借用**，指针只在回调返回前有效。宿主要保留数据就必须自己复制。已分离的视图和类型不符的视图会在 TypeScript 里抛出 `TypeError`，宿主不会被调用。
 - 字符串、对象、可选参数、剩余参数、`async`、生成器和顶层 `await` 都在编译期报错。

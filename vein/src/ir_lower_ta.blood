@@ -14,6 +14,7 @@ pub const TA_ALL_BITS: u32 = 0x3ff
 @derive(Copy)
 priv struct TaShared {
     pub arr_from: FnId
+    pub store_each: FnId
     pub iter_next: FnId
     pub iter_self: FnId
 }
@@ -26,47 +27,98 @@ priv fn mb_call_static(mut prog: MirProgram, mut b: MirBuilder, fn_id: FnId, thi
     dst
 }
 
-priv fn emit_ta_op_with_fallback(
-    mut prog: MirProgram,
-    mut b: MirBuilder,
-    op: MirTaOp,
-    args: Vec<RegId>,
-    src_at: u64,
-    arr_from: FnId,
-) -> RegId {
-    let r_out = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .TaOp { dst: r_out, op, args: args.clone() })
+priv fn mb_jump_if_null(mut prog: MirProgram, mut b: MirBuilder, r: RegId, b_done: BlockId) {
     let r_null = mb_const_null(mut prog, mut b)
-    let r_retry = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .BinOp { dst: r_retry, op: .StrictEq, lhs: r_out, rhs: r_null })
-    let b_retry = mb_new_block(mut prog, b)
-    let b_done = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_retry, then_block: b_retry, else_block: b_done })
-    mb_switch_block(mut b, b_retry)
+    let r_is = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_is, op: .StrictEq, lhs: r, rhs: r_null })
+    let b_null = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_is, then_block: b_null, else_block: b_done })
+    mb_switch_block(mut b, b_null)
+}
+
+priv fn mb_index_arg(mut prog: MirProgram, mut b: MirBuilder, r: RegId) {
     let ru = mb_const_undef(mut prog, mut b)
-    let r_arr = mb_call_static(mut prog, mut b, arr_from, ru, [args[src_at]])
-    let again = args.clone()
-    again[src_at] = r_arr
-    mb_emit(mut prog, b, .TaOp { dst: r_out, op, args: move again })
+    let r_given = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_given, op: .StrictNe, lhs: r, rhs: ru })
+    let b_conv = mb_new_block(mut prog, b)
+    let b_next = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_given, then_block: b_conv, else_block: b_next })
+    mb_switch_block(mut b, b_conv)
+    mb_emit(mut prog, b, .MathOp { dst: r, op: .ToNumber, args: [r] })
+    mb_term(mut prog, mut b, .Jump { target: b_next })
+    mb_switch_block(mut b, b_next)
+}
+
+priv fn emit_ta_store_each_fn(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "TypedArray:storeEach", 2)
+    let r_view = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadThis { dst: r_view })
+    let r_src = mb_alloc_reg(mut prog, mut b)
+    let r_off = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: r_src, index: 0 })
+    mb_emit(mut prog, b, .LoadParam { dst: r_off, index: 1 })
+    let r_i = mb_const_f64(mut prog, mut b, 0.0)
+    let r_one = mb_const_f64(mut prog, mut b, 1.0)
+    let r_at = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_at, op: .BitOr, lhs: r_off, rhs: r_i })
+    let r_len = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .ArrayLen { dst: r_len, arr: r_src })
+    let b_cond = mb_new_block(mut prog, b)
+    let b_body = mb_new_block(mut prog, b)
+    let b_done = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Jump { target: b_cond })
+    mb_switch_block(mut b, b_cond)
+    let r_lt = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_lt, op: .Lt, lhs: r_i, rhs: r_len })
+    mb_term(mut prog, mut b, .Branch { cond: r_lt, then_block: b_body, else_block: b_done })
+    mb_switch_block(mut b, b_body)
+    let r_el = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .ArrayGet { dst: r_el, arr: r_src, idx: r_i })
+    let r_num = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MathOp { dst: r_num, op: .ToNumber, args: [r_el] })
+    mb_emit(mut prog, b, .SetProp { obj: r_view, key: r_at, val: r_num })
+    mb_emit(mut prog, b, .BinOp { dst: r_i, op: .Add, lhs: r_i, rhs: r_one })
+    mb_emit(mut prog, b, .BinOp { dst: r_at, op: .Add, lhs: r_at, rhs: r_one })
+    mb_term(mut prog, mut b, .Jump { target: b_cond })
+    mb_switch_block(mut b, b_done)
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_view } })
+    b.fn_id
+}
+
+priv fn emit_ta_view_from(mut prog: MirProgram, mut b: MirBuilder, args: Vec<RegId>, shared: TaShared) -> RegId {
+    let r_out = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .TaOp { dst: r_out, op: .ViewNew, args: args.clone() })
+    let b_done = mb_new_block(mut prog, b)
+    mb_jump_if_null(mut prog, mut b, r_out, b_done)
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_arr = mb_call_static(mut prog, mut b, shared.arr_from, ru, [args[1]])
+    mb_emit(mut prog, b, .TaOp { dst: r_out, op: .ViewNew, args: [args[0], r_arr] })
+    mb_jump_if_null(mut prog, mut b, r_out, b_done)
+    let r_len = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .ArrayLen { dst: r_len, arr: r_arr })
+    mb_emit(mut prog, b, .TaOp { dst: r_out, op: .ViewNew, args: [args[0], r_len] })
+    let r_zero = mb_const_f64(mut prog, mut b, 0.0)
+    let _ = mb_call_static(mut prog, mut b, shared.store_each, r_out, [r_arr, r_zero])
     mb_term(mut prog, mut b, .Jump { target: b_done })
     mb_switch_block(mut b, b_done)
     r_out
 }
 
-priv fn emit_ta_ctor_fn(mut prog: MirProgram, kind: u32, arr_from: FnId) -> FnId {
+priv fn emit_ta_ctor_fn(mut prog: MirProgram, kind: u32, shared: TaShared) -> FnId {
     let b = mb_new(mut prog, vein.abi.view_elem_ctor_name(kind), 3)
     let args: Vec<RegId> = [mb_const_f64(mut prog, mut b, kind.to_f64())]
     for i in 0u32..3 {
         let p = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .LoadParam { dst: p, index: i })
+        if i > 0 { mb_index_arg(mut prog, mut b, p) }
         args.push(p)
     }
-    let r = emit_ta_op_with_fallback(mut prog, mut b, .ViewNew, args, 1, arr_from)
+    let r = emit_ta_view_from(mut prog, mut b, args, shared)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r } })
     b.fn_id
 }
 
-priv fn emit_ta_static_fn(mut prog: MirProgram, kind: u32, is_of: bool, arr_from: FnId) -> FnId {
+priv fn emit_ta_static_fn(mut prog: MirProgram, kind: u32, is_of: bool, shared: TaShared) -> FnId {
     let cname = vein.abi.view_elem_ctor_name(kind)
     let b = mb_new(mut prog, if is_of { "$cname.of" } else { "$cname.from" }, if is_of { 0 } else { 2 })
     let rk = mb_const_f64(mut prog, mut b, kind.to_f64())
@@ -80,15 +132,14 @@ priv fn emit_ta_static_fn(mut prog: MirProgram, kind: u32, is_of: bool, arr_from
         mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
         mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
         let ru = mb_const_undef(mut prog, mut b)
-        mb_call_static(mut prog, mut b, arr_from, ru, [p0, p1])
+        mb_call_static(mut prog, mut b, shared.arr_from, ru, [p0, p1])
     }
-    let dst = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .TaOp { dst, op: .ViewNew, args: [rk, r_arr] })
+    let dst = emit_ta_view_from(mut prog, mut b, [rk, r_arr], shared)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
     b.fn_id
 }
 
-priv fn emit_ta_method_fn(mut prog: MirProgram, name: str, op: MirTaOp, param_count: u32, num_mask: u32) -> FnId {
+priv fn emit_ta_method_fn(mut prog: MirProgram, name: str, op: MirTaOp, param_count: u32, value_args: u32) -> FnId {
     let b = mb_new(mut prog, name, param_count)
     let r_this = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadThis { dst: r_this })
@@ -96,8 +147,10 @@ priv fn emit_ta_method_fn(mut prog: MirProgram, name: str, op: MirTaOp, param_co
     for i in 0u32..param_count {
         let p = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .LoadParam { dst: p, index: i })
-        if ((num_mask >> i) & 1) != 0 {
+        if i < value_args {
             mb_emit(mut prog, b, .MathOp { dst: p, op: .ToNumber, args: [p] })
+        } else {
+            mb_index_arg(mut prog, mut b, p)
         }
         args.push(p)
     }
@@ -107,7 +160,7 @@ priv fn emit_ta_method_fn(mut prog: MirProgram, name: str, op: MirTaOp, param_co
     b.fn_id
 }
 
-priv fn emit_ta_set_fn(mut prog: MirProgram, arr_from: FnId) -> FnId {
+priv fn emit_ta_set_fn(mut prog: MirProgram, shared: TaShared) -> FnId {
     let b = mb_new(mut prog, "TypedArray.prototype.set", 2)
     let args: Vec<RegId> = []
     let r_this = mb_alloc_reg(mut prog, mut b)
@@ -116,10 +169,20 @@ priv fn emit_ta_set_fn(mut prog: MirProgram, arr_from: FnId) -> FnId {
     for i in 0u32..2 {
         let p = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .LoadParam { dst: p, index: i })
+        if i > 0 { mb_index_arg(mut prog, mut b, p) }
         args.push(p)
     }
-    let _ = emit_ta_op_with_fallback(mut prog, mut b, .Set, args, 1, arr_from)
     let ru = mb_const_undef(mut prog, mut b)
+    let r_out = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .TaOp { dst: r_out, op: .Set, args: args.clone() })
+    let b_done = mb_new_block(mut prog, b)
+    mb_jump_if_null(mut prog, mut b, r_out, b_done)
+    let r_arr = mb_call_static(mut prog, mut b, shared.arr_from, ru, [args[1]])
+    mb_emit(mut prog, b, .TaOp { dst: r_out, op: .Set, args: [r_this, r_arr, args[2]] })
+    mb_jump_if_null(mut prog, mut b, r_out, b_done)
+    let _ = mb_call_static(mut prog, mut b, shared.store_each, r_this, [r_arr, args[2]])
+    mb_term(mut prog, mut b, .Jump { target: b_done })
+    mb_switch_block(mut b, b_done)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: ru } })
     b.fn_id
 }
@@ -158,6 +221,7 @@ priv fn emit_typed_array_globals(
     let p_mod = ModId { raw: 0 }
     let shared = TaShared {
         arr_from: emit_arr_from_fn(mut prog),
+        store_each: emit_ta_store_each_fn(mut prog),
         iter_next: emit_arr_iter_next_fn(mut prog),
         iter_self: emit_iter_self_fn(mut prog),
     }
@@ -185,7 +249,7 @@ priv fn emit_typed_array_globals(
     mb_def_method(mut prog, mut b, r_tp, "subarray", emit_ta_method_fn(mut prog, "TypedArray.prototype.subarray", .Subarray, 2, 0))
     mb_def_method(mut prog, mut b, r_tp, "slice", emit_ta_method_fn(mut prog, "TypedArray.prototype.slice", .Slice, 2, 0))
     mb_def_method(mut prog, mut b, r_tp, "fill", emit_ta_method_fn(mut prog, "TypedArray.prototype.fill", .Fill, 3, 1))
-    mb_def_method(mut prog, mut b, r_tp, "set", emit_ta_set_fn(mut prog, shared.arr_from))
+    mb_def_method(mut prog, mut b, r_tp, "set", emit_ta_set_fn(mut prog, shared))
     let f_join = emit_arr_join_fn(mut prog)
     mb_def_method(mut prog, mut b, r_tp, "join", emit_ta_snapshot_fn(mut prog, "TypedArray.prototype.join", shared.arr_from, f_join))
     mb_def_method(mut prog, mut b, r_tp, "toString", emit_ta_to_string_fn(mut prog, shared.arr_from, f_join))
@@ -204,7 +268,7 @@ priv fn emit_typed_array_globals(
         }
         let cname = vein.abi.view_elem_ctor_name(kind)
         let r_ctor = mb_alloc_reg(mut prog, mut b)
-        let f_ctor = emit_ta_ctor_fn(mut prog, kind, shared.arr_from)
+        let f_ctor = emit_ta_ctor_fn(mut prog, kind, shared)
         mb_emit(mut prog, b, .MakeClosure { dst: r_ctor, fn_id: f_ctor, env: .None })
         let r_width = mb_const_f64(mut prog, mut b, vein.abi.view_elem_size(kind).to_f64())
         let r_proto = mb_alloc_reg(mut prog, mut b)
@@ -215,8 +279,8 @@ priv fn emit_typed_array_globals(
         mb_emit(mut prog, b, .SetRealmProto { kind: .TypedView { elem_kind: kind }, proto: r_proto })
         mb_def_const_prop(mut prog, mut b, r_ctor, "prototype", r_proto, false)
         mb_def_const_prop(mut prog, mut b, r_ctor, "BYTES_PER_ELEMENT", r_width, false)
-        mb_def_method(mut prog, mut b, r_ctor, "from", emit_ta_static_fn(mut prog, kind, false, shared.arr_from))
-        mb_def_method(mut prog, mut b, r_ctor, "of", emit_ta_static_fn(mut prog, kind, true, shared.arr_from))
+        mb_def_method(mut prog, mut b, r_ctor, "from", emit_ta_static_fn(mut prog, kind, false, shared))
+        mb_def_method(mut prog, mut b, r_ctor, "of", emit_ta_static_fn(mut prog, kind, true, shared))
         mb_emit(mut prog, b, .SealObject { obj: r_ctor, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, cname)
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: r_ctor })
@@ -228,6 +292,7 @@ priv fn emit_ta_buffer_ctor_fn(mut prog: MirProgram) -> FnId {
     let b = mb_new(mut prog, "ArrayBuffer", 1)
     let p0 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    mb_index_arg(mut prog, mut b, p0)
     let dst = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .TaOp { dst, op: .BufferNew, args: [p0] })
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })

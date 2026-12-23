@@ -69,12 +69,16 @@ priv fn m4_link_flags(lab: EmbedLab, log: str, stem: str) -> Vec<str> needs { st
 }
 
 priv fn m4_c_host(lab: EmbedLab, stem: str) -> str needs { std.sys.Process, std.sys.Stdio } {
+    m4_c_host_from(lab, stem, "examples/embed/$stem.c")
+}
+
+priv fn m4_c_host_from(lab: EmbedLab, stem: str, source: str) -> str needs { std.sys.Process, std.sys.Stdio } {
     let log = match m4_build(lab, "examples/embed/$stem.ts", stem) {
         .Ok(l) => l,
         .Err(e) => { check_ok(false, e); return "" }
     }
     let host = std.path.join(lab.dir, stem)
-    let args: Vec<str> = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", lab.dir.clone(), "examples/embed/$stem.c", std.path.join(lab.dir, "lib$stem.a")]
+    let args: Vec<str> = ["-std=c11", "-Wall", "-Wextra", "-Werror", "-I", lab.dir.clone(), source.clone(), std.path.join(lab.dir, "lib$stem.a")]
     for fl in m4_link_flags(lab, log, stem) { args.push(fl.clone()) }
     args.push("-o")
     args.push(host.clone())
@@ -261,6 +265,103 @@ test "embed_budget_hysteresis_matches_reference_model" {
         }
     }
     assert shrunk > 0 && held > 0 && grown > 0
+}
+
+priv fn count_labels(ll: str, prefix: str) -> u32 {
+    let n: u32 = 0
+    for ln in ll.lines() {
+        if ln.starts_with(prefix) && ln.ends_with(":") { n += 1 }
+    }
+    n
+}
+
+test "m4_register_compaction_keeps_speculative_loops_and_leaf_entries" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m4_loops_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let wanted = std.Map.new<str, (u32, u32)>()
+        wanted.insert("fib", (0, 0))
+        wanted.insert("intloop", (0, 0))
+        wanted.insert("floatloop", (2, 0))
+        wanted.insert("sieve", (3, 0))
+        wanted.insert("nbody", (2, 2))
+        wanted.insert("quicksort", (2, 0))
+        for bench in build_m2_benchmarks() {
+            let path = std.path.join(tmp.path(), "${bench.name}.ts")
+            std.sys.write_text(path, bench.src)?
+            let linked = match vein.fe.check_entry_file(path) {
+                .Ok(lp) => lp,
+                .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+            }
+            let prog = match vein.ir.lower_linked_program(move linked) {
+                .Ok(p) => p,
+                .Err(e) => { check_ok(false, "lowering ${bench.name}: $e"); return }
+            }
+            let ll = match vein.emit.emit_aot_program_ll(prog, vein.emit.AotEmitOptions { l2_mode: false, gc_stress: false }) {
+                .Ok(t) => t,
+                .Err(e) => { check_ok(false, "emitting ${bench.name}: $e"); return }
+            }
+            let got = (count_labels(ll, "sl_pre_"), count_labels(ll, "lf_body"))
+            let want = wanted.lookup(bench.name) ?? (99u32, 99u32)
+            check_ok(got == want, "${bench.name}: (speculative loops, leaf entries) = (${got.0}, ${got.1}), want (${want.0}, ${want.1})")
+        }
+    }
+}
+
+priv const ROOT_OOM_HOST: str = r#"#include "abi.h"
+#include "libinit.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+extern VmCtx vein_embed_ctx;
+
+static int start(void *ctx, double id, uint8_t *out) {
+    (void)ctx;
+    *out = id == 42;
+    return 0;
+}
+
+int main(void) {
+    vein_host host = { .host_onStart = start };
+    assert(vein_embed_init(&host) == VEIN_OK);
+    uint64_t *roots = (uint64_t *)(uintptr_t)vein_embed_ctx.roots_base;
+    uint32_t top = vein_embed_ctx.roots_top, cap = vein_embed_ctx.roots_cap;
+    const uint64_t canary = UINT64_C(0x5a5a5a5a5a5a5a5a);
+    const uint8_t byte = 7;
+    for (int round = 0; round < 3; ++round) {
+        for (uint32_t i = 0; i < 16; ++i) roots[top + i] = canary;
+        vein_embed_ctx.roots_cap = top;
+        double n = -1;
+        int pending = -1;
+        int status = round == 0 ? vein_export_hello(&n) : round == 1 ? vein_export_readByte(&byte, 1, &n) : vein_embed_step(&pending);
+        assert(status == VEIN_ERR_EXCEPTION && strstr(vein_embed_last_error(), "out of memory"));
+        assert(n == -1 && pending == -1);
+        assert(vein_embed_ctx.roots_top == top && !vein_embed_ctx.exc_has);
+        for (uint32_t i = 0; i < 16; ++i) assert(roots[top + i] == canary);
+        vein_embed_ctx.roots_cap = cap;
+        assert(vein_export_hello(&n) == VEIN_OK && n == 17);
+        assert(!vein_embed_last_error()[0]);
+    }
+    assert(vein_embed_close() == VEIN_OK);
+    puts("root stack exhaustion contained");
+    return 0;
+}
+"#
+
+test "embed_root_stack_exhaustion_never_writes_past_the_root_stack" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m4_roots_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lab = match m4_lab(tmp.path()) {
+            .Ok(l) => l,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        std.sys.write_text(std.path.join(lab.dir, "abi.h"), vein.abi.c_types_header())?
+        std.sys.write_text(std.path.join(lab.dir, "roots.c"), ROOT_OOM_HOST)?
+        let host = m4_c_host_from(lab, "init", std.path.join(lab.dir, "roots.c"))
+        m4_run_both(host, [], "root stack exhaustion contained")
+    }
 }
 
 test "m4_codegen_regions_registers_typed_arrays_four_way_diff" {
@@ -529,6 +630,103 @@ e[1] = true;
 e[2] = null;
 e[3] = undefined;
 console.log(show(e));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "typed_array_to_number",
+                source: r#"
+const n42 = { valueOf() { return 42; } };
+const s7 = { toString() { return "7"; } };
+const arr7 = [7];
+console.log(Array.from(new Float64Array([1, n42, 3])).join(), Array.from(new Uint8ClampedArray([n42, s7, arr7, { valueOf() { return 300; } }])).join());
+const b = new Float64Array(5);
+b.set([1, n42, , 3], 1.9);
+console.log(Array.from(b).join());
+b[0] = n42; b["3"] = s7; b[99] = n42; b["-0"] = n42;
+console.log(Array.from(b).join(), Object.keys(b).length);
+console.log(Array.from(Int8Array.of(n42, 1)).join(), Array.from(Int16Array.from([1, 2], (v) => ({ valueOf() { return v * 10; } }))).join());
+const order = [];
+const t = (k, v) => ({ valueOf() { order.push(k); return v; } });
+const view = new Int32Array([9, 9, 9, 9]);
+view.set([t("a", 1), t("b", 2)], t("off", 2));
+console.log(Array.from(view).join(), order.join());
+console.log(Array.from(view.subarray(t("s", 1), t("e", 3))).join(), Array.from(view.slice(t("s", 2))).join(), Array.from(view.fill(t("v", 5), t("s", 1), t("e", 2))).join(), order.join());
+const buf = new ArrayBuffer(t("len", 16));
+console.log(new Int32Array(buf, t("o", 8), t("n", 1)).length, buf.byteLength, buf.slice(t("bs", 4)).byteLength, order.join());
+const gone = new ArrayBuffer(8), g = new Float64Array(gone);
+g[0] = { valueOf() { gone.transfer(); return 5; } };
+console.log(g.length, gone.detached, g[0]);
+const gone2 = new ArrayBuffer(16), g2 = new Float64Array(gone2);
+g2.set([1, { valueOf() { gone2.transfer(); return 5; } }]);
+console.log(g2.length, gone2.detached);
+const partial = new Float64Array(3);
+const boom = { valueOf() { throw new Error("boom"); } };
+for (const f of [() => partial.set([4, boom, 6]), () => { partial[2] = boom; }, () => new Float64Array([boom]), () => { partial[0] = Symbol("q"); }, () => { partial.set([1, Symbol("q")]); }, () => partial.set([n42, n42], 2)]) {
+  try { f(); console.log("no throw"); } catch (e) { console.log(e instanceof Error, e.message === "boom" ? "boom" : e.name); }
+}
+console.log(Array.from(partial).join());
+console.log(Reflect.set(partial, 1, n42), Reflect.set(partial, { toString() { return "2"; } }, s7), Array.from(partial).join());
+const src = [t("x", 1), 2, t("y", 3)];
+console.log(Array.from(new Uint8Array({ length: 2, 0: n42, 1: "8" })).join(), Array.from(new Float32Array(src)).join(), order.slice(-2).join());
+function hot(o) { const v = new Float64Array(4); for (let i = 0; i < 4; i = i + 1) { v[i] = i === 2 ? o : i; } return v; }
+console.log(Array.from(hot(n42)).join());
+partial[1] += 1; partial[1] = partial[0] = n42;
+console.log(Array.from(partial).join());
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "register_reuse_facts",
+                source: r#"
+class P {
+  x = 7;
+  y = 100;
+  add(o) { return this.x + o.x; }
+  pick(o) { const t = this.y; return o.x; }
+  late(a, o) { const t = a * 2; const u = this.x + t; return u + o.y; }
+}
+const p = new P();
+console.log(p.add(5), p.pick(5), p.late(1, 2));
+console.log(p.add({ x: 1 }), p.pick({ x: 2 }), p.late(1, { y: 3 }));
+class Q {
+  v = 1;
+  w = "w";
+  n = 0;
+  name() { this.n = this.n + 1; return "yes" + this.n; }
+}
+const say = (k) => "x" + k;
+const use = (a, b, c, d, e, f) => 0;
+function truthy(a, b, q, arr) {
+  let out = "";
+  use(a < b, b < a, a <= b, a >= b, a === b, a !== b); if (say(3)) out += "a"; else out += "A";
+  use(a < b, b < a, a <= b, a >= b, a === b, a !== b); if (q.name()) out += "b"; else out += "B";
+  use(a < b, b < a, a <= b, a >= b, a === b, a !== b); if (q.w) out += "c"; else out += "C";
+  use(a < b, b < a, a <= b, a >= b, a === b, a !== b); if (arr.push(5)) out += "d"; else out += "D";
+  use(a < b, b < a, a <= b, a >= b, a === b, a !== b); if (Math.floor(a + 3)) out += "e"; else out += "E";
+  return out;
+}
+console.log(truthy(1, 2, new Q(), []), truthy(2, 1, new Q(), []));
+function swapSum(p, q, n) {
+  let s = 0;
+  for (let i = 0; i < n; i = i + 1) { let a = p; if (i % 2 === 0) { a = q; } s = s + a[i]; }
+  for (let i = 0; i < n; i = i + 1) { let a = p; s = s + a[i]; a = q; s = s * 2 + a[i]; }
+  return s;
+}
+console.log(swapSum([1, 2, 3, 4], [10, 20, 30, 40], 4), swapSum([1, 2, "z", 4], [10, , 30, 40], 4));
+function marks(limit) {
+  const flags = [];
+  for (let i = 0; i <= limit; i = i + 1) flags.push(1);
+  let count = 0;
+  for (let i = 2; i <= limit; i = i + 1) {
+    if (flags[i] === 1) {
+      count = count + 1;
+      for (let j = i + i; j <= limit; j = j + i) flags[j] = 0;
+    }
+  }
+  return count + ":" + flags.length;
+}
+console.log(marks(2000));
 "#,
                 ignore_node_err_msg: false,
             },

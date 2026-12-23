@@ -5,6 +5,8 @@ pub struct SpecLoopPlan {
     pub loop_id: u32
     pub header_bi: u64
     pub blocks: Vec<u64>
+    pub body: vein.ir.MirFn
+    pub slot_of: Vec<u32>
     pub block_set: std.Set<u64>
     pub inv_arrs: Vec<u32>
     pub inv_cls: Vec<(u32, u32, u32, bool)>
@@ -20,6 +22,12 @@ pub struct SpecLoopPlan {
     pub fused_field_get: std.Map<u64, (u32, vein.ir.FieldSpec)>
     pub fused_field_set: std.Map<u64, (u32, vein.ir.FieldSpec)>
     pub alloc_bytes_est: u32
+}
+
+priv fn view_slots(view: vein.ir.WebView, slot_map: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(view.origin.len())
+    for r in view.origin { out.push(slot_map[r.to_u64()]) }
+    out
 }
 
 priv fn block_succs_u64(blk: vein.ir.MirBlock, nb: u64) -> Vec<u64> {
@@ -96,22 +104,22 @@ priv fn inst_def_reg_loop(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
 pub fn analyze_spec_loops(
     prog: vein.ir.MirProgram,
     spec: vein.ir.ProgramSpec,
-    func: vein.ir.MirFn,
+    source: vein.ir.MirFn,
     fspec: vein.ir.FnSpec,
     block_tdz_in: Vec<vein.ir.RegMask>,
     is_mod_init_fn: bool,
     avail_alloca_bytes: u32,
 ) -> Vec<SpecLoopPlan> {
     let plans: Vec<SpecLoopPlan> = []
-    let nb = func.blocks.len()
-    if nb < 2 || nb > 128 || func.reg_count > 256 || !fspec.use_local_shadow || is_mod_init_fn {
+    let nb = source.blocks.len()
+    if nb < 2 || nb > 128 || source.reg_count > 256 || !fspec.use_local_shadow || is_mod_init_fn {
         return plans
     }
 
     let preds: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nb)
     for _ in 0u64..nb { preds.push([]) }
     for bi in 0u64..nb {
-        for s in block_succs_u64(func.blocks[bi], nb) {
+        for s in block_succs_u64(source.blocks[bi], nb) {
             preds[s].push(bi)
         }
     }
@@ -119,7 +127,7 @@ pub fn analyze_spec_loops(
     let doms: Vec<std.Set<u64>> = Vec.with_capacity<std.Set<u64>>(nb)
     for bi in 0u64..nb {
         let s = std.Set.new<u64>()
-        if bi == func.entry_block.raw.to_u64() {
+        if bi == source.entry_block.raw.to_u64() {
             let _ = s.insert(bi)
         } else {
             for k in 0u64..nb { let _ = s.insert(k) }
@@ -132,7 +140,7 @@ pub fn analyze_spec_loops(
         changed = false
         diter += 1
         for bi in 0u64..nb {
-            if bi == func.entry_block.raw.to_u64() { continue }
+            if bi == source.entry_block.raw.to_u64() { continue }
             if preds[bi].len() == 0 { continue }
             let next = std.Set.new<u64>()
             let first_p = preds[bi][0]
@@ -155,7 +163,7 @@ pub fn analyze_spec_loops(
 
     let cand_loops: Vec<(u64, Vec<u64>)> = []
     for bi in 0u64..nb {
-        for s in block_succs_u64(func.blocks[bi], nb) {
+        for s in block_succs_u64(source.blocks[bi], nb) {
             if doms[bi].contains(s) {
                 let lset = std.Set.new<u64>()
                 let _ = lset.insert(s)
@@ -226,6 +234,10 @@ pub fn analyze_spec_loops(
             false
         }
         if overlap { continue }
+
+        let .Some(view) = vein.ir.split_local_webs(source, blks, fspec.block_live_in) else { continue }
+        let func = view.func
+        let slot_of = view_slots(view, fspec.shadow_slot_map)
 
         let bset = std.Set.new<u64>()
         for b in blks { let _ = bset.insert(b) }
@@ -682,7 +694,7 @@ pub fn analyze_spec_loops(
         for r in 0u32..func.reg_count {
             if num_reg_set.contains(r) {
                 num_regs.push(r)
-                let sl = fspec.shadow_slot_map[r.to_u64()]
+                let sl = slot_of[r.to_u64()]
                 if seen_slots.insert(sl) {
                     num_slots.push(sl)
                 }
@@ -702,6 +714,8 @@ pub fn analyze_spec_loops(
             loop_id: lid,
             header_bi,
             blocks: blks,
+            body: func.clone(),
+            slot_of,
             block_set: bset,
             inv_arrs,
             inv_cls,
@@ -782,7 +796,6 @@ priv fn emit_spec_arr_store(mut fb: IrFnBuilder, st: SpecArrStore, ta: bool) {
 /// for every speculative fast loop in `plans` (`T6, R04`).
 pub fn emit_spec_loops_body(
     mut fb: IrFnBuilder,
-    func: vein.ir.MirFn,
     fspec: vein.ir.FnSpec,
     plans: Vec<SpecLoopPlan>,
     pfx: str,
@@ -790,9 +803,11 @@ pub fn emit_spec_loops_body(
 ) {
     let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
     let hole_s = u64_llvm_i64(vein.abi.VAL_ARRAY_HOLE_BITS)
-    let nb = func.blocks.len()
 
     for p in plans {
+        let func = p.body
+        let slot_of = p.slot_of
+        let nb = func.blocks.len()
         let lid = p.loop_id
         let h_bi = p.header_bi
         let h_in = fspec.block_live_in[h_bi]
@@ -831,7 +846,7 @@ pub fn emit_spec_loops_body(
             fb.push_line("slp_epok_$lid:")
         }
         for a in p.inv_arrs {
-            let s_idx = fspec.shadow_slot_map[a.to_u64()]
+            let s_idx = slot_of[a.to_u64()]
             fb.push_line("  %slp_av_${lid}_$step = load i64, ptr %sreg_$s_idx, align 8")
             fb.push_line("  %slp_at_${lid}_$step = lshr i64 %slp_av_${lid}_$step, 48")
             fb.push_line("  %slp_ao_${lid}_$step = icmp eq i64 %slp_at_${lid}_$step, $tag_obj_s")
@@ -902,7 +917,7 @@ pub fn emit_spec_loops_body(
         for c in p.inv_cls {
             let (cr, rcid, rdep, ex) = c
             let ex_b = if ex { "true" } else { "false" }
-            let s_idx = fspec.shadow_slot_map[cr.to_u64()]
+            let s_idx = slot_of[cr.to_u64()]
             fb.push_line("  %slp_cv_${lid}_$step = load i64, ptr %sreg_$s_idx, align 8")
             fb.push_line("  %slp_cc_${lid}_$step = call i32 @${pfx}check_sealed_cls(ptr %ctx, i64 %slp_cv_${lid}_$step, i32 $rcid, i32 $rdep, i1 $ex_b, i1 false)")
             fb.push_line("  %slp_cok_${lid}_$step = icmp sge i32 %slp_cc_${lid}_$step, 0")
@@ -924,7 +939,7 @@ pub fn emit_spec_loops_body(
 
         for r in p.num_regs {
             if vein.ir.reg_mask_has(h_in, r) {
-                let s_idx = fspec.shadow_slot_map[r.to_u64()]
+                let s_idx = slot_of[r.to_u64()]
                 fb.push_line("  %slp_nv_${lid}_$step = load i64, ptr %sreg_$s_idx, align 8")
                 fb.push_line("  %slp_nf_${lid}_$step = icmp ult i64 %slp_nv_${lid}_$step, -2251799813685248")
                 fb.push_line("  br i1 %slp_nf_${lid}_$step, label %slp_n1_${lid}_$step, label %bb_$h_bi, !prof !0")
@@ -966,13 +981,13 @@ pub fn emit_spec_loops_body(
                 match blk.insts[ii] {
                     .ConstF64 { dst, bits } => {
                         let b_s = u64_llvm_i64(vein.abi.box_f64_bits(bits).bits)
-                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
                         fb.push_line("  %sl_cf_$iid = bitcast i64 $b_s to double")
                         fb.push_line("  store double %sl_cf_$iid, ptr %sl_d_${lid}_$ds, align 8")
                     }
                     .ConstBool { dst, val } => {
                         let fv = if val { "1.0" } else { "0.0" }
-                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
                         fb.push_line("  store double $fv, ptr %sl_d_${lid}_$ds, align 8")
                     }
                     .CheckTdz { .. } | .ConstTdzUninit { .. } | .ConstUndefined { .. } | .PushLabel { .. } | .PopLabel { .. } => {}
@@ -984,24 +999,24 @@ pub fn emit_spec_loops_body(
                         } else if blk_local_cls_ptr.lookup(src.raw) is .Some(lp) {
                             blk_local_cls_ptr.insert(dst.raw, lp.clone())
                         } else {
-                            let ss = fspec.shadow_slot_map[src.raw.to_u64()]
-                            let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                            let ss = slot_of[src.raw.to_u64()]
+                            let ds = slot_of[dst.raw.to_u64()]
                             fb.push_line("  %sl_cp_$iid = load double, ptr %sl_d_${lid}_$ss, align 8")
                             fb.push_line("  store double %sl_cp_$iid, ptr %sl_d_${lid}_$ds, align 8")
                         }
                     }
                     .BinOp { dst, op, lhs, rhs } => {
-                        let ls = fspec.shadow_slot_map[lhs.raw.to_u64()]
-                        let rs = fspec.shadow_slot_map[rhs.raw.to_u64()]
-                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        let ls = slot_of[lhs.raw.to_u64()]
+                        let rs = slot_of[rhs.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
                         fb.push_line("  %sl_l_$iid = load double, ptr %sl_d_${lid}_$ls, align 8")
                         fb.push_line("  %sl_r_$iid = load double, ptr %sl_d_${lid}_$rs, align 8")
                         emit_spec_loop_binop(mut fb, iid, op, "%sl_l_$iid", "%sl_r_$iid", "%sl_res_$iid")
                         fb.push_line("  store double %sl_res_$iid, ptr %sl_d_${lid}_$ds, align 8")
                     }
                     .UnaryOp { dst, op, src } => {
-                        let ss = fspec.shadow_slot_map[src.raw.to_u64()]
-                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        let ss = slot_of[src.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
                         fb.push_line("  %sl_s_$iid = load double, ptr %sl_d_${lid}_$ss, align 8")
                         match op {
                             .Neg => fb.push_line("  %sl_res_$iid = fneg double %sl_s_$iid"),
@@ -1020,10 +1035,10 @@ pub fn emit_spec_loops_body(
                         fb.push_line("  store double %sl_res_$iid, ptr %sl_d_${lid}_$ds, align 8")
                     }
                     .MathOp { dst, op, args } => {
-                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
                         let sl_vals: Vec<str> = []
                         for ai in 0u64..args.len() {
-                            let as_ = fspec.shadow_slot_map[args[ai].raw.to_u64()]
+                            let as_ = slot_of[args[ai].raw.to_u64()]
                             fb.push_line("  %sl_ma${ai}_$iid = load double, ptr %sl_d_${lid}_$as_, align 8")
                             sl_vals.push("%sl_ma${ai}_$iid")
                         }
@@ -1032,10 +1047,10 @@ pub fn emit_spec_loops_body(
                     }
                     .Call { dst, args, .. } => {
                         if p.fused_math.lookup(kk) is .Some(mop) {
-                            let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                            let ds = slot_of[dst.raw.to_u64()]
                             let sl_vals: Vec<str> = []
                             for ai in 0u64..args.len() {
-                                let as_ = fspec.shadow_slot_map[args[ai].raw.to_u64()]
+                                let as_ = slot_of[args[ai].raw.to_u64()]
                                 fb.push_line("  %sl_ma${ai}_$iid = load double, ptr %sl_d_${lid}_$as_, align 8")
                                 sl_vals.push("%sl_ma${ai}_$iid")
                             }
@@ -1046,7 +1061,7 @@ pub fn emit_spec_loops_body(
                     .GetProp { dst, obj, key } => {
                         if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
                         if p.fused_field_get.lookup(kk) is .Some((_, fs)) {
-                            let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                            let ds = slot_of[dst.raw.to_u64()]
                             let obj_ptr: str = if blk_local_cls_ptr.lookup(obj.raw) is .Some(lp) {
                                 lp.clone()
                             } else {
@@ -1069,7 +1084,7 @@ pub fn emit_spec_loops_body(
                             }
                         } else {
                             let a_rt = if copy_arr_root.lookup(obj.raw) is .Some(r0) { r0 } else { obj.raw }
-                            let ks = fspec.shadow_slot_map[key.raw.to_u64()]
+                            let ks = slot_of[key.raw.to_u64()]
                             fb.push_line("  %sl_id_$iid = load double, ptr %sl_d_${lid}_$ks, align 8")
                             fb.push_line("  %sl_idx_$iid = call i32 @llvm.fptoui.sat.i32.f64(double %sl_id_$iid)")
                             fb.push_line("  %sl_ibk_$iid = uitofp i32 %sl_idx_$iid to double")
@@ -1125,7 +1140,7 @@ pub fn emit_spec_loops_body(
                                 prev_local_cls_ptrs.push("%sl_lcp_$iid")
                                 blk_local_cls_ptr.insert(dst.raw, "%sl_lcp_$iid")
                             } else {
-                                let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                                let ds = slot_of[dst.raw.to_u64()]
                                 if ta { fb.push_line("  %sl_edb_$iid = bitcast i64 %sl_ev_$iid to double") }
                                 fb.push_line("  %sl_ef_$iid = icmp ult i64 %sl_ev_$iid, -2251799813685248")
                                 fb.push_line("  br i1 %sl_ef_$iid, label %sl_aok_$iid, label $deopt_lbl, !prof !0")
@@ -1142,8 +1157,8 @@ pub fn emit_spec_loops_body(
                     .ArrayGet { dst, arr, idx } => {
                         if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
                         let a_rt = if copy_arr_root.lookup(arr.raw) is .Some(r0) { r0 } else { arr.raw }
-                        let is_s = fspec.shadow_slot_map[idx.raw.to_u64()]
-                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        let is_s = slot_of[idx.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
                         fb.push_line("  %sl_id_$iid = load double, ptr %sl_d_${lid}_$is_s, align 8")
                         fb.push_line("  %sl_idx_$iid = call i32 @llvm.fptoui.sat.i32.f64(double %sl_id_$iid)")
                         fb.push_line("  %sl_ibk_$iid = uitofp i32 %sl_idx_$iid to double")
@@ -1212,7 +1227,7 @@ pub fn emit_spec_loops_body(
                         }
                     }
                     .SetProp { obj, key, val } => {
-                        let vs = fspec.shadow_slot_map[val.raw.to_u64()]
+                        let vs = slot_of[val.raw.to_u64()]
                         if p.fused_field_set.lookup(kk) is .Some((_, fs)) {
                             let obj_ptr: str = if blk_local_cls_ptr.lookup(obj.raw) is .Some(lp) {
                                 lp.clone()
@@ -1228,7 +1243,7 @@ pub fn emit_spec_loops_body(
                         } else {
                             if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
                             let a_rt = if copy_arr_root.lookup(obj.raw) is .Some(r0) { r0 } else { obj.raw }
-                            let ks = fspec.shadow_slot_map[key.raw.to_u64()]
+                            let ks = slot_of[key.raw.to_u64()]
                             fb.push_line("  %sl_id_$iid = load double, ptr %sl_d_${lid}_$ks, align 8")
                             fb.push_line("  %sl_idx_$iid = call i32 @llvm.fptoui.sat.i32.f64(double %sl_id_$iid)")
                             fb.push_line("  %sl_ibk_$iid = uitofp i32 %sl_idx_$iid to double")
@@ -1252,8 +1267,8 @@ pub fn emit_spec_loops_body(
                     .ArraySet { arr, idx, val } => {
                         if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
                         let a_rt = if copy_arr_root.lookup(arr.raw) is .Some(r0) { r0 } else { arr.raw }
-                        let is_s = fspec.shadow_slot_map[idx.raw.to_u64()]
-                        let vs = fspec.shadow_slot_map[val.raw.to_u64()]
+                        let is_s = slot_of[idx.raw.to_u64()]
+                        let vs = slot_of[val.raw.to_u64()]
                         fb.push_line("  %sl_id_$iid = load double, ptr %sl_d_${lid}_$is_s, align 8")
                         fb.push_line("  %sl_idx_$iid = call i32 @llvm.fptoui.sat.i32.f64(double %sl_id_$iid)")
                         fb.push_line("  %sl_ibk_$iid = uitofp i32 %sl_idx_$iid to double")
@@ -1321,7 +1336,7 @@ pub fn emit_spec_loops_body(
                         if exit_edge_set.insert(ek) { exit_edges.push((bi, eb)) }
                         "%sl_exit_${lid}_${bi}_$eb"
                     }
-                    let cs = fspec.shadow_slot_map[cond.raw.to_u64()]
+                    let cs = slot_of[cond.raw.to_u64()]
                     fb.push_line("  %sl_cv_$tid = load double, ptr %sl_d_${lid}_$cs, align 8")
                     fb.push_line("  %sl_cb_$tid = fcmp one double %sl_cv_$tid, 0.0")
                     fb.push_line("  br i1 %sl_cb_$tid, label $t_lbl, label $e_lbl")
@@ -1335,7 +1350,7 @@ pub fn emit_spec_loops_body(
             let lin = fspec.block_live_in[dbi]
             for r in p.num_regs {
                 if vein.ir.reg_mask_has(lin, r) && vein.ir.reg_mask_has(p.def_in_loop, r) {
-                    let s_idx = fspec.shadow_slot_map[r.to_u64()]
+                    let s_idx = slot_of[r.to_u64()]
                     let did = fb.next_id
                     fb.next_id = did + 1
                     fb.push_line("  %sl_dd_$did = load double, ptr %sl_d_${lid}_$s_idx, align 8")
@@ -1353,7 +1368,7 @@ pub fn emit_spec_loops_body(
                 let lin = fspec.block_live_in[tbi]
                 for r in p.num_regs {
                     if vein.ir.reg_mask_has(lin, r) && vein.ir.reg_mask_has(p.def_in_loop, r) {
-                        let s_idx = fspec.shadow_slot_map[r.to_u64()]
+                        let s_idx = slot_of[r.to_u64()]
                         let eid = fb.next_id
                         fb.next_id = eid + 1
                         fb.push_line("  %sl_ed_$eid = load double, ptr %sl_d_${lid}_$s_idx, align 8")
@@ -1454,14 +1469,16 @@ priv fn emit_spec_loop_binop(
 pub fn emit_sealed_leaf_fast_entry(
     mut fb: IrFnBuilder,
     spec: vein.ir.ProgramSpec,
-    func: vein.ir.MirFn,
+    source: vein.ir.MirFn,
     fspec: vein.ir.FnSpec,
     block_tdz_in: Vec<vein.ir.RegMask>,
     pfx: str,
 ) -> bool {
-    if func.blocks.len() != 1 || func.param_count > 4 || func.reg_count > 128 {
+    if source.blocks.len() != 1 || source.param_count > 4 || source.reg_count > 128 {
         return false
     }
+    let .Some(view) = vein.ir.split_local_webs(source, [0], []) else { return false }
+    let func = view.func
     let .Some(ocid) = fspec.owner_class_id else { return false }
     if (ocid.to_u64()) >= spec.classes.len() { return false }
     let cspec = spec.classes[ocid.to_u64()]
