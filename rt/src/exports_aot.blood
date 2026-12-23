@@ -172,7 +172,12 @@ priv fn aot_err_kind_name(kind: u32) -> str {
     }
 }
 
-priv fn aot_alloc_error_str(mut ctx: vein.abi.VmCtx, kind: u32, msg: str) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+priv fn aot_alloc_error_str_ex(
+    mut ctx: vein.abi.VmCtx,
+    kind: u32,
+    msg: str,
+    is_sealed: bool,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
     let .Some((base, _)) = frame_enter(mut ctx, 1) else {
         return .None
     }
@@ -183,12 +188,17 @@ priv fn aot_alloc_error_str(mut ctx: vein.abi.VmCtx, kind: u32, msg: str) -> Opt
         return .None
     }
     root_set(ctx, r_msg, vein.abi.Val.from_obj(mid))
-    let .Some(eid) = alloc_record(mut ctx, SHAPE_ERROR, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+    let .Some(eid) = alloc_record(mut ctx, SHAPE_ERROR, vein.abi.OBJ_FLAG_INIT_DONE, 3, .None) else {
         return .None
     }
     let _ = record_set_slot(mut ctx, eid, 0, vein.abi.box_f64(kind.to_f64()))
     let _ = record_set_slot(mut ctx, eid, 1, root_get(ctx, r_msg))
+    let _ = record_set_slot(mut ctx, eid, 2, vein.abi.Val.bool_val(is_sealed))
     .Some(eid)
+}
+
+priv fn aot_alloc_error_str(mut ctx: vein.abi.VmCtx, kind: u32, msg: str) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    aot_alloc_error_str_ex(mut ctx, kind, msg, false)
 }
 
 priv fn aot_throw_err(mut ctx: vein.abi.VmCtx, kind: u32, msg: str) needs { SysMem, std.Unsafe } {
@@ -196,6 +206,64 @@ priv fn aot_throw_err(mut ctx: vein.abi.VmCtx, kind: u32, msg: str) needs { SysM
         set_error(mut ctx, vein.abi.ERR_USER_THROW, vein.abi.Val.from_obj(eid))
     } else {
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+    }
+}
+
+priv fn aot_throw_sealed_err(mut ctx: vein.abi.VmCtx, msg: str) needs { SysMem, std.Unsafe } {
+    if aot_alloc_error_str_ex(mut ctx, AOT_ERR_TYPE, msg, true) is .Some(eid) {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.from_obj(eid))
+    } else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+    }
+}
+
+priv fn aot_mark_dyn_prop_sealed(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_id: vein.abi.ObjId) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 {
+        return
+    }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 5 {
+        return
+    }
+    let .Some(keys_id) = record_get_slot(ctx, tbl_id, 0).as_obj() else { return }
+    let .Some(kinds_id) = record_get_slot(ctx, tbl_id, 2).as_obj() else { return }
+    let n = array_len(ctx, keys_id)
+    for i in 0u32..n {
+        if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
+            let kf = (array_get(ctx, kinds_id, i).as_f64() ?? 0.0).to_u64() | PROP_FLAG_SEALED
+            let taddr = vein.abi.cage_addr(ctx.heap_base, kinds_id)
+            raw_write_u64(taddr, 2 + i.to_u64(), vein.abi.box_f64(kf.to_f64()).bits)
+        }
+    }
+}
+
+priv fn aot_seal_all_dyn_props(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_RECORD {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 {
+        return
+    }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 5 {
+        return
+    }
+    let .Some(keys_id) = record_get_slot(ctx, tbl_id, 0).as_obj() else { return }
+    let .Some(kinds_id) = record_get_slot(ctx, tbl_id, 2).as_obj() else { return }
+    let n = array_len(ctx, keys_id)
+    let taddr = vein.abi.cage_addr(ctx.heap_base, kinds_id)
+    for i in 0u32..n {
+        let kf = (array_get(ctx, kinds_id, i).as_f64() ?? 0.0).to_u64() | PROP_FLAG_SEALED
+        raw_write_u64(taddr, 2 + i.to_u64(), vein.abi.box_f64(kf.to_f64()).bits)
     }
 }
 
@@ -273,7 +341,7 @@ pub fn rt_aot_realm_init(
         aot_realm_set(mut ctx, REALM_ARR_PROTO_VALS, vein.abi.Val.from_obj(ap_v))
 
         aot_realm_set(mut ctx, REALM_L2_MODE, vein.abi.Val.bool_val(l2_mode != 0))
-        ctx.next_symbol_id = 2
+        ctx.next_symbol_id = 16
         1
     }
 }
@@ -911,18 +979,18 @@ priv fn aot_set_own_data_rooted(
     target_root: vein.abi.RootIdx,
     key_root: vein.abi.RootIdx,
     val_root: vein.abi.RootIdx,
-) -> Result<(), str> needs { SysMem, std.Unsafe } {
+) -> Result<(), (bool, str)> needs { SysMem, std.Unsafe } {
     let .Some(tid) = root_get(ctx, target_root).as_obj() else {
-        return .Err("Cannot set property on non-object")
+        return .Err((false, "Cannot set property on non-object"))
     }
     let .Some(kid) = root_get(ctx, key_root).as_obj() else {
-        return .Err("Invalid property key")
+        return .Err((false, "Invalid property key"))
     }
     if tid.raw == 0 {
-        return .Err("Cannot set property on null")
+        return .Err((false, "Cannot set property on null"))
     }
     if aot_is_sealed_builtin(ctx, tid) {
-        return .Err("Cannot write property on sealed builtin object")
+        return .Err((true, "Cannot write property on sealed builtin object"))
     }
     let hdr = raw_read_header(ctx.heap_base, tid)
     let kind = hdr.kind()
@@ -941,7 +1009,7 @@ priv fn aot_set_own_data_rooted(
         let kstr = std.text.from_utf8_lossy(kbytes.view_of())
         if aot_parse_array_index(kstr) is .Some(idx) {
             if !aot_ensure_array_len_rooted(mut ctx, target_root, idx + 1) {
-                return .Err("Out of memory resizing array")
+                return .Err((false, "Out of memory resizing array"))
             }
             if root_get(ctx, target_root).as_obj() is .Some(live_arr) {
                 let _ = array_set(mut ctx, live_arr, idx, root_get(ctx, val_root))
@@ -950,14 +1018,14 @@ priv fn aot_set_own_data_rooted(
         return .Ok(())
     }
     if kind != vein.abi.KIND_RECORD {
-        return .Err("Cannot set property on non-object")
+        return .Err((false, "Cannot set property on non-object"))
     }
     let sh = hdr.shape_id()
     if sh >= SHAPE_CLASS_INST_BASE {
         let class_id = (sh - SHAPE_CLASS_INST_BASE).to_u32()
         if aot_class_find_slot(ctx, class_id, kid) is .Some(si) {
             if aot_is_prop_readonly(ctx, tid, kid) {
-                return .Err("Cannot assign to read only property")
+                return .Err((false, "Cannot assign to read only property"))
             }
             let _ = record_set_slot(mut ctx, tid, si, root_get(ctx, val_root))
             return .Ok(())
@@ -965,15 +1033,19 @@ priv fn aot_set_own_data_rooted(
     }
     let own = aot_lookup_record_own_dyn(ctx, tid, kid, false)
     let own_kind = own.kind_and_flags & 0xff
+    if own_kind != vein.abi.PROP_ABSENT && (own.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+        return .Err((true, "Cannot write sealed class property"))
+    }
     if own_kind == vein.abi.PROP_ACCESSOR {
-        return .Err("Cannot overwrite accessor without setter")
+        return .Err((false, "Cannot overwrite accessor without setter"))
     }
     if own_kind == vein.abi.PROP_DATA && ((own.kind_and_flags & PROP_FLAG_WRITABLE) == 0 || aot_is_prop_readonly(ctx, tid, kid)) {
-        return .Err("Cannot assign to read only property")
+        return .Err((false, "Cannot assign to read only property"))
     }
     if !js_prop_set_data_rooted(mut ctx, target_root, false, key_root, val_root) {
+        let was_sealed = ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
         clear_error(mut ctx)
-        return .Err("Cannot write property on object")
+        return .Err((was_sealed, "Cannot write property on object"))
     }
     .Ok(())
 }
@@ -1005,6 +1077,61 @@ pub fn rt_aot_throw_error(mut ctx: vein.abi.VmCtx, kind: u32, ptr: u64, byte_len
     }
 }
 
+/// Allocates a UTF-8 heap string from static bytes (`MayGC`).
+@export("vein_rt_aot_str_const")
+pub fn rt_aot_str_const(mut ctx: vein.abi.VmCtx, ptr: u64, byte_len: u64) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        let buf: Vec<u8> = Vec.with_capacity<u8>(byte_len)
+        for i in 0u64..byte_len {
+            buf.push(raw_read_u8(ptr, i))
+        }
+        if alloc_usv_string(mut ctx, buf.view_of()) is .Some(sid) {
+            vein.abi.Val.from_obj(sid).bits
+        } else {
+            vein.abi.VAL_UNDEFINED_BITS
+        }
+    }
+}
+
+/// Returns fallback primitive string for closures/errors whose prototype was omitted by prelude tree-shaking,
+/// or `VAL_TDZ_UNINIT_BITS` for objects without fallback (such as `Object.create(null)`) (`MayGC`).
+@export("vein_rt_aot_fallback_prim")
+pub fn rt_aot_fallback_prim(mut ctx: vein.abi.VmCtx, val_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        let v = root_get(ctx, vein.abi.RootIdx { raw: val_root_raw })
+        let .Some(id) = v.as_obj() else { return vein.abi.VAL_TDZ_UNINIT_BITS }
+        if id.raw == 0 { return vein.abi.VAL_TDZ_UNINIT_BITS }
+        let hdr = raw_read_header(ctx.heap_base, id)
+        if hdr.kind() == vein.abi.KIND_RECORD {
+            let sh = hdr.shape_id()
+            if sh == SHAPE_CLOSURE || sh == SHAPE_BUILTIN_FN || sh == SHAPE_ERROR {
+                let s = aot_val_to_str(ctx, v)
+                let sb: [u8] = s
+                if alloc_usv_string(mut ctx, sb) is .Some(sid) {
+                    return vein.abi.Val.from_obj(sid).bits
+                }
+            }
+        }
+        vein.abi.VAL_TDZ_UNINIT_BITS
+    }
+}
+
+/// Returns process exit code `70` (`EXIT_CODE_SEALED_VIOLATION`) if `err_root_raw` is a `T2` sealed violation, else `1` (`NoGC`).
+@export("vein_rt_aot_throw_exit_code")
+pub fn rt_aot_throw_exit_code(ctx: vein.abi.VmCtx, err_root_raw: u32) -> i32 {
+    provide { std.Unsafe } {
+        if root_get(ctx, vein.abi.RootIdx { raw: err_root_raw }).as_obj() is .Some(eid) && eid.raw != 0 {
+            let hdr = raw_read_header(ctx.heap_base, eid)
+            if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_ERROR && hdr.aux_len() >= 3 {
+                if record_get_slot(ctx, eid, 2).bits == vein.abi.VAL_TRUE_BITS {
+                    return vein.abi.EXIT_CODE_SEALED_VIOLATION
+                }
+            }
+        }
+        1
+    }
+}
+
 /// Materializes an active non-user runtime error code on `ctx` into a catchable `SHAPE_ERROR` (`MayGC`).
 @export("vein_rt_aot_ensure_exc_obj")
 pub fn rt_aot_ensure_exc_obj(mut ctx: vein.abi.VmCtx) -> u64 {
@@ -1015,10 +1142,20 @@ pub fn rt_aot_ensure_exc_obj(mut ctx: vein.abi.VmCtx) -> u64 {
         if ctx.last_err_kind == vein.abi.ERR_USER_THROW {
             return ctx.exc_val
         }
+        if ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED {
+            if (vein.abi.Val { bits: ctx.exc_val }).as_obj() is .Some(eid) && eid.raw != 0 {
+                let hdr = raw_read_header(ctx.heap_base, eid)
+                if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_ERROR {
+                    return ctx.exc_val
+                }
+            }
+            if aot_alloc_error_str_ex(mut ctx, AOT_ERR_TYPE, "Cannot mutate sealed or non-writable target", true) is .Some(eid) {
+                ctx.exc_val = vein.abi.Val.from_obj(eid).bits
+            }
+            return ctx.exc_val
+        }
         let (ek, msg) = if ctx.last_err_kind == vein.abi.ERR_RANGE_STACK {
             (AOT_ERR_RANGE, "Maximum call stack size exceeded")
-        } else if ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED {
-            (AOT_ERR_TYPE, "Cannot mutate sealed or non-writable target")
         } else if ctx.last_err_kind == ERR_SYNTAX_JSON {
             (AOT_ERR_SYNTAX, "Invalid JSON syntax")
         } else if ctx.last_err_kind == vein.abi.ERR_OOM_HEAP || ctx.last_err_kind == vein.abi.ERR_OOM_ROOTS || ctx.last_err_kind == vein.abi.ERR_OOM_SYMBOL {
@@ -1350,9 +1487,18 @@ pub fn rt_aot_seal_object(
         let r_obj = vein.abi.RootIdx { raw: obj_root_raw }
         if sealed_builtin != 0 {
             let _ = aot_realm_push_arr(mut ctx, REALM_SEALED_BUILTINS, r_obj)
+            if root_get(ctx, r_obj).as_obj() is .Some(oid) && oid.raw != 0 {
+                let hdr = raw_read_header(ctx.heap_base, oid)
+                raw_write_header(ctx.heap_base, oid, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_SEALED_BUILTIN))
+            }
         }
         if sealed_class != 0 {
             let _ = aot_realm_push_arr(mut ctx, REALM_SEALED_CLASSES, r_obj)
+            if root_get(ctx, r_obj).as_obj() is .Some(oid) && oid.raw != 0 {
+                let hdr = raw_read_header(ctx.heap_base, oid)
+                raw_write_header(ctx.heap_base, oid, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_SEALED_CLASS))
+                aot_seal_all_dyn_props(ctx, oid)
+            }
         }
     }
 }
@@ -1432,8 +1578,12 @@ pub fn rt_aot_prop_set_step(
         }
         match aot_set_own_data_rooted(mut ctx, r_target, r_key, r_val) {
             .Ok(()) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_TRUE_BITS },
-            .Err(msg) => {
-                aot_throw_err(mut ctx, AOT_ERR_TYPE, msg)
+            .Err((is_sealed, msg)) => {
+                if is_sealed {
+                    aot_throw_sealed_err(mut ctx, msg)
+                } else {
+                    aot_throw_err(mut ctx, AOT_ERR_TYPE, msg)
+                }
                 vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
             }
         }
@@ -1484,12 +1634,18 @@ pub fn rt_aot_prop_set_recv_step(
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_FALSE_BITS }
         }
         if recv_val.as_obj() is .Some(rid) && aot_is_sealed_builtin(ctx, rid) {
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot write property on sealed builtin object")
+            aot_throw_sealed_err(mut ctx, "Cannot write property on sealed builtin object")
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_FALSE_BITS }
         }
         match aot_set_own_data_rooted(mut ctx, r_recv, r_key, r_val) {
             .Ok(()) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_TRUE_BITS },
-            .Err(_) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_FALSE_BITS },
+            .Err((is_sealed, msg)) => {
+                if is_sealed {
+                    aot_throw_sealed_err(mut ctx, msg)
+                    return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_FALSE_BITS }
+                }
+                vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_FALSE_BITS }
+            }
         }
     }
 }
@@ -1512,7 +1668,7 @@ pub fn rt_aot_define_data_prop(
             return 0
         }
         if allow_sealed_setup == 0 && aot_is_sealed_builtin(ctx, oid) {
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot define property on sealed builtin object")
+            aot_throw_sealed_err(mut ctx, "Cannot define property on sealed builtin object")
             return 0
         }
         let .Some((base, _)) = frame_enter(mut ctx, 1) else { return 0 }
@@ -1545,7 +1701,7 @@ pub fn rt_aot_define_data_prop(
             let class_id = (sh - SHAPE_CLASS_INST_BASE).to_u32()
             if aot_class_find_slot(ctx, class_id, live_kid) is .Some(si) {
                 if allow_sealed_setup == 0 && aot_is_sealed_class(ctx, live_oid) {
-                    aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot redefine declared field on sealed class instance")
+                    aot_throw_sealed_err(mut ctx, "Cannot redefine declared field on sealed class instance")
                     return 0
                 }
                 let _ = record_set_slot(mut ctx, live_oid, si, root_get(ctx, r_val))
@@ -1556,10 +1712,22 @@ pub fn rt_aot_define_data_prop(
                 return 1
             }
         }
-        if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_key, r_val) {
-            clear_error(mut ctx)
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot define property on sealed object")
+        let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
+        if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+            aot_throw_sealed_err(mut ctx, "Cannot redefine sealed class property")
             return 0
+        }
+        if !js_prop_set_data_rooted(mut ctx, r_obj, allow_sealed_setup != 0, r_key, r_val) {
+            clear_error(mut ctx)
+            aot_throw_sealed_err(mut ctx, "Cannot define property on sealed object")
+            return 0
+        }
+        if allow_sealed_setup != 0 {
+            if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
+                if aot_is_sealed_class(ctx, o2) {
+                    aot_mark_dyn_prop_sealed(ctx, o2, k2)
+                }
+            }
         }
         if writable == 0 {
             let _ = aot_realm_push_arr(mut ctx, REALM_READONLY_OBJS, r_obj)
@@ -1588,7 +1756,7 @@ pub fn rt_aot_define_accessor(
             return 0
         }
         if allow_sealed_setup == 0 && aot_is_sealed_builtin(ctx, oid) {
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot define accessor on sealed builtin object")
+            aot_throw_sealed_err(mut ctx, "Cannot define accessor on sealed builtin object")
             return 0
         }
         let .Some((base, _)) = frame_enter(mut ctx, 3) else { return 0 }
@@ -1606,17 +1774,29 @@ pub fn rt_aot_define_accessor(
                 let class_id = (hdr.shape_id() - SHAPE_CLASS_INST_BASE).to_u32()
                 if aot_class_find_slot(ctx, class_id, live_kid) is .Some(si) {
                     if allow_sealed_setup == 0 && aot_is_sealed_class(ctx, live_oid) {
-                        aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot redefine declared field on sealed class instance")
+                        aot_throw_sealed_err(mut ctx, "Cannot redefine declared field on sealed class instance")
                         return 0
                     }
                     let _ = record_set_slot(mut ctx, live_oid, si, vein.abi.Val.tdz_uninit())
                 }
             }
+            let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
+            if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+                aot_throw_sealed_err(mut ctx, "Cannot redefine sealed class property")
+                return 0
+            }
         }
         if !js_prop_define_accessor_rooted(mut ctx, r_obj, r_key, r_get, r_set, allow_sealed_setup != 0) {
             clear_error(mut ctx)
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot define accessor on sealed target")
+            aot_throw_sealed_err(mut ctx, "Cannot define accessor on sealed target")
             return 0
+        }
+        if allow_sealed_setup != 0 {
+            if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
+                if aot_is_sealed_class(ctx, o2) {
+                    aot_mark_dyn_prop_sealed(ctx, o2, k2)
+                }
+            }
         }
         1
     }
@@ -1632,7 +1812,7 @@ pub fn rt_aot_delete_prop(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root_r
             return 0
         }
         if aot_is_sealed_builtin(ctx, oid) {
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot delete property on sealed builtin object")
+            aot_throw_sealed_err(mut ctx, "Cannot delete property on sealed builtin object")
             return 0
         }
         let .Some((base, _)) = frame_enter(mut ctx, 1) else { return 0 }
@@ -1656,27 +1836,21 @@ pub fn rt_aot_delete_prop(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root_r
                 let class_id = (hdr.shape_id() - SHAPE_CLASS_INST_BASE).to_u32()
                 if aot_class_find_slot(ctx, class_id, live_kid) is .Some(si) {
                     if aot_is_sealed_class(ctx, live_oid) {
-                        aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot delete declared field on sealed class instance")
+                        aot_throw_sealed_err(mut ctx, "Cannot delete declared field on sealed class instance")
                         return 0
                     }
                     let _ = record_set_slot(mut ctx, live_oid, si, vein.abi.Val.tdz_uninit())
                     return 1
                 }
             }
-            if aot_is_sealed_class(ctx, live_oid) && hdr.shape_id() < SHAPE_CLASS_INST_BASE {
-                let d_chk = aot_lookup_own_prop(mut ctx, r_obj, r_key, false)
-                if (d_chk.kind_and_flags & 255) != 0 {
-                    aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot delete sealed class property")
-                    return 0
-                }
-                let .Some(oid2) = root_get(ctx, r_obj).as_obj() else { return 0 }
-                let .Some(kid2) = root_get(ctx, r_key).as_obj() else { return 0 }
-                live_oid = oid2
-                live_kid = kid2
+            let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
+            if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
+                aot_throw_sealed_err(mut ctx, "Cannot delete sealed class property")
+                return 0
             }
             if !js_prop_delete(mut ctx, live_oid, live_kid) {
                 clear_error(mut ctx)
-                aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot delete sealed property")
+                aot_throw_sealed_err(mut ctx, "Cannot delete sealed property")
                 return 0
             }
         }
@@ -1695,7 +1869,7 @@ pub fn rt_aot_set_proto(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, proto_root_r
             return 0
         }
         if aot_is_sealed_builtin(ctx, oid) || aot_is_sealed_class(ctx, oid) {
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot setPrototypeOf on sealed target")
+            aot_throw_sealed_err(mut ctx, "Cannot setPrototypeOf on sealed target")
             return 0
         }
         let pv = root_get(ctx, r_proto)
@@ -1711,8 +1885,13 @@ pub fn rt_aot_set_proto(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, proto_root_r
             return 1
         }
         if !js_set_prototype_of(mut ctx, oid, pid) {
+            let was_sealed = ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
             clear_error(mut ctx)
-            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot set prototype (cyclic or sealed target)")
+            if was_sealed {
+                aot_throw_sealed_err(mut ctx, "Cannot setPrototypeOf on sealed target")
+            } else {
+                aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot set prototype (cyclic or sealed target)")
+            }
             return 0
         }
         1
@@ -2972,7 +3151,8 @@ pub fn rt_aot_json_revive_init(mut ctx: vein.abi.VmCtx, val_root_raw: u32, reviv
 }
 
 /// Steps the `JSON.parse` reviver state machine (`MayGC`, `T1`).
-/// Returns `0` (done, result in `out_v`), `1` (call `out_fn(out_this, [out_k, out_v])`), or `-1` (error).
+/// Returns `0` (done, result in `out_v`), `1` (call `out_fn(out_this, [out_k, out_v])`),
+/// `2` (live `Get(out_this, out_k)` via LLVM helper), or `-1` (error).
 @export("vein_rt_aot_json_revive_step")
 pub fn rt_aot_json_revive_step(
     mut ctx: vein.abi.VmCtx,
@@ -3024,7 +3204,45 @@ pub fn rt_aot_json_revive_step(
             root_set(ctx, r_v, record_get_slot(ctx, fid, 3))
             root_set(ctx, r_ia, record_get_slot(ctx, fid, 4))
             root_set(ctx, r_idx, record_get_slot(ctx, fid, 5))
-            if tag == 0 {
+            if tag == 0 || tag == 3 {
+                if tag == 0 {
+                    let is_arr_h = root_get(ctx, r_ia).bits == vein.abi.VAL_TRUE_BITS
+                    if is_arr_h {
+                        let ai = (root_get(ctx, r_idx).as_f64() ?? 0.0).to_u32()
+                        let cur_v = if root_get(ctx, r_h).as_obj() is .Some(hid) {
+                            let hhdr = raw_read_header(ctx.heap_base, hid)
+                            if hhdr.kind() == vein.abi.KIND_ARRAY {
+                                array_get(ctx, hid, ai)
+                            } else {
+                                vein.abi.Val.undefined()
+                            }
+                        } else {
+                            vein.abi.Val.undefined()
+                        }
+                        root_set(ctx, r_v, cur_v)
+                    } else {
+                        let d = aot_lookup_chain_rooted(mut ctx, r_h, r_k, false)
+                        let dk = d.kind_and_flags & 0xff
+                        if dk == vein.abi.PROP_ACCESSOR {
+                            let gfn = vein.abi.Val { bits: d.payload_val }
+                            if aot_is_callable(ctx, gfn) {
+                                let _ = aot_push_task_frame(mut ctx, r_task, 2, 3, r_h, r_k, r_v, r_ia, r_idx, r_ck)
+                                root_set(ctx, r_othis, root_get(ctx, r_h))
+                                root_set(ctx, r_ok, root_get(ctx, r_k))
+                                return 2
+                            }
+                            root_set(ctx, r_v, vein.abi.Val.undefined())
+                        } else if dk == vein.abi.PROP_DATA {
+                            root_set(ctx, r_v, vein.abi.Val { bits: d.payload_val })
+                        } else {
+                            root_set(ctx, r_v, vein.abi.Val.undefined())
+                        }
+                    }
+                } else {
+                    let got_v = if pending_res { root_get(ctx, r_res) } else { vein.abi.Val.undefined() }
+                    pending_res = false
+                    root_set(ctx, r_v, got_v)
+                }
                 let _ = aot_push_task_frame(mut ctx, r_task, 2, 1, r_h, r_k, r_v, r_ia, r_idx, r_ck)
                 if root_get(ctx, r_v).as_obj() is .Some(vid) && aot_is_object(ctx, root_get(ctx, r_v)) {
                     let vhdr = raw_read_header(ctx.heap_base, vid)
@@ -3033,8 +3251,7 @@ pub fn rt_aot_json_revive_step(
                         let i = len
                         while i > 0 {
                             i -= 1
-                            let el = if root_get(ctx, r_v).as_obj() is .Some(lv) { array_get(ctx, lv, i) } else { vein.abi.Val.undefined() }
-                            root_set(ctx, r_cv, el)
+                            root_set(ctx, r_cv, vein.abi.Val.undefined())
                             let ks = "$i"
                             let kb: [u8] = ks
                             let .Some(ksid) = alloc_usv_string(mut ctx, kb) else { return -1 }
@@ -3051,13 +3268,7 @@ pub fn rt_aot_json_revive_step(
                             let kb: [u8] = keys[i]
                             let .Some(ksid) = alloc_usv_string(mut ctx, kb) else { return -1 }
                             root_set(ctx, r_ck, vein.abi.Val.from_obj(ksid))
-                            let d = aot_lookup_chain_rooted(mut ctx, r_v, r_ck, false)
-                            let pv = if (d.kind_and_flags & 0xff) == vein.abi.PROP_DATA {
-                                vein.abi.Val { bits: d.payload_val }
-                            } else {
-                                vein.abi.Val.undefined()
-                            }
-                            root_set(ctx, r_cv, pv)
+                            root_set(ctx, r_cv, vein.abi.Val.undefined())
                             root_set(ctx, r_ia, vein.abi.Val.bool_val(false))
                             root_set(ctx, r_idx, vein.abi.box_f64(0.0))
                             let _ = aot_push_task_frame(mut ctx, r_task, 2, 0, r_v, r_ck, r_cv, r_ia, r_idx, r_ck)

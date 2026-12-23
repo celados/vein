@@ -14,6 +14,43 @@ priv fn node_l2_runner_script() -> str {
 const origLog = console.log;
 let capturedLogs = [];
 
+const snapTargets = [
+  globalThis,
+  Object.prototype,
+  Array.prototype,
+  String.prototype,
+  Function.prototype,
+  Promise.prototype,
+  Error.prototype,
+];
+
+function snapshotTarget(t) {
+  const m = new Map();
+  for (const k of Reflect.ownKeys(t)) {
+    const d = Object.getOwnPropertyDescriptor(t, k);
+    if (d) m.set(k, d);
+  }
+  return m;
+}
+
+const baselineSnaps = snapTargets.map((t) => [t, snapshotTarget(t)]);
+
+function restoreAllTargets() {
+  for (const [t, snap] of baselineSnaps) {
+    for (const k of Reflect.ownKeys(t)) {
+      if (!snap.has(k)) {
+        try { delete t[k]; } catch {}
+      }
+    }
+    for (const [k, d] of snap.entries()) {
+      const cur = Object.getOwnPropertyDescriptor(t, k);
+      if (!cur || cur.value !== d.value || cur.get !== d.get || cur.set !== d.set || cur.writable !== d.writable || cur.enumerable !== d.enumerable || cur.configurable !== d.configurable) {
+        try { Object.defineProperty(t, k, d); } catch {}
+      }
+    }
+  }
+}
+
 function errKindOf(v) {
   if (v instanceof TypeError) return "TypeError";
   if (v instanceof RangeError) return "RangeError";
@@ -81,21 +118,35 @@ function formatVal(root, seen) {
 
 async function runOne(entryPath) {
   capturedLogs = [];
-  console.log = (...args) => {
-    for (const a of args) capturedLogs.push(a);
-  };
   let statusOk = true;
   let thrown = undefined;
+  const onUncaught = (e) => {
+    if (statusOk) {
+      statusOk = false;
+      thrown = e;
+    }
+  };
+  process.on("uncaughtException", onUncaught);
+  process.on("unhandledRejection", onUncaught);
+  console.log = (...args) => {
+    if (!statusOk) return;
+    for (const a of args) capturedLogs.push(a);
+  };
   try {
     await import(pathToFileURL(entryPath).href);
     for (let t = 0; t < 16; t++) {
       await Promise.resolve();
     }
   } catch (e) {
-    statusOk = false;
-    thrown = e;
+    if (statusOk) {
+      statusOk = false;
+      thrown = e;
+    }
   } finally {
+    process.removeListener("uncaughtException", onUncaught);
+    process.removeListener("unhandledRejection", onUncaught);
     console.log = origLog;
+    restoreAllTargets();
   }
   const seen = new Map();
   let out = "{";
@@ -122,6 +173,27 @@ for (const ep of entries) {
 "#
 }
 
+priv fn is_builtin_engine_diag_msg(msg: str) -> bool {
+    msg.starts_with("Cannot read properties of")
+        || msg.starts_with("Cannot set properties of")
+        || msg.starts_with("Cannot assign to read only")
+        || msg.starts_with("Cannot convert object to primitive")
+        || msg.starts_with("Cannot convert a Symbol")
+        || msg.starts_with("Cannot access")
+        || msg.starts_with("Super constructor may only be called once")
+        || msg.starts_with("Must call super constructor")
+        || msg.starts_with("Invalid JSON")
+        || msg.starts_with("Unexpected")
+        || msg.starts_with("Maximum call stack size exceeded")
+        || msg.starts_with("Converting circular structure")
+        || msg.starts_with("Cyclic")
+        || msg.starts_with("Symbol.toPrimitive is not a function")
+        || msg.contains("is not a function")
+        || msg.contains("is not iterable")
+        || msg.contains("not an object")
+        || msg.contains("is not callable")
+}
+
 priv fn normalize_obs_for_node(obs: str) -> str {
     let bytes: [u8] = obs
     let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
@@ -144,18 +216,27 @@ priv fn normalize_obs_for_node(obs: str) -> str {
             for j in 0u64..pat.len() {
                 out.push(pat[j])
             }
-            out.push(42u8)
             i += pat.len()
+            let msg_start = i
             while i < bytes.len() {
                 if bytes[i] == 92u8 && i + 1 < bytes.len() {
                     i += 2
                 } else if bytes[i] == 34u8 {
-                    out.push(34u8)
-                    i += 1
                     break
                 } else {
                     i += 1
                 }
+            }
+            let raw_msg = std.text.from_utf8_lossy(bytes[msg_start..i])
+            if is_builtin_engine_diag_msg(raw_msg) {
+                let tag: [u8] = "<engine-diag>"
+                for tb in tag { out.push(tb) }
+            } else {
+                for mi in msg_start..i { out.push(bytes[mi]) }
+            }
+            if i < bytes.len() && bytes[i] == 34u8 {
+                out.push(34u8)
+                i += 1
             }
         } else {
             out.push(bytes[i])
@@ -941,6 +1022,295 @@ console.log(
 "#,
     ))
 
+    cases.push(single_ts_vein_throw(
+        "b1_sealed_class_proto_define_property_throws_typeerror",
+        r#"class A {
+  m(): number { return 1; }
+}
+Object.defineProperty(A.prototype, "m", { value: 5 });
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts_vein_throw(
+        "b1_sealed_class_proto_assign_method_throws_typeerror",
+        r#"class A {
+  m(): number { return 1; }
+}
+(A.prototype as any).m = 5;
+"#,
+        "TypeError",
+    ))
+
+    cases.push(single_ts(
+        "b1_open_receiver_shadow_and_class_dynamic_tail_mutate_delete",
+        r#"class A {
+  x: number = 1;
+  m(): number { return this.x + 10; }
+}
+const o: any = Object.create(A.prototype);
+o.m = 5;
+const a: any = new A();
+a.extra = 99;
+a.extra = 123;
+const beforeDel = a.extra;
+delete a.extra;
+console.log(o.m, a.m(), beforeDel, Object.hasOwn(a, "extra"));
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b2_async_try_await_return_finally_override",
+        r#"async function f(): Promise<number> {
+  try {
+    await 0;
+    return 1;
+  } finally {
+    return 2;
+  }
+}
+f().then((x: number) => console.log(x));
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b2_async_catch_await_return_preserves_finally",
+        r#"async function f(): Promise<number> {
+  try {
+    throw 1;
+  } catch (e: any) {
+    await 0;
+    return e;
+  } finally {
+    console.log("finally");
+  }
+}
+f().then((x: number) => console.log(x));
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b3_async_full_live_reg_spill_across_await",
+        r#"function add(a: number, b: number): number {
+  return a + b;
+}
+async function run(): Promise<void> {
+  const r1 = add(1, await 2);
+  console.log(1, await 2, r1);
+  const arr = [10, 20, 30];
+  let idxCalls = 0;
+  function pickIdx(): number {
+    idxCalls += 1;
+    return 1;
+  }
+  arr[pickIdx()] = await Promise.resolve(99);
+  const lit = [1, await Promise.resolve(2), 3];
+  const obj = { a: 1, b: await Promise.resolve(4), c: 5 };
+  const bin = 10 + (await Promise.resolve(25));
+  const tern = true ? (await Promise.resolve("yes")) : "no";
+  console.log(arr, idxCalls, lit, obj, bin, tern);
+}
+run();
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b4_esm_top_level_await_single_module",
+        r#"export const x: number = await Promise.resolve(7);
+console.log(x);
+"#,
+    ))
+
+    cases.push(DiffCase {
+        name: "b4_esm_top_level_await_multi_module",
+        files: [
+            (
+                "dep.ts",
+                r#"export const base: number = await Promise.resolve(40);
+export const label: string = await Promise.resolve("tla-ok");
+"#,
+            ),
+            (
+                "entry.ts",
+                r#"import { base, label } from "./dep.ts";
+const total: number = base + (await Promise.resolve(2));
+console.log(label, total);
+"#,
+            ),
+        ],
+        entry_file: "entry.ts",
+        compare_node: true,
+        expect_throw_kind: .None,
+    })
+
+    cases.push(DiffCase {
+        name: "b4_esm_top_level_await_rejection",
+        files: [
+            (
+                "entry.ts",
+                r#"export const bad: number = await Promise.reject(new Error("tla-boom"));
+console.log(bad);
+"#,
+            ),
+        ],
+        entry_file: "entry.ts",
+        compare_node: true,
+        expect_throw_kind: .Some("Error"),
+    })
+
+    cases.push(single_ts(
+        "b5_microtask_uncaught_throw_aborts_next",
+        r#"queueMicrotask(() => { throw 7; });
+queueMicrotask(() => console.log("next"));
+"#,
+    ))
+
+    cases.push(single_ts(
+        "b6_to_primitive_protocol_full",
+        r#"const log: string[] = [];
+const exotic: any = {
+  [Symbol.toPrimitive](hint: string) {
+    log.push("tp:" + hint);
+    if (hint === "string") return "strVal";
+    return 10;
+  }
+};
+const ord: any = {
+  valueOf() { log.push("vo"); return 7; },
+  toString() { log.push("ts"); return "seven"; }
+};
+const onlyTs: any = {
+  valueOf() { log.push("vo_obj"); return this; },
+  toString() { log.push("ts_fb"); return "42"; }
+};
+const keyObj: any = {
+  toString() { log.push("key_ts"); return "targetKey"; }
+};
+const sym = Symbol("k");
+const symKeyObj: any = {
+  [Symbol.toPrimitive]() { return sym; }
+};
+const box: any = { targetKey: 123, [sym]: 456 };
+console.log(
+  exotic + 5,
+  exotic - 3,
+  `${exotic}`,
+  String(exotic),
+  Number(exotic),
+  ord + 1,
+  ord < 9,
+  ord == 7,
+  +onlyTs,
+  -onlyTs,
+  ~onlyTs,
+  box[keyObj],
+  box[symKeyObj]
+);
+let badRet = "none";
+try {
+  const bad: any = { [Symbol.toPrimitive]() { return {}; } };
+  const _x = bad + 1;
+} catch (e: any) {
+  badRet = e instanceof TypeError ? "TypeError" : "other";
+}
+let nullProtoErr = "none";
+try {
+  const np: any = Object.create(null);
+  const _y = np + 1;
+} catch (e: any) {
+  nullProtoErr = e instanceof TypeError ? "TypeError" : "other";
+}
+console.log(log, badRet, nullProtoErr);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "major_r04_duplicate_super_throws_reference_error",
+        r#"class Base {
+  v: number;
+  constructor(v: number) { this.v = v; }
+}
+class Sub extends Base {
+  constructor() {
+    super(1);
+    super(2);
+  }
+}
+let kind = "none";
+try {
+  new Sub();
+} catch (e: any) {
+  kind = e instanceof ReferenceError ? "ReferenceError" : "other";
+}
+console.log(kind);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "major_r08_json_parse_reviver_live_get",
+        r#"const seen: any[] = [];
+const res = JSON.parse('{"a":1,"b":2,"c":3,"d":4}', function(this: any, k: string, v: any) {
+  seen.push([k, v]);
+  if (k === "a") {
+    this.b = 9;
+    Object.defineProperty(this, "c", { get() { return 77; } });
+    delete this.d;
+  }
+  return v;
+});
+console.log(seen, res);
+"#,
+    ))
+
+    let deep_try_src: str = "function deep(): number {\n  let c = 0;\n"
+    for _ in 0u64..40u64 {
+        deep_try_src.push("  try {\n")
+    }
+    deep_try_src.push("    return 100;\n")
+    for _ in 0u64..40u64 {
+        deep_try_src.push("  } finally { c += 1; }\n")
+    }
+    deep_try_src.push("}\nconsole.log(deep());\n")
+    let deep_try_src2: str = "function deepCount(): number {\n  let c = 0;\n  function inner(): number {\n"
+    for _ in 0u64..40u64 {
+        deep_try_src2.push("    try {\n")
+    }
+    deep_try_src2.push("      return 7;\n")
+    for _ in 0u64..40u64 {
+        deep_try_src2.push("    } finally { c += 1; }\n")
+    }
+    deep_try_src2.push("  }\n  return inner() * 1000 + c;\n}\nconsole.log(deepCount());\n")
+    let _ = deep_try_src
+    cases.push(single_ts("major_f05_deep_40_try_finally", deep_try_src2))
+
+    cases.push(single_ts(
+        "major_r01_infinite_recursion_stack_overflow",
+        r#"function f(): number {
+  return f();
+}
+f();
+"#,
+    ))
+
+    cases.push(single_ts(
+        "upgrade4_node_isolation_step1_write",
+        r#"(globalThis as any).reviewFlag = 42;
+console.log((globalThis as any).reviewFlag);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "upgrade4_node_isolation_step2_clean_read",
+        r#"console.log((globalThis as any).reviewFlag);
+"#,
+    ))
+
+    cases.push(single_ts(
+        "upgrade4_user_error_message_exact_fidelity",
+        r#"throw new Error("user-exact-payload-42");
+"#,
+    ))
+
     cases
 }
 
@@ -964,7 +1334,7 @@ priv fn rng_range(mut r: Rng64, bound: u64) -> u64 {
 }
 
 priv fn gen_random_case(idx: u64, mut rng: Rng64) -> DiffCase {
-    let family = idx % 10
+    let family = idx % 14
     let a = (rng_range(mut rng, 41).to_i64()) - 20
     let b = (rng_range(mut rng, 41).to_i64()) - 20
     let c = (rng_range(mut rng, 17).to_i64()) + 1
@@ -1000,8 +1370,22 @@ priv fn gen_random_case(idx: u64, mut rng: Rng64) -> DiffCase {
         "const ev: any[] = [];\nconst it = {\n  [Symbol.iterator]() {\n    let n = 0;\n    return {\n      next() { n += 1; return n <= 4 ? { value: n * $c, done: false } : { value: undefined, done: true }; },\n      return() { ev.push(\"closed\"); return { value: undefined, done: true }; }\n    };\n  }\n};\nlet sum = 0;\nfor (const v of it) {\n  sum += v;\n  if (v === $brk_at * $c) break;\n}\nconsole.log(sum, ev);\n"
     } else if family == 8 {
         "const out: any[] = [];\nasync function compute(x: number): Promise<number> {\n  const v1 = await Promise.resolve(x + $a);\n  const v2 = await Promise.resolve(v1 * $c);\n  return v2 + $b;\n}\nqueueMicrotask(() => out.push(\"mt:$c\"));\ncompute($k).then((r) => {\n  out.push(r);\n  console.log(out);\n});\n"
-    } else {
+    } else if family == 9 {
         "const [h, t = 77, ...rest] = [$a, undefined, $b, $c];\nconst base = { k1: h, k2: t };\nconst ext = { ...base, k3: rest.length };\nconst m: any = ($c % 2 === 0) ? { inner: ext } : null;\nconsole.log(h, t, rest, ext, m?.inner?.k1 ?? $b);\n"
+    } else if family == 10 {
+        let use_throw = rng_range(mut rng, 2)
+        let body = if use_throw == 1 {
+            "try { throw $a; } catch (e: any) { const d = await Promise.resolve(e + $c); return add(d, await Promise.resolve($b)); } finally { tr.push(\"f\"); }"
+        } else {
+            "try { const x = add($a, await Promise.resolve($b)); return x; } finally { tr.push(\"f\"); }"
+        }
+        "const tr: string[] = [];\nfunction add(x: number, y: number): number { return x + y; }\nasync function go(): Promise<number> { $body }\ngo().then((v) => console.log(v, tr));\n"
+    } else if family == 11 {
+        "const p: any = { [Symbol.toPrimitive](h: string) { return h === \"string\" ? \"s$c\" : $a; } };\nconst q: any = { valueOf() { return $b; }, toString() { return \"q$k\"; } };\nconst m: any = { s$c: $a + $b };\nconsole.log(p + $c, q - $c, `$${p}`, q == $b, m[p]);\n"
+    } else if family == 12 {
+        "const tr: any[] = [];\nconst o = JSON.parse('{\"a\":1,\"b\":2}', function(this: any, key: string, val: any) {\n  tr.push([key, val]);\n  if (key === \"a\") this.b = $c;\n  return typeof val === \"number\" ? val + $a : val;\n});\nconsole.log(tr, o);\n"
+    } else {
+        "let fin = 0;\nfunction nest(): number {\n  try { try { try { return $a + $b; } finally { fin += 1; } } finally { fin += $c; } } finally { fin += 2; }\n}\nconsole.log(nest(), fin);\n"
     }
     single_ts("rand_$idx", src)
 }
@@ -1041,10 +1425,64 @@ test "l2_diff_suite_a_discriminating_semantics" {
             .Err(d) => check_ok(vein.fe.format_diag(d).contains("VEIN_T5_NEW_FUNCTION"), "expected VEIN_T5_NEW_FUNCTION diag"),
         }
 
+        let err_a = "{\"status\":\"throw\",\"error\":{\"kind\":\"Error\",\"value\":{\"t\":\"err\",\"id\":0,\"kind\":\"Error\",\"msg\":\"user-A\"}},\"logs\":[]}"
+        let err_b = "{\"status\":\"throw\",\"error\":{\"kind\":\"Error\",\"value\":{\"t\":\"err\",\"id\":0,\"kind\":\"Error\",\"msg\":\"user-B\"}},\"logs\":[]}"
+        check_ok(
+            normalize_obs_for_node(err_a) != normalize_obs_for_node(err_b),
+            "calibration: Error(\"user-A\") vs Error(\"user-B\") must be caught as a mismatch",
+        )
+
+        let sealed_ts = std.path.join(dir, "sealed_exit70.ts")
+        let sealed_bin = std.path.join(dir, "sealed_exit70_bin")
+        std.sys.write_text(sealed_ts, "class A { m(): number { return 1; } }\nObject.defineProperty(A.prototype, \"m\", { value: 5 });\n")?
+        let slp = match vein.fe.check_entry_file(sealed_ts) {
+            .Ok(lp) => lp,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let sprog = match vein.ir.lower_linked_program(move slp) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let svm = vein.ir.MirVm.new(sprog)
+        let sout = vein.ir.run_mir_program(mut svm, sprog)
+        match sout {
+            .UncaughtThrow(ev) => check_ok(svm.is_sealed_violation_val(ev), "MirVm must mark sealed prototype violation for exit 70"),
+            .Ok(_) => check_ok(false, "MirVm must throw on Object.defineProperty(A.prototype, m)"),
+        }
+        let sbuild = vein.emit.build_aot_cached(sprog, vein.emit.AotBuildConfig {
+            cache_dir: std.path.join(dir, "sealed_cache"),
+            out_path: sealed_bin.clone(),
+            rt_staticlib_path: rt_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        })
+        match sbuild {
+            .Ok(_) => {},
+            .Err(e) => check_ok(false, "build sealed_exit70_bin failed: $e"),
+        }
+        match vein.emit.run_native_binary(sealed_bin, []) {
+            .Ok(sr) => check_ok(sr.exit_code == 70, "standalone AOT sealed violation must exit 70, got ${sr.exit_code}"),
+            .Err(e) => check_ok(false, "run sealed_exit70_bin failed: $e"),
+        }
+
+        let repro_src = std.path.join(dir, "repro_check.ts")
+        let repro_dir = std.path.join(dir, "repro_out")
+        std.sys.write_text(repro_src, "console.log(1 + 2);\n")?
+        match vein.emit.write_repro_bundle(repro_src, repro_dir, rt_lib) {
+            .Ok(obs_j) => {
+                check_ok(obs_j.contains("\"node\":") && obs_j.contains("\"mir_vm\":") && obs_j.contains("\"aot_normal\":") && obs_j.contains("\"aot_stress\":"), "repro observations.json must contain all 4 engines")
+                let sg_bytes = std.sys.Fs.read(std.path.join(repro_dir, "source_graph.json"))?
+                let sg_txt = std.text.from_utf8_lossy(sg_bytes)
+                check_ok(sg_txt.contains("\"source\":") && sg_txt.contains("console.log(1 + 2)"), "repro source_graph.json must embed module source")
+            }
+            .Err(e) => check_ok(false, "write_repro_bundle failed: $e"),
+        }
+
         let cases = build_suite_a_cases()
         let res = run_diff_batch("suite_a", cases, dir, rt_lib, runner)
         match res {
-            .Ok(n) => check_ok(n >= 16, "expected at least 16 discriminating cases, got $n"),
+            .Ok(n) => check_ok(n >= 30, "expected at least 30 discriminating cases, got $n"),
             .Err(e) => check_ok(false, e),
         }
     }
@@ -1292,32 +1730,49 @@ test "l2_diff_suite_d_size_unwind_and_cold_start" {
         }
         let _ = std.sys.Process.run_status(strip_cmd)?
 
-        for _ in 0u64..3u64 {
+        for _ in 0u64..5u64 {
             let _ = vein.emit.run_native_binary(c_bin, [])
             let _ = vein.emit.run_native_binary(hello_bin, [])
         }
 
+        let deltas: Vec<i64> = []
         let c_times: Vec<u64> = []
         let v_times: Vec<u64> = []
-        for _ in 0u64..25u64 {
-            let tc = std.time.Timer.start()
-            let rc = vein.emit.run_native_binary(c_bin, [])
-            let dc = tc.elapsed_ns()
-            check_ok(rc is .Ok(_), "hello_c run failed")
-            c_times.push(dc)
+        for pi in 0u64..39u64 {
+            let (dc, dv): (u64, u64) = if (pi & 1) == 0 {
+                let tc = std.time.Timer.start()
+                let rc = vein.emit.run_native_binary(c_bin, [])
+                let c_ns = tc.elapsed_ns()
+                check_ok(rc is .Ok(_), "hello_c run failed")
 
-            let tv = std.time.Timer.start()
-            let rv = vein.emit.run_native_binary(hello_bin, [])
-            let dv = tv.elapsed_ns()
-            check_ok(rv is .Ok(_), "hello_vein run failed")
+                let tv = std.time.Timer.start()
+                let rv = vein.emit.run_native_binary(hello_bin, [])
+                let v_ns = tv.elapsed_ns()
+                check_ok(rv is .Ok(_), "hello_vein run failed")
+                (c_ns, v_ns)
+            } else {
+                let tv = std.time.Timer.start()
+                let rv = vein.emit.run_native_binary(hello_bin, [])
+                let v_ns = tv.elapsed_ns()
+                check_ok(rv is .Ok(_), "hello_vein run failed")
+
+                let tc = std.time.Timer.start()
+                let rc = vein.emit.run_native_binary(c_bin, [])
+                let c_ns = tc.elapsed_ns()
+                check_ok(rc is .Ok(_), "hello_c run failed")
+                (c_ns, v_ns)
+            }
+            c_times.push(dc)
             v_times.push(dv)
+            deltas.push(dv.to_i64() - dc.to_i64())
         }
         c_times.sort()
         v_times.sort()
-        let c_p50 = c_times[12]
-        let v_p50 = v_times[12]
-        let delta_ns: i64 = v_p50.to_i64() - c_p50.to_i64()
-        std.sys.Stdio.eprintln("Suite D: hello_vein=${rep.binary_bytes}B, c_p50=${c_p50}ns, vein_p50=${v_p50}ns, delta=${delta_ns}ns")
-        check_ok(delta_ns < 500_000, "cold-start p50 delta >= 0.50 ms: vein=${v_p50}ns c=${c_p50}ns delta=${delta_ns}ns")
+        deltas.sort()
+        let c_p50 = c_times[19]
+        let v_p50 = v_times[19]
+        let delta_ns: i64 = deltas[19]
+        std.sys.Stdio.eprintln("Suite D: hello_vein=${rep.binary_bytes}B, c_p50=${c_p50}ns, vein_p50=${v_p50}ns, paired_p50_delta=${delta_ns}ns")
+        check_ok(delta_ns < 500_000, "cold-start paired p50 delta >= 0.50 ms: vein=${v_p50}ns c=${c_p50}ns delta=${delta_ns}ns")
     }
 }

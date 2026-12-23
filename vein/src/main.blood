@@ -89,19 +89,42 @@ priv fn ensure_rt_staticlib(cache_dir: str, explicit_rt: str) -> Result<str, str
     if explicit_rt.len() > 0 {
         return .Ok(explicit_rt.clone())
     }
+    let ws = find_workspace_dir()
+    let src_hash = match rt_sources_blake3_hex(ws) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
     let rt_dir = std.path.join(cache_dir, "rt")
     try {
         std.sys.Fs.make_dir_all(rt_dir)?
     } catch {
         std.sys.IoError { .. } => return .Err("failed to create runtime cache dir $rt_dir")
     }
-    let cached_lib = std.path.join(rt_dir, "libvein_rt.a")
+    let cached_lib = std.path.join(rt_dir, "libvein_rt-$src_hash.a")
     let lib_exists = try { std.sys.Fs.exists(cached_lib)? } catch { std.sys.IoError { .. } => false }
     if lib_exists {
         return .Ok(cached_lib)
     }
-    match build_runtime_staticlib(find_workspace_dir(), rt_dir) {
-        .Ok((lib_path, _)) => .Ok(lib_path),
+    let tmp_rt_dir = std.path.join(rt_dir, "build_$src_hash")
+    try {
+        std.sys.Fs.make_dir_all(tmp_rt_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create temp runtime build dir $tmp_rt_dir")
+    }
+    match build_runtime_staticlib(ws, tmp_rt_dir) {
+        .Ok((lib_path, _)) => {
+            let data = try {
+                std.sys.Fs.read(lib_path)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to read built runtime staticlib $lib_path")
+            }
+            try {
+                std.sys.Fs.write(cached_lib, data)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to write hashed runtime staticlib $cached_lib")
+            }
+            .Ok(cached_lib)
+        }
         .Err(e) => .Err(e),
     }
 }
@@ -256,10 +279,14 @@ priv fn cmd_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.P
         }
         return match outcome {
             .Ok(_) => 0
-            .UncaughtThrow(_) => {
+            .UncaughtThrow(ev) => {
                 let obs = vein.ir.format_l2_observation(vm, outcome)
                 std.sys.Stdio.eprintln(obs)
-                1
+                if vm.is_sealed_violation_val(ev) {
+                    vein.abi.EXIT_CODE_SEALED_VIOLATION.to_u8()
+                } else {
+                    1
+                }
             }
         }
     }
