@@ -601,6 +601,26 @@ pub fn analyze_spec_loops(
                         let _ = num_reg_set.insert(val.raw)
                         seen_arr_store = true
                     }
+                    .MathOp { dst, op, args } => {
+                        let ok_op = match op {
+                            .ToNumber | .Sqrt | .Abs | .Floor | .Ceil | .Trunc => args.len() >= 1,
+                            .Imul => args.len() >= 2,
+                            _ => false,
+                        }
+                        if !ok_op || arr_set.contains(dst.raw) || cls_map.contains(dst.raw) {
+                            valid = false
+                            break
+                        }
+                        for a in args {
+                            if arr_set.contains(a.raw) || cls_map.contains(a.raw) || bool_regs.contains(a.raw) {
+                                valid = false
+                                break
+                            }
+                            let _ = num_reg_set.insert(a.raw)
+                        }
+                        if !valid { break }
+                        let _ = num_reg_set.insert(dst.raw)
+                    }
                     .Call { dst, args, .. } => {
                         if fused_math.lookup(kk) is .Some(_) {
                             if arr_set.contains(dst.raw) || cls_map.contains(dst.raw) { valid = false; break }
@@ -782,6 +802,13 @@ pub fn emit_spec_loops_body(
 
         fb.push_line("sl_pre_$lid:")
         let step: u32 = 0
+        if p.inv_arrs.len() > 0 {
+            fb.push_line("  %slp_epp_$lid = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 19")
+            fb.push_line("  %slp_epv_$lid = load i64, ptr %slp_epp_$lid, align 8, !tbaa !6")
+            fb.push_line("  %slp_ep0_$lid = icmp eq i64 %slp_epv_$lid, 0")
+            fb.push_line("  br i1 %slp_ep0_$lid, label %slp_epok_$lid, label %bb_$h_bi, !prof !0")
+            fb.push_line("slp_epok_$lid:")
+        }
         for a in p.inv_arrs {
             let s_idx = fspec.shadow_slot_map[a.to_u64()]
             fb.push_line("  %slp_av_${lid}_$step = load i64, ptr %sreg_$s_idx, align 8")
@@ -795,9 +822,14 @@ pub fn emit_spec_loops_body(
             fb.push_line("slp_a2_${lid}_$step:")
             fb.push_line("  %slp_aop_${lid}_$step = call ptr @vein_obj_ptr(ptr %ctx, i32 %slp_aid_${lid}_$step)")
             fb.push_line("  %slp_atw_${lid}_$step = load i64, ptr %slp_aop_${lid}_$step, align 8, !tbaa !7")
-            fb.push_line("  %slp_akl_${lid}_$step = and i64 %slp_atw_${lid}_$step, 767")
-            fb.push_line("  %slp_ais_${lid}_$step = icmp eq i64 %slp_akl_${lid}_$step, 4")
-            fb.push_line("  br i1 %slp_ais_${lid}_$step, label %slp_a3_${lid}_$step, label %bb_$h_bi, !prof !0")
+            fb.push_line("  %slp_akl_${lid}_$step = and i64 %slp_atw_${lid}_$step, 1023")
+            fb.push_line("  %slp_ais_${lid}_$step = icmp eq i64 %slp_akl_${lid}_$step, 260")
+            fb.push_line("  %slp_amp_${lid}_$step = getelementptr inbounds i8, ptr %slp_aop_${lid}_$step, i64 8")
+            fb.push_line("  %slp_amw_${lid}_$step = load i64, ptr %slp_amp_${lid}_$step, align 8, !tbaa !7")
+            fb.push_line("  %slp_aext_${lid}_$step = and i64 %slp_amw_${lid}_$step, 4294967295")
+            fb.push_line("  %slp_anex_${lid}_$step = icmp eq i64 %slp_aext_${lid}_$step, 0")
+            fb.push_line("  %slp_aok_${lid}_$step = and i1 %slp_ais_${lid}_$step, %slp_anex_${lid}_$step")
+            fb.push_line("  br i1 %slp_aok_${lid}_$step, label %slp_a3_${lid}_$step, label %bb_$h_bi, !prof !0")
             fb.push_line("slp_a3_${lid}_$step:")
             fb.push_line("  %slp_ash64_${lid}_$step = lshr i64 %slp_atw_${lid}_$step, 16")
             fb.push_line("  %slp_ash_${lid}_$step = and i64 %slp_ash64_${lid}_$step, 65535")
@@ -825,6 +857,7 @@ pub fn emit_spec_loops_body(
             step += 1
         }
 
+        let pre_inv_cls_ptrs: Vec<str> = []
         for c in p.inv_cls {
             let (cr, rcid, rdep, ex) = c
             let ex_b = if ex { "true" } else { "false" }
@@ -837,7 +870,15 @@ pub fn emit_spec_loops_body(
             fb.push_line("  %slp_cid_${lid}_$step = trunc i64 %slp_cv_${lid}_$step to i32")
             fb.push_line("  %slp_cp_${lid}_$step = call ptr @vein_obj_ptr(ptr %ctx, i32 %slp_cid_${lid}_$step)")
             fb.push_line("  store ptr %slp_cp_${lid}_$step, ptr %sl_cp_${lid}_$cr, align 8")
+            pre_inv_cls_ptrs.push("%slp_cp_${lid}_$step")
             step += 1
+        }
+        for ci in 0u64..pre_inv_cls_ptrs.len() {
+            for cj in (ci + 1)..pre_inv_cls_ptrs.len() {
+                fb.push_line("  %slp_na_${lid}_${ci}_$cj = icmp ne ptr ${pre_inv_cls_ptrs[ci]}, ${pre_inv_cls_ptrs[cj]}")
+                fb.push_line("  br i1 %slp_na_${lid}_${ci}_$cj, label %slp_naok_${lid}_${ci}_$cj, label %bb_$h_bi, !prof !0")
+                fb.push_line("slp_naok_${lid}_${ci}_$cj:")
+            }
         }
 
         for r in p.num_regs {
@@ -864,6 +905,7 @@ pub fn emit_spec_loops_body(
             fb.push_line("sl_bb_${lid}_$bi:")
             let deopt_lbl = "%sl_deopt_${lid}_$bi"
             let blk_local_cls_ptr = std.Map.new<u32, str>()
+            let prev_local_cls_ptrs: Vec<str> = []
             let blk_cls_slot_ssa = std.Map.new<str, str>()
             let pending_arr_stores: Vec<(str, str)> = []
             let pending_cls_stores: Vec<(str, u32, str)> = []
@@ -922,7 +964,7 @@ pub fn emit_spec_loops_body(
                         fb.push_line("  %sl_s_$iid = load double, ptr %sl_d_${lid}_$ss, align 8")
                         match op {
                             .Neg => fb.push_line("  %sl_res_$iid = fneg double %sl_s_$iid"),
-                            .Pos => fb.push_line("  %sl_res_$iid = fadd double %sl_s_$iid, 0.0"),
+                            .Pos => fb.push_line("  %sl_res_$iid = fadd double %sl_s_$iid, -0.0"),
                             .BitNot => {
                                 fb.push_line("  %sl_bi_$iid = call i32 @vein_to_int32(double %sl_s_$iid)")
                                 fb.push_line("  %sl_bn_$iid = xor i32 %sl_bi_$iid, -1")
@@ -932,9 +974,31 @@ pub fn emit_spec_loops_body(
                                 fb.push_line("  %sl_nz_$iid = fcmp one double %sl_s_$iid, 0.0")
                                 fb.push_line("  %sl_res_$iid = select i1 %sl_nz_$iid, double 0.0, double 1.0")
                             }
-                            _ => fb.push_line("  %sl_res_$iid = fadd double %sl_s_$iid, 0.0"),
+                            _ => fb.push_line("  %sl_res_$iid = fadd double %sl_s_$iid, -0.0"),
                         }
                         fb.push_line("  store double %sl_res_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                    }
+                    .MathOp { dst, op, args } => {
+                        let a0s = fspec.shadow_slot_map[args[0].raw.to_u64()]
+                        let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
+                        fb.push_line("  %sl_ma0_$iid = load double, ptr %sl_d_${lid}_$a0s, align 8")
+                        match op {
+                            .Sqrt => fb.push_line("  %sl_mr_$iid = call double @llvm.sqrt.f64(double %sl_ma0_$iid)"),
+                            .Abs => fb.push_line("  %sl_mr_$iid = call double @llvm.fabs.f64(double %sl_ma0_$iid)"),
+                            .Floor => fb.push_line("  %sl_mr_$iid = call double @llvm.floor.f64(double %sl_ma0_$iid)"),
+                            .Ceil => fb.push_line("  %sl_mr_$iid = call double @llvm.ceil.f64(double %sl_ma0_$iid)"),
+                            .Trunc => fb.push_line("  %sl_mr_$iid = call double @llvm.trunc.f64(double %sl_ma0_$iid)"),
+                            .Imul => {
+                                let a1s = fspec.shadow_slot_map[args[1].raw.to_u64()]
+                                fb.push_line("  %sl_ma1_$iid = load double, ptr %sl_d_${lid}_$a1s, align 8")
+                                fb.push_line("  %sl_mi0_$iid = call i32 @vein_to_int32(double %sl_ma0_$iid)")
+                                fb.push_line("  %sl_mi1_$iid = call i32 @vein_to_int32(double %sl_ma1_$iid)")
+                                fb.push_line("  %sl_mim_$iid = mul i32 %sl_mi0_$iid, %sl_mi1_$iid")
+                                fb.push_line("  %sl_mr_$iid = sitofp i32 %sl_mim_$iid to double")
+                            }
+                            _ => fb.push_line("  %sl_mr_$iid = fadd double %sl_ma0_$iid, -0.0"),
+                        }
+                        fb.push_line("  store double %sl_mr_$iid, ptr %sl_d_${lid}_$ds, align 8")
                     }
                     .Call { dst, args, .. } => {
                         if p.fused_math.lookup(kk) is .Some(mop) {
@@ -955,7 +1019,7 @@ pub fn emit_spec_loops_body(
                                     fb.push_line("  %sl_mim_$iid = mul i32 %sl_mi0_$iid, %sl_mi1_$iid")
                                     fb.push_line("  %sl_mr_$iid = sitofp i32 %sl_mim_$iid to double")
                                 }
-                                _ => fb.push_line("  %sl_mr_$iid = fadd double %sl_ma0_$iid, 0.0"),
+                                _ => fb.push_line("  %sl_mr_$iid = fadd double %sl_ma0_$iid, -0.0"),
                             }
                             fb.push_line("  store double %sl_mr_$iid, ptr %sl_d_${lid}_$ds, align 8")
                         }
@@ -1020,6 +1084,13 @@ pub fn emit_spec_loops_body(
                                     fb.push_line("sl_lca_${iid}_$alias_step:")
                                     alias_step += 1
                                 }
+                                for prev_p in prev_local_cls_ptrs {
+                                    fb.push_line("  %sl_na_${iid}_$alias_step = icmp ne ptr %sl_lcp_$iid, $prev_p")
+                                    fb.push_line("  br i1 %sl_na_${iid}_$alias_step, label %sl_lca_${iid}_$alias_step, label $deopt_lbl, !prof !0")
+                                    fb.push_line("sl_lca_${iid}_$alias_step:")
+                                    alias_step += 1
+                                }
+                                prev_local_cls_ptrs.push("%sl_lcp_$iid")
                                 blk_local_cls_ptr.insert(dst.raw, "%sl_lcp_$iid")
                             } else {
                                 let ds = fspec.shadow_slot_map[dst.raw.to_u64()]
@@ -1050,11 +1121,40 @@ pub fn emit_spec_loops_body(
                         fb.push_line("  %sl_ow_$iid = add nuw i64 %sl_i64_$iid, 2")
                         fb.push_line("  %sl_ep_$iid = getelementptr inbounds i64, ptr %sl_bp_$iid, i64 %sl_ow_$iid")
                         fb.push_line("  %sl_ev_$iid = load i64, ptr %sl_ep_$iid, align 8, !tbaa !9")
-                        fb.push_line("  %sl_ef_$iid = icmp ult i64 %sl_ev_$iid, -2251799813685248")
-                        fb.push_line("  br i1 %sl_ef_$iid, label %sl_aok_$iid, label $deopt_lbl, !prof !0")
-                        fb.push_line("sl_aok_$iid:")
-                        fb.push_line("  %sl_ed_$iid = bitcast i64 %sl_ev_$iid to double")
-                        fb.push_line("  store double %sl_ed_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                        if p.local_cls_defs.lookup(kk) is .Some((_, _, rcid, rdep, ex)) {
+                            let ex_b = if ex { "true" } else { "false" }
+                            fb.push_line("  %sl_nh_$iid = icmp ne i64 %sl_ev_$iid, $hole_s")
+                            fb.push_line("  br i1 %sl_nh_$iid, label %sl_lc1_$iid, label $deopt_lbl, !prof !0")
+                            fb.push_line("sl_lc1_$iid:")
+                            fb.push_line("  %sl_lcc_$iid = call i32 @${pfx}check_sealed_cls(ptr %ctx, i64 %sl_ev_$iid, i32 $rcid, i32 $rdep, i1 $ex_b, i1 false)")
+                            fb.push_line("  %sl_lcok_$iid = icmp sge i32 %sl_lcc_$iid, 0")
+                            fb.push_line("  br i1 %sl_lcok_$iid, label %sl_lc2_$iid, label $deopt_lbl, !prof !0")
+                            fb.push_line("sl_lc2_$iid:")
+                            fb.push_line("  %sl_lcid_$iid = trunc i64 %sl_ev_$iid to i32")
+                            fb.push_line("  %sl_lcp_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %sl_lcid_$iid)")
+                            let alias_step: u32 = 0
+                            for ic in p.inv_cls {
+                                let icp = if blk_inv_cls_ptrs.lookup(ic.0) is .Some(ip) { ip.clone() } else { "null" }
+                                fb.push_line("  %sl_na_${iid}_$alias_step = icmp ne ptr %sl_lcp_$iid, $icp")
+                                fb.push_line("  br i1 %sl_na_${iid}_$alias_step, label %sl_lca_${iid}_$alias_step, label $deopt_lbl, !prof !0")
+                                fb.push_line("sl_lca_${iid}_$alias_step:")
+                                alias_step += 1
+                            }
+                            for prev_p in prev_local_cls_ptrs {
+                                fb.push_line("  %sl_na_${iid}_$alias_step = icmp ne ptr %sl_lcp_$iid, $prev_p")
+                                fb.push_line("  br i1 %sl_na_${iid}_$alias_step, label %sl_lca_${iid}_$alias_step, label $deopt_lbl, !prof !0")
+                                fb.push_line("sl_lca_${iid}_$alias_step:")
+                                alias_step += 1
+                            }
+                            prev_local_cls_ptrs.push("%sl_lcp_$iid")
+                            blk_local_cls_ptr.insert(dst.raw, "%sl_lcp_$iid")
+                        } else {
+                            fb.push_line("  %sl_ef_$iid = icmp ult i64 %sl_ev_$iid, -2251799813685248")
+                            fb.push_line("  br i1 %sl_ef_$iid, label %sl_aok_$iid, label $deopt_lbl, !prof !0")
+                            fb.push_line("sl_aok_$iid:")
+                            fb.push_line("  %sl_ed_$iid = bitcast i64 %sl_ev_$iid to double")
+                            fb.push_line("  store double %sl_ed_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                        }
                     }
                     .SetProp { obj, key, val } => {
                         let vs = fspec.shadow_slot_map[val.raw.to_u64()]
@@ -1461,7 +1561,7 @@ pub fn emit_sealed_leaf_fast_entry(
                 let ss = if reg_ssa.lookup(src.raw) is .Some(x) { x.clone() } else { "0.0" }
                 match op {
                     .Neg => fb.push_line("  %lf_ur_$iid = fneg double $ss"),
-                    .Pos => fb.push_line("  %lf_ur_$iid = fadd double $ss, 0.0"),
+                    .Pos => fb.push_line("  %lf_ur_$iid = fadd double $ss, -0.0"),
                     _ => {
                         fb.push_line("  %lf_ui_$iid = call i32 @vein_to_int32(double $ss)")
                         fb.push_line("  %lf_un_$iid = xor i32 %lf_ui_$iid, -1")

@@ -33,7 +33,8 @@ priv const REALM_PATCH_PROTOS: u32 = 16
 priv const REALM_PATCH_KEYS: u32 = 17
 priv const REALM_PATCH_VALS: u32 = 18
 priv const REALM_IC_VALS: u32 = 19
-priv const REALM_SLOT_COUNT: u32 = 20
+priv const REALM_PROTO_TARGETS: u32 = 20
+priv const REALM_SLOT_COUNT: u32 = 21
 
 priv const AOT_ERR_ERROR: u32 = 0
 priv const AOT_ERR_TYPE: u32 = 1
@@ -115,6 +116,162 @@ priv fn aot_is_sealed_class(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool nee
         return true
     }
     aot_array_contains_obj(ctx, aot_realm_get(ctx, REALM_SEALED_CLASSES), id)
+}
+
+priv fn aot_is_proto_target(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    if id.raw == 0 {
+        return false
+    }
+    let .Some(aid) = aot_realm_get(ctx, REALM_PROTO_TARGETS).as_obj() else {
+        return false
+    }
+    let n = array_len(ctx, aid)
+    if n == 0 {
+        return false
+    }
+    for i in 0u32..n {
+        if array_get(ctx, aid, i).as_obj() is .Some(pid) && pid == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn aot_register_proto_target(mut ctx: vein.abi.VmCtx, proto_root: vein.abi.RootIdx) needs { SysMem, std.Unsafe } {
+    let .Some(pid) = root_get(ctx, proto_root).as_obj() else { return }
+    if pid.raw == 0 || aot_is_sealed_builtin(ctx, pid) || aot_is_proto_target(ctx, pid) {
+        return
+    }
+    let _ = aot_realm_push_arr(mut ctx, REALM_PROTO_TARGETS, proto_root)
+}
+
+priv fn aot_class_order_seed_if_needed(
+    mut ctx: vein.abi.VmCtx,
+    obj_root: vein.abi.RootIdx,
+) needs { SysMem, std.Unsafe } {
+    let .Some(oid) = root_get(ctx, obj_root).as_obj() else { return }
+    if oid.raw == 0 { return }
+    let hdr = raw_read_header(ctx.heap_base, oid)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() < SHAPE_CLASS_INST_BASE {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 { return }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 6 {
+        return
+    }
+    if record_get_slot(ctx, tbl_id, 5).as_obj() is .Some(_) {
+        return
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return }
+    defer frame_leave(mut ctx, base)
+    let r_ord = vein.abi.RootIdx { raw: base }
+    let r_k = vein.abi.RootIdx { raw: base + 1 }
+    let .Some(ord_id) = js_alloc_array_cap(mut ctx, 4) else { return }
+    root_set(ctx, r_ord, vein.abi.Val.from_obj(ord_id))
+    let .Some(live_o0) = root_get(ctx, obj_root).as_obj() else { return }
+    let class_id = (raw_read_header(ctx.heap_base, live_o0).shape_id() - SHAPE_CLASS_INST_BASE).to_u32()
+    let n_slots: u32 = if aot_realm_get(ctx, REALM_CLASS_META).as_obj() is .Some(cls_arr)
+        && class_id < array_len(ctx, cls_arr)
+        && array_get(ctx, cls_arr, class_id).as_obj() is .Some(meta_id)
+        && record_get_slot(ctx, meta_id, 0).as_obj() is .Some(names_arr)
+    {
+        array_len(ctx, names_arr)
+    } else {
+        0
+    }
+    for si in 0u32..n_slots {
+        let .Some(lo) = root_get(ctx, obj_root).as_obj() else { return }
+        if record_get_slot(ctx, lo, si).bits != vein.abi.VAL_TDZ_UNINIT_BITS {
+            if aot_realm_get(ctx, REALM_CLASS_META).as_obj() is .Some(cls_arr)
+                && class_id < array_len(ctx, cls_arr)
+                && array_get(ctx, cls_arr, class_id).as_obj() is .Some(meta_id)
+                && record_get_slot(ctx, meta_id, 0).as_obj() is .Some(names_arr)
+            {
+                let nv = array_get(ctx, names_arr, si)
+                if nv.as_obj() is .Some(_) {
+                    root_set(ctx, r_k, nv)
+                    if js_array_push_rooted(mut ctx, r_ord, r_k) is .Some(next_o) {
+                        root_set(ctx, r_ord, vein.abi.Val.from_obj(next_o))
+                    }
+                }
+            }
+        }
+    }
+    let .Some(lo2) = root_get(ctx, obj_root).as_obj() else { return }
+    let ext2 = vein.abi.unpack_hi_u32(raw_read_header(ctx.heap_base, lo2).meta_word)
+    if ext2 != 0 {
+        let _ = record_set_slot(mut ctx, vein.abi.ObjId { raw: ext2 }, 5, root_get(ctx, r_ord))
+    }
+}
+
+priv fn aot_class_order_append_key(
+    mut ctx: vein.abi.VmCtx,
+    obj_root: vein.abi.RootIdx,
+    key_root: vein.abi.RootIdx,
+) needs { SysMem, std.Unsafe } {
+    aot_class_order_seed_if_needed(mut ctx, obj_root)
+    let .Some(oid) = root_get(ctx, obj_root).as_obj() else { return }
+    let .Some(kid) = root_get(ctx, key_root).as_obj() else { return }
+    if oid.raw == 0 { return }
+    let hdr = raw_read_header(ctx.heap_base, oid)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() < SHAPE_CLASS_INST_BASE {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 { return }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 6 {
+        return
+    }
+    let .Some(ord_id) = record_get_slot(ctx, tbl_id, 5).as_obj() else { return }
+    let n = array_len(ctx, ord_id)
+    for i in 0u32..n {
+        if array_get(ctx, ord_id, i).as_obj() is .Some(ek) && string_equals(ctx, ek, kid) {
+            return
+        }
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return }
+    defer frame_leave(mut ctx, base)
+    let r_ord = vein.abi.RootIdx { raw: base }
+    root_set(ctx, r_ord, vein.abi.Val.from_obj(ord_id))
+    if js_array_push_rooted(mut ctx, r_ord, key_root) is .Some(next_o) {
+        if root_get(ctx, obj_root).as_obj() is .Some(lo) {
+            let ext2 = vein.abi.unpack_hi_u32(raw_read_header(ctx.heap_base, lo).meta_word)
+            if ext2 != 0 {
+                let _ = record_set_slot(mut ctx, vein.abi.ObjId { raw: ext2 }, 5, vein.abi.Val.from_obj(next_o))
+            }
+        }
+    }
+}
+
+priv fn aot_class_order_remove_key(
+    mut ctx: vein.abi.VmCtx,
+    obj_id: vein.abi.ObjId,
+    key_id: vein.abi.ObjId,
+) needs { std.Unsafe } {
+    if obj_id.raw == 0 { return }
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() < SHAPE_CLASS_INST_BASE {
+        return
+    }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if ext_raw == 0 { return }
+    let tbl_id = vein.abi.ObjId { raw: ext_raw }
+    let thdr = raw_read_header(ctx.heap_base, tbl_id)
+    if thdr.kind() != vein.abi.KIND_RECORD || thdr.shape_id() != SHAPE_DYN_TABLE || thdr.aux_len() < 6 {
+        return
+    }
+    let .Some(ord_id) = record_get_slot(ctx, tbl_id, 5).as_obj() else { return }
+    let n = array_len(ctx, ord_id)
+    for i in 0u32..n {
+        if array_get(ctx, ord_id, i).as_obj() is .Some(ek) && string_equals(ctx, ek, key_id) {
+            let _ = array_set(mut ctx, ord_id, i, vein.abi.Val.tdz_uninit())
+        }
+    }
 }
 
 priv fn aot_is_prop_readonly(ctx: vein.abi.VmCtx, target: vein.abi.ObjId, key_id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
@@ -445,6 +602,9 @@ pub fn rt_aot_realm_init(
 
         let .Some(ic_id) = js_alloc_array_cap(mut ctx, 16) else { return 0 }
         aot_realm_set(mut ctx, REALM_IC_VALS, vein.abi.Val.from_obj(ic_id))
+
+        let .Some(pt_id) = js_alloc_array_cap(mut ctx, 8) else { return 0 }
+        aot_realm_set(mut ctx, REALM_PROTO_TARGETS, vein.abi.Val.from_obj(pt_id))
 
         aot_realm_set(mut ctx, REALM_L2_MODE, vein.abi.Val.bool_val(l2_mode != 0))
         ctx.next_symbol_id = 16
@@ -817,28 +977,28 @@ priv fn aot_get_proto_of(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<vein
     let hdr = raw_read_header(ctx.heap_base, id)
     let kind = hdr.kind()
     if kind == vein.abi.KIND_STRING {
-        return aot_realm_proto(ctx, 2)
+        return if aot_realm_proto(ctx, 2) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
     }
     if kind == vein.abi.KIND_ARRAY {
         if aot_get_array_custom_proto(ctx, id) is .Some(cp) {
             return .Some(cp)
         }
-        return aot_realm_proto(ctx, 1)
+        return if aot_realm_proto(ctx, 1) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
     }
     if kind == vein.abi.KIND_RECORD {
         let sh = hdr.shape_id()
         if sh == SHAPE_PROMISE {
-            return aot_realm_proto(ctx, 4)
+            return if aot_realm_proto(ctx, 4) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
         }
         if sh == SHAPE_ERROR {
-            return aot_realm_proto(ctx, 5)
+            return if aot_realm_proto(ctx, 5) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
         }
         let p_raw = vein.abi.unpack_lo_u32(hdr.meta_word)
         if p_raw != 0 {
             return .Some(vein.abi.ObjId { raw: p_raw })
         }
         if sh == SHAPE_CLOSURE || sh == SHAPE_BUILTIN_FN {
-            return aot_realm_proto(ctx, 3)
+            return if aot_realm_proto(ctx, 3) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
         }
     }
     .None
@@ -938,6 +1098,12 @@ priv fn aot_lookup_own_prop(
                 }
             }
         }
+        if (hdr.flags() & vein.abi.OBJ_FLAG_SEALED_BUILTIN) != 0 {
+            let patch_desc = aot_lookup_realm_patch(ctx, cur, key_id)
+            if (patch_desc.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT {
+                return patch_desc
+            }
+        }
         let own_desc = aot_lookup_record_own_dyn(ctx, cur, key_id, want_setter)
         if (own_desc.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT {
             if (own_desc.kind_and_flags & 0xff) == vein.abi.PROP_DATA && aot_is_prop_readonly(ctx, cur, key_id) {
@@ -947,12 +1113,6 @@ priv fn aot_lookup_own_prop(
                 }
             }
             return own_desc
-        }
-        if (hdr.flags() & vein.abi.OBJ_FLAG_SEALED_BUILTIN) != 0 {
-            let patch_desc = aot_lookup_realm_patch(ctx, cur, key_id)
-            if (patch_desc.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT {
-                return patch_desc
-            }
         }
     }
     vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
@@ -1155,7 +1315,11 @@ priv fn aot_set_own_data_rooted(
             if aot_is_prop_readonly(ctx, tid, kid) {
                 return .Err((false, "Cannot assign to read only property"))
             }
+            let was_uninit = record_get_slot(ctx, tid, si).bits == vein.abi.VAL_TDZ_UNINIT_BITS
             let _ = record_set_slot(mut ctx, tid, si, root_get(ctx, val_root))
+            if was_uninit && vein.abi.unpack_hi_u32(hdr.meta_word) != 0 {
+                aot_class_order_append_key(mut ctx, target_root, key_root)
+            }
             return .Ok(())
         }
     }
@@ -1170,12 +1334,23 @@ priv fn aot_set_own_data_rooted(
     if own_kind == vein.abi.PROP_DATA && ((own.kind_and_flags & PROP_FLAG_WRITABLE) == 0 || aot_is_prop_readonly(ctx, tid, kid)) {
         return .Err((false, "Cannot assign to read only property"))
     }
+    let is_cls_inst = sh >= SHAPE_CLASS_INST_BASE
+    if is_cls_inst && vein.abi.unpack_hi_u32(hdr.meta_word) == 0 {
+        if ensure_dyn_table_rooted(mut ctx, target_root) is .Some(_) {
+            aot_class_order_seed_if_needed(mut ctx, target_root)
+        }
+    }
     if !js_prop_set_data_rooted(mut ctx, target_root, false, key_root, val_root) {
         let was_sealed = ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
         clear_error(mut ctx)
         return .Err((was_sealed, "Cannot write property on object"))
     }
-    ctx.proto_epoch += 1
+    if is_cls_inst && own_kind == vein.abi.PROP_ABSENT {
+        aot_class_order_append_key(mut ctx, target_root, key_root)
+    }
+    if root_get(ctx, target_root).as_obj() is .Some(live_t) && aot_is_proto_target(ctx, live_t) {
+        ctx.proto_epoch += 1
+    }
     .Ok(())
 }
 
@@ -1558,6 +1733,9 @@ pub fn rt_aot_new_object(
         } else {
             vein.abi.OBJ_FLAG_INIT_DONE
         }
+        if has_proto != 0 {
+            aot_register_proto_target(mut ctx, vein.abi.RootIdx { raw: proto_root_raw })
+        }
         if js_alloc_dyn_object(mut ctx, p_opt, flags) is .Some(id) {
             vein.abi.Val.from_obj(id).bits
         } else {
@@ -1581,6 +1759,9 @@ pub fn rt_aot_new_class_inst(
             .Some(vein.abi.RootIdx { raw: proto_root_raw })
         } else {
             .None
+        }
+        if has_proto != 0 {
+            aot_register_proto_target(mut ctx, vein.abi.RootIdx { raw: proto_root_raw })
         }
         let flags: u8 = if sealed != 0 { vein.abi.OBJ_FLAG_SEALED_CLASS } else { 0 }
         let shape = (SHAPE_CLASS_INST_BASE.to_u32() + class_id).to_u16()
@@ -1834,7 +2015,11 @@ pub fn rt_aot_define_data_prop(
                     aot_throw_sealed_err(mut ctx, "Cannot redefine declared field on sealed class instance")
                     return 0
                 }
+                let was_uninit = record_get_slot(ctx, live_oid, si).bits == vein.abi.VAL_TDZ_UNINIT_BITS
                 let _ = record_set_slot(mut ctx, live_oid, si, root_get(ctx, r_val))
+                if was_uninit && vein.abi.unpack_hi_u32(hdr.meta_word) != 0 {
+                    aot_class_order_append_key(mut ctx, r_obj, r_key)
+                }
                 if writable == 0 {
                     let _ = aot_realm_push_arr(mut ctx, REALM_READONLY_OBJS, r_obj)
                     let _ = aot_realm_push_arr(mut ctx, REALM_READONLY_KEYS, r_key)
@@ -1878,18 +2063,29 @@ pub fn rt_aot_define_data_prop(
             0
         }
         aot_clear_json_obj_key(mut ctx, live_oid, live_kid)
+        let is_cls_inst = sh >= SHAPE_CLASS_INST_BASE
+        if is_cls_inst && vein.abi.unpack_hi_u32(hdr.meta_word) == 0 {
+            if ensure_dyn_table_rooted(mut ctx, r_obj) is .Some(_) {
+                aot_class_order_seed_if_needed(mut ctx, r_obj)
+            }
+        }
         if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_key, r_val) {
             clear_error(mut ctx)
             aot_throw_sealed_err(mut ctx, "Cannot define property on sealed object")
             return 0
+        }
+        if is_cls_inst && !existed {
+            aot_class_order_append_key(mut ctx, r_obj, r_key)
         }
         if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
             aot_set_dyn_prop_attrs(mut ctx, o2, k2, next_writable, next_non_conf)
             if allow_sealed_setup != 0 && aot_is_sealed_class(ctx, o2) {
                 aot_mark_dyn_prop_sealed(mut ctx, o2, k2)
             }
+            if allow_sealed_setup == 0 && aot_is_proto_target(ctx, o2) {
+                ctx.proto_epoch += 1
+            }
         }
-        ctx.proto_epoch += 1
         1
     }
 }
@@ -1965,18 +2161,35 @@ pub fn rt_aot_define_accessor(
         } else {
             1
         }
+        let is_cls_inst_acc = if root_get(ctx, r_obj).as_obj() is .Some(lo_a) {
+            let ha = raw_read_header(ctx.heap_base, lo_a)
+            let is_ci = ha.kind() == vein.abi.KIND_RECORD && ha.shape_id() >= SHAPE_CLASS_INST_BASE
+            if is_ci && vein.abi.unpack_hi_u32(ha.meta_word) == 0 {
+                if ensure_dyn_table_rooted(mut ctx, r_obj) is .Some(_) {
+                    aot_class_order_seed_if_needed(mut ctx, r_obj)
+                }
+            }
+            is_ci
+        } else {
+            false
+        }
         if !js_prop_define_accessor_rooted(mut ctx, r_obj, r_key, r_get, r_set, true) {
             clear_error(mut ctx)
             aot_throw_sealed_err(mut ctx, "Cannot define accessor on sealed target")
             return 0
+        }
+        if is_cls_inst_acc && !existed {
+            aot_class_order_append_key(mut ctx, r_obj, r_key)
         }
         if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
             aot_set_dyn_prop_attrs(mut ctx, o2, k2, -1, next_non_conf)
             if allow_sealed_setup != 0 && aot_is_sealed_class(ctx, o2) {
                 aot_mark_dyn_prop_sealed(mut ctx, o2, k2)
             }
+            if allow_sealed_setup == 0 && aot_is_proto_target(ctx, o2) {
+                ctx.proto_epoch += 1
+            }
         }
-        ctx.proto_epoch += 1
         1
     }
 }
@@ -2019,6 +2232,7 @@ pub fn rt_aot_delete_prop(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root_r
                         return 0
                     }
                     let _ = record_set_slot(mut ctx, live_oid, si, vein.abi.Val.tdz_uninit())
+                    aot_class_order_remove_key(mut ctx, live_oid, live_kid)
                     return 1
                 }
             }
@@ -2034,12 +2248,15 @@ pub fn rt_aot_delete_prop(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root_r
             }
             aot_clear_json_obj_key(mut ctx, live_oid, live_kid)
             aot_delete_dyn_prop_only(mut ctx, live_oid, live_kid)
+            aot_class_order_remove_key(mut ctx, live_oid, live_kid)
             if !js_prop_delete(mut ctx, live_oid, live_kid) {
                 clear_error(mut ctx)
                 aot_throw_sealed_err(mut ctx, "Cannot delete sealed property")
                 return 0
             }
-            ctx.proto_epoch += 1
+            if aot_is_proto_target(ctx, live_oid) {
+                ctx.proto_epoch += 1
+            }
         }
         1
     }
@@ -2065,14 +2282,24 @@ pub fn rt_aot_set_proto(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, proto_root_r
         } else {
             pv.as_obj() ?? vein.abi.ObjId.null()
         }
-        let hdr = raw_read_header(ctx.heap_base, oid)
+        if pid.raw != 0 {
+            aot_register_proto_target(mut ctx, r_proto)
+        }
+        let .Some(live_oid_sp) = root_get(ctx, r_obj).as_obj() else { return 0 }
+        let pv_live = root_get(ctx, r_proto)
+        let pid_live = if pv_live.bits == vein.abi.VAL_NULL_BITS {
+            vein.abi.ObjId.null()
+        } else {
+            pv_live.as_obj() ?? vein.abi.ObjId.null()
+        }
+        let hdr = raw_read_header(ctx.heap_base, live_oid_sp)
         if hdr.kind() == vein.abi.KIND_ARRAY {
             let _ = aot_realm_push_arr(mut ctx, REALM_ARR_PROTO_OBJS, r_obj)
             let _ = aot_realm_push_arr(mut ctx, REALM_ARR_PROTO_VALS, r_proto)
             ctx.proto_epoch += 1
             return 1
         }
-        if !js_set_prototype_of(mut ctx, oid, pid) {
+        if !js_set_prototype_of(mut ctx, live_oid_sp, pid_live) {
             let was_sealed = ctx.last_err_kind == vein.abi.ERR_TYPE_SEALED
             clear_error(mut ctx)
             if was_sealed {
@@ -2157,6 +2384,37 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
             }
         }
     }
+    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let used_class_order = false
+    if sh >= SHAPE_CLASS_INST_BASE && ext_raw != 0 {
+        let tbl_id = vein.abi.ObjId { raw: ext_raw }
+        let thdr = raw_read_header(ctx.heap_base, tbl_id)
+        if thdr.kind() == vein.abi.KIND_RECORD && thdr.shape_id() == SHAPE_DYN_TABLE && thdr.aux_len() >= 6 {
+            if record_get_slot(ctx, tbl_id, 5).as_obj() is .Some(ord_id) {
+                used_class_order = true
+                let class_id = (sh - SHAPE_CLASS_INST_BASE).to_u32()
+                let ord_n = array_len(ctx, ord_id)
+                for oi in 0u32..ord_n {
+                    if array_get(ctx, ord_id, oi).as_obj() is .Some(okid) && !aot_is_hidden_key_str(ctx, okid) {
+                        let is_live = if aot_class_find_slot(ctx, class_id, okid) is .Some(si)
+                            && record_get_slot(ctx, oid, si).bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                        {
+                            true
+                        } else {
+                            let od = aot_lookup_record_own_dyn(ctx, oid, okid, false)
+                            (od.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT
+                        }
+                        if is_live {
+                            let kb = string_copy_utf8(ctx, okid)
+                            let ks = std.text.from_utf8_lossy(kb.view_of())
+                            let dup = for ex in raw_keys { if ex == ks { break true } } else { false }
+                            if !dup { raw_keys.push(move ks) }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if sh >= SHAPE_CLASS_INST_BASE {
         let class_id = (sh - SHAPE_CLASS_INST_BASE).to_u32()
         if aot_realm_get(ctx, REALM_CLASS_META).as_obj() is .Some(cls_arr)
@@ -2169,13 +2427,18 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
                 if record_get_slot(ctx, oid, si).bits != vein.abi.VAL_TDZ_UNINIT_BITS {
                     if array_get(ctx, names_arr, si).as_obj() is .Some(nid) && !aot_is_hidden_key_str(ctx, nid) {
                         let kb = string_copy_utf8(ctx, nid)
-                        raw_keys.push(std.text.from_utf8_lossy(kb.view_of()))
+                        let ks = std.text.from_utf8_lossy(kb.view_of())
+                        let dup = if used_class_order {
+                            for ex in raw_keys { if ex == ks { break true } } else { false }
+                        } else {
+                            false
+                        }
+                        if !dup { raw_keys.push(move ks) }
                     }
                 }
             }
         }
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
     if ext_raw != 0 {
         let tbl_id = vein.abi.ObjId { raw: ext_raw }
         let thdr = raw_read_header(ctx.heap_base, tbl_id)
@@ -2198,7 +2461,13 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
                         }
                         if include {
                             let kb = string_copy_utf8(ctx, kid)
-                            raw_keys.push(std.text.from_utf8_lossy(kb.view_of()))
+                            let ks = std.text.from_utf8_lossy(kb.view_of())
+                            let dup = if used_class_order {
+                                for ex in raw_keys { if ex == ks { break true } } else { false }
+                            } else {
+                                false
+                            }
+                            if !dup { raw_keys.push(move ks) }
                         }
                     }
                 }
