@@ -1,0 +1,947 @@
+namespace vein.rt
+
+/// Interest bitmask: wait for readable readiness on fd.
+pub const IO_INTEREST_READ: u32 = 1
+
+/// Interest bitmask: wait for writable readiness on fd.
+pub const IO_INTEREST_WRITE: u32 = 2
+
+/// Interest bitmask: request edge-triggered notifications.
+pub const IO_INTEREST_EDGE: u32 = 4
+
+/// Readiness bitmask: descriptor is readable.
+pub const IO_READY_READ: u32 = 1
+
+/// Readiness bitmask: descriptor is writable.
+pub const IO_READY_WRITE: u32 = 2
+
+/// Readiness bitmask: descriptor hangup / EOF.
+pub const IO_READY_HANGUP: u32 = 4
+
+/// Readiness bitmask: descriptor error condition.
+pub const IO_READY_ERROR: u32 = 8
+
+/// Async operation kind: read into a pinned `ArrayBuffer` or `TypedView` slice.
+pub const IO_OP_BUF_READ: u32 = 1
+
+/// Async operation kind: write from a pinned `ArrayBuffer` or `TypedView` slice.
+pub const IO_OP_BUF_WRITE: u32 = 2
+
+/// Async operation kind: write from an owned non-moving UTF-8 copy of a `KIND_STRING`.
+pub const IO_OP_STR_WRITE: u32 = 3
+
+/// Event batch record kind: monotonic timer expired.
+pub const IO_EV_TIMER: u32 = 1
+
+/// Event batch record kind: registered fd became ready.
+pub const IO_EV_FD_READY: u32 = 2
+
+/// Event batch record kind: async I/O operation completed normally or with error status.
+pub const IO_EV_OP_COMPLETE: u32 = 3
+
+/// Event batch record kind: async I/O operation completed after cancellation.
+pub const IO_EV_OP_CANCELLED: u32 = 4
+
+/// Shape tag for 4-slot completion `KIND_RECORD` items `[op_kind, id, status, result_val]`.
+pub const SHAPE_IO_EVENT: u16 = 0x5620
+
+priv const OP_STATE_FREE: u32 = 0
+priv const OP_STATE_PENDING: u32 = 1
+priv const OP_STATE_CANCEL_REQUESTED: u32 = 2
+
+priv const HANDLE_IDX_MASK: u64 = 0x000f_ffff
+priv const HANDLE_GEN_SHIFT: u64 = 20
+priv const HANDLE_GEN_MAX: u32 = 0x000f_ffff
+priv const HANDLE_IDX_MAX: u64 = 0x000f_ffff
+
+@derive(Copy)
+priv struct TimerEntry {
+    pub gen: u32
+    pub deadline_ns: u64
+    pub active: bool
+    pub cancelled: bool
+}
+
+priv struct AsyncOpSlot {
+    pub gen: u32
+    pub state: u32
+    pub kind: u32
+    pub fd: i32
+    pub token: u64
+    pub rt_req_handle: u64
+    pub buf_offset: u64
+    pub buf_len: u64
+    pub owned_write_bytes: Vec<u8>
+}
+
+@derive(Copy)
+priv struct QueuedEvent {
+    pub ev_kind: u32
+    pub id: u64
+    pub status: i32
+    pub result_i64: i64
+}
+
+priv struct VeinEventLoop {
+    pub poller: std.sys.Poller
+    pub is_test: bool
+    pub timers: std.sys.TimerHeap
+    pub timer_slots: Vec<TimerEntry>
+    pub free_timers: Vec<u32>
+    pub async_ops: Vec<AsyncOpSlot>
+    pub free_ops: Vec<u32>
+    pub queued: Vec<QueuedEvent>
+    pub poll_scratch: Vec<std.sys.PollEvent>
+}
+
+priv layer VirtualPollClock(now_ns: u64): std.sys.Clock {
+    fn now() -> u64 {
+        now_ns
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: now_ns.to_i64() }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0
+    }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv fn pack_loop_handle(idx: u64, gen: u32) -> u64 {
+    (gen.to_u64() << HANDLE_GEN_SHIFT) | (idx & HANDLE_IDX_MASK)
+}
+
+priv fn unpack_loop_idx(handle: u64) -> u64 {
+    handle & HANDLE_IDX_MASK
+}
+
+priv fn unpack_loop_gen(handle: u64) -> u32 {
+    ((handle >> HANDLE_GEN_SHIFT) & HANDLE_IDX_MASK).to_u32()
+}
+
+priv fn interest_from_mask(mask: u32) -> Option<std.sys.Interest> {
+    let inter = std.sys.Interest.empty()
+    let has_rw = false
+    if (mask & IO_INTEREST_READ) != 0 {
+        inter = inter.with(.Readable)
+        has_rw = true
+    }
+    if (mask & IO_INTEREST_WRITE) != 0 {
+        inter = inter.with(.Writable)
+        has_rw = true
+    }
+    if !has_rw {
+        return .None
+    }
+    if (mask & IO_INTEREST_EDGE) != 0 {
+        inter = inter.with(.Edge)
+    }
+    .Some(inter)
+}
+
+priv fn ready_from_mask(mask: u32) -> std.sys.ReadySet {
+    let rs = std.sys.ReadySet.empty()
+    if (mask & IO_READY_READ) != 0 {
+        rs = rs.with(.Readable)
+    }
+    if (mask & IO_READY_WRITE) != 0 {
+        rs = rs.with(.Writable)
+    }
+    if (mask & IO_READY_HANGUP) != 0 {
+        rs = rs.with(.Hangup)
+    }
+    if (mask & IO_READY_ERROR) != 0 {
+        rs = rs.with(.Failed)
+    }
+    rs
+}
+
+priv fn ready_mask_of_event(ev: std.sys.PollEvent) -> u32 {
+    let m: u32 = 0
+    if ev.readable {
+        m |= IO_READY_READ
+    }
+    if ev.writable {
+        m |= IO_READY_WRITE
+    }
+    if ev.hangup {
+        m |= IO_READY_HANGUP
+    }
+    if ev.error {
+        m |= IO_READY_ERROR
+    }
+    m
+}
+
+priv fn slab_tables_read(ctx: vein.abi.VmCtx) -> Option<RtSlabTables> needs { std.Unsafe } {
+    if ctx.runtime_handle == 0 {
+        return .None
+    }
+    .Some(std.ffi.Ptr.from_raw<RtSlabTables>(ctx.runtime_handle).read())
+}
+
+priv fn read_pinned_slab_by_req(ctx: vein.abi.VmCtx, rt_req_handle: u64) -> Option<SlabRecord> needs { std.Unsafe } {
+    let .Some(tbls) = slab_tables_read(ctx) else {
+        return .None
+    }
+    let req_idx = vein.abi.unpack_lo_u32(rt_req_handle).to_u64()
+    let req_gen = vein.abi.unpack_hi_u32(rt_req_handle)
+    if req_idx >= tbls.io_reqs.len {
+        return .None
+    }
+    let req = tbls.io_reqs.get_at(req_idx)
+    if req.active == 0 || req.gen != req_gen {
+        return .None
+    }
+    let slab_idx = req.slab_idx.to_u64()
+    if slab_idx >= tbls.slabs.len {
+        return .None
+    }
+    let rec = tbls.slabs.get_at(slab_idx)
+    if rec.alive == 0 || rec.detached != 0 || rec.raw_ptr == 0 {
+        return .None
+    }
+    .Some(rec)
+}
+
+priv fn resolve_buffer_bounds(
+    ctx: vein.abi.VmCtx,
+    target_root: vein.abi.RootIdx,
+) -> Option<(u64, u64, u64)> needs { std.Unsafe } {
+    let .Some(obj_id) = root_get(ctx, target_root).as_obj() else {
+        return .None
+    }
+    if obj_id.raw == 0 || ctx.heap_base == 0 {
+        return .None
+    }
+    let .Some(tbls) = slab_tables_read(ctx) else {
+        return .None
+    }
+    let hdr = raw_read_header(ctx.heap_base, obj_id)
+    if hdr.kind() == vein.abi.KIND_ARRAY_BUFFER {
+        let slab_idx = hdr.aux_len().to_u64()
+        if slab_idx >= tbls.slabs.len {
+            return .None
+        }
+        let rec = tbls.slabs.get_at(slab_idx)
+        if rec.alive == 0 || rec.detached != 0 || rec.raw_ptr == 0 {
+            return .None
+        }
+        return .Some((rec.raw_ptr, 0u64, rec.byte_len))
+    }
+    if hdr.kind() == vein.abi.KIND_TYPED_VIEW {
+        let addr = vein.abi.cage_addr(ctx.heap_base, obj_id)
+        let byte_off = raw_read_u64(addr, 2)
+        let view_len = hdr.meta_word
+        let buf_id = vein.abi.ObjId { raw: hdr.aux_len() }
+        if buf_id.raw == 0 {
+            return .None
+        }
+        let bhdr = raw_read_header(ctx.heap_base, buf_id)
+        if bhdr.kind() != vein.abi.KIND_ARRAY_BUFFER {
+            return .None
+        }
+        let slab_idx = bhdr.aux_len().to_u64()
+        if slab_idx >= tbls.slabs.len {
+            return .None
+        }
+        let rec = tbls.slabs.get_at(slab_idx)
+        if rec.alive == 0 || rec.detached != 0 || rec.raw_ptr == 0 {
+            return .None
+        }
+        if byte_off > rec.byte_len || view_len > (rec.byte_len - byte_off) {
+            return .None
+        }
+        return .Some((rec.raw_ptr, byte_off, view_len))
+    }
+    .None
+}
+
+/// Allocates a new live OS `std.sys.Poller` + `TimerHeap` event loop stored in `std.hot` (`NoGC`).
+pub fn io_loop_new_live() -> u64 needs { std.sys.Poll } {
+    let opened: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(poller) = move opened else {
+        return 0
+    }
+    let lp = VeinEventLoop {
+        poller: move poller,
+        is_test: false,
+        timers: std.sys.TimerHeap.new(),
+        timer_slots: [],
+        free_timers: [],
+        async_ops: [],
+        free_ops: [],
+        queued: [],
+        poll_scratch: [],
+    }
+    match std.hot.try_box_new<VeinEventLoop>(move lp) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            let dead = move rejected
+            let closed: bool = try {
+                std.sys.Poll.close(mut dead.poller)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+            0
+        }
+    }
+}
+
+/// Allocates a deterministic `std.sys.Poll.Test` + `TimerHeap` event loop stored in `std.hot` (`NoGC`).
+pub fn io_loop_new_test() -> u64 {
+    let lp = VeinEventLoop {
+        poller: std.sys.test_poller(),
+        is_test: true,
+        timers: std.sys.TimerHeap.new(),
+        timer_slots: [],
+        free_timers: [],
+        async_ops: [],
+        free_ops: [],
+        queued: [],
+        poll_scratch: [],
+    }
+    match std.hot.try_box_new<VeinEventLoop>(move lp) {
+        .Ok(h) => h,
+        .Err(_) => 0,
+    }
+}
+
+/// Closes a `VeinEventLoop`, releasing any remaining `SlabTable` I/O pin leases and its `Poller` (`NoGC`).
+pub fn io_loop_free(mut ctx: vein.abi.VmCtx, loop_handle: u64) -> bool needs { std.sys.Poll, SysMem, std.Unsafe } {
+    if loop_handle == 0 {
+        return false
+    }
+    let .Some(lp) = std.hot.try_box_into_inner<VeinEventLoop>(loop_handle) else {
+        return false
+    }
+    for i in 0u64..lp.async_ops.len() {
+        let rt_h = lp.async_ops[i].rt_req_handle
+        if lp.async_ops[i].state != OP_STATE_FREE && rt_h != 0 && ctx.runtime_handle != 0 {
+            let _ = io_finish(mut ctx, rt_h)
+        }
+    }
+    if lp.is_test {
+        provide { std.sys.Poll.Test } {
+            let closed_t: bool = try {
+                std.sys.Poll.close(mut lp.poller)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed_t
+        }
+    } else {
+        let closed_l: bool = try {
+            std.sys.Poll.close(mut lp.poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = closed_l
+    }
+    true
+}
+
+/// Arms a monotonic timer at absolute `deadline_ns` and returns its generational timer handle (`NoGC`).
+pub fn io_loop_set_timeout(loop_handle: u64, deadline_ns: u64) -> u64 {
+    if loop_handle == 0 {
+        return 0
+    }
+    std.hot.try_with_box_mut<VeinEventLoop, u64>(loop_handle, |mut lp| {
+        let slot_idx: u64 = 0
+        let gen: u32 = 1
+        if lp.free_timers.len() > 0 {
+            let idx = lp.free_timers[lp.free_timers.len() - 1].to_u64()
+            lp.free_timers.truncate(lp.free_timers.len() - 1)
+            gen = lp.timer_slots[idx].gen + 1
+            lp.timer_slots[idx] = TimerEntry {
+                gen,
+                deadline_ns,
+                active: true,
+                cancelled: false,
+            }
+            slot_idx = idx
+        } else {
+            slot_idx = lp.timer_slots.len()
+            if slot_idx >= HANDLE_IDX_MAX {
+                return 0
+            }
+            lp.timer_slots.push(TimerEntry {
+                gen: 1,
+                deadline_ns,
+                active: true,
+                cancelled: false,
+            })
+        }
+        lp.timers.set(slot_idx, .Some(deadline_ns))
+        pack_loop_handle(slot_idx, gen)
+    }) ?? 0
+}
+
+/// Cancels an armed timer handle (`clearTimeout`); rejects stale or duplicate clears cleanly (`NoGC`).
+pub fn io_loop_clear_timeout(loop_handle: u64, timer_id: u64) -> bool {
+    if loop_handle == 0 || timer_id == 0 {
+        return false
+    }
+    std.hot.try_with_box_mut<VeinEventLoop, bool>(loop_handle, |mut lp| {
+        let idx = unpack_loop_idx(timer_id)
+        let gen = unpack_loop_gen(timer_id)
+        if idx >= lp.timer_slots.len() {
+            return false
+        }
+        let ent = lp.timer_slots[idx]
+        if !ent.active || ent.cancelled || ent.gen != gen {
+            return false
+        }
+        lp.timers.set(idx, .None)
+        lp.timer_slots[idx] = TimerEntry {
+            gen: ent.gen,
+            deadline_ns: 0,
+            active: false,
+            cancelled: true,
+        }
+        if ent.gen < HANDLE_GEN_MAX {
+            lp.free_timers.push(idx.to_u32())
+        }
+        true
+    }) ?? false
+}
+
+/// Returns the earliest armed timer deadline in nanoseconds, or `u64.MAX` if no timer is armed (`NoGC`).
+pub fn io_loop_next_deadline(loop_handle: u64) -> u64 {
+    if loop_handle == 0 {
+        return std.u64.MAX
+    }
+    std.hot.try_with_box<VeinEventLoop, u64>(loop_handle, |lp| lp.timers.next() ?? std.u64.MAX) ?? std.u64.MAX
+}
+
+/// Registers descriptor `fd` with `token` and `interest_mask` (`IO_INTEREST_*`) on the loop's `Poller` (`NoGC`).
+pub fn io_loop_register_fd(loop_handle: u64, fd: i32, token: u64, interest_mask: u32) -> bool needs { std.sys.Poll } {
+    if loop_handle == 0 {
+        return false
+    }
+    let .Some(inter) = interest_from_mask(interest_mask) else {
+        return false
+    }
+    let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+        return false
+    }
+    defer {
+        let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+    }
+    let tok = std.sys.Token { raw: token }
+    if lp.is_test {
+        provide { std.sys.Poll.Test } {
+            try {
+                std.sys.Poll.register(mut lp.poller, fd, tok, inter)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        try {
+            std.sys.Poll.register(mut lp.poller, fd, tok, inter)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Modifies `token` and `interest_mask` for registered descriptor `fd` on the loop's `Poller` (`NoGC`).
+pub fn io_loop_modify_fd(loop_handle: u64, fd: i32, token: u64, interest_mask: u32) -> bool needs { std.sys.Poll } {
+    if loop_handle == 0 {
+        return false
+    }
+    let .Some(inter) = interest_from_mask(interest_mask) else {
+        return false
+    }
+    let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+        return false
+    }
+    defer {
+        let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+    }
+    let tok = std.sys.Token { raw: token }
+    if lp.is_test {
+        provide { std.sys.Poll.Test } {
+            try {
+                std.sys.Poll.modify(mut lp.poller, fd, tok, inter)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        try {
+            std.sys.Poll.modify(mut lp.poller, fd, tok, inter)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Deregisters descriptor `fd` from the loop's `Poller` (`NoGC`).
+pub fn io_loop_deregister_fd(loop_handle: u64, fd: i32) -> bool needs { std.sys.Poll } {
+    if loop_handle == 0 {
+        return false
+    }
+    let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+        return false
+    }
+    defer {
+        let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+    }
+    if lp.is_test {
+        provide { std.sys.Poll.Test } {
+            try {
+                std.sys.Poll.deregister(mut lp.poller, fd)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        try {
+            std.sys.Poll.deregister(mut lp.poller, fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+/// Injects deterministic `Poll.Test` readiness bits (`IO_READY_*`) on a test loop (`NoGC`).
+pub fn io_loop_test_mark_ready(loop_handle: u64, fd: i32, ready_mask: u32) -> bool {
+    if loop_handle == 0 {
+        return false
+    }
+    let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+        return false
+    }
+    defer {
+        let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+    }
+    if !lp.is_test {
+        return false
+    }
+    try {
+        std.sys.test_poll_ready(mut lp.poller, fd, ready_from_mask(ready_mask))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Submits an async buffer read/write or string write op enforcing `R03` buffer pinning (`NoGC`).
+/// Pins `ArrayBuffer`/`TypedView` via `io_submit` (`active_io_reqs += 1`) and copies movable
+/// `KIND_STRING` payloads into an owned non-moving I/O buffer before returning the op handle.
+pub fn io_loop_submit_async_op(
+    mut ctx: vein.abi.VmCtx,
+    loop_handle: u64,
+    op_kind: u32,
+    fd: i32,
+    token: u64,
+    target_root: vein.abi.RootIdx,
+) -> u64 needs { SysMem, std.Unsafe } {
+    if loop_handle == 0 || ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return 0
+    }
+    let rt_req_handle: u64 = 0
+    let buf_offset: u64 = 0
+    let buf_len: u64 = 0
+    let owned_bytes: Vec<u8> = []
+
+    if op_kind == IO_OP_STR_WRITE {
+        let .Some(str_id) = root_get(ctx, target_root).as_obj() else {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            return 0
+        }
+        if str_id.raw == 0 || raw_read_header(ctx.heap_base, str_id).kind() != vein.abi.KIND_STRING {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            return 0
+        }
+        owned_bytes = string_copy_utf8(ctx, str_id)
+        buf_len = owned_bytes.len()
+    } else if op_kind == IO_OP_BUF_READ || op_kind == IO_OP_BUF_WRITE {
+        let .Some((raw_ptr, off, blen)) = resolve_buffer_bounds(ctx, target_root) else {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            return 0
+        }
+        let .Some(lease) = io_submit(mut ctx, target_root) else {
+            return 0
+        }
+        rt_req_handle = lease
+        buf_offset = off
+        buf_len = blen
+        if op_kind == IO_OP_BUF_WRITE && blen > 0 {
+            let copy_buf = Vec.with_capacity_u8(blen)
+            for i in 0u64..blen {
+                copy_buf.push(raw_read_u8(raw_ptr, off + i))
+            }
+            owned_bytes = move copy_buf
+        }
+    } else {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return 0
+    }
+
+    let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+        if rt_req_handle != 0 {
+            let _ = io_finish(mut ctx, rt_req_handle)
+        }
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return 0
+    }
+    defer {
+        let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+    }
+
+    let op_idx: u64 = 0
+    let gen: u32 = 1
+    if lp.free_ops.len() > 0 {
+        let idx = lp.free_ops[lp.free_ops.len() - 1].to_u64()
+        lp.free_ops.truncate(lp.free_ops.len() - 1)
+        gen = lp.async_ops[idx].gen + 1
+        lp.async_ops[idx] = AsyncOpSlot {
+            gen,
+            state: OP_STATE_PENDING,
+            kind: op_kind,
+            fd,
+            token,
+            rt_req_handle,
+            buf_offset,
+            buf_len,
+            owned_write_bytes: move owned_bytes,
+        }
+        op_idx = idx
+    } else {
+        op_idx = lp.async_ops.len()
+        if op_idx >= HANDLE_IDX_MAX {
+            if rt_req_handle != 0 {
+                let _ = io_finish(mut ctx, rt_req_handle)
+            }
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+            return 0
+        }
+        lp.async_ops.push(AsyncOpSlot {
+            gen: 1,
+            state: OP_STATE_PENDING,
+            kind: op_kind,
+            fd,
+            token,
+            rt_req_handle,
+            buf_offset,
+            buf_len,
+            owned_write_bytes: move owned_bytes,
+        })
+    }
+    pack_loop_handle(op_idx, gen)
+}
+
+/// Marks an in-flight async op as cancel-requested without releasing its `SlabTable` pin early (`R03`, `NoGC`).
+/// Rejects stale, already-cancelled, or already-completed handles cleanly.
+pub fn io_loop_cancel_async_op(loop_handle: u64, op_handle: u64) -> bool {
+    if loop_handle == 0 || op_handle == 0 {
+        return false
+    }
+    std.hot.try_with_box_mut<VeinEventLoop, bool>(loop_handle, |mut lp| {
+        let idx = unpack_loop_idx(op_handle)
+        let gen = unpack_loop_gen(op_handle)
+        if idx >= lp.async_ops.len() {
+            return false
+        }
+        let op = lp.async_ops[idx]
+        if op.gen != gen || op.state != OP_STATE_PENDING {
+            return false
+        }
+        lp.async_ops[idx].state = OP_STATE_CANCEL_REQUESTED
+        true
+    }) ?? false
+}
+
+/// Completes or confirms cancellation of an in-flight async op, copying read bytes into the pinned
+/// non-moving `SlabRecord` slice (if uncancelled read) and releasing `io_finish` exactly once (`R03`, `NoGC`).
+pub fn io_loop_complete_async_op(
+    mut ctx: vein.abi.VmCtx,
+    loop_handle: u64,
+    op_handle: u64,
+    status: i32,
+    read_payload: [u8],
+) -> bool needs { SysMem, std.Unsafe } {
+    if loop_handle == 0 || op_handle == 0 {
+        return false
+    }
+    let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+        return false
+    }
+    defer {
+        let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+    }
+    let idx = unpack_loop_idx(op_handle)
+    let gen = unpack_loop_gen(op_handle)
+    if idx >= lp.async_ops.len() {
+        return false
+    }
+    let st = lp.async_ops[idx].state
+    if lp.async_ops[idx].gen != gen || st == OP_STATE_FREE {
+        return false
+    }
+    let op_kind = lp.async_ops[idx].kind
+    let rt_req_handle = lp.async_ops[idx].rt_req_handle
+    let buf_offset = lp.async_ops[idx].buf_offset
+    let buf_len = lp.async_ops[idx].buf_len
+    let written_len = lp.async_ops[idx].owned_write_bytes.len()
+
+    let ev_kind = IO_EV_OP_COMPLETE
+    let result_bytes: i64 = 0
+    if st == OP_STATE_CANCEL_REQUESTED {
+        ev_kind = IO_EV_OP_CANCELLED
+        result_bytes = 0
+    } else if status == 0 {
+        if op_kind == IO_OP_BUF_READ {
+            let .Some(rec) = read_pinned_slab_by_req(ctx, rt_req_handle) else {
+                if rt_req_handle != 0 {
+                    let _ = io_finish(mut ctx, rt_req_handle)
+                }
+                lp.async_ops[idx].state = OP_STATE_FREE
+                lp.async_ops[idx].rt_req_handle = 0
+                lp.async_ops[idx].owned_write_bytes.clear()
+                if gen < HANDLE_GEN_MAX {
+                    lp.free_ops.push(idx.to_u32())
+                }
+                return false
+            }
+            let max_copy = if buf_offset <= rec.byte_len {
+                let rem = rec.byte_len - buf_offset
+                if buf_len < rem { buf_len } else { rem }
+            } else {
+                0u64
+            }
+            let n_copy = if read_payload.len() < max_copy { read_payload.len() } else { max_copy }
+            for i in 0u64..n_copy {
+                raw_write_u8(rec.raw_ptr, buf_offset + i, read_payload[i])
+            }
+            result_bytes = n_copy.to_i64()
+        } else {
+            result_bytes = written_len.to_i64()
+        }
+    }
+
+    if rt_req_handle != 0 {
+        let _ = io_finish(mut ctx, rt_req_handle)
+    }
+    lp.async_ops[idx].state = OP_STATE_FREE
+    lp.async_ops[idx].rt_req_handle = 0
+    lp.async_ops[idx].owned_write_bytes.clear()
+    if gen < HANDLE_GEN_MAX {
+        lp.free_ops.push(idx.to_u32())
+    }
+    lp.queued.push(QueuedEvent {
+        ev_kind,
+        id: op_handle,
+        status,
+        result_i64: result_bytes,
+    })
+    true
+}
+
+/// Inspects the pinned non-moving `SlabRecord.raw_ptr` for an active async buffer op (`NoGC`).
+pub fn io_loop_op_pinned_ptr(ctx: vein.abi.VmCtx, loop_handle: u64, op_handle: u64) -> u64 needs { std.Unsafe } {
+    if loop_handle == 0 || op_handle == 0 {
+        return 0
+    }
+    let rt_req = std.hot.try_with_box<VeinEventLoop, u64>(loop_handle, |lp| {
+        let idx = unpack_loop_idx(op_handle)
+        let gen = unpack_loop_gen(op_handle)
+        if idx >= lp.async_ops.len() {
+            return 0
+        }
+        let op = lp.async_ops[idx]
+        if op.gen != gen || op.state == OP_STATE_FREE {
+            return 0
+        }
+        op.rt_req_handle
+    }) ?? 0
+    if rt_req == 0 {
+        return 0
+    }
+    if read_pinned_slab_by_req(ctx, rt_req) is .Some(rec) {
+        rec.raw_ptr
+    } else {
+        0
+    }
+}
+
+/// Copies the owned non-moving write payload staged for an active `IO_OP_STR_WRITE` or `IO_OP_BUF_WRITE` op (`NoGC`).
+pub fn io_loop_op_write_bytes(loop_handle: u64, op_handle: u64) -> Option<Vec<u8>> {
+    if loop_handle == 0 || op_handle == 0 {
+        return .None
+    }
+    let res = std.hot.try_with_box<VeinEventLoop, Option<Vec<u8>>>(loop_handle, |lp| {
+        let idx = unpack_loop_idx(op_handle)
+        let gen = unpack_loop_gen(op_handle)
+        if idx >= lp.async_ops.len() {
+            return .None
+        }
+        let op = lp.async_ops[idx]
+        if op.gen != gen || op.state == OP_STATE_FREE {
+            return .None
+        }
+        let out = Vec.with_capacity_u8(op.owned_write_bytes.len())
+        out.push_bytes(op.owned_write_bytes.view_of())
+        .Some(move out)
+    })
+    match move res {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+}
+
+/// Returns the number of currently active (pending or cancel-requested) async ops on `loop_handle` (`NoGC`).
+pub fn io_loop_active_op_count(loop_handle: u64) -> u32 {
+    if loop_handle == 0 {
+        return 0
+    }
+    std.hot.try_with_box<VeinEventLoop, u32>(loop_handle, |lp| {
+        let count: u32 = 0
+        for i in 0u64..lp.async_ops.len() {
+            if lp.async_ops[i].state != OP_STATE_FREE {
+                count += 1
+            }
+        }
+        count
+    }) ?? 0
+}
+
+priv fn poll_collect_batch(
+    mut lp: VeinEventLoop,
+    timeout_ns: Option<u64>,
+    virtual_now_ns: Option<u64>,
+) -> Vec<QueuedEvent> needs { std.sys.Poll, std.sys.Clock } {
+    let out: Vec<QueuedEvent> = []
+    for i in 0u64..lp.queued.len() {
+        out.push(lp.queued[i])
+    }
+    lp.queued.clear()
+
+    let poll_ok = if lp.is_test {
+        let now = virtual_now_ns ?? 0u64
+        provide { std.sys.Poll.Test, VirtualPollClock(now) } {
+            try {
+                let _ = std.sys.Poll.wait_timers(mut lp.poller, mut lp.timers, mut lp.poll_scratch, timeout_ns)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    } else {
+        try {
+            let _ = std.sys.Poll.wait_timers(mut lp.poller, mut lp.timers, mut lp.poll_scratch, timeout_ns)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    if !poll_ok {
+        return out
+    }
+    for i in 0u64..lp.poll_scratch.len() {
+        let ev = lp.poll_scratch[i]
+        if ev.token.timer_slot() is .Some(slot) {
+            if lp.timers.take_fired(slot) && slot < lp.timer_slots.len() {
+                let ent = lp.timer_slots[slot]
+                if ent.active && !ent.cancelled {
+                    let tid = pack_loop_handle(slot, ent.gen)
+                    lp.timer_slots[slot] = TimerEntry {
+                        gen: ent.gen,
+                        deadline_ns: 0,
+                        active: false,
+                        cancelled: false,
+                    }
+                    if ent.gen < HANDLE_GEN_MAX {
+                        lp.free_timers.push(slot.to_u32())
+                    }
+                    out.push(QueuedEvent {
+                        ev_kind: IO_EV_TIMER,
+                        id: tid,
+                        status: 0,
+                        result_i64: ent.deadline_ns.to_i64(),
+                    })
+                }
+            }
+        } else {
+            out.push(QueuedEvent {
+                ev_kind: IO_EV_FD_READY,
+                id: ev.token.raw,
+                status: 0,
+                result_i64: ready_mask_of_event(ev).to_i64(),
+            })
+        }
+    }
+    out
+}
+
+/// Polls `Poller` + `TimerHeap` and materializes all ready events into a rooted `KIND_ARRAY` of
+/// 4-slot `SHAPE_IO_EVENT` records `[ev_kind, id, status, result]` without invoking any JS callbacks (`MayGC`, `T1`).
+pub fn io_loop_poll_rooted(
+    mut ctx: vein.abi.VmCtx,
+    loop_handle: u64,
+    timeout_ns: Option<u64>,
+    virtual_now_ns: Option<u64>,
+) -> Option<vein.abi.ObjId> needs { std.sys.Poll, std.sys.Clock, SysMem, std.Unsafe } {
+    if loop_handle == 0 || ctx.heap_base == 0 {
+        set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+        return .None
+    }
+    let batch: Vec<QueuedEvent> = []
+    {
+        let .Some(lp) = std.hot.try_box_take<VeinEventLoop>(loop_handle) else {
+            set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
+            return .None
+        }
+        defer {
+            let _ = std.hot.try_box_put<VeinEventLoop>(loop_handle, move lp)
+        }
+        batch = poll_collect_batch(mut lp, timeout_ns, virtual_now_ns)
+    }
+
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+    let r_arr = vein.abi.RootIdx { raw: base }
+    let r_rec = vein.abi.RootIdx { raw: base + 1 }
+
+    let n = batch.len().to_u32()
+    let .Some(arr_id) = alloc_array(mut ctx, n, vein.abi.Val.undefined()) else {
+        return .None
+    }
+    root_set(ctx, r_arr, vein.abi.Val.from_obj(arr_id))
+
+    for i in 0u64..batch.len() {
+        let ev = batch[i]
+        let .Some(rec_id) = alloc_record(mut ctx, SHAPE_IO_EVENT, vein.abi.OBJ_FLAG_INIT_DONE, 4, .None) else {
+            return .None
+        }
+        root_set(ctx, r_rec, vein.abi.Val.from_obj(rec_id))
+        let _ = record_set_slot(mut ctx, rec_id, 0, vein.abi.box_f64(ev.ev_kind.to_f64()))
+        let _ = record_set_slot(mut ctx, rec_id, 1, vein.abi.box_f64(ev.id.to_f64()))
+        let _ = record_set_slot(mut ctx, rec_id, 2, vein.abi.box_f64(ev.status.to_f64()))
+        let _ = record_set_slot(mut ctx, rec_id, 3, vein.abi.box_f64(ev.result_i64.to_f64()))
+        let .Some(live_arr) = root_get(ctx, r_arr).as_obj() else {
+            return .None
+        }
+        let live_rec = root_get(ctx, r_rec)
+        let _ = array_set(mut ctx, live_arr, i.to_u32(), live_rec)
+    }
+    root_get(ctx, r_arr).as_obj()
+}
