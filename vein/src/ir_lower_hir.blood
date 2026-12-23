@@ -10,6 +10,8 @@ priv struct PreludeUsage {
     pub needs_boolean: bool
     pub needs_math: bool
     pub needs_json: bool
+    pub needs_json_parse: bool
+    pub needs_json_stringify: bool
     pub needs_reflect: bool
     pub needs_promise: bool
     pub needs_error: bool
@@ -21,6 +23,9 @@ priv struct PreludeUsage {
     pub needs_promise_proto: bool
     pub needs_error_proto: bool
     pub needs_eval_fn: bool
+    pub needs_regexp: bool
+    pub needs_process: bool
+    pub needs_timers: bool
 }
 
 priv fn new_prelude_usage() -> PreludeUsage {
@@ -33,6 +38,8 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_boolean: false,
         needs_math: false,
         needs_json: false,
+        needs_json_parse: false,
+        needs_json_stringify: false,
         needs_reflect: false,
         needs_promise: false,
         needs_error: false,
@@ -44,6 +51,9 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_promise_proto: false,
         needs_error_proto: false,
         needs_eval_fn: false,
+        needs_regexp: false,
+        needs_process: false,
+        needs_timers: false,
     }
 }
 
@@ -56,6 +66,8 @@ priv fn enable_all_prelude(mut u: PreludeUsage) {
     u.needs_boolean = true
     u.needs_math = true
     u.needs_json = true
+    u.needs_json_parse = true
+    u.needs_json_stringify = true
     u.needs_reflect = true
     u.needs_promise = true
     u.needs_error = true
@@ -83,6 +95,13 @@ priv fn is_string_method_name(name: str) -> bool {
         || name == "startsWith" || name == "endsWith" || name == "trim"
         || name == "split" || name == "repeat" || name == "concat"
         || name == "toLowerCase" || name == "toUpperCase" || name == "toWellFormed"
+        || name == "match" || name == "matchAll" || name == "replace"
+        || name == "replaceAll" || name == "search"
+}
+
+priv fn is_string_regexp_method_name(name: str) -> bool {
+    name == "match" || name == "matchAll" || name == "replace"
+        || name == "replaceAll" || name == "search"
 }
 
 priv fn is_object_proto_method_name(name: str) -> bool {
@@ -113,6 +132,15 @@ priv fn scan_ident_usage(mut u: PreludeUsage, name: str) {
         u.needs_error_proto = true
     }
     else if name == "Symbol" { u.needs_symbol = true; u.needs_array_proto = true; u.needs_string_proto = true }
+    else if name == "RegExp" { u.needs_regexp = true; u.needs_object_proto = true; u.needs_string_proto = true }
+    else if name == "process" { u.needs_process = true; u.needs_array_proto = true; u.needs_object_proto = true }
+    else if name == "setTimeout" || name == "clearTimeout" {
+        u.needs_timers = true
+        u.needs_array_proto = true
+        u.needs_object_proto = true
+        u.needs_promise = true
+        u.needs_promise_proto = true
+    }
     else if name == "globalThis" { enable_all_prelude(mut u) }
     else if name == "eval" || name == "Function" { u.needs_eval_fn = true }
 }
@@ -125,6 +153,11 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
         let pm = lm.module
         for e in pm.exprs {
             match e {
+                .RegexLit { .. } => {
+                    u.needs_regexp = true
+                    u.needs_object_proto = true
+                    u.needs_string_proto = true
+                }
                 .Ident { name } => {
                     if name == "console" { console_ident_count += 1 }
                     scan_ident_usage(mut u, name)
@@ -141,17 +174,27 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
                     }
                 }
                 .Member { prop, .. } => {
+                    if prop == "parse" { u.needs_json_parse = true }
+                    if prop == "stringify" { u.needs_json_stringify = true }
                     if is_array_method_name(prop) { u.needs_array_proto = true }
                     if is_string_method_name(prop) { u.needs_string_proto = true }
+                    if is_string_regexp_method_name(prop) {
+                        u.needs_regexp = true
+                        u.needs_string_proto = true
+                        u.needs_object_proto = true
+                    }
                     if is_object_proto_method_name(prop) { u.needs_object_proto = true }
                     if is_promise_method_name(prop) { u.needs_promise_proto = true }
                     if prop == "constructor" { u.needs_eval_fn = true; u.needs_object_proto = true }
                 }
-                .Index { .. } => {
+                .Index { object, .. } => {
+                    if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "JSON" {
+                        u.needs_json_parse = true
+                        u.needs_json_stringify = true
+                    }
                     u.needs_array_proto = true
                     u.needs_string_proto = true
                     u.needs_object_proto = true
-                    u.needs_promise_proto = true
                     u.needs_symbol = true
                 }
                 .Spread { .. } => {
@@ -2143,6 +2186,7 @@ priv struct PreludeTable {
     pub mod_id: ModId
     pub init_fn: FnId
     pub global_slots: std.Map<str, u32>
+    pub drain_timers_fn: Option<FnId>
 }
 
 priv fn add_prelude_slot(
@@ -2240,7 +2284,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         .None
     }
 
-    let r_str_proto: Option<RegId> = if u.needs_string_proto {
+    let r_str_pair: (Option<RegId>, Option<FnId>) = if u.needs_string_proto {
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
         mb_def_method(mut prog, mut b, rp, "charCodeAt", emit_str_method_fn(mut prog, "String.prototype.charCodeAt", .CharCodeAt, 1))
@@ -2253,17 +2297,49 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         mb_def_method(mut prog, mut b, rp, "startsWith", emit_str_method_fn(mut prog, "String.prototype.startsWith", .StartsWith, 2))
         mb_def_method(mut prog, mut b, rp, "endsWith", emit_str_method_fn(mut prog, "String.prototype.endsWith", .EndsWith, 2))
         mb_def_method(mut prog, mut b, rp, "trim", emit_str_method_fn(mut prog, "String.prototype.trim", .Trim, 0))
-        mb_def_method(mut prog, mut b, rp, "split", emit_str_method_fn(mut prog, "String.prototype.split", .Split, 2))
+        if u.needs_regexp {
+            mb_def_method(mut prog, mut b, rp, "split", emit_str_split_regexp_fn(mut prog))
+        } else {
+            mb_def_method(mut prog, mut b, rp, "split", emit_str_method_fn(mut prog, "String.prototype.split", .Split, 2))
+        }
         mb_def_method(mut prog, mut b, rp, "repeat", emit_str_method_fn(mut prog, "String.prototype.repeat", .Repeat, 1))
         mb_def_method(mut prog, mut b, rp, "concat", emit_str_concat_fn(mut prog))
         mb_def_method(mut prog, mut b, rp, "toLowerCase", emit_str_method_fn(mut prog, "String.prototype.toLowerCase", .ToLower, 0))
         mb_def_method(mut prog, mut b, rp, "toUpperCase", emit_str_method_fn(mut prog, "String.prototype.toUpperCase", .ToUpper, 0))
         mb_def_method(mut prog, mut b, rp, "toWellFormed", emit_str_method_fn(mut prog, "String.prototype.toWellFormed", .ToStr, 0))
+        let f_re_exec_opt: Option<FnId> = if u.needs_regexp {
+            let f_ex = emit_regexp_exec_fn(mut prog)
+            let f_sub = emit_get_substitution_fn(mut prog)
+            mb_def_method(mut prog, mut b, rp, "search", emit_str_search_fn(mut prog))
+            mb_def_method(mut prog, mut b, rp, "match", emit_str_match_fn(mut prog, f_ex))
+            mb_def_method(mut prog, mut b, rp, "matchAll", emit_str_match_all_fn(mut prog, f_ex))
+            mb_def_method(mut prog, mut b, rp, "replace", emit_str_replace_impl_fn(mut prog, "String.prototype.replace", false, f_ex, f_sub))
+            mb_def_method(mut prog, mut b, rp, "replaceAll", emit_str_replace_impl_fn(mut prog, "String.prototype.replaceAll", true, f_ex, f_sub))
+            .Some(f_ex)
+        } else {
+            .None
+        }
         let f_snext = emit_str_iter_next_fn(mut prog)
         let f_sself = iter_self_opt ?? emit_iter_self_fn(mut prog)
         mb_def_sym_method(mut prog, mut b, rp, 1, emit_str_sym_iter_fn(mut prog, f_snext, f_sself))
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .String, proto: rp })
+        (Option<RegId>.Some(rp), f_re_exec_opt)
+    } else {
+        (Option<RegId>.None, Option<FnId>.None)
+    }
+    let r_str_proto = r_str_pair.0
+    let f_re_exec_shared = r_str_pair.1
+
+    let r_re_proto: Option<RegId> = if u.needs_regexp {
+        let f_ex = f_re_exec_shared ?? emit_regexp_exec_fn(mut prog)
+        let rp = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
+        mb_def_method(mut prog, mut b, rp, "exec", f_ex)
+        mb_def_method(mut prog, mut b, rp, "test", emit_regexp_test_fn(mut prog, f_ex))
+        mb_def_method(mut prog, mut b, rp, "toString", emit_regexp_tostring_fn(mut prog))
+        mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
+        mb_emit(mut prog, b, .SetRealmProto { kind: .RegExp, proto: rp })
         .Some(rp)
     } else {
         .None
@@ -2459,8 +2535,14 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
     if u.needs_json {
         let rj = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rj, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rj, "parse", emit_json_parse_fn(mut prog))
-        mb_def_method(mut prog, mut b, rj, "stringify", emit_json_stringify_fn(mut prog))
+        let need_p = u.needs_json_parse || !u.needs_json_stringify
+        let need_s = u.needs_json_stringify || !u.needs_json_parse
+        if need_p {
+            mb_def_method(mut prog, mut b, rj, "parse", emit_json_parse_fn(mut prog))
+        }
+        if need_s {
+            mb_def_method(mut prog, mut b, rj, "stringify", emit_json_stringify_fn(mut prog))
+        }
         mb_emit(mut prog, b, .SealObject { obj: rj, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "JSON")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rj })
@@ -2555,6 +2637,60 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         }
     }
 
+    if u.needs_regexp {
+        let f_rc = emit_regexp_ctor_fn(mut prog)
+        let rre = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .MakeClosure { dst: rre, fn_id: f_rc, env: .None })
+        if r_re_proto is .Some(rep) {
+            mb_def_const_prop(mut prog, mut b, rre, "prototype", rep, false)
+        }
+        mb_emit(mut prog, b, .SealObject { obj: rre, sealed_builtin: true, sealed_class: false })
+        let sl = add_prelude_slot(mut names, mut slot_map, "RegExp")
+        mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rre })
+        global_regs.push(("RegExp", rre))
+    }
+
+    if u.needs_process {
+        let rproc = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .NewObject { dst: rproc, proto: r_obj_proto, sealed_builtin: false })
+        let rargv = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .GetArgv { dst: rargv })
+        mb_def_const_prop(mut prog, mut b, rproc, "argv", rargv, true)
+        let sl = add_prelude_slot(mut names, mut slot_map, "process")
+        mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rproc })
+        global_regs.push(("process", rproc))
+    }
+
+    let drain_timers_fn: Option<FnId> = if u.needs_timers {
+        let st_sl = add_prelude_slot(mut names, mut slot_map, "__vein_timers_state")
+        let r_st = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .NewObject { dst: r_st, proto: .None, sealed_builtin: false })
+        let r_list = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .NewArray { dst: r_list, elems: [] })
+        let r_z = mb_const_f64(mut prog, mut b, 0.0)
+        mb_def_const_prop(mut prog, mut b, r_st, "list", r_list, true)
+        mb_def_const_prop(mut prog, mut b, r_st, "count", r_z, true)
+        mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: st_sl, val: r_st })
+
+        let f_st = emit_set_timeout_fn(mut prog, p_mod, st_sl)
+        let r_st_cl = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .MakeClosure { dst: r_st_cl, fn_id: f_st, env: .None })
+        let sl_st = add_prelude_slot(mut names, mut slot_map, "setTimeout")
+        mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl_st, val: r_st_cl })
+        global_regs.push(("setTimeout", r_st_cl))
+
+        let f_ct = emit_clear_timeout_fn(mut prog, p_mod, st_sl)
+        let r_ct_cl = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .MakeClosure { dst: r_ct_cl, fn_id: f_ct, env: .None })
+        let sl_ct = add_prelude_slot(mut names, mut slot_map, "clearTimeout")
+        mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl_ct, val: r_ct_cl })
+        global_regs.push(("clearTimeout", r_ct_cl))
+
+        .Some(emit_drain_timers_fn(mut prog, p_mod, st_sl))
+    } else {
+        .None
+    }
+
     if u.needs_globalthis {
         let rg = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rg, proto: r_obj_proto, sealed_builtin: false })
@@ -2575,6 +2711,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage) -> PreludeTab
         mod_id: mid,
         init_fn: b.fn_id,
         global_slots: slot_map,
+        drain_timers_fn,
     }
 }
 
@@ -3984,12 +4121,10 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
         .NullLit => mb_const_null(mut pl.prog, mut st.b),
         .UndefinedLit => mb_const_undef(mut pl.prog, mut st.b),
         .RegexLit { pattern, flags } => {
-            let r = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .NewObject { dst: r, proto: .None, sealed_builtin: false })
             let rp = mb_const_str(mut pl.prog, mut st.b, pattern)
             let rf = mb_const_str(mut pl.prog, mut st.b, flags)
-            mb_def_const_prop(mut pl.prog, mut st.b, r, "source", rp, true)
-            mb_def_const_prop(mut pl.prog, mut st.b, r, "flags", rf, true)
+            let r = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .RegexNew { dst: r, pattern: rp, flags: rf })
             r
         }
         .Ident { name } => fn_read_var(mut pl, mut st, name, false),
@@ -7004,12 +7139,16 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
     let prog = MirProgram.new()
     let usage = scan_prelude_usage(linked)
     let prelude = emit_prelude_module(mut prog, usage)
+    prog.prelude_fn_end = prog.functions.len()
 
+    let has_builtin_io_mod = false
     let mod_metas: Vec<ModMeta> = Vec.with_capacity<ModMeta>(linked.modules.len())
     for mi in 0u64..linked.modules.len() {
         let lm = linked.modules[mi]
         let pm = lm.module
         let is_cjs = lm.kind == .Cjs
+        let is_builtin_io = vein.fe.is_builtin_vein_spec(lm.path)
+        if is_builtin_io { has_builtin_io_mod = true }
         let slot_names: Vec<str> = []
         let slots = std.Map.new<str, u32>()
         let consts = std.Set.new<str>()
@@ -7019,7 +7158,22 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
                 spec_to_mod.insert(spec.clone(), tid)
             }
         }
-        if !is_cjs {
+        if is_builtin_io {
+            for exp in pm.manifest.value_exports {
+                if !slots.contains(exp) {
+                    let sl = slot_names.len().to_u32()
+                    slot_names.push(exp.clone())
+                    slots.insert(exp.clone(), sl)
+                    let _ = consts.insert(exp.clone())
+                }
+            }
+            if !slots.contains("*default*") {
+                let sl = slot_names.len().to_u32()
+                slot_names.push("*default*")
+                slots.insert("*default*", sl)
+                let _ = consts.insert("*default*")
+            }
+        } else if !is_cjs {
             let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
             let top_lex = collect_block_lexicals(pm, pm.top_stmts)
             for vn in var_names {
@@ -7116,7 +7270,40 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
         let lm = pl.linked.modules[mi]
         let pm = lm.module
         let is_cjs = pl.mod_metas[mi].is_cjs
-        if is_cjs {
+        if vein.fe.is_builtin_vein_spec(lm.path) {
+            let mir_mid = pl.mod_metas[mi].mir_mod_id
+            let emit_all = false
+            let used_exps = std.Set.new<str>()
+            for oi in 0u64..pl.linked.modules.len() {
+                let omf = pl.linked.modules[oi].module.manifest
+                for imp in omf.value_imports {
+                    if imp.specifier == lm.path {
+                        if imp.is_namespace || imp.is_default {
+                            emit_all = true
+                        } else {
+                            let _ = used_exps.insert(imp.imported_name.clone())
+                        }
+                    }
+                }
+                for rexp in omf.named_reexports {
+                    if rexp.specifier == lm.path {
+                        emit_all = true
+                    }
+                }
+                for sspec in omf.star_reexports {
+                    if sspec == lm.path {
+                        emit_all = true
+                    }
+                }
+            }
+            let bfid = emit_builtin_vein_module_body(mut pl.prog, lm.path, mir_mid, pl.mod_metas[mi].esm_slots, emit_all, used_exps)
+            let bnames_copy: Vec<str> = []
+            for bn in pl.mod_metas[mi].esm_slot_names { bnames_copy.push(bn.clone()) }
+            let _ = pl.prog.add_module(lm.path.clone(), .Esm, bfid, bnames_copy)
+            hoist_fns.push(.None)
+            body_fns.push(bfid)
+            is_tla_mods.push(false)
+        } else if is_cjs {
             let b_cjs = mb_new(mut pl.prog, "cjs:${lm.path}", 2)
             let captured = collect_captured_by_nested(pm, pm.top_stmts)
             let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
@@ -7414,6 +7601,9 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
         }
     }
 
+    pl.prog.uses_regexp = usage.needs_regexp
+    pl.prog.uses_io_ext = usage.needs_timers || has_builtin_io_mod
+
     let entry_idx = pl.linked.entry_mod_id.to_u64()
     let entry_has_tla = if entry_idx < is_tla_mods.len() { is_tla_mods[entry_idx] } else { false }
     let prelude_empty = pl.prelude.global_slots.len() == 0
@@ -7450,6 +7640,11 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
     if entry_idx < pl.mod_metas.len() && pl.mod_metas[entry_idx].is_cjs {
         mb_emit(mut pl.prog, b_entry, .CjsRequire { dst: r_ig, mod_id: pl.mod_metas[entry_idx].mir_mod_id })
         mb_emit(mut pl.prog, b_entry, .DrainMicrotasks)
+        if pl.prelude.drain_timers_fn is .Some(dt_fn) {
+            let r_dtc = mb_alloc_reg(mut pl.prog, mut b_entry)
+            mb_emit(mut pl.prog, b_entry, .MakeClosure { dst: r_dtc, fn_id: dt_fn, env: .None })
+            mb_emit(mut pl.prog, b_entry, .Call { dst: r_ig, callee: r_dtc, this_arg: r_u, args: [] })
+        }
         mb_term(mut pl.prog, mut b_entry, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_u } })
     } else if !any_tla {
         for mid_u32 in pl.linked.esm_eval_order {
@@ -7472,6 +7667,11 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
             }
         }
         mb_emit(mut pl.prog, b_entry, .DrainMicrotasks)
+        if pl.prelude.drain_timers_fn is .Some(dt_fn) {
+            let r_dtc = mb_alloc_reg(mut pl.prog, mut b_entry)
+            mb_emit(mut pl.prog, b_entry, .MakeClosure { dst: r_dtc, fn_id: dt_fn, env: .None })
+            mb_emit(mut pl.prog, b_entry, .Call { dst: r_ig, callee: r_dtc, this_arg: r_u, args: [] })
+        }
         mb_term(mut pl.prog, mut b_entry, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_u } })
     } else {
         for mid_u32 in pl.linked.esm_eval_order {
@@ -7715,6 +7915,11 @@ pub fn lower_linked_program(move linked: vein.fe.LinkedProgram) -> Result<MirPro
             }
         }
         mb_emit(mut pl.prog, b_entry, .DrainMicrotasks)
+        if pl.prelude.drain_timers_fn is .Some(dt_fn) {
+            let r_dtc = mb_alloc_reg(mut pl.prog, mut b_entry)
+            mb_emit(mut pl.prog, b_entry, .MakeClosure { dst: r_dtc, fn_id: dt_fn, env: .None })
+            mb_emit(mut pl.prog, b_entry, .Call { dst: r_ig, callee: r_dtc, this_arg: r_u, args: [] })
+        }
         let r_had_rej = mb_alloc_reg(mut pl.prog, mut b_entry)
         mb_emit(mut pl.prog, b_entry, .EnvLoad { dst: r_had_rej, env: r_genv, depth: 0, slot: 0 })
         let b_e_th = mb_new_block(mut pl.prog, b_entry)

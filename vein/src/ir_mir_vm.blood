@@ -46,6 +46,7 @@ priv struct VmObject {
 priv struct VmArray {
     pub proto: Option<vein.abi.ObjId>
     pub elems: Vec<vein.abi.Val>
+    pub extra_props: Vec<VmPropEntry>
 }
 
 priv struct VmEnv {
@@ -103,6 +104,7 @@ priv enum HeapRef {
     BuiltinFn(u64)
     Err(u64)
     Promise(u64)
+    BytesView(u64)
 }
 
 @derive(Copy, Eq)
@@ -321,6 +323,13 @@ pub struct MirVm {
     priv step_count: u64
     priv max_call_depth: u64
     priv max_steps: u64
+    priv argv: Vec<str>
+    priv bytes_views: Vec<Vec<u8>>
+    priv regexps: Vec<vein.rt.CompiledRegExp>
+    priv io_loop: u64
+    priv sqlite_reg: u64
+    priv tz_handles: Vec<u64>
+    priv http_servers: Vec<u64>
 }
 
 /// Initializes a fresh isolated `MirVm` Realm for `prog`.
@@ -336,7 +345,7 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         esm.push(move slots)
         cjs.push(.Unloaded)
     }
-    let protos: Vec<Option<vein.abi.ObjId>> = [.None, .None, .None, .None, .None, .None]
+    let protos: Vec<Option<vein.abi.ObjId>> = [.None, .None, .None, .None, .None, .None, .None]
     MirVm {
         heap_refs: [],
         strs: [],
@@ -366,6 +375,13 @@ pub fn MirVm.new(prog: MirProgram) -> MirVm {
         step_count: 0,
         max_call_depth: DEFAULT_MAX_CALL_DEPTH,
         max_steps: DEFAULT_MAX_STEPS,
+        argv: [],
+        bytes_views: [],
+        regexps: [],
+        io_loop: 0,
+        sqlite_reg: 0,
+        tz_handles: [],
+        http_servers: [],
     }
 }
 
@@ -477,7 +493,7 @@ priv fn alloc_class_obj(
 
 priv fn alloc_arr(mut vm: MirVm, proto: Option<vein.abi.ObjId>, move elems: Vec<vein.abi.Val>) -> vein.abi.ObjId {
     let idx = vm.arrs.len()
-    vm.arrs.push(VmArray { proto, elems: move elems })
+    vm.arrs.push(VmArray { proto, elems: move elems, extra_props: [] })
     push_heap_ref(mut vm, .Arr(idx))
 }
 
@@ -943,6 +959,7 @@ priv fn realm_proto_idx(kind: RealmProtoKind) -> u64 {
         .Function => 3,
         .Promise => 4,
         .Error => 5,
+        .RegExp => 6,
     }
 }
 
@@ -1269,7 +1286,39 @@ priv fn lookup_prop_chain(
                         return .FoundData { holder: cur, val: el, writable: true }
                     }
                 }
+                for pi in 0u64..vm.arrs[ai].extra_props.len() {
+                    if vm.arrs[ai].extra_props[pi].key == key {
+                        return match vm.arrs[ai].extra_props[pi].prop {
+                            .Data { val, writable } => .FoundData { holder: cur, val, writable },
+                            .Accessor { getter, setter } => .FoundAccessor { holder: cur, getter, setter },
+                        }
+                    }
+                }
                 next_proto = if vm.arrs[ai].proto is .Some(p) { .Some(p) } else if vm.realm_protos[1] is .Some(p1) { .Some(p1) } else { vm.realm_protos[0] }
+            }
+            .BytesView(bi) => {
+                if key == "length" || key == "byteLength" {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(vm.bytes_views[bi].len().to_f64()),
+                        writable: false,
+                    }
+                }
+                if key == "byteOffset" {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(0.0),
+                        writable: false,
+                    }
+                }
+                if parse_array_index(key) is .Some(idx) && idx < vm.bytes_views[bi].len() {
+                    return .FoundData {
+                        holder: cur,
+                        val: vein.abi.box_f64(vm.bytes_views[bi][idx].to_f64()),
+                        writable: false,
+                    }
+                }
+                next_proto = vm.realm_protos[0]
             }
             .Closure(ci) => {
                 let p_len = vm.closures[ci].props.len()
@@ -1689,7 +1738,15 @@ priv fn define_own_prop_desc_inner(
                     _ => return .Err("Cannot define accessor on array index"),
                 }
             }
-            .Err("Cannot define named property on array")
+            for pi in 0u64..vm.arrs[ai].extra_props.len() {
+                if vm.arrs[ai].extra_props[pi].key == key {
+                    vm.arrs[ai].extra_props[pi].prop = prop
+                    return .Ok(())
+                }
+            }
+            let ord = vm.arrs[ai].extra_props.len() + 1
+            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
+            .Ok(())
         }
         _ => .Err("Target is not an object"),
     }
@@ -1781,7 +1838,16 @@ priv fn set_own_data_prop(
                     vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
                 }
                 vm.arrs[ai].elems[idx] = val
+                return .Ok(())
             }
+            for pi in 0u64..vm.arrs[ai].extra_props.len() {
+                if vm.arrs[ai].extra_props[pi].key == key {
+                    vm.arrs[ai].extra_props[pi].prop = .Data { val, writable: true }
+                    return .Ok(())
+                }
+            }
+            let ord = vm.arrs[ai].extra_props.len() + 1
+            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
             .Ok(())
         }
         .Closure(ci) => {
@@ -5842,6 +5908,25 @@ priv fn exec_inst(
             }
             .None
         }
+        .GetArgv { dst } => {
+            vm_exec_get_argv(mut vm, dst)
+            .None
+        }
+        .RegexNew { dst, pattern, flags } => vm_exec_regex_new(mut vm, dst, pattern, flags),
+        .RegexExec { dst, re, str_val, last_index, builtin_mode } => {
+            vm_exec_regex_exec(mut vm, dst, re, str_val, last_index, builtin_mode)
+        }
+        .RegexAdvance { dst, str_val, index, unicode } => {
+            vm_exec_regex_advance(mut vm, dst, str_val, index, unicode)
+            .None
+        }
+        .IoOp { dst, op, args } => {
+            if vm_exec_io_pure(mut vm, dst, op, args) is .Some(res) {
+                res
+            } else {
+                .Some(alloc_error_val(mut vm, .Error, "Host I/O op requires run_mir_program_host"))
+            }
+        }
         .PushLabel { label, break_block, continue_block } => {
             let fi = vm.frames.len() - 1
             vm.frames[fi].control_stack.push(.Label { label, break_block, continue_block })
@@ -6261,6 +6346,14 @@ priv fn format_l2_val_into(
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")
                                 } else {
                                     out.push("{\"t\":\"env\",\"id\":$aid}")
+                                }
+                            }
+                            .BytesView(_) => {
+                                let (aid, existed) = alias_lookup_or_insert(mut seen, id)
+                                if existed {
+                                    out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else {
+                                    out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[]}")
                                 }
                             }
                         }

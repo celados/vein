@@ -1,0 +1,594 @@
+namespace vein.rt
+
+/// Pure-Blood SQLite cell representation exchanged with `MirVm` without `std.Unsafe`.
+pub enum VmSqlCell {
+    Null
+    Int(i64)
+    Real(f64)
+    Text(str)
+    Blob(Vec<u8>)
+}
+
+/// Pure-Blood SQLite query result set returned to `MirVm` without `std.Unsafe`.
+pub struct VmSqlRows {
+    pub columns: Vec<str>
+    pub rows: Vec<Vec<VmSqlCell>>
+}
+
+/// Pure-Blood timezone local resolution returned to `MirVm` without `std.Unsafe`.
+pub struct VmTzResolve {
+    pub kind: str
+    pub offset_secs: i32
+    pub is_dst: bool
+    pub abbrev: str
+    pub has_later: bool
+    pub later_offset_secs: i32
+    pub has_gap: bool
+    pub after_offset_secs: i32
+    pub gap_secs: i64
+}
+
+/// Pure-Blood HTTP client response returned to `MirVm` without `std.Unsafe`.
+pub struct VmHttpResp {
+    pub status: u16
+    pub ok: bool
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Pure-Blood accepted HTTP server request returned to `MirVm` without `std.Unsafe`.
+pub struct VmHttpReq {
+    pub req_id: u64
+    pub method: str
+    pub path: str
+    pub query: str
+    pub target: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+/// Frees a live event loop allocated for `MirVm` without `std.Unsafe`.
+pub fn vm_io_loop_free(loop_handle: u64) needs { std.sys.Poll } {
+    if loop_handle == 0 {
+        return
+    }
+    let .Some(lp) = std.hot.try_box_into_inner<VeinEventLoop>(loop_handle) else {
+        return
+    }
+    if !lp.is_test {
+        let closed: bool = try {
+            std.sys.Poll.close(mut lp.poller)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let _ = closed
+    }
+}
+
+/// Blocks until at least one timer on `loop_handle` is due and returns all expired timer IDs (zero `std.Unsafe`).
+pub fn vm_io_poll_due_timers(loop_handle: u64) -> Vec<u64> needs { std.sys.Clock, std.sys.Poll } {
+    let out: Vec<u64> = []
+    if loop_handle == 0 {
+        return out
+    }
+    let res = std.hot.try_with_box_mut<VeinEventLoop, Vec<u64>>(loop_handle, |mut lp| {
+        let due: Vec<u64> = []
+        if lp.timers.next() is .None {
+            return due
+        }
+        lp.poll_scratch.clear()
+        let ok = try {
+            let _ = std.sys.Poll.wait_timers(mut lp.poller, mut lp.timers, mut lp.poll_scratch, .None)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !ok {
+            return due
+        }
+        for i in 0u64..lp.poll_scratch.len() {
+            let ev = lp.poll_scratch[i]
+            if ev.token.timer_slot() is .Some(slot) {
+                if lp.timers.take_fired(slot) && slot < lp.timer_slots.len() {
+                    let ent = lp.timer_slots[slot]
+                    if ent.active && !ent.cancelled {
+                        let tid = pack_loop_handle(slot, ent.gen)
+                        lp.timer_slots[slot] = TimerEntry {
+                            gen: ent.gen,
+                            deadline_ns: 0,
+                            active: false,
+                            cancelled: false,
+                        }
+                        if ent.gen < HANDLE_GEN_MAX {
+                            lp.free_timers.push(slot.to_u32())
+                        }
+                        due.push(tid)
+                    }
+                }
+            }
+        }
+        due
+    })
+    res ?? out
+}
+
+/// Opens a SQLite database into `registry_handle` without requiring `std.Unsafe`.
+pub fn vm_sqlite_open(
+    registry_handle: u64,
+    path: str,
+    read_only: bool,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if registry_handle == 0 {
+        return .Err("SQLiteError: invalid registry handle")
+    }
+    let reg_ok = std.hot.try_with_box<SqliteRegistry, bool>(registry_handle, |_| true) ?? false
+    if !reg_ok {
+        return .Err("SQLiteError: invalid registry handle")
+    }
+    let key = sqlite_random_sip_key()
+    let opened: Result<bsqlite.Database, bsqlite.Error> = try {
+        if path == ":memory:" {
+            if read_only {
+                let empty_img = sqlite_empty_ro_image()
+                bsqlite.Database.open_memory_with_key(empty_img.view_of(), bsqlite.Access.Reader, key)?
+            } else {
+                bsqlite.Database.open_memory_rw_with_key(key)?
+            }
+        } else if read_only {
+            bsqlite.Database.open_with_key(path, key)?
+        } else {
+            bsqlite.Database.open_rw_with_key(path, key)?
+        }
+    }
+    let db = match move opened {
+        .Ok(d) => move d,
+        .Err(e) => return .Err(sqlite_error_message(e)),
+    }
+    sqlite_sync_wall_clock(mut db)
+    let managed = ManagedSqliteDb {
+        owner_registry: registry_handle,
+        read_only,
+        db: move db,
+    }
+    let handle = match std.hot.try_box_new<ManagedSqliteDb>(move managed) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            sqlite_close_managed(move rejected)
+            return .Err("SQLiteError: handle allocation failed")
+        }
+    }
+    let pushed = std.hot.try_with_box_mut<SqliteRegistry, bool>(registry_handle, |mut reg| {
+        reg.active.push(handle)
+        true
+    }) ?? false
+    if !pushed {
+        if std.hot.try_box_into_inner<ManagedSqliteDb>(handle) is .Some(m) {
+            sqlite_close_managed(move m)
+        }
+        return .Err("SQLiteError: registry registration failed")
+    }
+    .Ok(handle)
+}
+
+/// Executes DDL/DML SQL statements on `db_handle` without `std.Unsafe`.
+pub fn vm_sqlite_exec(db_handle: u64, sql: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    if db_handle == 0 {
+        return .Err("SQLiteError: invalid database handle")
+    }
+    let .Some(entry) = std.hot.try_box_take<ManagedSqliteDb>(db_handle) else {
+        return .Err("SQLiteError: closed or invalid database handle")
+    }
+    sqlite_sync_wall_clock(mut entry.db)
+    let res: Result<bsqlite.Outcome, bsqlite.Error> = try { entry.db.exec(sql)? }
+    if std.hot.try_box_put<ManagedSqliteDb>(db_handle, move entry) is .Some(orphan) {
+        sqlite_close_managed(move orphan)
+    }
+    match res {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(sqlite_error_message(e)),
+    }
+}
+
+/// Executes a parameterized SQLite query on `db_handle` without `std.Unsafe`.
+pub fn vm_sqlite_query(
+    db_handle: u64,
+    sql: str,
+    params: Vec<VmSqlCell>,
+) -> Result<VmSqlRows, str> needs { std.sys.Fs, std.sys.Clock } {
+    if db_handle == 0 {
+        return .Err("SQLiteError: invalid database handle")
+    }
+    let owned: Vec<bsqlite.OwnedVal> = []
+    for i in 0u64..params.len() {
+        match params[i] {
+            .Null => owned.push(bsqlite.OwnedVal.Null),
+            .Int(n) => owned.push(bsqlite.OwnedVal.Int(n)),
+            .Real(f) => owned.push(bsqlite.OwnedVal.Real(f)),
+            .Text(s) => owned.push(bsqlite.OwnedVal.Text(std.bytes.of_str(s))),
+            .Blob(b) => owned.push(bsqlite.OwnedVal.Blob(b.clone())),
+        }
+    }
+    let .Some(entry) = std.hot.try_box_take<ManagedSqliteDb>(db_handle) else {
+        return .Err("SQLiteError: closed or invalid database handle")
+    }
+    sqlite_sync_wall_clock(mut entry.db)
+    let res: Result<bsqlite.RowSet, bsqlite.Error> = if owned.len() == 0 {
+        try { entry.db.query(sql)? }
+    } else {
+        try { entry.db.query_params(sql, owned.view_of())? }
+    }
+    if std.hot.try_box_put<ManagedSqliteDb>(db_handle, move entry) is .Some(orphan) {
+        sqlite_close_managed(move orphan)
+    }
+    let rs = match move res {
+        .Ok(r) => move r,
+        .Err(e) => return .Err(sqlite_error_message(e)),
+    }
+    let cols: Vec<str> = []
+    for c in rs.columns {
+        cols.push(c.name.clone())
+    }
+    let out_rows: Vec<Vec<VmSqlCell>> = []
+    for ri in 0u64..rs.rows.len() {
+        let cells: Vec<VmSqlCell> = []
+        let row = rs.rows[ri]
+        for ci in 0u64..row.vals.len() {
+            match row.vals[ci] {
+                .Null => cells.push(.Null),
+                .Int(n) => cells.push(.Int(n)),
+                .Real(f) => cells.push(.Real(f)),
+                .Text(bs) => cells.push(.Text(std.text.from_utf8_lossy(bs.view_of()))),
+                .Blob(bs) => cells.push(.Blob(bs.clone())),
+            }
+        }
+        out_rows.push(move cells)
+    }
+    .Ok(VmSqlRows { columns: cols, rows: out_rows })
+}
+
+/// Formats `unix_ms` as an ISO-8601 timestamp string in `tz_handle` without `std.Unsafe`.
+pub fn vm_tz_format_iso(tz_handle: u64, unix_ms: i64) -> Result<str, str> {
+    if tz_handle == 0 {
+        return .Err("TimeError: invalid timezone handle")
+    }
+    if unix_ms < -MAX_JS_TIME_MS || unix_ms > MAX_JS_TIME_MS {
+        return .Err("RangeError: Invalid time value")
+    }
+    let formatted = std.hot.try_with_box<time.TimeZone, str>(tz_handle, |tz| {
+        let unix_secs = std.i64.div_floor(unix_ms, 1000i64)
+        let ms_rem = (unix_ms - unix_secs * 1000i64).to_u64()
+        let info = tz.offset_at(unix_secs)
+        let off = info.offset_secs.to_i64()
+        let local_secs = unix_secs + off
+        let days = std.i64.div_floor(local_secs, 86_400i64)
+        let sec_of_day = (local_secs - days * 86_400i64).to_u64()
+        let date = std.time.civil_from_days(days)
+        let hour = sec_of_day / 3600u64
+        let minute = (sec_of_day % 3600u64) / 60u64
+        let second = sec_of_day % 60u64
+        let out: str = ""
+        if date.year < 0 {
+            out.push("-")
+            push_6digits(mut out, (-date.year).to_u64())
+        } else if date.year > 9999 {
+            out.push("+")
+            push_6digits(mut out, date.year.to_u64())
+        } else {
+            push_4digits(mut out, date.year.to_u64())
+        }
+        out.push("-")
+        push_2digits(mut out, date.month.to_u64())
+        out.push("-")
+        push_2digits(mut out, date.day.to_u64())
+        out.push("T")
+        push_2digits(mut out, hour)
+        out.push(":")
+        push_2digits(mut out, minute)
+        out.push(":")
+        push_2digits(mut out, second)
+        out.push(".")
+        push_3digits(mut out, ms_rem)
+        if off == 0 {
+            out.push("Z")
+        } else {
+            let abs_off = if off < 0 {
+                out.push("-")
+                (-off).to_u64()
+            } else {
+                out.push("+")
+                off.to_u64()
+            }
+            let hh = abs_off / 3600u64
+            let mm = (abs_off % 3600u64) / 60u64
+            push_2digits(mut out, hh)
+            out.push(":")
+            push_2digits(mut out, mm)
+        }
+        out
+    })
+    match formatted {
+        .Some(s) => .Ok(s),
+        .None => .Err("TimeError: invalid timezone handle"),
+    }
+}
+
+/// Resolves wall-clock `local_unix_secs` in `tz_handle` without `std.Unsafe`.
+pub fn vm_tz_resolve_local(tz_handle: u64, local_unix_secs: i64) -> Result<VmTzResolve, str> {
+    if tz_handle == 0 {
+        return .Err("TimeError: invalid timezone handle")
+    }
+    let res_opt = std.hot.try_with_box<time.TimeZone, time.LocalResolve>(tz_handle, |tz| {
+        tz.resolve_local(local_unix_secs)
+    })
+    let .Some(resolved) = res_opt else {
+        return .Err("TimeError: invalid timezone handle")
+    }
+    match resolved {
+        .Unique(info) => .Ok(VmTzResolve {
+            kind: "unique",
+            offset_secs: info.offset_secs,
+            is_dst: info.is_dst,
+            abbrev: info.abbrev,
+            has_later: false,
+            later_offset_secs: 0,
+            has_gap: false,
+            after_offset_secs: 0,
+            gap_secs: 0,
+        }),
+        .Ambiguous { earlier, later } => .Ok(VmTzResolve {
+            kind: "ambiguous",
+            offset_secs: earlier.offset_secs,
+            is_dst: earlier.is_dst,
+            abbrev: earlier.abbrev,
+            has_later: true,
+            later_offset_secs: later.offset_secs,
+            has_gap: false,
+            after_offset_secs: 0,
+            gap_secs: 0,
+        }),
+        .Gap { before, after, gap_secs } => .Ok(VmTzResolve {
+            kind: "gap",
+            offset_secs: before.offset_secs,
+            is_dst: false,
+            abbrev: before.abbrev,
+            has_later: false,
+            later_offset_secs: 0,
+            has_gap: true,
+            after_offset_secs: after.offset_secs,
+            gap_secs,
+        }),
+    }
+}
+
+/// Runs gzip/zlib/deflate compression or decompression (`op_code: 0=gzip,1=gunzip,2=deflate,3=inflate,4=deflateRaw,5=inflateRaw`).
+pub fn vm_zlib_op(op_code: u32, input: [u8]) -> Result<Vec<u8>, str> {
+    if op_code == 0 {
+        return .Ok(std.compress.gzip.compress(input))
+    }
+    if op_code == 1 {
+        let dec: Option<Vec<u8>> = try { .Some(std.compress.gzip.decompress(input, DEFAULT_COMPRESS_MAX_OUT)?) } catch {
+            e => { let _ = e; .None }
+        }
+        return match move dec { .Some(v) => .Ok(move v), .None => .Err("ZlibError: gunzip failed") }
+    }
+    if op_code == 2 {
+        return .Ok(std.compress.deflate.deflate_zlib(input))
+    }
+    if op_code == 3 {
+        let opts = std.compress.deflate.Options.default()
+        let dec: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate_zlib(input, opts)?) } catch {
+            e => { let _ = e; .None }
+        }
+        return match move dec { .Some(v) => .Ok(move v), .None => .Err("ZlibError: inflate failed") }
+    }
+    if op_code == 4 {
+        return .Ok(std.compress.deflate.deflate(input))
+    }
+    let opts = std.compress.deflate.Options.default()
+    let dec: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate(input, opts)?) } catch {
+        e => { let _ = e; .None }
+    }
+    match move dec { .Some(v) => .Ok(move v), .None => .Err("ZlibError: inflateRaw failed") }
+}
+
+/// Executes an outbound HTTP/1.1 fetch via `http.ClientFetch` without `std.Unsafe`.
+pub fn vm_http_fetch(
+    method_str: str,
+    url: str,
+    content_type: Option<str>,
+    body: Option<Vec<u8>>,
+    policy: HttpFetchPolicy,
+) -> Result<VmHttpResp, str> needs {
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns
+} {
+    let .Some(method) = parse_http_method_str(method_str) else {
+        return .Err("HttpError: unsupported HTTP method")
+    }
+    let req = http.ClientRequest.new(method, url)
+    if policy.timeout_ms > 0 {
+        req = req.with_timeout(http.ClientTimeout {
+            connect_ms: policy.timeout_ms,
+            headers_ms: policy.timeout_ms,
+            total_ms: policy.timeout_ms,
+            idle_ms: policy.timeout_ms,
+        })
+    }
+    if content_type is .Some(ct) && ct.len() > 0 {
+        let with_hdr: Option<http.ClientRequest> = try { .Some(req.with_header("Content-Type", ct)?) } catch {
+            e => { let _ = e; .None }
+        }
+        let .Some(next_req) = move with_hdr else {
+            return .Err("HttpError: invalid Content-Type header")
+        }
+        req = move next_req
+    }
+    if body is .Some(bs) && bs.len() > 0 {
+        req = req.with_bytes_body(bs.clone())
+    }
+    let cfg = http.ClientFetchConfig {
+        allow_http: policy.allow_http,
+        allow_private_ips: policy.allow_private_ips,
+    }
+    let res: Result<http.ClientResponse, http.ClientError> = provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        try { http.Client.execute(req)? }
+    }
+    match move res {
+        .Ok(resp) => {
+            let hdrs: Vec<(str, str)> = []
+            let entries = resp.headers.entries()
+            for i in 0u64..entries.len() {
+                let lname = std.text.lower(entries[i].name)
+                let val_opt: Option<str> = try { .Some(std.text.from_utf8_slice(entries[i].value.view_of())?) } catch {
+                    std.Malformed { .. } => .None,
+                }
+                if val_opt is .Some(vs) {
+                    hdrs.push((lname, vs))
+                }
+            }
+            .Ok(VmHttpResp {
+                status: resp.status,
+                ok: resp.is_ok(),
+                headers: hdrs,
+                body: move resp.body,
+            })
+        }
+        .Err(_) => .Err("HttpError: client fetch failed"),
+    }
+}
+
+/// Accepts one inbound HTTP/1.1 request without `std.Unsafe`.
+pub fn vm_http_server_accept(
+    srv_handle: u64,
+    timeout_ms: u64,
+) -> Option<VmHttpReq> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if srv_handle == 0 {
+        return .None
+    }
+    let .Some(srv) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        return .None
+    }
+    let accepted: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.accept_nonblocking(srv.listener)?)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .WouldBlock && timeout_ms > 0 {
+                if poll_single_fd_ready(srv.listener, std.sys.Interest.of(.Readable), timeout_ms) {
+                    try { .Some(std.sys.Net.accept_nonblocking(srv.listener)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+    }
+    let .Some(conn_fd) = move accepted else {
+        if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+            close_managed_server(move orphan)
+        }
+        return .None
+    }
+    let req_opt = read_http_request_from_fd(conn_fd, if timeout_ms == 0 { 2000u64 } else { timeout_ms })
+    let .Some(parsed) = move req_opt else {
+        std.sys.Net.close_quiet(move conn_fd)
+        if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+            close_managed_server(move orphan)
+        }
+        return .None
+    }
+    let req_id = srv.next_req_id
+    srv.next_req_id += 1
+    let conn_hot = match std.hot.try_box_new<ManagedHttpConn>(move ManagedHttpConn { fd: move conn_fd }) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            close_managed_conn(move rejected)
+            if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+                close_managed_server(move orphan)
+            }
+            return .None
+        }
+    }
+    srv.conns.insert(req_id, conn_hot)
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+        close_managed_server(move orphan)
+        return .None
+    }
+    .Some(VmHttpReq {
+        req_id,
+        method: parsed.method,
+        path: parsed.path,
+        query: parsed.query,
+        target: parsed.target,
+        headers: parsed.headers,
+        body: move parsed.body,
+    })
+}
+
+/// Writes an HTTP/1.1 response for `req_id` and closes the socket without `std.Unsafe`.
+pub fn vm_http_server_respond(
+    srv_handle: u64,
+    req_id: u64,
+    status: u16,
+    ct: str,
+    body: [u8],
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if srv_handle == 0 || req_id == 0 {
+        return false
+    }
+    let .Some(srv) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        return false
+    }
+    let conn_hot_opt = srv.conns.remove(req_id)
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+        close_managed_server(move orphan)
+    }
+    let .Some(conn_hot) = conn_hot_opt else {
+        return false
+    }
+    let .Some(mc) = std.hot.try_box_into_inner<ManagedHttpConn>(conn_hot) else {
+        return false
+    }
+    let ManagedHttpConn { fd } = move mc
+    let date = http.date_header(std.sys.Clock.wall())
+    let tx = std.bytes.Bytes.with_capacity(body.len() + 256)
+    http.write_bytes_response(mut tx, status, ct, body, date, true)
+    let ok = write_all_nonblocking(fd, tx)
+    let shut_ok: bool = try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = shut_ok
+    std.sys.Net.close_quiet(move fd)
+    ok
+}
+
+/// Parses an IPv4 host string (`"127.0.0.1"`, `"localhost"`, `"0.0.0.0"`) into host-order `u32`.
+pub fn parse_ipv4_host(host: str) -> u32 {
+    let t = host.trim()
+    if t.len() == 0 || t == "localhost" || t == "127.0.0.1" {
+        return HTTP_LOOPBACK_IPV4
+    }
+    if t == "0.0.0.0" {
+        return 0u32
+    }
+    let parts = t.split(".")
+    if parts.len() != 4 {
+        return HTTP_LOOPBACK_IPV4
+    }
+    let acc: u32 = 0
+    for i in 0u64..4u64 {
+        let v_opt: Option<u64> = try { .Some(std.num.parse_u64(parts[i])?) } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        let .Some(v) = v_opt else { return HTTP_LOOPBACK_IPV4 }
+        if v > 255 { return HTTP_LOOPBACK_IPV4 }
+        acc = (acc << 8) | v.to_u32()
+    }
+    acc
+}

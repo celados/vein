@@ -7,21 +7,27 @@ description: >
 
 # Vein
 
-Vein 是用 100% 纯 Blood（`v0.0.19+`，零外部 Rust crate、零手写 C 业务运行时）从第一性原理构建的现代 TypeScript / JavaScript AOT 编译器与精确移动式运行时，同时承担 Blood 语言机器码上限与 Coding Agent 长程低摩擦开发的实战验兵。
+Vein 是用 100% 纯 Blood（`v0.0.19+`，零外部 Rust crate、零手写 C 业务运行时）从第一性原理构建的现代 TypeScript / JavaScript AOT 编译器与精确移动式运行时，已完成 **M0 → M1 → M2 → M3** 全里程碑端到端闭环，并承担 Blood 语言机器码上限与 Coding Agent 长程低摩擦开发的实战验兵。
 
-## Workspace Map
+## Workspace Map（严守 6 个命名空间上限）
 
-- `abi/`（`vein.abi`）：单一 `f64` 封闭 NaN-Boxing（`Val`、`BoxF64`）、统一地址笼对象头 `HeapHeader`、跨界共享控制块 `@repr(C) VmCtx` 与 16B 属性描述符 `PropDesc` 的唯一同源定义。
-- `rt/`（`vein.rt`）：产出 `libvein_rt.a` 的纯原子无回调微内核运行时，包含 4 GiB 统一地址笼（只读静态区 + Semispace/GenImmix 移动堆 + 笼内不移动 LOS）、两级精确根栈 `[frame_base .. frame_end)` 与笼外 `ArrayBuffer` `SlabTable`。
-- `vein/`（`vein.fe` / `vein.ir` / `vein.emit` / `vein.verify`）：单文件并行前端、MIR/LIR 双轨中端、热路径内联 LLVM IR 发射器（含 `blood_last_trap_code()` 立即 101 熔断与 64 KiB 栈余量护城河）及 L0–L3 Oracle 验证套件。
-- `docs/`：架构蓝图 [proposal.md](docs/proposal.md)（v2.1 `accepted`）及两轮对抗压测实证记录 [proposal.review.md](docs/proposal.review.md)、[proposal.v2.review.md](docs/proposal.v2.review.md)。
-- `metrics/`：`blood-agent-friction.jsonl` 语言与工具链长程开发摩擦遥测账本。
+- `abi/`（`vein.abi`，零 `std.Unsafe`）：封闭单数值 `f64` NaN-Boxing（`Val`、`BoxF64`）、统一 4 GiB 地址笼对象头 `HeapHeader`、跨界控制块 `@repr(C) VmCtx` 与 16B 属性描述符 `PropDesc`。
+- `rt/`（`vein.rt`）：**Tier 0** 纯核单静态库 `libvein_rt.a`（`doctor` / `hello` 剥离 PIE 仅 **~68 KB** `< 80 KB`），包含 4 GiB 地址笼、GenImmix 分代移动 GC（Nursery + Immix + 512B Card Table + 笼内不移动 LOS）、两级精确根栈 `[frame_base..frame_end)` 与笼外 `ArrayBuffer` `SlabTable`。
+- `regex_rt/`（`vein.rt`）：**Tier 1** 自包含单静态库 `libvein_regex.a`，基于纯 Blood `pkg/regex`（`pike_unicode` + `PcreMatcher`）构建 JS `/u` 方言重写层（`R06`）并薄转发全部 `rt/` C-ABI 符号。
+- `io_rt/`（`vein.rt`）：**Tier 2** 自包含单静态库 `libvein_io.a`，集成纯 Blood `Poller` 定时器、`pkg/bsqlite`、`pkg/http`、`pkg/time`、`std.compress.{gzip,deflate}`，按子系统拆分 C-ABI 入口配合 `-Wl,-dead_strip` 精准裁剪，同时提供零 `Unsafe` 的 `MirVm` 桥接。
+- `vein/`（`vein.fe` / `vein.ir` / `vein.emit` / `vein.verify`，零 `std.Unsafe`）：单文件并行前端、ESM/CJS 链接器与虚拟内置模块 `vein:{sqlite,http,time,zlib}`、五态 Completion MIR + MIR VM + 封闭世界 CHA/vtable & 纯数值特化 LLVM IR 发射器（两级 BLAKE3 对象/链接缓存）、以及 L0–L3 Oracle 验证套件。
+- `examples/`：两个真实可编译运行的端到端 TypeScript 应用——[cli_log_analyzer.ts](examples/cli_log_analyzer.ts)（剥离 PIE `< 1.5 MB`）与 [http_sqlite_service.ts](examples/http_sqlite_service.ts)（原生 HTTP/1.1 + WAL SQLite + `/u` RegExp + gzip 微服务）。
+- `docs/`：架构蓝图 [proposal.md](docs/proposal.md)、对抗压测记录 [proposal.review.md](docs/proposal.review.md) / [proposal.v2.review.md](docs/proposal.v2.review.md)、验证手册 [verification.md](docs/verification.md) 与终局实测评估报告 [report-blood-vein-evaluation.md](docs/report-blood-vein-evaluation.md)。
+- `metrics/`：`blood-agent-friction.jsonl` 长程开发摩擦与诊断遥测账本。
 
 ## Quick Commands
 
 ```sh
-blood check
-blood test
-blood lint
-blood build vein_rt --emit staticlib --emit-header target/vein_rt.h -o target/libvein_rt.a
+blood check abi/ rt/ regex_rt/ io_rt/ vein/
+blood lint abi/ rt/ regex_rt/ io_rt/ vein/
+BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --show-output --timeout 900
+blood build vein -o target/vein
+./target/vein doctor
+./target/vein build examples/cli_log_analyzer.ts -o target/cli_log_analyzer
+./target/vein build examples/http_sqlite_service.ts -o target/http_sqlite_service
 ```
