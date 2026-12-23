@@ -30,4 +30,4 @@ status: normative
 - 新增或修改核心状态机与底层不变量（`abi/` 值域编码与跨界布局、`rt/` 地址笼/GC/根栈/`SlabTable`、`emit/` 调用与异常模板、`ir/` 特化 pass）时，优先在 `vein/src/verify_*` 用独立参考模型与 `pkg/verify` 验证核心契约，不堆砌脆弱的手写排列单测。
 - 编写或评审 Oracle 前先读 `~/workspace/docs/guide/oracle-testing/README.md` 与 [docs/proposal.md](docs/proposal.md) §4：参考模型必须与生产实现零代码共享，同时具备 `ReachTracker` 可达性见证与 `verify.breaks` 绑定 `(op, FailureKind)` 的变异校准门禁。
 - 修改已被 L0–L2 Oracle 覆盖的模块时：修 bug 先让 Oracle 在旧实现上复现失败再改生产代码；改契约必须同步更新 `docs/proposal.md` 与参考模型，严禁用生产输出反推模型或调低预算凑绿灯。
-- 运行全套验证门禁：`blood test && blood check && blood lint`。
+- 运行全套验证门禁：`blood test --all-reaching && blood check abi/ rt/ vein/ && blood lint abi/ rt/ vein/`；端到端原生 CLI 与静态库产物验收流程见 [docs/verification.md](docs/verification.md)。

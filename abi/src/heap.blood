@@ -1,0 +1,137 @@
+namespace vein.abi
+
+pub const LOS_THRESHOLD_BYTES: u64 = 8192
+pub const LOS_THRESHOLD_WORDS: u64 = 1024
+
+/// Forwarding bit in `HeapHeader.tag_word` bit 0 (`1` iff evacuated to `new_id` in bits `32..64`).
+pub const HDR_FWD_BIT: u64 = 1
+
+pub const KIND_RECORD: u8 = 1
+pub const KIND_ARRAY: u8 = 2
+pub const KIND_STRING: u8 = 3
+pub const KIND_ARRAY_BUFFER: u8 = 4
+pub const KIND_TYPED_VIEW: u8 = 5
+
+pub const OBJ_FLAG_INIT_DONE: u8 = 1
+pub const OBJ_FLAG_SEALED_BUILTIN: u8 = 2
+pub const OBJ_FLAG_SEALED_CLASS: u8 = 4
+pub const OBJ_FLAG_LOS_MARKED: u8 = 8
+pub const OBJ_FLAG_LOS_DIRTY: u8 = 16
+
+pub const VIEW_ELEM_U8: u32 = 1
+pub const VIEW_ELEM_I32: u32 = 4
+pub const VIEW_ELEM_F64: u32 = 8
+
+/// 16-byte aligned object header at `heap_base + (zext(id) << 3)`.
+///
+/// Layout when live (`tag_word & 1 == 0`):
+/// - `tag_word` bits `1..8`: `kind: u8`
+/// - `tag_word` bits `8..16`: `flags: u8`
+/// - `tag_word` bits `16..32`: `shape_id: u16`
+/// - `tag_word` bits `32..64`: `aux_len: u32`
+///   - `KIND_RECORD`: `slot_count` (`Val` slots following header)
+///   - `KIND_ARRAY`: logical `len` (`Val` slots up to `cap` in `meta_word >> 32`)
+///   - `KIND_STRING`: `byte_len` (UTF-8 payload bytes following header, padded to 8B)
+///   - `KIND_ARRAY_BUFFER`: `slab_idx` into external `SlabTable`
+///   - `KIND_TYPED_VIEW`: strong parent `buffer_id: u32` (`ObjId`)
+///
+/// Layout when forwarded (`tag_word & 1 == 1`):
+/// - `tag_word` bits `32..64`: forwarded `new_id: u32` (`ObjId`).
+@repr(C) @derive(Copy, Eq, Show, abi.C)
+pub struct HeapHeader {
+    pub tag_word: u64
+    pub meta_word: u64
+}
+
+pub fn HeapHeader.make(kind: u8, flags: u8, shape_id: u16, aux_len: u32, meta_word: u64) -> HeapHeader {
+    let w0: u64 = (kind.to_u64() << 1)
+        | (flags.to_u64() << 8)
+        | (shape_id.to_u64() << 16)
+        | (aux_len.to_u64() << 32)
+    HeapHeader { tag_word: w0, meta_word }
+}
+
+pub fn HeapHeader.make_forwarded(new_id: ObjId, prev_meta: u64) -> HeapHeader {
+    HeapHeader {
+        tag_word: HDR_FWD_BIT | (new_id.raw.to_u64() << 32),
+        meta_word: prev_meta,
+    }
+}
+
+pub fn HeapHeader.is_forwarded(h: HeapHeader) -> bool {
+    (h.tag_word & HDR_FWD_BIT) != 0
+}
+
+pub fn HeapHeader.forwarded_id(h: HeapHeader) -> ObjId {
+    ObjId { raw: (h.tag_word >> 32).to_u32() }
+}
+
+pub fn HeapHeader.kind(h: HeapHeader) -> u8 {
+    ((h.tag_word >> 1) & 0x7f).to_u8()
+}
+
+pub fn HeapHeader.flags(h: HeapHeader) -> u8 {
+    ((h.tag_word >> 8) & 0xff).to_u8()
+}
+
+pub fn HeapHeader.with_flags(h: HeapHeader, flags: u8) -> HeapHeader {
+    let cleared = h.tag_word & 0xffff_ffff_ffff_00ff
+    HeapHeader {
+        tag_word: cleared | (flags.to_u64() << 8),
+        meta_word: h.meta_word,
+    }
+}
+
+pub fn HeapHeader.shape_id(h: HeapHeader) -> u16 {
+    ((h.tag_word >> 16) & 0xffff).to_u16()
+}
+
+pub fn HeapHeader.aux_len(h: HeapHeader) -> u32 {
+    (h.tag_word >> 32).to_u32()
+}
+
+pub fn HeapHeader.with_aux_len(h: HeapHeader, aux_len: u32) -> HeapHeader {
+    let low = h.tag_word & 0x0000_0000_ffff_ffff
+    HeapHeader {
+        tag_word: low | (aux_len.to_u64() << 32),
+        meta_word: h.meta_word,
+    }
+}
+
+pub fn pack_u32_pair(lo: u32, hi: u32) -> u64 {
+    lo.to_u64() | (hi.to_u64() << 32)
+}
+
+pub fn unpack_lo_u32(word: u64) -> u32 {
+    (word & 0xffff_ffff).to_u32()
+}
+
+pub fn unpack_hi_u32(word: u64) -> u32 {
+    (word >> 32).to_u32()
+}
+
+/// Computes the exact 8-byte word footprint (header + payload) of a live heap object.
+pub fn HeapHeader.total_words(h: HeapHeader) -> u64 {
+    let k = h.kind()
+    if k == KIND_RECORD {
+        return 2 + h.aux_len().to_u64()
+    }
+    if k == KIND_ARRAY {
+        let cap = unpack_hi_u32(h.meta_word).to_u64()
+        return 2 + cap
+    }
+    if k == KIND_STRING {
+        let bytes = h.aux_len().to_u64()
+        let payload_words = (bytes + 7) >> 3
+        return 2 + payload_words
+    }
+    if k == KIND_ARRAY_BUFFER {
+        // 16B header + 8B status word = 24B wrapper (proposal §3.6 / R03).
+        return 3
+    }
+    if k == KIND_TYPED_VIEW {
+        // 16B header (with strong buffer_id) + 8B byte_offset + 8B (byte_len, elem_kind) = 32B.
+        return 4
+    }
+    2
+}

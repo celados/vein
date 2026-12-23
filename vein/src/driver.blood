@@ -1,0 +1,172 @@
+namespace vein.emit
+
+/// Outcome of compiling or running a native binary through the `clang` toolchain driver.
+pub struct NativeRunResult {
+    pub exit_code: i32
+    pub signaled: i32
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Builds `libvein_rt.a` and its C header `vein_rt.h` inside `out_dir` from the workspace root.
+pub fn build_runtime_staticlib(
+    workspace_dir: str,
+    out_dir: str,
+) -> Result<(str, str), str> needs { std.sys.Process } {
+    let lib_path = std.path.join(out_dir, "libvein_rt.a")
+    let hdr_path = std.path.join(out_dir, "vein_rt.h")
+    let cmd = std.sys.Command {
+        program: "blood",
+        args: [
+            "build",
+            "vein_rt",
+            "--emit",
+            "staticlib",
+            "--emit-header",
+            hdr_path.clone(),
+            "-o",
+            lib_path.clone(),
+        ],
+        cwd: workspace_dir.clone(),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn blood build vein_rt")
+    }
+    match res.status {
+        .Code { code } if code == 0 => .Ok((lib_path, hdr_path)),
+        _ => .Err("blood build vein_rt failed: ${res.stderr}"),
+    }
+}
+
+/// Compiles one or more `.ll` / `.c` inputs against `libvein_rt.a` using `clang -O2` + dead stripping.
+pub fn link_native_pie(
+    inputs: Vec<str>,
+    libvein_rt_path: str,
+    include_dir: str,
+    out_bin: str,
+    strip_symbols: bool,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    let args: Vec<str> = ["-O2", "-Wno-override-module"]
+    if include_dir.len() > 0 {
+        args.push("-I")
+        args.push(include_dir.clone())
+    }
+    for inp in inputs {
+        args.push(inp.clone())
+    }
+    args.push(libvein_rt_path.clone())
+    if std.os.target() is .MacOs {
+        args.push("-Wl,-dead_strip")
+    } else {
+        args.push("-Wl,--gc-sections")
+        args.push("-lpthread")
+        args.push("-ldl")
+        args.push("-lm")
+    }
+    args.push("-o")
+    args.push(out_bin.clone())
+
+    let cmd = std.sys.Command {
+        program: "clang",
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn clang")
+    }
+    match res.status {
+        .Code { code } if code == 0 => {},
+        _ => return .Err("clang link failed: ${res.stderr}"),
+    }
+
+    if strip_symbols {
+        let strip_args: Vec<str> = if std.os.target() is .MacOs {
+            ["-x", out_bin.clone()]
+        } else {
+            ["--strip-unneeded", out_bin.clone()]
+        }
+        let scmd = std.sys.Command {
+            program: "strip",
+            args: strip_args,
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let sres = try {
+            std.sys.Process.run_status(scmd)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to spawn strip")
+        }
+        match sres.status {
+            .Code { code } if code == 0 => {},
+            _ => return .Err("strip failed: ${sres.stderr}"),
+        }
+    }
+
+    let bytes = try {
+        std.sys.Fs.read(out_bin)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to stat compiled binary")
+    }
+    .Ok(bytes.len())
+}
+
+/// Runs a compiled native executable and captures its exit code, signal status, stdout, and stderr.
+pub fn run_native_binary(bin_path: str, move args: Vec<str>) -> Result<NativeRunResult, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: bin_path.clone(),
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to execute native binary")
+    }
+    let (exit_code, signaled) = match res.status {
+        .Code { code } => (code.to_i32(), 0i32),
+        .Signal { number } => (-1i32, number.to_i32()),
+        .Unknown => (-2i32, 0i32),
+    }
+    .Ok(NativeRunResult {
+        exit_code,
+        signaled,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    })
+}
+
+/// Runs `nm` on a compiled binary to inspect linked external/undefined symbols.
+pub fn dump_binary_symbols(bin_path: str) -> Result<str, str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "nm",
+        args: [bin_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to run nm")
+    }
+    match res.status {
+        .Code { code } if code == 0 => .Ok(res.stdout),
+        _ => .Err("nm failed: ${res.stderr}"),
+    }
+}
