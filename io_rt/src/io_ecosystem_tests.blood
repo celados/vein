@@ -1097,3 +1097,234 @@ test "m3b_cabi_exports_and_tzif_dst_resolution" {
         }
     }
 }
+
+test "m3b_reg_live_queue_nonblocking_poll" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_s = vein.abi.RootIdx { raw: base }
+        let lp = vein.rt.io_loop_new_live()
+        assert lp != 0
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        assert make_rooted_str(mut ctx, r_s, "ok")
+        let op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_STR_WRITE, 3, 42, r_s)
+        assert op != 0
+        assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op, 0, [])
+        let start = std.sys.Clock.now()
+        let .Some(batch) = vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(300_000_000), .None) else {
+            assert false
+            return
+        }
+        let elapsed = std.sys.Clock.now() - start
+        assert vein.rt.array_len(ctx, batch) == 1u32
+        assert elapsed < 150_000_000u64
+    }
+}
+
+test "m3b_reg_cross_vm_op_isolation" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+
+        let other = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut other, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut other)
+        let .Some((slot, _)) = vein.rt.frame_enter(mut other, 2) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut other, slot)
+        let r_other = vein.abi.RootIdx { raw: slot }
+
+        let lp = vein.rt.io_loop_new_test()
+        let lp2 = vein.rt.io_loop_new_test()
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        defer { let _ = vein.rt.io_loop_free(mut other, lp2) }
+
+        let buf = vein.rt.alloc_array_buffer(mut ctx, 4) ?? vein.abi.ObjId.null()
+        let second = vein.rt.alloc_array_buffer(mut other, 4) ?? vein.abi.ObjId.null()
+        vein.rt.root_set(ctx, r_a, vein.abi.Val.from_obj(buf))
+        vein.rt.root_set(other, r_other, vein.abi.Val.from_obj(second))
+
+        let op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_BUF_READ, 3, 1, r_a)
+        let op2 = vein.rt.io_loop_submit_async_op(mut other, lp2, vein.rt.IO_OP_BUF_READ, 4, 2, r_other)
+        assert op != 0 && op2 != 0
+        assert vein.rt.io_loop_op_pinned_ptr(other, lp, op) == 0
+        assert !vein.rt.io_loop_complete_async_op(mut other, lp, op, 0, [42u8])
+        assert !vein.rt.array_buffer_detach(mut other, r_other)
+        assert !vein.rt.array_buffer_detach(mut ctx, r_a)
+        vein.rt.clear_error(mut other)
+        vein.rt.clear_error(mut ctx)
+
+        assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op, 0, [42u8])
+        assert vein.rt.io_loop_complete_async_op(mut other, lp2, op2, 0, [7u8])
+        assert vein.rt.array_buffer_detach(mut ctx, r_a)
+        assert vein.rt.array_buffer_detach(mut other, r_other)
+    }
+}
+
+test "m3b_reg_sqlite_memory_readonly_enforced" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+        let reg = vein.rt.sqlite_registry_new()
+        defer vein.rt.sqlite_registry_free(reg)
+
+        assert make_rooted_str(mut ctx, r_a, ":memory:")
+        let db = vein.rt.sqlite_open(mut ctx, reg, r_a, true)
+        assert db != 0
+
+        assert make_rooted_str(mut ctx, r_a, "SELECT 1 AS v")
+        let .Some(rows) = vein.rt.sqlite_query_rooted(mut ctx, db, r_a, .None) else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, rows) == 1u32
+
+        assert make_rooted_str(mut ctx, r_a, "CREATE TABLE t(id INTEGER)")
+        vein.rt.clear_error(mut ctx)
+        assert !vein.rt.sqlite_exec(mut ctx, db, r_a)
+        assert ctx.exc_has == 1u32
+    }
+}
+
+test "m3b_reg_timer_token_reserved_rejected" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let lp = vein.rt.io_loop_new_test()
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        assert !vein.rt.io_loop_register_fd(lp, 33, std.sys.timer_token(0).raw, vein.rt.IO_INTEREST_READ)
+        assert vein.rt.io_loop_register_fd(lp, 33, 999u64, vein.rt.IO_INTEREST_READ)
+        assert !vein.rt.io_loop_modify_fd(lp, 33, std.sys.timer_token(1).raw, vein.rt.IO_INTEREST_WRITE)
+    }
+}
+
+test "m3b_reg_iso_far_future_and_negative_no_overflow" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let tz = vein.rt.tz_utc()
+        defer { let _ = vein.rt.tz_free(tz) }
+
+        let .Some(iso2300) = vein.rt.tz_format_iso_at(mut ctx, tz, 10_413_792_000_000i64) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso2300)) ?? "") == "2300-01-01T00:00:00.000Z"
+
+        let .Some(iso_neg) = vein.rt.tz_format_iso_at(mut ctx, tz, -1i64) else {
+            assert false
+            return
+        }
+        assert (std.text.from_utf8(vein.rt.string_copy_utf8(ctx, iso_neg)) ?? "") == "1969-12-31T23:59:59.999Z"
+
+        vein.rt.clear_error(mut ctx)
+        assert vein.rt.tz_format_iso_at(mut ctx, tz, 8_640_000_000_000_001i64) is .None
+        assert ctx.exc_has == 1u32
+    }
+}
+
+test "m3b_reg_http_accept_oom_no_ghost_req_id" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 8) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+        let r_b = vein.abi.RootIdx { raw: base + 1 }
+
+        let srv = vein.rt.http_server_bind(vein.rt.HTTP_LOOPBACK_IPV4, 0)
+        assert srv != 0
+        let port = vein.rt.http_server_port(srv)
+        assert port > 0u16
+
+        let sock = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)? } catch {
+            std.sys.IoError { .. } => {
+                let _ = vein.rt.http_server_close(srv)
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move sock)
+        let raw = "POST /oom HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nbody"
+        assert (try std.sys.Net.send(sock, std.bytes.of_str(raw).view_of())).is_ok()
+        assert make_rooted_str(mut ctx, r_a, "text/plain")
+        assert make_rooted_str(mut ctx, r_b, "done")
+
+        let .Some((old, _)) = vein.rt.frame_enter(mut ctx, 503) else {
+            let _ = vein.rt.http_server_close(srv)
+            assert false
+            return
+        }
+        assert vein.rt.http_server_accept_request_rooted(mut ctx, srv, 1000) is .None
+        assert ctx.exc_has == 1u32 && ctx.last_err_kind == vein.abi.ERR_OOM_ROOTS
+        vein.rt.frame_leave(mut ctx, old)
+        vein.rt.clear_error(mut ctx)
+
+        let ghost = vein.rt.http_server_respond_rooted(mut ctx, srv, 1, 200, r_a, r_b)
+        assert vein.rt.http_server_close(srv)
+        assert !ghost
+    }
+}
+
+test "m3b_reg_poll_oom_requeues_events_without_loss" {
+    provide { std.Unsafe, vein.rt.SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(32768, 8192, 512, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 8) else {
+            assert false
+            return
+        }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_a = vein.abi.RootIdx { raw: base }
+        let lp = vein.rt.io_loop_new_test()
+        defer { let _ = vein.rt.io_loop_free(mut ctx, lp) }
+        assert make_rooted_str(mut ctx, r_a, "ok")
+        let op = vein.rt.io_loop_submit_async_op(mut ctx, lp, vein.rt.IO_OP_STR_WRITE, 3, 42, r_a)
+        assert op != 0
+        assert vein.rt.io_loop_complete_async_op(mut ctx, lp, op, 0, [])
+
+        let .Some((old, _)) = vein.rt.frame_enter(mut ctx, 503) else {
+            assert false
+            return
+        }
+        assert vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(0), .Some(0)) is .None
+        assert ctx.exc_has == 1u32 && ctx.last_err_kind == vein.abi.ERR_OOM_ROOTS
+        vein.rt.frame_leave(mut ctx, old)
+        vein.rt.clear_error(mut ctx)
+
+        let .Some(batch) = vein.rt.io_loop_poll_rooted(mut ctx, lp, .Some(0), .Some(0)) else {
+            assert false
+            return
+        }
+        assert vein.rt.array_len(ctx, batch) == 1u32
+    }
+}

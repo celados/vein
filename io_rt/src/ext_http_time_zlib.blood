@@ -13,6 +13,7 @@ pub struct HttpFetchPolicy {
 
 priv const DEFAULT_COMPRESS_MAX_OUT: u64 = 67_108_864
 priv const DEFAULT_HTTP_MAX_BODY: u64 = 8_388_608
+priv const MAX_JS_TIME_MS: i64 = 8_640_000_000_000_000
 
 priv linear struct ManagedHttpConn {
     pub fd: std.os.Fd
@@ -326,6 +327,19 @@ priv fn push_4digits(mut s: str, v: u64) {
     }
 }
 
+priv fn push_6digits(mut s: str, v: u64) {
+    let d0 = (48u64 + ((v / 100000u64) % 10u64)).to_u8()
+    let d1 = (48u64 + ((v / 10000u64) % 10u64)).to_u8()
+    let d2 = (48u64 + ((v / 1000u64) % 10u64)).to_u8()
+    let d3 = (48u64 + ((v / 100u64) % 10u64)).to_u8()
+    let d4 = (48u64 + ((v / 10u64) % 10u64)).to_u8()
+    let d5 = (48u64 + (v % 10u64)).to_u8()
+    let b: [u8; 6] = [d0, d1, d2, d3, d4, d5]
+    if (try std.text.from_utf8_slice(b)) is .Ok(part) {
+        s.push(part)
+    }
+}
+
 /// Formats `unix_ms` in `tz_handle` as ISO-8601 `YYYY-MM-DDTHH:MM:SS.sss(Z|±HH:MM)` (`MayGC`).
 pub fn tz_format_iso_at(
     mut ctx: vein.abi.VmCtx,
@@ -336,32 +350,44 @@ pub fn tz_format_iso_at(
         set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
         return .None
     }
+    if unix_ms < -MAX_JS_TIME_MS || unix_ms > MAX_JS_TIME_MS {
+        io_ext_set_js_error(mut ctx, "RangeError: Invalid time value")
+        return .None
+    }
     let formatted = std.hot.try_with_box<time.TimeZone, str>(tz_handle, |tz| {
         let unix_secs = std.i64.div_floor(unix_ms, 1000i64)
         let ms_rem = (unix_ms - unix_secs * 1000i64).to_u64()
-        let ts = std.time.Timestamp { ns: unix_secs * 1_000_000_000i64 + (ms_rem.to_i64() * 1_000_000i64) }
         let info = tz.offset_at(unix_secs)
-        let dt = tz.date_time_at(ts)
+        let off = info.offset_secs.to_i64()
+        let local_secs = unix_secs + off
+        let days = std.i64.div_floor(local_secs, 86_400i64)
+        let sec_of_day = (local_secs - days * 86_400i64).to_u64()
+        let date = std.time.civil_from_days(days)
+        let hour = sec_of_day / 3600u64
+        let minute = (sec_of_day % 3600u64) / 60u64
+        let second = sec_of_day % 60u64
         let out: str = ""
-        if dt.date.year < 0 {
+        if date.year < 0 {
             out.push("-")
-            push_4digits(mut out, (-dt.date.year).to_u64())
+            push_6digits(mut out, (-date.year).to_u64())
+        } else if date.year > 9999 {
+            out.push("+")
+            push_6digits(mut out, date.year.to_u64())
         } else {
-            push_4digits(mut out, dt.date.year.to_u64())
+            push_4digits(mut out, date.year.to_u64())
         }
         out.push("-")
-        push_2digits(mut out, dt.date.month.to_u64())
+        push_2digits(mut out, date.month.to_u64())
         out.push("-")
-        push_2digits(mut out, dt.date.day.to_u64())
+        push_2digits(mut out, date.day.to_u64())
         out.push("T")
-        push_2digits(mut out, dt.time.hour.to_u64())
+        push_2digits(mut out, hour)
         out.push(":")
-        push_2digits(mut out, dt.time.minute.to_u64())
+        push_2digits(mut out, minute)
         out.push(":")
-        push_2digits(mut out, dt.time.second.to_u64())
+        push_2digits(mut out, second)
         out.push(".")
         push_3digits(mut out, ms_rem)
-        let off = info.offset_secs.to_i64()
         if off == 0 {
             out.push("Z")
         } else {
@@ -986,6 +1012,52 @@ priv fn read_http_request_from_fd(
     .None
 }
 
+priv fn materialize_http_request_obj(
+    mut ctx: vein.abi.VmCtx,
+    r_obj: vein.abi.RootIdx,
+    r_hdrs: vein.abi.RootIdx,
+    r_tmp: vein.abi.RootIdx,
+    req_id: u64,
+    parsed: ParsedHttpRequestData,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(obj_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_obj, vein.abi.Val.from_obj(obj_id))
+
+    let .Some(hdrs_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+        return .None
+    }
+    root_set(ctx, r_hdrs, vein.abi.Val.from_obj(hdrs_id))
+
+    for i in 0u64..parsed.headers.len() {
+        if !io_ext_set_prop_str(mut ctx, r_hdrs, parsed.headers[i].0, parsed.headers[i].1) {
+            return .None
+        }
+    }
+
+    if !io_ext_set_prop_prim(mut ctx, r_obj, "reqId", vein.abi.box_f64(req_id.to_f64())) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "method", parsed.method) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "path", parsed.path) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "query", parsed.query) { return .None }
+    if !io_ext_set_prop_str(mut ctx, r_obj, "target", parsed.target) { return .None }
+    if !io_ext_set_prop_val(mut ctx, r_obj, "headers", r_hdrs) { return .None }
+
+    let .Some(body_sid) = alloc_usv_string(mut ctx, parsed.body.view_of()) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_sid))
+    if !io_ext_set_prop_val(mut ctx, r_obj, "body", r_tmp) { return .None }
+
+    let .Some(body_vid) = io_ext_alloc_u8_view(mut ctx, parsed.body.view_of()) else {
+        return .None
+    }
+    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_vid))
+    if !io_ext_set_prop_val(mut ctx, r_obj, "bodyBytes", r_tmp) { return .None }
+
+    root_get(ctx, r_obj).as_obj()
+}
+
 /// Accepts one inbound HTTP/1.1 request without calling back into JS (`MayGC`, `T1`), returning a rooted
 /// `SHAPE_DYN_OBJECT` `{ reqId, method, path, query, target, headers, body, bodyBytes }`, or `.None` on timeout.
 pub fn http_server_accept_request_rooted(
@@ -997,6 +1069,14 @@ pub fn http_server_accept_request_rooted(
         set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
         return .None
     }
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+        return .None
+    }
+    defer frame_leave(mut ctx, base)
+    let r_obj = vein.abi.RootIdx { raw: base }
+    let r_hdrs = vein.abi.RootIdx { raw: base + 1 }
+    let r_tmp = vein.abi.RootIdx { raw: base + 2 }
+
     let .Some(srv) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
         io_ext_set_js_error(mut ctx, "HttpError: invalid server handle")
         return .None
@@ -1036,69 +1116,40 @@ pub fn http_server_accept_request_rooted(
         return .None
     }
 
-    let conn_hot = match std.hot.try_box_new<ManagedHttpConn>(move ManagedHttpConn { fd: move conn_fd }) {
-        .Ok(h) => h,
-        .Err(rejected) => {
-            close_managed_conn(move rejected)
-            if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
-                close_managed_server(move orphan)
-            }
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return .None
-        }
-    }
     let req_id = srv.next_req_id
     srv.next_req_id += 1
-    srv.conns.insert(req_id, conn_hot)
     if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv) is .Some(orphan) {
+        std.sys.Net.close_quiet(move conn_fd)
         close_managed_server(move orphan)
         return .None
     }
 
-    let .Some((base, _)) = frame_enter(mut ctx, 3) else {
+    let obj_opt = materialize_http_request_obj(mut ctx, r_obj, r_hdrs, r_tmp, req_id, parsed)
+    let .Some(final_obj) = obj_opt else {
+        std.sys.Net.close_quiet(move conn_fd)
         return .None
     }
-    defer frame_leave(mut ctx, base)
-    let r_obj = vein.abi.RootIdx { raw: base }
-    let r_hdrs = vein.abi.RootIdx { raw: base + 1 }
-    let r_tmp = vein.abi.RootIdx { raw: base + 2 }
 
-    let .Some(obj_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
-        return .None
-    }
-    root_set(ctx, r_obj, vein.abi.Val.from_obj(obj_id))
-
-    let .Some(hdrs_id) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
-        return .None
-    }
-    root_set(ctx, r_hdrs, vein.abi.Val.from_obj(hdrs_id))
-
-    for i in 0u64..parsed.headers.len() {
-        if !io_ext_set_prop_str(mut ctx, r_hdrs, parsed.headers[i].0, parsed.headers[i].1) {
+    let conn_hot = match std.hot.try_box_new<ManagedHttpConn>(move ManagedHttpConn { fd: move conn_fd }) {
+        .Ok(h) => h,
+        .Err(rejected) => {
+            close_managed_conn(move rejected)
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
             return .None
         }
     }
-
-    if !io_ext_set_prop_prim(mut ctx, r_obj, "reqId", vein.abi.box_f64(req_id.to_f64())) { return .None }
-    if !io_ext_set_prop_str(mut ctx, r_obj, "method", parsed.method) { return .None }
-    if !io_ext_set_prop_str(mut ctx, r_obj, "path", parsed.path) { return .None }
-    if !io_ext_set_prop_str(mut ctx, r_obj, "query", parsed.query) { return .None }
-    if !io_ext_set_prop_str(mut ctx, r_obj, "target", parsed.target) { return .None }
-    if !io_ext_set_prop_val(mut ctx, r_obj, "headers", r_hdrs) { return .None }
-
-    let .Some(body_sid) = alloc_usv_string(mut ctx, parsed.body.view_of()) else {
+    let .Some(srv2) = std.hot.try_box_take<ManagedHttpServer>(srv_handle) else {
+        if std.hot.try_box_into_inner<ManagedHttpConn>(conn_hot) is .Some(mc) {
+            close_managed_conn(move mc)
+        }
         return .None
     }
-    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_sid))
-    if !io_ext_set_prop_val(mut ctx, r_obj, "body", r_tmp) { return .None }
-
-    let .Some(body_vid) = io_ext_alloc_u8_view(mut ctx, parsed.body.view_of()) else {
+    srv2.conns.insert(req_id, conn_hot)
+    if std.hot.try_box_put<ManagedHttpServer>(srv_handle, move srv2) is .Some(orphan) {
+        close_managed_server(move orphan)
         return .None
     }
-    root_set(ctx, r_tmp, vein.abi.Val.from_obj(body_vid))
-    if !io_ext_set_prop_val(mut ctx, r_obj, "bodyBytes", r_tmp) { return .None }
-
-    root_get(ctx, r_obj).as_obj()
+    .Some(final_obj)
 }
 
 priv fn write_all_nonblocking(fd: std.os.Fd, tx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } {
