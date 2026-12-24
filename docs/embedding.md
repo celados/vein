@@ -22,7 +22,7 @@ vein build --staticlib -v frame.ts -o libframe.a
 - Passing `-v` prints `vein: link the host with <archive> followed by <flags>` to `stderr`. Build scripts (`build.rs`, `CMakeLists.txt`, `Makefile`) should read link flags from that line instead of hardcoding platform libraries.
 - Before replacing any existing output file, `vein build --staticlib` compiles and links a strict `clang -std=c11 -Wall -Wextra -Werror` probe referencing every exported symbol. If the probe fails, prior build outputs remain untouched.
 - Vein refuses to overwrite an existing `.h` file unless it carries Vein's generated header marker.
-- When running outside the Vein repository, set `VEIN_WORKSPACE=/path/to/vein`.
+- An installed `vein`, or one built in a checkout (`target/vein`, also through a symlink), finds its runtime from any directory. See [Runtime lookup](verification.md#runtime-lookup) to override it.
 
 Complete runnable C11 and Rust hosts live in [`examples/embed/`](../examples/embed/):
 

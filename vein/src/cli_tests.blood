@@ -1,0 +1,350 @@
+namespace vein.verify
+
+priv fn cli_check(cond: bool, msg: str) needs { std.sys.Stdio } {
+    if !cond {
+        std.sys.Stdio.eprintln("FAIL: $msg")
+        assert false
+    }
+}
+
+priv fn cli_words(line: str) -> Vec<str> {
+    line.split(" ").filter { w => w.len() > 0 }
+}
+
+priv fn cli_parse(line: str) -> Result<vein.emit.VeinCli, cli.Usage> {
+    try { .Ok(cli.parse_versioned<vein.emit.VeinCli>("vein", vein.emit.version_line(), cli_words(line))?) } catch { u => .Err(u) }
+}
+
+priv fn cli_expect(line: str, want: vein.emit.VeinCli) needs { std.sys.Stdio } {
+    match cli_parse(line) {
+        .Ok(got) => cli_check(got == want, "`vein $line` parsed as ${std.text.show(got)}, want ${std.text.show(want)}"),
+        .Err(u) => cli_check(false, "`vein $line` was refused: ${cli.show(move u)}"),
+    }
+}
+
+priv fn cli_expect_exit(line: str, code: u8, fragments: Vec<str>) needs { std.sys.Stdio } {
+    match cli_parse(line) {
+        .Ok(got) => cli_check(false, "`vein $line` must stop at parsing with code $code, got ${std.text.show(got)}"),
+        .Err(u) => {
+            let got_code = u.code
+            let text = cli.show(move u)
+            cli_check(got_code == code, "`vein $line` must exit $code, got $got_code: $text")
+            for part in fragments {
+                cli_check(text.contains(part), "`vein $line` must mention `$part`, got: $text")
+            }
+        }
+    }
+}
+
+priv fn cli_default_build() -> vein.emit.BuildArgs {
+    vein.emit.BuildArgs {
+        entry: "app.ts",
+        out: "a.out",
+        cache_dir: ".vein-cache",
+        rt_lib: .None,
+        staticlib: false,
+        l2: false,
+        gc_stress: false,
+        no_strip: false,
+        verbose: false,
+    }
+}
+
+priv fn cli_default_run() -> vein.emit.RunArgs {
+    vein.emit.RunArgs {
+        entry: "app.ts",
+        vm: false,
+        aot: false,
+        gc_stress: false,
+        l2: false,
+        cache_dir: ".vein-cache",
+        rt_lib: .None,
+        args: [],
+    }
+}
+
+test "cli_build_parses_defaults_and_every_option" {
+    provide { std.sys.Host } {
+        cli_expect("build app.ts", .Build { args: cli_default_build() })
+        cli_expect(
+            "build -o out/app --cache-dir cache --rt-lib rt.a --l2 --gc-stress --no-strip app.ts",
+            .Build { args: vein.emit.BuildArgs { out: "out/app", cache_dir: "cache", rt_lib: .Some("rt.a"), l2: true, gc_stress: true, no_strip: true, ..cli_default_build() } },
+        )
+        cli_expect("build app.ts --out app", .Build { args: vein.emit.BuildArgs { out: "app", ..cli_default_build() } })
+        cli_expect(
+            "build --staticlib -v app.ts -o libapp.a",
+            .Build { args: vein.emit.BuildArgs { out: "libapp.a", staticlib: true, verbose: true, ..cli_default_build() } },
+        )
+        cli_expect("build app.ts --verbose", .Build { args: vein.emit.BuildArgs { verbose: true, ..cli_default_build() } })
+        cli_expect_exit("build", 2, ["<ENTRY>"])
+    }
+}
+
+test "cli_build_staticlib_refuses_executable_only_options" {
+    provide { std.sys.Host } {
+        for flag in ["--l2", "--gc-stress", "--no-strip"] {
+            cli_expect_exit("build --staticlib $flag app.ts", 2, ["--staticlib", flag.clone(), "cannot be used with"])
+            cli_expect_exit("build $flag app.ts --staticlib", 2, ["--staticlib", flag.clone(), "cannot be used with"])
+        }
+    }
+}
+
+test "cli_run_parses_modes_and_passes_program_arguments_through" {
+    provide { std.sys.Host } {
+        cli_expect("run app.ts", .Run { args: cli_default_run() })
+        cli_expect(
+            "run app.ts --gc-stress -- -a --b",
+            .Run { args: vein.emit.RunArgs { gc_stress: true, args: ["-a", "--b"], ..cli_default_run() } },
+        )
+        cli_expect(
+            "run --vm app.ts -- arg1 arg2",
+            .Run { args: vein.emit.RunArgs { vm: true, args: ["arg1", "arg2"], ..cli_default_run() } },
+        )
+        cli_expect(
+            "run app.ts -- --vm --aot --help -V --",
+            .Run { args: vein.emit.RunArgs { args: ["--vm", "--aot", "--help", "-V", "--"], ..cli_default_run() } },
+        )
+        cli_expect(
+            "run app.ts first --l2",
+            .Run { args: vein.emit.RunArgs { args: ["first", "--l2"], ..cli_default_run() } },
+        )
+        cli_expect(
+            "run --aot --l2 --cache-dir cache --rt-lib rt.a app.ts",
+            .Run { args: vein.emit.RunArgs { aot: true, l2: true, cache_dir: "cache", rt_lib: .Some("rt.a"), ..cli_default_run() } },
+        )
+        cli_expect_exit("run --vm --aot app.ts", 2, ["--vm", "--aot", "cannot be used with"])
+        cli_expect_exit("run --aot --vm app.ts", 2, ["--vm", "--aot", "cannot be used with"])
+        cli_expect_exit("run app.ts --unknown", 2, ["--unknown"])
+        cli_expect_exit("run", 2, ["<ENTRY>"])
+    }
+}
+
+test "cli_check_repro_doctor_and_completions_parse" {
+    provide { std.sys.Host } {
+        cli_expect("check app.ts", .Check { args: vein.emit.CheckArgs { entry: "app.ts" } })
+        cli_expect_exit("check", 2, ["<ENTRY>"])
+        cli_expect_exit("check a.ts b.ts", 2, ["b.ts"])
+        cli_expect("repro app.ts -o out", .Repro { args: vein.emit.ReproArgs { entry: "app.ts", out: "out", rt_lib: .None } })
+        cli_expect("repro --rt-lib rt.a --out out app.ts", .Repro { args: vein.emit.ReproArgs { entry: "app.ts", out: "out", rt_lib: .Some("rt.a") } })
+        cli_expect_exit("repro app.ts", 2, ["--out <OUT_DIR>"])
+        cli_expect("doctor", .Doctor { args: vein.emit.DoctorArgs { rt_lib: .None, cache_dir: .None } })
+        cli_expect("doctor --rt-lib rt.a --cache-dir cache", .Doctor { args: vein.emit.DoctorArgs { rt_lib: .Some("rt.a"), cache_dir: .Some("cache") } })
+        cli_expect("completions bash", .Completions { args: vein.emit.CompletionsArgs { shell: .Bash } })
+        cli_expect("completions zsh", .Completions { args: vein.emit.CompletionsArgs { shell: .Zsh } })
+        cli_expect("completions fish", .Completions { args: vein.emit.CompletionsArgs { shell: .Fish } })
+        cli_expect_exit("completions tcsh", 2, ["tcsh", "bash", "zsh", "fish"])
+    }
+}
+
+test "cli_help_covers_the_root_and_every_subcommand" {
+    provide { std.sys.Host } {
+        for flag in ["-h", "--help"] {
+            cli_expect_exit(flag, 0, ["Usage: vein", "build", "check", "run", "repro", "doctor", "completions", "--version"])
+            cli_expect_exit("build $flag", 0, ["Usage: vein build", "<ENTRY>", "-o, --out", "a.out", "--cache-dir", ".vein-cache", "--rt-lib", "--staticlib", "--l2", "--gc-stress", "--no-strip", "-v, --verbose"])
+            cli_expect_exit("check $flag", 0, ["Usage: vein check", "<ENTRY>"])
+            cli_expect_exit("run $flag", 0, ["Usage: vein run", "<ENTRY>", "[ARGS]...", "--vm", "--aot", "--gc-stress", "--l2", "--cache-dir", "--rt-lib"])
+            cli_expect_exit("repro $flag", 0, ["Usage: vein repro", "<ENTRY>", "-o, --out <OUT_DIR>", "--rt-lib"])
+            cli_expect_exit("doctor $flag", 0, ["Usage: vein doctor", "--rt-lib", "--cache-dir"])
+            cli_expect_exit("completions $flag", 0, ["Usage: vein completions", "bash", "zsh", "fish"])
+        }
+    }
+}
+
+test "cli_version_is_the_package_semver_without_build_labels" {
+    provide { std.sys.Host } {
+        for flag in ["-V", "--version"] {
+            match cli_parse(flag) {
+                .Ok(got) => cli_check(false, "`vein $flag` must stop at parsing, got ${std.text.show(got)}"),
+                .Err(u) => {
+                    let code = u.code
+                    let text = cli.show(move u)
+                    cli_check(code == 0, "`vein $flag` must exit 0, got $code")
+                    cli_check(text.trim() == "vein 0.1.0", "`vein $flag` must print `vein 0.1.0`, got `$text`")
+                }
+            }
+        }
+        let manifest = std.sys.Fs.read_text("vein/package.blood")?
+        cli_check(manifest.contains("version: \"${vein.emit.VEIN_VERSION}\""), "VEIN_VERSION must equal the version in vein/package.blood")
+    }
+}
+
+test "cli_refuses_unknown_commands_flags_and_missing_command_with_code_2" {
+    provide { std.sys.Host } {
+        cli_expect_exit("", 2, ["Usage: vein"])
+        cli_expect_exit("--unknown-flag", 2, ["--unknown-flag"])
+        cli_expect_exit("biuld app.ts", 2, ["biuld", "build"])
+        cli_expect_exit("build app.ts --unknown-flag", 2, ["--unknown-flag"])
+        cli_expect_exit("build app.ts extra.ts", 2, ["extra.ts"])
+        cli_expect_exit("build app.ts -o", 2, ["--out"])
+        cli_expect_exit("doctor extra", 2, ["extra"])
+    }
+}
+
+priv fn cli_touch(path: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, "x")?
+}
+
+priv fn cli_expect_rt(label: str, got: Result<vein.emit.RtSource, str>, want: vein.emit.RtSource) needs { std.sys.Stdio } {
+    match got {
+        .Ok(src) => cli_check(src == want, "$label: got ${std.text.show(src)}, want ${std.text.show(want)}"),
+        .Err(e) => cli_check(false, "$label: got error $e"),
+    }
+}
+
+priv fn cli_expect_rt_err(label: str, got: Result<vein.emit.RtSource, str>, fragments: Vec<str>) needs { std.sys.Stdio } {
+    match got {
+        .Ok(src) => cli_check(false, "$label: must fail, got ${std.text.show(src)}"),
+        .Err(e) => {
+            for part in fragments {
+                cli_check(e.contains(part), "$label: error must mention `$part`, got: $e")
+            }
+        }
+    }
+}
+
+test "cli_rt_source_priority_falls_through_all_five_levels_for_every_tier" {
+    provide { std.sys.Host } {
+        let tiers: Vec<(vein.emit.RtTier, str)> = [(.Core, "libvein_rt.a"), (.Regex, "libvein_regex.a"), (.Io, "libvein_io.a")]
+        for (tier, lib_name) in tiers {
+            let tmp = std.r#test.TempDir.with_prefix("vein_cli_rt_")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = std.path.resolve(tmp.path())?
+            let explicit_lib = std.path.join(root, "custom/any-name.a")
+            let env_ws = std.path.join(root, "env_ws")
+            let env_var: Option<str> = .Some(env_ws.clone())
+            let prefix = std.path.join(root, "prefix")
+            let cwd = std.path.join(root, "cwd")
+            let exe: Option<str> = .Some(std.path.join(prefix, "bin/vein"))
+            let prebuilt = std.path.join(prefix, "lib/$lib_name")
+            cli_touch(explicit_lib)?
+            cli_touch(std.path.join(env_ws, "rt/package.blood"))?
+            cli_touch(prebuilt)?
+            cli_touch(std.path.join(cwd, "rt/package.blood"))?
+            cli_touch(std.path.join(prefix, "rt/package.blood"))?
+
+            cli_expect_rt(
+                "$lib_name: --rt-lib wins over everything",
+                vein.emit.resolve_rt_source_with(explicit_lib, env_var, exe, cwd, tier),
+                .Prebuilt { lib_path: explicit_lib.clone() },
+            )
+            cli_expect_rt(
+                "$lib_name: VEIN_WORKSPACE wins over the installed archive",
+                vein.emit.resolve_rt_source_with("", env_var, exe, cwd, tier),
+                .Workspace { workspace_dir: env_ws.clone() },
+            )
+            cli_expect_rt(
+                "$lib_name: the installed archive wins over checkouts, and an empty VEIN_WORKSPACE counts as unset",
+                vein.emit.resolve_rt_source_with("", .Some(""), exe, cwd, tier),
+                .Prebuilt { lib_path: prebuilt.clone() },
+            )
+            std.sys.Fs.remove(prebuilt)?
+            cli_expect_rt(
+                "$lib_name: the current checkout wins over the executable's checkout",
+                vein.emit.resolve_rt_source_with("", .None, exe, cwd, tier),
+                .Workspace { workspace_dir: cwd.clone() },
+            )
+            std.sys.Fs.remove(std.path.join(cwd, "rt/package.blood"))?
+            cli_expect_rt(
+                "$lib_name: the executable's checkout is the last resort",
+                vein.emit.resolve_rt_source_with("", .None, exe, cwd, tier),
+                .Workspace { workspace_dir: prefix.clone() },
+            )
+            std.sys.Fs.remove(std.path.join(prefix, "rt/package.blood"))?
+            cli_expect_rt_err(
+                "$lib_name: nothing left",
+                vein.emit.resolve_rt_source_with("", .None, exe, cwd, tier),
+                [prebuilt, std.path.join(cwd, "rt/package.blood"), std.path.join(prefix, "rt/package.blood"), "install.sh", "--rt-lib", "VEIN_WORKSPACE"],
+            )
+            cli_expect_rt_err(
+                "$lib_name: nothing left and the executable path is unknown",
+                vein.emit.resolve_rt_source_with("", .None, .None, cwd, tier),
+                [std.path.join(cwd, "rt/package.blood")],
+            )
+        }
+    }
+}
+
+test "cli_rt_source_explicit_choices_fail_instead_of_falling_through" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_cli_rt_missing_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let exe: Option<str> = .Some(std.path.join(root, "bin/vein"))
+        cli_touch(std.path.join(root, "lib/libvein_rt.a"))?
+        cli_touch(std.path.join(root, "rt/package.blood"))?
+        let missing = std.path.join(root, "missing")
+        let missing_ws: Option<str> = .Some(missing.clone())
+        cli_expect_rt_err(
+            "missing --rt-lib",
+            vein.emit.resolve_rt_source_with(missing, .None, exe, root, .Core),
+            ["--rt-lib", missing.clone()],
+        )
+        cli_expect_rt_err(
+            "directory as --rt-lib",
+            vein.emit.resolve_rt_source_with(root, .None, exe, root, .Core),
+            ["--rt-lib", root.clone()],
+        )
+        cli_expect_rt_err(
+            "VEIN_WORKSPACE without a checkout",
+            vein.emit.resolve_rt_source_with("", missing_ws, exe, root, .Core),
+            ["VEIN_WORKSPACE", missing, "rt/package.blood"],
+        )
+    }
+}
+
+test "cli_rt_source_uses_only_the_archive_of_the_requested_tier" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_cli_rt_tier_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let exe = std.path.join(root, "bin/vein")
+        cli_touch(std.path.join(root, "lib/libvein_rt.a"))?
+        cli_expect_rt_err(
+            "a Tier 0 archive must not stand in for Tier 2",
+            vein.emit.resolve_rt_source_with("", .None, .Some(exe), std.path.join(root, "cwd"), .Io),
+            ["libvein_io.a"],
+        )
+    }
+}
+
+test "cli_executable_path_follows_symlinks_and_searches_path_in_order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_cli_exe_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.resolve(tmp.path())?
+        let shell_made = std.sys.Process.run_status(std.sys.Command {
+            program: "sh",
+            args: ["-c", "mkdir -p repo/target repo/rt links shadow/vein plain && touch repo/rt/package.blood repo/target/vein plain/vein && chmod 755 repo/target/vein && chmod 644 plain/vein && ln -s ../repo/target/vein links/hop && ln -s hop links/vein"],
+            cwd: root.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        })?
+        cli_check(shell_made.status is .Code { code: 0 }, "fixture setup failed: ${shell_made.stderr}")
+        let real = std.path.join(root, "repo/target/vein")
+        let links = std.path.join(root, "links")
+        let shadow = std.path.join(root, "shadow")
+        let plain = std.path.join(root, "plain")
+
+        let by_path = vein.emit.resolve_program_from_arg0(std.path.join(links, "vein"), "")
+        cli_check(by_path == .Some(real.clone()), "an argv[0] with a slash must resolve through both symlinks, got ${std.text.show(by_path)}")
+        let by_name = vein.emit.resolve_program_from_arg0("vein", "$shadow:$plain:$links")
+        cli_check(by_name == .Some(real.clone()), "a bare argv[0] must skip the directory and the non-executable file named vein, got ${std.text.show(by_name)}")
+        cli_check(vein.emit.resolve_program_from_arg0("vein", "$shadow:$plain") == .None, "a PATH without a runnable vein must give none")
+        cli_check(vein.emit.resolve_program_from_arg0(std.path.join(root, "gone/vein"), links) == .None, "a missing explicit path must not fall back to PATH")
+        cli_check(vein.emit.resolve_program_from_arg0("", links) == .None, "an empty argv[0] must give none")
+
+        cli_expect_rt(
+            "a symlinked development binary finds its own checkout from another directory",
+            vein.emit.resolve_rt_source_with("", .None, by_path, std.path.join(root, "elsewhere"), .Core),
+            .Workspace { workspace_dir: std.path.join(root, "repo") },
+        )
+        cli_touch(std.path.join(root, "repo/lib/libvein_rt.a"))?
+        cli_expect_rt(
+            "a symlinked installed binary finds the archive of its own prefix",
+            vein.emit.resolve_rt_source_with("", .None, by_name, std.path.join(root, "elsewhere"), .Core),
+            .Prebuilt { lib_path: std.path.join(root, "repo/lib/libvein_rt.a") },
+        )
+    }
+}

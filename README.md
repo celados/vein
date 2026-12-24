@@ -59,6 +59,15 @@ By sealing built-in prototypes after module startup and forbidding `eval` / `wit
 
 ---
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/celados/vein/main/install.sh | sh
+vein --version && vein doctor
+```
+
+This puts `vein` and its prebuilt runtime archives in `~/.vein` and links `~/.local/bin/vein`. It needs `clang` to link programs, and no Blood toolchain. Pick a release or another location with `--version`, `--dir` and `--bin-dir` (`install.sh --help`); `vein --help` and `vein <command> --help` list every option.
+
 ## 30-Second Quickstarts
 
 ### 1. Compile TypeScript to a Standalone Native Executable

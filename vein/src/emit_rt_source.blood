@@ -1,0 +1,182 @@
+namespace vein.emit
+
+/// Where the runtime static archive of a build comes from: a ready-made archive that is linked as
+/// is, or a source checkout whose archive is compiled (and cached) with the `blood` toolchain.
+@derive(Eq, Show)
+pub enum RtSource {
+    Prebuilt { pub lib_path: str }
+    Workspace { pub workspace_dir: str }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn is_rt_checkout(dir: str) -> bool needs { std.sys.Fs } {
+    is_regular_file(std.path.join(dir, "rt/package.blood"))
+}
+
+priv fn resolve_program_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let real = std.path.resolve(path)?
+        let st = std.sys.Fs.stat(real)?
+        // `mode` is 0 on layers that do not track permission bits.
+        let runnable = st.mode == 0u16 || (st.mode & 0o111u16) != 0u16
+        if st.kind == std.sys.FileKind.File && runnable { .Some(real) } else { .None }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Resolves the real path (symbolic links followed) of the program a shell started as `arg0`: a
+/// name with a `/` is a path, and a bare name is searched in the `:`-separated `path_var`.
+pub fn resolve_program_from_arg0(arg0: str, path_var: str) -> Option<str> needs { std.sys.Fs } {
+    if arg0.len() == 0 {
+        return .None
+    }
+    if arg0.contains("/") {
+        return resolve_program_file(arg0)
+    }
+    for entry in path_var.split(":") {
+        let dir: str = if entry.len() == 0 { "." } else { entry.clone() }
+        if resolve_program_file(std.path.join(dir, arg0)) is .Some(real) {
+            return .Some(real)
+        }
+    }
+    .None
+}
+
+/// The real path of the running `vein` binary, or `.None` when the platform does not reveal it.
+pub fn resolve_executable_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.os.linux() && resolve_program_file("/proc/self/exe") is .Some(real) {
+        return .Some(real)
+    }
+    let .Some(raw) = std.sys.Env.arg0_bytes() else { return .None }
+    let arg0 = try { raw.to_str()? } catch { std.Malformed { .. } => return .None }
+    resolve_program_from_arg0(arg0, std.sys.Env.var("PATH") ?? "")
+}
+
+/// The install prefix or checkout root of `exe_path`: the parent of the directory that holds it.
+priv fn exe_prefix_dir(exe_path: str) -> Option<str> {
+    try { .Some(std.path.parent(std.path.parent(exe_path)?)?) } catch { NotFound => .None }
+}
+
+/// Picks the runtime for `tier`. The first hit wins:
+/// 1. `explicit_rt` (`--rt-lib`), which must exist;
+/// 2. `vein_workspace` (`VEIN_WORKSPACE`), which must be a source checkout;
+/// 3. the archive installed next to the executable, `<exe_dir>/../lib/lib<pkg>.a`;
+/// 4. a source checkout at `cwd_dir`;
+/// 5. the source checkout the executable was built in, `<exe_dir>/..`.
+pub fn resolve_rt_source_with(
+    explicit_rt: str,
+    vein_workspace: Option<str>,
+    exe_path: Option<str>,
+    cwd_dir: str,
+    tier: RtTier,
+) -> Result<RtSource, str> needs { std.sys.Fs } {
+    if explicit_rt.len() > 0 {
+        if is_regular_file(explicit_rt) {
+            return .Ok(.Prebuilt { lib_path: explicit_rt.clone() })
+        }
+        return .Err("--rt-lib $explicit_rt is not a file")
+    }
+    if vein_workspace is .Some(ws) && ws.len() > 0 {
+        if is_rt_checkout(ws) {
+            return .Ok(.Workspace { workspace_dir: ws.clone() })
+        }
+        return .Err("VEIN_WORKSPACE=$ws is not a Vein source checkout (no ${std.path.join(ws, "rt/package.blood")})")
+    }
+    let checked: Vec<str> = []
+    let exe_prefix: Option<str> = if exe_path is .Some(exe) { exe_prefix_dir(exe) } else { .None }
+    if exe_prefix is .Some(prefix) {
+        let lib_path = std.path.join(prefix, "lib/lib${rt_tier_pkg_name(tier)}.a")
+        if is_regular_file(lib_path) {
+            return .Ok(.Prebuilt { lib_path })
+        }
+        checked.push(lib_path)
+    }
+    if is_rt_checkout(cwd_dir) {
+        return .Ok(.Workspace { workspace_dir: cwd_dir.clone() })
+    }
+    checked.push(std.path.join(cwd_dir, "rt/package.blood"))
+    if exe_prefix is .Some(prefix) {
+        if is_rt_checkout(prefix) {
+            return .Ok(.Workspace { workspace_dir: prefix.clone() })
+        }
+        checked.push(std.path.join(prefix, "rt/package.blood"))
+    }
+    .Err("no Vein runtime found (looked for ${std.text.join(checked, ", ")}); reinstall with install.sh, pass --rt-lib <lib${rt_tier_pkg_name(tier)}.a>, or set VEIN_WORKSPACE to a Vein source checkout")
+}
+
+/// Picks the runtime for `tier` from this process's environment, executable and working directory.
+pub fn resolve_rt_source(explicit_rt: str, tier: RtTier) -> Result<RtSource, str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_rt_source_with(explicit_rt, std.sys.Env.var("VEIN_WORKSPACE"), resolve_executable_path(), ".", tier)
+}
+
+/// Returns the archive to link for `tier`. A prebuilt archive is used in place without a `blood`
+/// toolchain; a source checkout is compiled once per source hash into `<cache_dir>/rt`.
+pub fn ensure_rt_staticlib(
+    cache_dir: str,
+    explicit_rt: str,
+    tier: RtTier,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match resolve_rt_source(explicit_rt, tier) {
+        .Ok(.Prebuilt { lib_path }) => .Ok(lib_path),
+        .Ok(.Workspace { workspace_dir }) => build_cached_rt_staticlib(workspace_dir, cache_dir, tier),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn build_cached_rt_staticlib(
+    ws: str,
+    cache_dir: str,
+    tier: RtTier,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let src_hash = match rt_sources_blake3_hex_for_tier(ws, tier) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+    let pkg_name = rt_tier_pkg_name(tier)
+    let rt_dir = std.path.join(cache_dir, "rt")
+    try {
+        std.sys.Fs.make_dir_all(rt_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create runtime cache dir $rt_dir")
+    }
+    let cached_lib = std.path.join(rt_dir, "lib$pkg_name-$src_hash.a")
+    let lib_exists = try { std.sys.Fs.exists(cached_lib)? } catch { std.sys.IoError { .. } => false }
+    if lib_exists {
+        return .Ok(cached_lib)
+    }
+    let tmp_rt_dir = std.path.join(rt_dir, "build_${pkg_name}_$src_hash")
+    try {
+        std.sys.Fs.make_dir_all(tmp_rt_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create temp runtime build dir $tmp_rt_dir")
+    }
+    let abs_rt_dir = try {
+        std.path.resolve(tmp_rt_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to resolve runtime build dir $tmp_rt_dir")
+    }
+    match build_runtime_staticlib_for_tier(ws, abs_rt_dir, tier) {
+        .Ok((lib_path, _)) => {
+            let data = try {
+                std.sys.Fs.read(lib_path)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to read built runtime staticlib $lib_path")
+            }
+            try {
+                std.sys.Fs.write(cached_lib, data)?
+            } catch {
+                std.sys.IoError { .. } => return .Err("failed to write hashed runtime staticlib $cached_lib")
+            }
+            .Ok(cached_lib)
+        }
+        .Err(e) => .Err(e),
+    }
+}
