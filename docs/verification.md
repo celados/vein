@@ -1,0 +1,94 @@
+# Vein Verification Guide
+
+Standard build, smoke-check, and four-layer oracle verification workflow for Vein contributors and CI.
+
+## 1. Build & Smoke Check (`vein doctor`)
+
+Build the `vein` compiler CLI (which automatically compiles and caches the Tier 0/1/2 runtime static archives on demand):
+
+```sh
+mkdir -p target
+blood build vein -o target/vein
+./target/vein doctor
+```
+
+Expected result:
+- Exits `0` and prints `vein doctor: ok (stripped PIE = <bytes> bytes, ...)`.
+- `<bytes>` must remain **`< 81,920` (`80 KiB`)** (currently `~68,208 B` on macOS arm64), proving that Tier 1 (`regex_rt`) and Tier 2 (`io_rt`) do not bloat the Tier 0 microkernel binary floor, and that no C++ `libunwind` dependency leaked into the link line.
+
+Build and run the end-to-end sample applications:
+
+```sh
+./target/vein build examples/cli_log_analyzer.ts -o target/cli_log_analyzer
+./target/vein_cli_test || ./target/cli_log_analyzer --tz-offset 28800 --filter 'INFO|ERROR'
+
+./target/vein build examples/http_sqlite_service.ts -o target/http_sqlite_service
+```
+
+---
+
+## 2. Static Checks & Four-Layer Verification Suite
+
+Run type checking, ownership verification, and lint across all 5 Blood workspace packages:
+
+```sh
+blood check abi/ rt/ regex_rt/ io_rt/ vein/
+blood lint abi/ rt/ regex_rt/ io_rt/ vein/
+```
+
+Run the full uncached verification suite (`failed=0 skipped=0 refused=0`):
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test --all-reaching --show-output --timeout 900
+```
+
+### Targeted Suites during Development
+
+```sh
+# End-to-end RegExp, timers, HTTP/1.1, WAL SQLite, time, and zlib
+BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600
+
+# --staticlib C11 & Rust host embedding + packed array / TypedArray / leaf / inlining codegen
+BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embed_ -k m4_ --timeout 600
+
+# Expanded dual-seed abstract heap graph refinement sweep
+blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32
+```
+
+> **Note on GC stress modes**: `VEIN_GC_STRESS=1` and `VEIN_GC_NURSERY=...` control `--staticlib` embedded hosts at runtime. For standalone executables, compile with `vein build --gc-stress <entry.ts>` to move every live heap object on every allocation site.
+
+---
+
+## 3. What the Four Verification Layers Enforce
+
+1. **L0 — Value Domain, ABI Layout, Trap 101 & Stack Headroom**:
+   - `262,144` high-16-bit partitions + `10,000` random bit patterns verifying `BoxF64` NaN-boxing closure.
+   - Three-way `sizeof`/`offsetof` checks across Blood, C, and emitted LLVM struct layouts for all 23 `VmCtx` fields.
+   - `_Exit(101)` fail-closed termination on simulated internal Blood traps prior to consuming return values or reloading roots.
+   - In-frame `catch` root watermark preservation (`[frame_base .. frame_end)`) under moving GC and `64 KiB` stack-moat conversion of unbounded recursion into a catchable JS `RangeError`.
+2. **L1 — Independent Heap Graph Refinement & Mutation-Calibrated GC Oracles**:
+   - Zero-shared-code `AbstractGraphModel` checked step-by-step against both Semispace `StressMoveAll` and production GenImmix (`Nursery` + `32 KiB` `Immix` blocks + `512 B` card table + `los_dirty_set` + `SlabTable` strong `TypedArray` subview edges + per-request I/O pinning).
+   - `ReachTracker` witnesses and `verify.assert_all_break` mutation calibration ensuring every injected write-barrier, card-crossing, resize, and multi-minor promotion bug is caught with its expected failure identity, plus a 10,000-step native `clang -O2` frame stress test.
+3. **L2 — Four-Way Isolated-Realm Differential Testing (`2,000+` Programs)**:
+   - Compiles user functions with production `inline_hot: true` fast paths and verifies **`Node == MIR VM == AOT Normal == AOT StressMoveAll`** across `2,000` generated programs plus targeted edge suites (`R04–R10`, async `try/catch/finally` suspension, top-level `await` sibling evaluation order, ES2018 named capture groups, timer batch slot safety, and two-level BLAKE3 incremental cache invalidation).
+   - Transcendental math functions (`Math.sin`, `Math.cos`, etc.) call system `libm` in AOT and Blood's float library in MIR VM, so differential assertions allow 1-ULP boundary tolerance on transcendentals.
+4. **L3 & Host Embedding — Real Applications, Throughput Gates & C/Rust Hosts**:
+   - End-to-end verification of `examples/cli_log_analyzer.ts` (`< 1.5 MiB` stripped PIE, exact JSON match with Node) and `examples/http_sqlite_service.ts` (live TCP HTTP/1.1 + malformed-packet resilience + WAL SQLite persistence + `/u` RegExp + gzip).
+   - Five real C11 and Rust host binaries (`examples/embed/`) tested under normal GC and `VEIN_GC_STRESS=1`, covering all 9 `TypedArray` kinds, handle bounds, thread/re-entrancy guards, 1,024-job step budgets, adaptive nursery hysteresis, and pixel-exact `frame.ppm` output.
+   - Structural IR specialization count checks (`sl_pre_` speculative loops and `lf_body` leaf entries) plus standalone compute throughput/RSS gates against Node (run `M2-2` in isolation on an idle machine after touching optimizer passes).
+
+---
+
+## 4. Reproducing Failure Bundles & Cleaning Up
+
+To dump a self-contained 4-layer diagnostic bundle (source, HIR/MIR, emitted LLVM IR, and VM vs AOT observations) for any `.ts` entry:
+
+```sh
+./target/vein repro path/to/case.ts -o /tmp/vein-repro-case
+```
+
+All automated tests use `std.r#test.TempDir` for automatic cleanup. Before committing, remove local build caches so `git status` stays clean:
+
+```sh
+rm -rf target .vein-cache bench/threert_circuit/target
+```

@@ -1,0 +1,133 @@
+# Vein Benchmarks & Compatibility Audit
+
+All benchmarks below compare **bit-exact or character-exact outputs** on the same machine using **interleaved alternating rounds** (rotating engine execution order each round to cancel thermal throttling and OS background noise). No synthetic micro-probes are extrapolated as application numbers; every Known Bottleneck is reported alongside Vein's wins.
+
+---
+
+## 1. Embedded 3D Engine: ThreeRT Circuit (1080p Offscreen WebGPU)
+
+The same [`bench/threert_circuit/circuit.ts`](../bench/threert_circuit/circuit.ts) TypeScript module drives an identical Rust + `wgpu` offscreen host across **JavaScriptCore (with `allow-jit` FTL JIT)**, **Vein (`vein build --staticlib`)**, **`tsn` (`v0.5.3` / `0.6` `--staticlib` ABI, commit `ad12fcb8`)**, and **JavaScriptCore without JIT entitlement** (the default on iOS and sandboxed desktop apps).
+
+Each frame updates a 578-instance hierarchical 3D scene graph, computes 4×4 world/normal matrices, packs `10,460` `f32` values into a `Float32Array`, and submits them across the C ABI in a single zero-copy callback.
+
+- **Hardware**: Idle Apple M6 (macOS, Metal backend), median of 5 interleaved rounds (`5,000` warmup frames + `20,000` measured update frames; `600` GPU-synchronized 1920×1080 offscreen frames).
+- **Numerical & Visual Equivalence**: Across 60 scripted frames (`627,600` `f32` values) and the final 1920×1080 rendered frame:
+  - **Max float difference vs JSC**: **`0`**
+  - **Max pixel channel difference vs JSC**: **`0 / 255`**
+
+### Scene Update & Host Callback Throughput (20,000 Frames)
+
+| Engine | Updates / sec | Mean (`µs`) | p50 (`µs`) | p95 (`µs`) | p99 (`µs`) | Max (`µs`) | Init (`ms`) | Update Peak RSS (`MiB`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **JavaScriptCore (FTL JIT)** | 68,259 | 14.7 | 14.7 | 15.1 | 15.3 | 37.0 | 4.6 | 28.1 |
+| **Vein (`--staticlib`, Pure AOT)** | **62,629** | **16.0** | **16.0** | **16.2** | **16.3** | **36.3** | **0.9** | **8.8** |
+| `tsn` (`--staticlib`, AOT) | 16,693 | 59.9 | 59.8 | 60.8 | 64.9 | 87.7 | 0.6 | 10.2 |
+| JavaScriptCore (No JIT entitlement) | 2,845 | 351.5 | 351.5 | 359.0 | 370.1 | 439.0 | 2.6 | 12.3 |
+
+### 1080p Offscreen GPU Rendering (600 Frames, Waiting for GPU Completion)
+
+| Engine | Mean FPS | p50 FPS | p99 Tail FPS | Mean (`ms`) | Peak RSS (`MiB`) | Static Archive (`KiB`) | Stripped Host (`KiB`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Native Replay Baseline (`wgpu` only) | 2,110 | 2,115 | 1,882 | 0.474 | 23.8 | — | 3,559 |
+| JavaScriptCore (FTL JIT) | 2,116 | 2,123 | 1,835 | 0.473 | 34.1 | system framework | 3,590 |
+| **Vein (`--staticlib`)** | **2,074** | **2,082** | **1,674** | **0.482** | **21.1** | **2,962** | **4,905** |
+| `tsn` (`--staticlib`) | 1,956 | 1,966 | 1,655 | 0.511 | 22.3 | 3,944 | 4,709 |
+| JavaScriptCore (No JIT entitlement) | 1,260 | 1,263 | 1,169 | 0.794 | 24.2 | system framework | 3,590 |
+
+### What Moved the Needle (Optimization Ablation on Apple M1 Pro)
+
+- **Per-frame update (`707 µs -> 63 µs -> 31.9 µs` on M1 Pro; `32.0 µs -> 16.0 µs` on idle M6)**:
+  1. Inline Realm hot loads, speculative straight-line SSA regions, local register compaction, and shared field-offset tables brought per-frame update from `707 µs` down to `61.9 µs`.
+  2. `ARRAY_SHAPE_PACKED_F64` (`shape_id = 2`) + static `TypedArray` view inference + loop-invariant view hoisting (`LICM`): `61.9 µs -> 44.2 µs`.
+  3. Subclass bitset membership checks + merged same-base affine bounds checks: `44.2 µs -> 43.2 µs`.
+  4. Frameless SSA leaf entries (shrinking `Mat4.multiplyMatrices` from ~20,000 lines of assembly to 460 lines) + unboxed `double` stores enabling ARM64 NEON vectorization: `43.2 µs -> 39.0 µs`.
+  5. Direct monomorphic dispatch across side-effecting arguments + single-check `this` class proof: `39.0 µs -> 31.9 µs` on M1 Pro (`16.0 µs` on idle M6—within **9%** of JSC's 4-tier FTL JIT, **3.74× faster** than `tsn`, and **22.0× faster** than JIT-less JSC at **3.2× lower RSS**).
+- **Scene initialization (`32.7 ms -> 1.6 ms` on M1 Pro; `0.9 ms` on M6, `4.4–5.1×` faster than JSC JIT)**:
+  1. Inline instance bump allocation + single-shot array literal allocation + register-arg closure entries: `32.7 ms -> 25.1 ms`.
+  2. Index-based `for..of`, destructuring, and spread on pristine arrays (`IsPristineArray`): `25.1 ms -> 11.6 ms`.
+  3. Single-reservation inline multi-argument `Array.prototype.push`: `11.6 ms -> 5.9 ms`.
+  4. Direct slot writes for sealed class constructor field initializers and `this.field = ...`: `5.9 ms -> 1.6 ms` (`0.9 ms` on M6).
+
+---
+
+## 2. Standalone CLI Cold Start & Binary Size
+
+Measured across **21 interleaved rounds** on Apple M1 Pro (10-core ARM64, 32 GiB RAM; `blood 0.0.19`, `clang 23.1.8`, `Bun 1.4.5`, `Node v26.15.1`):
+
+| Artifact / Runtime | Stripped PIE Size | Cold Start p50 | Cold Start p95 | Delta vs `-O3` C | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Handwritten C `-O3` (`hello`) | 33,464 B (32.7 KB) | 2.39 ms | 2.53 ms | +0.00 ms | 1.33 MB |
+| **Vein AOT (`hello.ts`, Tier 0)** | **68,152 B (66.6 KB)** | **2.61 ms** | **2.99 ms** | **+0.22 ms** | **1.39 MB** |
+| Bun 1.4.5 (`hello.ts`) | runtime binary | 18.27 ms | 19.92 ms | +15.88 ms (`7.0×` slower) | 13.81 MB (`9.9×`) |
+| Node v26.15.1 (`--experimental-strip-types`) | runtime binary | 55.39 ms | 57.00 ms | +53.00 ms (`21.2×` slower) | 68.33 MB (`49.2×`) |
+| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,552,480 B (1.48 MiB)** | — | — | `/u` RegExp + `vein:time` + `vein:zlib` | — |
+| **Vein AOT (`examples/http_sqlite_service.ts`)** | **7,294,160 B (6.96 MiB)** | — | — | HTTP/1.1 + WAL SQLite + RegExp + time + gzip | **1.84 MiB** |
+
+### Live Microservice Physical Memory Breakdown (`vmmap -summary`)
+
+Sampled on a running native `examples/http_sqlite_service` binary after executing 5 WAL SQLite `POST /items` (`INSERT ... RETURNING`) transactions and 1 `GET /report.gz` compressed response:
+
+| Memory Segment | Virtual Reserved | Resident / Dirty Committed | Role |
+|---|---:|---:|---|
+| **1. 4 GiB Pointer-Compressed Cage (`VM_ALLOCATE`)** | 4.0 GiB | **288 KB** | Demand-paged Nursery, Immix Old-Space, and `PROT_READ` static snapshot |
+| **2. Off-Cage `SlabTable` & Native I/O Buffers (`MALLOC_*`)** | 16.8 MiB | **848 KB** | `ArrayBuffer` slabs, `bsqlite` page cache, and HTTP socket buffers |
+| **3. Total Process Peak Physical Footprint** | — | **1,888 KB (1.84 MiB)** | ~30–40× smaller than an equivalent Node (~55–80 MB) or Bun (~20–30 MB) service |
+
+---
+
+## 3. Core Compute Benchmarks
+
+### Apple M6 (11 Interleaved Rounds, Full Process Wall Time vs Node 26.14)
+
+| Benchmark | **Vein AOT (`ms`)** | Node 26 (`ms`) | **Vein Speedup vs Node** |
+|---|---:|---:|---:|
+| `floatloop (4096 × 1500)` | **7.91** | 51.41 | **6.50× faster** |
+| `intloop (20M)` | **99.01** | 454.87 | **4.59× faster** |
+| `sieve (200k × 40)` | **29.23** | 66.60 | **2.28× faster** |
+| `fib (36)` | **57.54** | 106.65 | **1.85× faster** |
+| `quicksort (50k × 15)` | **60.37** | 102.91 | **1.70× faster** |
+| `nbody (500k)` | **43.31** | 64.55 | **1.49× faster** |
+| **Geometric Mean (6 / 6 Wins)** | — | — | **2.62× faster than Node** |
+
+### Apple M1 Pro (7 Interleaved Rounds vs `-O3` C, Bun 1.4.5, and Node 26.15)
+
+| Benchmark | C `-O3` | **Vein AOT** | Bun 1.4.5 | Node 26.15 | **Vein vs Node** | **Vein vs Bun** | **Vein RSS** | Bun RSS | Node RSS | Vein Binary |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fib(36)` | 46.18 ms | **117.18 ms** | 92.18 ms | 199.49 ms | **1.70×** | 0.79× | **1.69 MB** | 19.44 MB | 74.34 MB | 303 KB |
+| `intloop(20M)` | 70.84 ms | **183.74 ms** | 742.18 ms | 752.35 ms | **4.09×** | **4.04×** | **1.69 MB** | 21.25 MB | 75.56 MB | 303 KB |
+| `floatloop(4096×1500)` | 8.77 ms | **23.61 ms** | 29.99 ms | 71.55 ms | **3.03×** | **1.27×** | **2.42 MB** | 23.98 MB | 77.97 MB | 456 KB |
+| `sieve(200k×40)` | 20.97 ms | **56.75 ms** | 48.21 ms | 93.56 ms | **1.65×** | 0.85× | **5.78 MB** | 30.59 MB | 82.06 MB | 456 KB |
+| `nbody(500k)` | 17.14 ms | **82.8–93.8 ms** | 56.70 ms | 94.1–95.0 ms | **1.01–1.14×** | 0.60× | **1.83 MB** | 23.92 MB | 78.69 MB | 507 KB |
+| `quicksort(50k×15)` | 43.15 ms | **104.1–110.3 ms** | 107.94 ms | 150.0–150.8 ms | **1.37–1.44×** | 0.98–1.04× | **2.78 MB** | 23.34 MB | 80.39 MB | 439 KB |
+| **Geomean / Summary** | — | — | — | — | **1.91–2.01×** | **1.16×** | **2.46 MB** | 23.5 MB | 78.1 MB | 405 KB |
+
+> **Engineering note on module top-level loops**: Because ESM top-level bindings preserve live-binding environment semantics, hot numeric loops should live inside functions rather than directly at module top level so local `f64`/`i32` shadow SSA specialization applies.
+
+---
+
+## 4. Ecosystem Workloads & Honest Bottleneck Analysis
+
+Measured across 7 interleaved rounds on Apple M1 Pro:
+
+| Workload | **Vein AOT p50** | Bun 1.4.5 p50 | Node 26 p50 | **Vein RSS** | Root-Cause Diagnosis |
+|---|---:|---:|---:|---:|---|
+| **`sqlite_query`** (2,000 WAL inserts + 200 parameterized aggregate queries) | **19.10 ms** | 31.70 ms | 52.93 ms | **6.16 MB** | **1.66× faster than Bun, 2.77× faster than Node** at 1/8th Node's memory; statically linked pure Blood `pkg/bsqlite` with zero VM cold-start tax. |
+| **`regexp_extract`** (4,000 lines × dual `/u` regexes including `\1` backreference) | 2,374.08 ms | 22.15 ms | 63.27 ms | **11.61 MB** | **Known bottleneck**: backreference `\1` routes to the interpreted pure Blood `PcreMatcher` (no JIT regex compiler like V8 Irregexp / JSC YARR), and each `exec` currently copies input UTF-8 across the C ABI and allocates a fresh JS match array + named-prop metadata. |
+| **`json_roundtrip`** (2,000 objects × 5 `stringify` + `parse` rounds) | 2,910.37 ms | 21.60 ms | 64.27 ms | 30.39 MB | **Known bottleneck**: `JSON.parse` uses native `std.json.Cursor`, but `JSON.stringify` currently runs through `vein:prelude` generic property reflection (`T1` `toJSON`/proxy safety) with small-string concatenations rather than a fast-path `Vec<u8>` writer for plain data objects. |
+
+---
+
+## 5. 28-Package Real-World npm Audit (`T2` Sealed-World Validation)
+
+To test whether `T2` (sealing `Object.prototype`, `Array.prototype`, `String.prototype`, `Function.prototype`, `Promise.prototype`, `RegExp.prototype`, `Error.prototype`, and unmarked `class` layouts) breaks real ecosystem libraries, we audited the exact 28-package npm corpus used by `tsn` against Node v26.15.1:
+
+| Metric | Count | Share |
+|---|---:|---:|
+| Audited real npm packages (all passing on Node v26.15.1) | **28** | 100.0% |
+| **`T2` sealed-world prototype false positives (static source scan + dynamic execution)** | **0 / 28** | **0.0%** |
+| Compile through frontend + MIR + LLVM AOT + `clang` native PIE link | **18 / 28** | **64.3%** |
+| Run end-to-end as native PIE with byte-identical output to Node today (`scule`, `destr`) | **2 / 28** | 7.1% |
+| Compile to native PIE, blocked only by not-yet-wired stdlib globals (`Uint8Array` global ctor, `Map`/`Set`, `Date`, `BigInt`, `decodeURIComponent`, UMD/CJS default interop) | **16 / 28** | 57.1% |
+| Rejected cleanly at compile time (`node:crypto` / `module` host imports: 3; ES2022 `#private` fields or `function*` generators: 7) | **10 / 28** | 35.7% |
+
+**Key takeaway**: **Zero** out of 28 modern npm packages failed due to `T2` sealed built-in prototypes. Unlocking broad pure-compute npm compatibility does not require weakening Vein's closed-world optimization assumptions—only filling linear standard-library globals (`Map`, `Set`, `Date`, `BigInt`, global `Uint8Array`, URI helpers) and ES2022 `#private` / generator syntax.
