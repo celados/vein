@@ -131,3 +131,63 @@ To test whether `T2` (sealing `Object.prototype`, `Array.prototype`, `String.pro
 | Rejected cleanly at compile time (`node:crypto` / `module` host imports: 3; ES2022 `#private` fields or `function*` generators: 7) | **10 / 28** | 35.7% |
 
 **Key takeaway**: **Zero** out of 28 modern npm packages failed due to `T2` sealed built-in prototypes. Unlocking broad pure-compute npm compatibility does not require weakening Vein's closed-world optimization assumptions—only filling linear standard-library globals (`Map`, `Set`, `Date`, `BigInt`, global `Uint8Array`, URI helpers) and ES2022 `#private` / generator syntax.
+
+---
+
+## 6. Reliability, Soak & Tail-Latency Proofs
+
+Every number in this section is printed by a test in the suite and asserted there; the commands are in [`docs/verification.md`](verification.md#targeted-suites-during-development). Measured on an idle Apple M6 (12-core, 24 GiB RAM; `blood 0.0.19`, `clang 22.1.8`, Node v26.14.0).
+
+### Randomized Programs under Real Collections
+
+240 generated TypeScript programs, each running 3–4 randomly composed phases over one shared heap (sealed class hierarchies, packed arrays that later unpack or grow, overlapping `TypedArray` views and `transfer()`, iteration over mixed arrays, nested sync and async `try/catch/finally`), produce identical output on **Node, the MIR VM, and AOT on three heaps**: default GenImmix, a compact GenImmix (32 KiB nursery, 1 MiB old space, freed memory poisoned), and `StressMoveAll`.
+
+| Compact, poisoned heap | All 240 programs | Smallest program |
+|---|---:|---:|
+| Minor GCs | 10,727 | 27 |
+| Major GCs | 1,198 | 2 |
+| Objects promoted into Immix | 389,513 | 568 |
+
+### Fast-Path Hit Rates
+
+Counted by instrumented test builds (`fast_path_counters`). Shipping builds contain no counter code. A dash means the kernel never uses that path.
+
+| Kernel | Speculative loops | Speculative regions | Frameless leaf calls | Unboxed numeric calls |
+|---|---:|---:|---:|---:|
+| `fib` | — | — | — | 100% of 48,315,633 |
+| `intloop` | — | — | — | 100% of 1 |
+| `floatloop` | 100% of 1 | — | — | — |
+| `sieve` | 100% of 80 | — | — | — |
+| `sieve` + unrelated `class Sub extends Base` | 100% of 80 | — | 100% of 1 | — |
+| `nbody` | 100% of 2,500,000 | 100% of 2,500,005 | — | — |
+| `quicksort` | 100% of 667,497 | 100% of 15 | — | — |
+| Scene update: `Mat4.multiplyMatrices` + `Float32Array` packing | — | 100% of 576,000 | 100% of 384,000 | — |
+
+Zero deoptimizations in all eight. Three calibration probes trip one guard a known number of times and require the matching counter to move by exactly that amount, so a counter stuck at zero fails the suite.
+
+### Allocation Soak
+
+| Workload | Allocations | Minor / Major GCs | Result |
+|---|---:|---:|---|
+| Sliding ring with old-to-young links, old space 4× the live set | 1,206,160 | 3,760 / 51 | Marked Immix lines at 25 / 50 / 75 / 100% of the run: 2,113 / 2,119 / 2,102 / 2,096 of 8,192 (**0.99×**, limit 1.05×) |
+| Mixed small, large-object, and leased I/O buffer churn | 316,875 | 12,067 / 478 | **0 leaked slab bytes** in 130 audits; after release, 0 marked lines and the large-object space is one free block again |
+
+### 100,000-Frame Embedded Host Soak
+
+A C11 host drives a 48-node scene graph linked with `vein build --staticlib`. Every frame allocates temporaries, recomputes world matrices, and hands a borrowed `Float32Array` to a host callback. After 5,000 warmup frames that include an allocation burst, 100,000 frames are timed on the wall clock (`CLOCK_MONOTONIC`) and on the thread CPU clock; the host recomputes all 76.8 million output floats independently and requires every bit to match.
+
+| Clock | Mean | p50 | p95 | p99 | p99.9 | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| Wall (1 µs resolution) | 3.61 µs | 2 µs | 3 µs | 3 µs | 923 µs | 2,316 µs |
+| Thread CPU | 3.73 µs | 2.21 µs | 2.29 µs | 2.33 µs | 923 µs | 2,303 µs |
+
+The run contains 158 Minor and 3 Major GCs, which is where p99.9 and the maximum come from. The suite asserts the CPU-time percentiles, because wall time on a busy machine measures the scheduler.
+
+| Measured frames | 20,000 | 40,000 | 60,000 | 80,000 | 100,000 |
+|---|---:|---:|---:|---:|---:|
+| Resident memory (bytes) | 48,381,952 | 48,381,952 | 48,381,952 | 48,381,952 | 48,381,952 |
+| Nursery budget | 1 MiB | 1 MiB | 1 MiB | 1 MiB | 1 MiB |
+
+The warmup burst raises the adaptive nursery budget to 4 MiB; it is back at its 1 MiB floor in every window.
+
+**What the soak found**: when the old space was nearly full, each survivor of a Minor GC rescanned every Immix block before the promotion was refused, and the longest frame took 46.5 ms. The collector now remembers the smallest refused size until the next sweep, and the longest frame takes 2.3 ms.

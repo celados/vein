@@ -1,0 +1,746 @@
+namespace vein.verify
+
+priv const SOAK_RING_SLOTS: u32 = 2048
+priv const SOAK_SEG_SLOTS: u32 = 128
+
+priv const SOAK_SHAPE_SEGMENT: u16 = 10
+priv const SOAK_SHAPE_HEAD: u16 = 11
+priv const SOAK_SHAPE_LEAF: u16 = 12
+priv const SOAK_SHAPE_ORPHAN: u16 = 13
+priv const SOAK_SHAPE_BLOCK: u16 = 14
+priv const SOAK_SHAPE_BALLAST: u16 = 15
+
+@derive(Copy)
+priv struct ImmixCensus {
+    pub marked_lines: u64
+    pub free_blocks: u32
+}
+
+@derive(Copy)
+priv struct SoakRng {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn soak_next(mut rng: SoakRng, bound: u64) -> u64 {
+    rng.state = rng.state ^ (rng.state << 13)
+    rng.state = rng.state ^ (rng.state >> 7)
+    rng.state = rng.state ^ (rng.state << 17)
+    (rng.state >> 11) % bound
+}
+
+@overflow(wrap)
+priv fn soak_mix(acc: u64, value: u64) -> u64 {
+    (acc ^ value) * 1_099_511_628_211
+}
+
+priv fn immix_census(ctx: vein.abi.VmCtx) -> ImmixCensus needs { std.Unsafe } {
+    let lines: u64 = 0
+    let free: u32 = 0
+    for b in 0u32..vein.rt.immix_block_count(ctx) {
+        let marked = vein.rt.immix_block_marked_lines(ctx, b)
+        lines += marked.to_u64()
+        if marked == 0 {
+            free += 1
+        }
+    }
+    ImmixCensus { marked_lines: lines, free_blocks: free }
+}
+
+priv fn soak_root(raw: u32) -> vein.abi.RootIdx {
+    vein.abi.RootIdx { raw }
+}
+
+priv fn soak_obj(val: vein.abi.Val) -> vein.abi.ObjId {
+    val.as_obj() ?? vein.abi.ObjId.null()
+}
+
+priv fn permille(num: u64, den: u64) -> u64 {
+    if den == 0 { 0 } else { num * 1000 / den }
+}
+
+priv fn soak_record(
+    mut ctx: vein.abi.VmCtx,
+    shape: u16,
+    slots: u32,
+    tag: u64,
+) -> Option<vein.abi.ObjId> needs { vein.rt.SysMem, std.Unsafe } {
+    let .Some(id) = vein.rt.alloc_record(mut ctx, shape, vein.abi.OBJ_FLAG_INIT_DONE, slots, .None) else {
+        return .None
+    }
+    if !vein.rt.record_set_slot(mut ctx, id, 0, vein.abi.box_f64(tag.to_f64())) {
+        return .None
+    }
+    .Some(id)
+}
+
+priv fn ring_subgraph(
+    mut ctx: vein.abi.VmCtx,
+    seq: u64,
+    left_root: vein.abi.RootIdx,
+    right_root: vein.abi.RootIdx,
+) -> Option<vein.abi.ObjId> needs { vein.rt.SysMem, std.Unsafe } {
+    let .Some(left) = soak_record(mut ctx, SOAK_SHAPE_LEAF, 2, seq * 2) else { return .None }
+    vein.rt.root_set(ctx, left_root, vein.abi.Val.from_obj(left))
+    let .Some(right) = soak_record(mut ctx, SOAK_SHAPE_LEAF, 3, seq * 2 + 1) else { return .None }
+    vein.rt.root_set(ctx, right_root, vein.abi.Val.from_obj(right))
+    let .Some(head) = soak_record(mut ctx, SOAK_SHAPE_HEAD, 4, seq) else { return .None }
+    let linked = vein.rt.record_set_slot(mut ctx, head, 1, vein.rt.root_get(ctx, left_root))
+        && vein.rt.record_set_slot(mut ctx, head, 2, vein.rt.root_get(ctx, right_root))
+    vein.rt.root_set(ctx, left_root, vein.abi.Val.undefined())
+    vein.rt.root_set(ctx, right_root, vein.abi.Val.undefined())
+    if linked { .Some(head) } else { .None }
+}
+
+priv fn ring_entry_intact(ctx: vein.abi.VmCtx, head: vein.abi.ObjId, seq: u64) -> bool needs { std.Unsafe } {
+    let left = soak_obj(vein.rt.record_get_slot(ctx, head, 1))
+    let right = soak_obj(vein.rt.record_get_slot(ctx, head, 2))
+    vein.rt.record_get_slot(ctx, head, 0) == vein.abi.box_f64(seq.to_f64())
+        && vein.rt.record_get_slot(ctx, left, 0) == vein.abi.box_f64((seq * 2).to_f64())
+        && vein.rt.record_get_slot(ctx, right, 0) == vein.abi.box_f64((seq * 2 + 1).to_f64())
+}
+
+priv fn ring_checksums(ctx: vein.abi.VmCtx, base: u32, expected: Vec<u64>) -> (u64, u64) needs { std.Unsafe } {
+    let heap_sum: u64 = 14_695_981_039_346_656_037
+    let model_sum = heap_sum
+    for slot in 0u32..SOAK_RING_SLOTS {
+        let seg = soak_obj(vein.rt.root_get(ctx, soak_root(base + slot / SOAK_SEG_SLOTS)))
+        let head = soak_obj(vein.rt.record_get_slot(ctx, seg, slot % SOAK_SEG_SLOTS))
+        let left = soak_obj(vein.rt.record_get_slot(ctx, head, 1))
+        let right = soak_obj(vein.rt.record_get_slot(ctx, head, 2))
+        heap_sum = soak_mix(heap_sum, vein.rt.record_get_slot(ctx, head, 0).bits)
+        heap_sum = soak_mix(heap_sum, vein.rt.record_get_slot(ctx, left, 0).bits)
+        heap_sum = soak_mix(heap_sum, vein.rt.record_get_slot(ctx, right, 0).bits)
+        let seq = expected[slot.to_u64()]
+        model_sum = soak_mix(model_sum, vein.abi.box_f64(seq.to_f64()).bits)
+        model_sum = soak_mix(model_sum, vein.abi.box_f64((seq * 2).to_f64()).bits)
+        model_sum = soak_mix(model_sum, vein.abi.box_f64((seq * 2 + 1).to_f64()).bits)
+    }
+    (heap_sum, model_sum)
+}
+
+test "GenImmix soak: 1.2M-allocation sliding ring holds Immix occupancy flat in a fixed 4x cage" {
+    provide { std.sys.Host, std.Unsafe, vein.rt.SysMem } {
+        let steps: u64 = 240_000
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_generational(4096, 131_072, 16_384, 512))
+        defer vein.rt.destroy_vm(mut ctx)
+        assert (ctx.gc_flags & vein.abi.GC_FLAG_POISON_FREE) != 0
+
+        let segs = SOAK_RING_SLOTS / SOAK_SEG_SLOTS
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, segs + 3) else { assert false; return }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let left_root = soak_root(base + segs)
+        let right_root = soak_root(base + segs + 1)
+        let head_root = soak_root(base + segs + 2)
+
+        for s in 0u32..segs {
+            let .Some(seg) = soak_record(mut ctx, SOAK_SHAPE_SEGMENT, SOAK_SEG_SLOTS, 0) else { assert false; return }
+            vein.rt.root_set(ctx, soak_root(base + s), vein.abi.Val.from_obj(seg))
+        }
+        vein.rt.collect_minor_garbage(mut ctx)
+        vein.rt.collect_minor_garbage(mut ctx)
+        for s in 0u32..segs {
+            assert vein.rt.is_in_immix_old(ctx, soak_obj(vein.rt.root_get(ctx, soak_root(base + s))))
+        }
+
+        let expected: Vec<u64> = []
+        let allocations: u64 = segs.to_u64()
+        for slot in 0u32..SOAK_RING_SLOTS {
+            let seq = slot.to_u64()
+            let .Some(head) = ring_subgraph(mut ctx, seq, left_root, right_root) else { assert false; return }
+            let seg = soak_obj(vein.rt.root_get(ctx, soak_root(base + slot / SOAK_SEG_SLOTS)))
+            assert vein.rt.record_set_slot(mut ctx, seg, slot % SOAK_SEG_SLOTS, vein.abi.Val.from_obj(head))
+            expected.push(seq)
+            allocations += 3
+        }
+
+        let quarter = steps / 4
+        let forced_majors: u64 = 0
+        let card_hits: u64 = 0
+        let marked: Vec<u64> = []
+        let rng = SoakRng { state: 0x9e37_79b9_7f4a_7c15 }
+        for step in 0u64..steps {
+            let slot = (step % SOAK_RING_SLOTS.to_u64()).to_u32()
+            let seg_root = soak_root(base + slot / SOAK_SEG_SLOTS)
+            let seq = SOAK_RING_SLOTS.to_u64() + step
+
+            if soak_record(mut ctx, SOAK_SHAPE_BLOCK, 24, step) is .None {
+                std.sys.Stdio.eprintln("ring: false OOM on scratch at step $step")
+                assert false
+            }
+            let .Some(orphan) = soak_record(mut ctx, SOAK_SHAPE_ORPHAN, 2, seq) else {
+                std.sys.Stdio.eprintln("ring: false OOM on orphan at step $step")
+                assert false
+                return
+            }
+            let retired = soak_obj(vein.rt.record_get_slot(ctx, soak_obj(vein.rt.root_get(ctx, seg_root)), slot % SOAK_SEG_SLOTS))
+            assert ring_entry_intact(ctx, retired, expected[slot.to_u64()])
+            assert vein.rt.record_set_slot(mut ctx, retired, 3, vein.abi.Val.from_obj(orphan))
+
+            let .Some(head) = ring_subgraph(mut ctx, seq, left_root, right_root) else {
+                std.sys.Stdio.eprintln("ring: false OOM on subgraph at step $step")
+                assert false
+                return
+            }
+            vein.rt.root_set(ctx, head_root, vein.abi.Val.from_obj(head))
+            let seg = soak_obj(vein.rt.root_get(ctx, seg_root))
+            assert vein.rt.record_set_slot(mut ctx, seg, slot % SOAK_SEG_SLOTS, vein.rt.root_get(ctx, head_root))
+            vein.rt.root_set(ctx, head_root, vein.abi.Val.undefined())
+            if vein.rt.immix_is_word_card_dirty(ctx, seg.raw + 2 + slot % SOAK_SEG_SLOTS) {
+                card_hits += 1
+            }
+            expected[slot.to_u64()] = seq
+            allocations += 5
+
+            let probe = soak_next(mut rng, SOAK_RING_SLOTS.to_u64())
+            let probe_seg = soak_obj(vein.rt.root_get(ctx, soak_root(base + probe.to_u32() / SOAK_SEG_SLOTS)))
+            let probe_head = soak_obj(vein.rt.record_get_slot(ctx, probe_seg, probe.to_u32() % SOAK_SEG_SLOTS))
+            assert ring_entry_intact(ctx, probe_head, expected[probe])
+
+            if (step + 1) % quarter == 0 {
+                vein.rt.collect_major_garbage(mut ctx)
+                forced_majors += 1
+                marked.push(immix_census(ctx).marked_lines)
+            }
+            if (step + 1) % 10_000 == 0 {
+                let (heap_sum, model_sum) = ring_checksums(ctx, base, expected)
+                assert heap_sum == model_sum
+            }
+        }
+
+        let natural_majors = vein.rt.major_gc_count(ctx) - forced_majors
+        let drift = permille(marked[3], marked[0])
+        std.sys.Stdio.eprintln(
+            "soak ring: allocations=$allocations minor=${vein.rt.minor_gc_count(ctx)} major=$natural_majors promoted=${vein.rt.immix_promoted_count(ctx)} defrag=${vein.rt.immix_defrag_evacuated_count(ctx)} marked_lines=${marked[0]}/${marked[1]}/${marked[2]}/${marked[3]} of ${vein.rt.immix_block_count(ctx).to_u64() * 256} drift_permille=$drift",
+        )
+        assert ctx.last_err_kind == vein.abi.ERR_NONE
+        assert allocations >= 1_200_000
+        assert natural_majors >= 40
+        assert vein.rt.minor_gc_count(ctx) >= 4 * natural_majors
+        assert card_hits == steps
+        assert vein.rt.immix_defrag_evacuated_count(ctx) > 0
+        assert drift <= 1050
+    }
+}
+
+@derive(Copy)
+priv struct BufModel {
+    pub bytes: u64
+    pub seed: u64
+    pub leases: u32
+    pub rooted: bool
+}
+
+@derive(Copy)
+priv struct LeaseModel {
+    pub handle: u64
+    pub buf: u64
+    pub due: u64
+}
+
+@overflow(wrap)
+priv fn payload_word(seed: u64, idx: u64) -> u64 {
+    (seed + idx) * 0x9e37_79b9_7f4a_7c15
+}
+
+priv fn slab_fill(ctx: vein.abi.VmCtx, buf: vein.abi.ObjId, bytes: u64, seed: u64) needs { std.Unsafe } {
+    let ptr = vein.rt.raw_read_u64(vein.abi.cage_addr(ctx.heap_base, buf), 2)
+    let words = bytes / 8
+    for i in 0u64..words / 8 {
+        vein.rt.raw_write_u64(ptr, i * 8, payload_word(seed, i * 8))
+    }
+    vein.rt.raw_write_u64(ptr, words - 1, payload_word(seed, words - 1))
+}
+
+priv fn slab_intact(ctx: vein.abi.VmCtx, buf: vein.abi.ObjId, bytes: u64, seed: u64) -> bool needs { std.Unsafe } {
+    let ptr = vein.rt.raw_read_u64(vein.abi.cage_addr(ctx.heap_base, buf), 2)
+    let words = bytes / 8
+    for i in 0u64..words / 8 {
+        if vein.rt.raw_read_u64(ptr, i * 8) != payload_word(seed, i * 8) {
+            return false
+        }
+    }
+    vein.rt.raw_read_u64(ptr, words - 1) == payload_word(seed, words - 1)
+}
+
+priv fn block_record(mut ctx: vein.abi.VmCtx, slots: u32, seed: u64) -> Option<vein.abi.ObjId> needs { vein.rt.SysMem, std.Unsafe } {
+    let .Some(id) = soak_record(mut ctx, SOAK_SHAPE_BLOCK, slots, seed) else { return .None }
+    let i: u32 = 16
+    while i < slots {
+        let _ = vein.rt.record_set_slot(mut ctx, id, i, vein.abi.box_f64((seed + i.to_u64()).to_f64()))
+        i += 16
+    }
+    if slots > 1 {
+        let _ = vein.rt.record_set_slot(mut ctx, id, slots - 1, vein.abi.box_f64((seed + slots.to_u64()).to_f64()))
+    }
+    .Some(id)
+}
+
+priv fn block_intact(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, slots: u32, seed: u64) -> bool needs { std.Unsafe } {
+    if vein.rt.raw_read_header(ctx.heap_base, id).aux_len() != slots
+        || vein.rt.record_get_slot(ctx, id, 0) != vein.abi.box_f64(seed.to_f64())
+        || (slots > 1 && vein.rt.record_get_slot(ctx, id, slots - 1) != vein.abi.box_f64((seed + slots.to_u64()).to_f64()))
+    {
+        return false
+    }
+    let i: u32 = 16
+    while i + 1 < slots {
+        if vein.rt.record_get_slot(ctx, id, i) != vein.abi.box_f64((seed + i.to_u64()).to_f64()) {
+            return false
+        }
+        i += 16
+    }
+    true
+}
+
+test "GenImmix soak: 300k bimodal, LOS and leased-slab allocations leak no slab byte and coalesce LOS" {
+    provide { std.sys.Host, std.Unsafe, vein.rt.SysMem } {
+        let steps: u64 = 130_000
+        let los_words: u64 = 65_536
+        let small_slots: u32 = 256
+        let mid_slots: u32 = 24
+        let los_slots: u32 = 8
+        let buf_slots: u32 = 16
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_generational(4096, 131_072, los_words, 512))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, small_slots + mid_slots + los_slots + buf_slots) else {
+            assert false
+            return
+        }
+        let mid_base = base + small_slots
+        let los_base = mid_base + mid_slots
+        let buf_base = los_base + los_slots
+
+        let blocks: Vec<(u32, u64)> = []
+        for i in 0u32..small_slots + mid_slots + los_slots {
+            blocks.push((0u32, 0u64))
+        }
+        let bufs: Vec<BufModel> = []
+        let buf_at: Vec<Option<u64>> = []
+        for i in 0u32..buf_slots {
+            buf_at.push(.None)
+        }
+        let leases: Vec<LeaseModel> = []
+        let rng = SoakRng { state: 0xd1b5_4a32_d192_ed03 }
+        let allocations: u64 = 0
+        let forced_majors: u64 = 0
+        let max_leases: u64 = 0
+        let orphan_leases: u64 = 0
+        let audits: u64 = 0
+        let marked: Vec<u64> = []
+
+        for step in 0u64..steps {
+            let lanes: Vec<(u32, u32, u32)> = []
+            for k in 0u32..2 {
+                lanes.push((soak_next(mut rng, small_slots.to_u64()).to_u32(), 1 + soak_next(mut rng, 4).to_u32(), 0u32))
+            }
+            if step % 4 == 0 {
+                lanes.push((small_slots + soak_next(mut rng, mid_slots.to_u64()).to_u32(), 254 + soak_next(mut rng, 512).to_u32(), 1u32))
+            }
+            if step % 16 == 0 {
+                lanes.push((
+                    small_slots + mid_slots + soak_next(mut rng, los_slots.to_u64()).to_u32(),
+                    1022 + soak_next(mut rng, 3000).to_u32(),
+                    2u32,
+                ))
+            }
+            for lane in lanes {
+                let (slot, slots, kind) = lane
+                let (old_slots, old_seed) = blocks[slot.to_u64()]
+                if old_slots != 0 {
+                    assert block_intact(ctx, soak_obj(vein.rt.root_get(ctx, soak_root(base + slot))), old_slots, old_seed)
+                }
+                let seed = step * 8192 + slot.to_u64()
+                let .Some(id) = block_record(mut ctx, slots, seed) else {
+                    std.sys.Stdio.eprintln("bimodal: false OOM at step $step kind=$kind slots=$slots")
+                    assert false
+                    return
+                }
+                assert vein.rt.is_in_los_region(ctx, id) == (kind == 2)
+                vein.rt.root_set(ctx, soak_root(base + slot), vein.abi.Val.from_obj(id))
+                blocks[slot.to_u64()] = (slots, seed)
+                allocations += 1
+            }
+
+            if step % 8 == 0 {
+                let slot = soak_next(mut rng, buf_slots.to_u64())
+                let root = soak_root(buf_base + slot.to_u32())
+                if buf_at[slot] is .Some(old) {
+                    assert slab_intact(ctx, soak_obj(vein.rt.root_get(ctx, root)), bufs[old].bytes, bufs[old].seed)
+                    if bufs[old].leases > 0 {
+                        orphan_leases += 1
+                    }
+                    bufs[old].rooted = false
+                    vein.rt.root_set(ctx, root, vein.abi.Val.undefined())
+                }
+                let bytes = 4096 + soak_next(mut rng, 3585) * 8
+                let .Some(buf) = vein.rt.alloc_array_buffer(mut ctx, bytes) else {
+                    std.sys.Stdio.eprintln("bimodal: false slab OOM at step $step")
+                    assert false
+                    return
+                }
+                vein.rt.root_set(ctx, root, vein.abi.Val.from_obj(buf))
+                slab_fill(ctx, buf, bytes, step)
+                buf_at[slot] = .Some(bufs.len())
+                bufs.push(BufModel { bytes, seed: step, leases: 0, rooted: true })
+                allocations += 1
+            }
+            if step % 5 == 0 && leases.len() < 48 {
+                let slot = soak_next(mut rng, buf_slots.to_u64())
+                if buf_at[slot] is .Some(target) {
+                    let .Some(handle) = vein.rt.io_submit(mut ctx, soak_root(buf_base + slot.to_u32())) else { assert false; return }
+                    bufs[target].leases += 1
+                    leases.push(LeaseModel { handle, buf: target, due: step + 1 + soak_next(mut rng, 400) })
+                    max_leases = if leases.len() > max_leases { leases.len() } else { max_leases }
+                }
+            }
+            let li: u64 = 0
+            while li < leases.len() {
+                if leases[li].due <= step {
+                    let handle = leases[li].handle
+                    let owner = leases[li].buf
+                    assert vein.rt.io_finish(mut ctx, handle)
+                    assert !vein.rt.io_finish(mut ctx, handle)
+                    bufs[owner].leases -= 1
+                    let last = leases.len() - 1
+                    leases[li] = LeaseModel { handle: leases[last].handle, buf: leases[last].buf, due: leases[last].due }
+                    leases.truncate(last)
+                } else {
+                    li += 1
+                }
+            }
+
+            if (step + 1) % 1000 == 0 {
+                vein.rt.collect_major_garbage(mut ctx)
+                forced_majors += 1
+                audits += 1
+                let live_bytes: u64 = 0
+                let live_bufs: u64 = 0
+                for b in bufs {
+                    if b.rooted || b.leases > 0 {
+                        live_bytes += b.bytes
+                        live_bufs += 1
+                    }
+                }
+                if vein.rt.external_slab_bytes_count(ctx) != live_bytes {
+                    std.sys.Stdio.eprintln("bimodal: slab bytes ${vein.rt.external_slab_bytes_count(ctx)} != model $live_bytes at step $step")
+                }
+                assert vein.rt.external_slab_bytes_count(ctx) == live_bytes
+                assert vein.rt.live_slab_count(ctx) == live_bufs
+                if (step + 1) % (steps / 4) < 1000 {
+                    marked.push(immix_census(ctx).marked_lines)
+                }
+            }
+        }
+
+        let natural_majors = vein.rt.major_gc_count(ctx) - forced_majors
+        let slab_slots = vein.rt.slab_table_len(ctx)
+        let pin_slots = vein.rt.io_pin_table_len(ctx)
+        assert ctx.last_err_kind == vein.abi.ERR_NONE
+
+        for lease in leases {
+            assert vein.rt.io_finish(mut ctx, lease.handle)
+        }
+        vein.rt.frame_leave(mut ctx, base)
+        vein.rt.collect_major_garbage(mut ctx)
+        let leaked = vein.rt.external_slab_bytes_count(ctx)
+        let residue = immix_census(ctx)
+        let whole = vein.rt.alloc_array_holes(mut ctx, (los_words - 2).to_u32())
+
+        std.sys.Stdio.eprintln(
+            "soak bimodal: allocations=$allocations minor=${vein.rt.minor_gc_count(ctx)} major=$natural_majors buffers=${bufs.len()} slab_audits=$audits orphaned_leases=$orphan_leases max_leases=$max_leases slab_slots=$slab_slots pin_slots=$pin_slots leaked_slab_bytes=$leaked residual_lines=${residue.marked_lines} los_whole_block=${whole is .Some(_)}",
+        )
+        assert allocations >= 300_000
+        assert natural_majors >= 30
+        assert orphan_leases > 0
+        assert max_leases >= 16
+        assert slab_slots <= 256
+        assert pin_slots <= 48
+        assert leaked == 0
+        assert vein.rt.live_slab_count(ctx) == 0
+        assert residue.marked_lines == 0
+        assert whole is .Some(_)
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum OomStage {
+    Frame
+    Objects
+    Grow
+    Concat
+    Parse
+    Done
+}
+
+priv const OOM_JSON: [u8] = b"{\"name\":\"node\",\"tags\":[\"alpha\",\"beta\",\"gamma\"],\"grid\":[[1,2,3],[4,5,6],[7,8,9]],\"child\":{\"depth\":2,\"leaf\":{\"value\":42.5}}}"
+
+priv fn oom_workload(mut ctx: vein.abi.VmCtx, grow_to: u32) -> OomStage needs { vein.rt.SysMem, std.Unsafe } {
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 5) else { return .Frame }
+    defer vein.rt.frame_leave(mut ctx, base)
+    let r_node = soak_root(base)
+    let r_arr = soak_root(base + 1)
+    let r_val = soak_root(base + 2)
+    let r_str = soak_root(base + 3)
+    let r_doc = soak_root(base + 4)
+
+    for i in 0u32..6 {
+        let .Some(node) = soak_record(mut ctx, SOAK_SHAPE_HEAD, 6, 100 + i.to_u64()) else { return .Objects }
+        let _ = vein.rt.record_set_slot(mut ctx, node, 1, vein.rt.root_get(ctx, r_node))
+        vein.rt.root_set(ctx, r_node, vein.abi.Val.from_obj(node))
+    }
+
+    let .Some(arr) = vein.rt.js_alloc_array_cap(mut ctx, 2) else { return .Grow }
+    vein.rt.root_set(ctx, r_arr, vein.abi.Val.from_obj(arr))
+    for i in 0u32..grow_to {
+        if i % 16 == 0 {
+            let .Some(leaf) = soak_record(mut ctx, SOAK_SHAPE_LEAF, 1, i.to_u64()) else { return .Grow }
+            vein.rt.root_set(ctx, r_val, vein.abi.Val.from_obj(leaf))
+        } else {
+            vein.rt.root_set(ctx, r_val, vein.abi.box_f64(i.to_f64()))
+        }
+        let .Some(grown) = vein.rt.js_array_push_rooted(mut ctx, r_arr, r_val) else { return .Grow }
+        vein.rt.root_set(ctx, r_arr, vein.abi.Val.from_obj(grown))
+    }
+
+    let .Some(seed) = vein.rt.alloc_string(mut ctx, b"abcdefgh", 8) else { return .Concat }
+    vein.rt.root_set(ctx, r_str, vein.abi.Val.from_obj(seed))
+    for i in 0u32..6 {
+        let .Some(twice) = vein.rt.js_str_concat_rooted(mut ctx, r_str, r_str) else { return .Concat }
+        vein.rt.root_set(ctx, r_str, vein.abi.Val.from_obj(twice))
+    }
+
+    let .Some(doc) = vein.rt.parse_json_utf8(mut ctx, OOM_JSON) else { return .Parse }
+    vein.rt.root_set(ctx, r_doc, doc)
+
+    let link = vein.rt.root_get(ctx, r_node)
+    for i in 0u32..6 {
+        assert vein.rt.record_get_slot(ctx, soak_obj(link), 0) == vein.abi.box_f64((105 - i).to_f64())
+        link = vein.rt.record_get_slot(ctx, soak_obj(link), 1)
+    }
+    let live_arr = soak_obj(vein.rt.root_get(ctx, r_arr))
+    assert vein.rt.array_len(ctx, live_arr) == grow_to
+    for i in 0u32..grow_to {
+        let v = vein.rt.array_get(ctx, live_arr, i)
+        let num = if i % 16 == 0 { vein.rt.record_get_slot(ctx, soak_obj(v), 0) } else { v }
+        assert num == vein.abi.box_f64(i.to_f64())
+    }
+    let live_str = vein.rt.raw_read_header(ctx.heap_base, soak_obj(vein.rt.root_get(ctx, r_str)))
+    assert live_str.kind() == vein.abi.KIND_STRING && live_str.aux_len() == 512
+    let child = vein.rt.json_object_get_bytes(ctx, soak_obj(vein.rt.root_get(ctx, r_doc)), b"child") ?? vein.abi.Val.undefined()
+    let leaf = vein.rt.json_object_get_bytes(ctx, soak_obj(child), b"leaf") ?? vein.abi.Val.undefined()
+    assert vein.rt.json_object_get_bytes(ctx, soak_obj(leaf), b"value") == .Some(vein.abi.box_f64(42.5))
+    .Done
+}
+
+priv fn push_ballast(mut ctx: vein.abi.VmCtx, head_root: vein.abi.RootIdx, slots: u32, count: u64) -> u64 needs { vein.rt.SysMem, std.Unsafe } {
+    let depth = if vein.rt.root_get(ctx, head_root).as_obj() is .Some(top) {
+        (vein.rt.record_get_slot(ctx, top, 0).as_f64() ?? 0.0).to_u64() + 1
+    } else {
+        0u64
+    }
+    for i in 0u64..count {
+        let .Some(rec) = soak_record(mut ctx, SOAK_SHAPE_BALLAST, slots, depth + i) else { return i }
+        let _ = vein.rt.record_set_slot(mut ctx, rec, 1, vein.rt.root_get(ctx, head_root))
+        vein.rt.root_set(ctx, head_root, vein.abi.Val.from_obj(rec))
+    }
+    count
+}
+
+priv fn trim_ballast(ctx: vein.abi.VmCtx, head_root: vein.abi.RootIdx, count: u64) -> Option<u64> needs { std.Unsafe } {
+    for i in 0u64..count {
+        if vein.rt.root_get(ctx, head_root).as_obj() is .Some(top) {
+            vein.rt.root_set(ctx, head_root, vein.rt.record_get_slot(ctx, top, 1))
+        }
+    }
+    let .Some(top) = vein.rt.root_get(ctx, head_root).as_obj() else { return .Some(0) }
+    let want = vein.rt.record_get_slot(ctx, top, 0)
+    let len = (want.as_f64() ?? 0.0).to_u64() + 1
+    let cur = top
+    for i in 0u64..len {
+        if vein.rt.record_get_slot(ctx, cur, 0) != vein.abi.box_f64((len - 1 - i).to_f64()) {
+            return .None
+        }
+        cur = soak_obj(vein.rt.record_get_slot(ctx, cur, 1))
+    }
+    if cur.raw == 0 { .Some(len) } else { .None }
+}
+
+priv fn oom_probe(
+    mut ctx: vein.abi.VmCtx,
+    ballast_root: vein.abi.RootIdx,
+    canary_root: vein.abi.RootIdx,
+    grow_to: u32,
+    want_err: u32,
+) -> OomStage needs { std.sys.Stdio, vein.rt.SysMem, std.Unsafe } {
+    let top_before = ctx.roots_top
+    let stage = oom_workload(mut ctx, grow_to)
+    if stage == .Done {
+        assert ctx.last_err_kind == vein.abi.ERR_NONE
+    } else {
+        if ctx.last_err_kind != want_err {
+            std.sys.Stdio.eprintln("oom: stage=$stage kind=${ctx.last_err_kind} want=$want_err")
+        }
+        assert ctx.last_err_kind == want_err
+    }
+    vein.rt.clear_error(mut ctx)
+    assert ctx.roots_top == top_before
+    for i in 0u32..3 {
+        if i == 1 {
+            vein.rt.collect_major_garbage(mut ctx)
+        } else {
+            vein.rt.collect_minor_garbage(mut ctx)
+        }
+        assert trim_ballast(ctx, ballast_root, 0) is .Some(_)
+        let canary = soak_obj(vein.rt.root_get(ctx, canary_root))
+        assert vein.rt.string_equals_bytes(ctx, canary, b"canary survives exhaustion")
+    }
+    assert ctx.last_err_kind == vein.abi.ERR_NONE
+    stage
+}
+
+priv fn oom_countdown(
+    label: str,
+    cfg: vein.rt.CageConfig,
+    slots: u32,
+    grow_to: u32,
+    release_step: u64,
+) -> (u64, u64) needs { std.sys.Stdio, vein.rt.SysMem, std.Unsafe } {
+    let ctx = vein.abi.VmCtx.zeroed()
+    assert vein.rt.init_vm(mut ctx, cfg)
+    defer vein.rt.destroy_vm(mut ctx)
+    let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 2) else { assert false; return (0, 0) }
+    let ballast_root = soak_root(base)
+    let canary_root = soak_root(base + 1)
+    let .Some(canary) = vein.rt.alloc_string(mut ctx, b"canary survives exhaustion", 26) else { assert false; return (0, 0) }
+    vein.rt.root_set(ctx, canary_root, vein.abi.Val.from_obj(canary))
+
+    let stages: Vec<OomStage> = []
+    let failures: u64 = 0
+    let fits: u64 = 0
+    let released: u64 = 0
+    while fits < 8 && released < 4096 {
+        let pushed = push_ballast(mut ctx, ballast_root, slots, 1_000_000)
+        assert pushed < 1_000_000
+        assert ctx.last_err_kind == vein.abi.ERR_OOM_HEAP
+        vein.rt.clear_error(mut ctx)
+        assert trim_ballast(ctx, ballast_root, released) is .Some(_)
+        let stage = oom_probe(mut ctx, ballast_root, canary_root, grow_to, vein.abi.ERR_OOM_HEAP)
+        if stage == .Done {
+            fits += 1
+        } else {
+            failures += 1
+        }
+        let seen = false
+        for s in stages {
+            seen = seen || s == stage
+        }
+        if !seen {
+            stages.push(stage)
+        }
+        released += release_step
+    }
+    vein.rt.root_set(ctx, ballast_root, vein.abi.Val.undefined())
+    assert oom_probe(mut ctx, ballast_root, canary_root, grow_to, vein.abi.ERR_NONE) == .Done
+    std.sys.Stdio.eprintln("oom countdown $label: failures=$failures fits=$fits distinct_stages=${stages.len()}")
+    assert fits == 8
+    (failures, stages.len())
+}
+
+test "GenImmix OOM countdown: every heap and root exhaustion point leaves the cage consistent" {
+    provide { std.sys.Host, std.Unsafe, vein.rt.SysMem } {
+        let (heap_fail, heap_stages) = oom_countdown(
+            "immix",
+            vein.rt.CageConfig.compact_generational(1024, 16_384, 8192, 64),
+            6,
+            96,
+            1,
+        )
+        assert heap_fail >= 32
+        assert heap_stages >= 4
+
+        let (los_fail, _) = oom_countdown(
+            "los",
+            vein.rt.CageConfig.compact_generational(2048, 32_768, 8192, 64),
+            1022,
+            1500,
+            1,
+        )
+        assert los_fail >= 1
+
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_generational(1024, 16_384, 8192, 48))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 2) else { assert false; return }
+        let canary_root = soak_root(base + 1)
+        let .Some(canary) = vein.rt.alloc_string(mut ctx, b"canary survives exhaustion", 26) else { assert false; return }
+        vein.rt.root_set(ctx, canary_root, vein.abi.Val.from_obj(canary))
+        assert push_ballast(mut ctx, soak_root(base), 3, 32) == 32
+        let root_fail: u32 = 0
+        for free in 0u32..46 {
+            let .Some((filler, _)) = vein.rt.frame_enter(mut ctx, 46 - free) else { assert false; return }
+            if oom_probe(mut ctx, soak_root(base), canary_root, 40, vein.abi.ERR_OOM_ROOTS) != .Done {
+                assert root_fail == free
+                root_fail += 1
+            }
+            vein.rt.frame_leave(mut ctx, filler)
+        }
+        std.sys.Stdio.eprintln("oom countdown roots: failures=$root_fail of 46 frame budgets")
+        assert root_fail >= 9
+        assert root_fail < 46
+    }
+}
+
+test "GenImmix remembers refused promotion sizes instead of rescanning a fragmented old space" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_generational(4096, 16_384, 4096, 1100))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 1040) else { assert false; return }
+        let wide_root = soak_root(base + 1030)
+        let thin_root = soak_root(base + 1031)
+
+        for i in 0u32..1000 {
+            let .Some(id) = soak_record(mut ctx, SOAK_SHAPE_BLOCK, 14, i.to_u64()) else { assert false; return }
+            vein.rt.root_set(ctx, soak_root(base + i), vein.abi.Val.from_obj(id))
+        }
+        vein.rt.collect_major_garbage(mut ctx)
+        for i in 0u32..1000 {
+            if i % 2 == 1 { vein.rt.root_set(ctx, soak_root(base + i), vein.abi.Val.undefined()) }
+        }
+        let evacuated = vein.rt.immix_defrag_evacuated_count(ctx)
+        vein.rt.collect_major_garbage(mut ctx)
+        assert vein.rt.immix_defrag_evacuated_count(ctx) == evacuated
+        assert vein.rt.immix_refused_words(ctx) == 0
+        assert vein.rt.immix_block_hole_count(ctx, 0) > 100
+
+        for round in 0u32..2 {
+            let .Some(wide) = soak_record(mut ctx, SOAK_SHAPE_BLOCK, 510, 7) else { assert false; return }
+            vein.rt.root_set(ctx, wide_root, vein.abi.Val.from_obj(wide))
+            vein.rt.collect_minor_garbage(mut ctx)
+            vein.rt.collect_minor_garbage(mut ctx)
+            assert vein.rt.immix_refused_words(ctx) == 512
+            assert vein.rt.is_in_nursery(ctx, soak_obj(vein.rt.root_get(ctx, wide_root)))
+
+            let .Some(thin) = soak_record(mut ctx, SOAK_SHAPE_BLOCK, 14, 9) else { assert false; return }
+            vein.rt.root_set(ctx, thin_root, vein.abi.Val.from_obj(thin))
+            vein.rt.collect_minor_garbage(mut ctx)
+            vein.rt.collect_minor_garbage(mut ctx)
+            assert vein.rt.is_in_immix_old(ctx, soak_obj(vein.rt.root_get(ctx, thin_root)))
+            assert vein.rt.immix_refused_words(ctx) == 512
+        }
+
+        for i in 0u32..1000 { vein.rt.root_set(ctx, soak_root(base + i), vein.abi.Val.undefined()) }
+        vein.rt.collect_major_garbage(mut ctx)
+        assert vein.rt.immix_refused_words(ctx) == 0
+        let .Some(again) = soak_record(mut ctx, SOAK_SHAPE_BLOCK, 510, 7) else { assert false; return }
+        vein.rt.root_set(ctx, wide_root, vein.abi.Val.from_obj(again))
+        vein.rt.collect_minor_garbage(mut ctx)
+        vein.rt.collect_minor_garbage(mut ctx)
+        assert vein.rt.is_in_immix_old(ctx, soak_obj(vein.rt.root_get(ctx, wide_root)))
+        assert vein.rt.immix_refused_words(ctx) == 0
+        assert ctx.last_err_kind == vein.abi.ERR_NONE
+    }
+}

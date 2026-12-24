@@ -81,8 +81,23 @@ priv const SLOT_LAST_CARDS: u64 = 11
 priv const SLOT_LAST_LOS: u64 = 12
 priv const SLOT_FLAGS: u64 = 13
 priv const SLOT_LAST_CLEAN_LOS: u64 = 14
-priv const GEN_SLOT_COUNT: u64 = 15
+/// `LOS_THRESHOLD_WORDS - n` once a promotion of `n` words found no room, `0` when none was refused.
+/// Holes only shrink and blocks only fill up until the next sweep, so everything at least as large must fail
+/// too. Without this memo every survivor of an exhausted old space rescans all blocks.
+priv const SLOT_REFUSED: u64 = 15
+/// Same memo for the free blocks that evacuation takes during a Major GC.
+priv const SLOT_REFUSED_EVAC: u64 = 16
+priv const GEN_SLOT_COUNT: u64 = 17
 priv const OFF_NURSERY_LEDGER: u64 = OFF_GEN_SLOTS + GEN_SLOT_COUNT * 8
+
+/// Byte offset from `VmCtx.runtime_handle` of the `u64` behind `minor_gc_count`, for instrumented test builds.
+pub const GEN_STAT_MINOR_OFFSET: u64 = OFF_GEN_SLOTS + SLOT_MINOR_COUNT * 8
+
+/// Byte offset from `VmCtx.runtime_handle` of the `u64` behind `major_gc_count`, for instrumented test builds.
+pub const GEN_STAT_MAJOR_OFFSET: u64 = OFF_GEN_SLOTS + SLOT_MAJOR_COUNT * 8
+
+/// Byte offset from `VmCtx.runtime_handle` of the `u64` behind `immix_promoted_count`, for instrumented test builds.
+pub const GEN_STAT_PROMOTED_OFFSET: u64 = OFF_GEN_SLOTS + SLOT_PROMOTED * 8
 
 priv const NONE32: u32 = std.u32.MAX
 priv const FIRST_OBJ_NONE_U8: u8 = 0xff
@@ -271,65 +286,50 @@ priv fn immix_alloc_words(h: u64, words: u64, is_major: bool) -> Option<vein.abi
         return .Some(vein.abi.ObjId { raw: start_id + (blk << 12) + cur })
     }
 
-    if !is_major {
-        let try_blk = blk
-        let next_line = lim >> 4
-        let scan_b: u32 = 0
-        loop {
-            if try_blk != NONE32 {
-                let lbase = base + (nb64 * 8) + (try_blk.to_u64() << 8)
-                let l = next_line
-                while l < 256 {
-                    while l < 256 && raw_read_u8(lbase, l.to_u64()) != 0 {
-                        l += 1
-                    }
-                    if l >= 256 {
-                        break
-                    }
-                    let h0 = l
-                    while l < 256 && raw_read_u8(lbase, l.to_u64()) == 0 {
-                        l += 1
-                    }
-                    let hs = h0 << 4
-                    let he = l << 4
-                    if w32 <= (he - hs) {
-                        let bm = raw_read_u64(base, try_blk.to_u64())
-                        raw_write_u64(base, try_blk.to_u64(), (bm & 0xffff_ffff_ffff_ff00) | IMMIX_BLK_UNAVAILABLE.to_u64())
-                        raw_write_u64(gs, SLOT_ALLOC_CUR, try_blk.to_u64() | ((hs + w32).to_u64() << 32))
-                        raw_write_u64(gs, SLOT_ALLOC_LIM, he.to_u64())
-                        immix_record_alloc(base, nb64, try_blk, hs, w32, false)
-                        return .Some(vein.abi.ObjId { raw: start_id + (try_blk << 12) + hs })
-                    }
-                }
-            }
-            try_blk = NONE32
-            while scan_b < nb {
-                let cand = scan_b
-                scan_b += 1
-                if (raw_read_u64(base, cand.to_u64()) & 0xff) == IMMIX_BLK_RECYCLABLE.to_u64() {
-                    try_blk = cand
-                    next_line = 0
-                    break
-                }
-            }
-            if try_blk == NONE32 {
-                break
-            }
-        }
+    let refused_slot = if is_major { SLOT_REFUSED_EVAC } else { SLOT_REFUSED }
+    if words + raw_read_u64(gs, refused_slot) >= vein.abi.LOS_THRESHOLD_WORDS {
+        return .None
     }
 
-    for b in 0u32..nb {
-        if (raw_read_u64(base, b.to_u64()) & 0xff) == IMMIX_BLK_FREE.to_u64() {
-            raw_write_u64(base, b.to_u64(), IMMIX_BLK_UNAVAILABLE.to_u64())
-            let _ = SysMem.c_memset(base + (nb64 * 264) + (b.to_u64() << 8), 0xff, std.ffi.CSize.from_u64(256))
-            raw_write_u64(gs, cur_slot, b.to_u64() | (w32.to_u64() << 32))
-            if !is_major {
-                raw_write_u64(gs, SLOT_ALLOC_LIM, 4096)
+    let pick = if is_major { NONE32 } else { blk }
+    let want = if is_major { IMMIX_BLK_FREE } else { IMMIX_BLK_RECYCLABLE }
+    let l = lim >> 4
+    let scan_b: u32 = 0
+    loop {
+        if pick != NONE32 {
+            let lbase = base + (nb64 * 8) + (pick.to_u64() << 8)
+            while l < 256 {
+                let h0 = l
+                while l < 256 && raw_read_u8(lbase, l.to_u64()) == 0 {
+                    l += 1
+                }
+                if w32 <= ((l - h0) << 4) {
+                    let hs = h0 << 4
+                    if want == IMMIX_BLK_FREE {
+                        let _ = SysMem.c_memset(base + (nb64 * 264) + (pick.to_u64() << 8), 0xff, std.ffi.CSize.from_u64(256))
+                    }
+                    let bm = raw_read_u64(base, pick.to_u64())
+                    raw_write_u64(base, pick.to_u64(), (bm & 0xffff_ffff_ffff_ff00) | IMMIX_BLK_UNAVAILABLE.to_u64())
+                    raw_write_u64(gs, cur_slot, pick.to_u64() | ((hs + w32).to_u64() << 32))
+                    raw_write_u64(gs, SLOT_ALLOC_LIM, (l << 4).to_u64())
+                    immix_record_alloc(base, nb64, pick, hs, w32, is_major)
+                    return .Some(vein.abi.ObjId { raw: start_id + (pick << 12) + hs })
+                }
+                l += 1
             }
-            immix_record_alloc(base, nb64, b, 0, w32, is_major)
-            return .Some(vein.abi.ObjId { raw: start_id + (b << 12) })
         }
+        if scan_b == nb {
+            if want == IMMIX_BLK_FREE {
+                break
+            }
+            want = IMMIX_BLK_FREE
+            scan_b = 0
+        }
+        pick = if (raw_read_u64(base, scan_b.to_u64()) & 0xff) == want.to_u64() { scan_b } else { NONE32 }
+        scan_b += 1
+        l = 0
     }
+    raw_write_u64(gs, refused_slot, vein.abi.LOS_THRESHOLD_WORDS - words)
     .None
 }
 
@@ -874,6 +874,8 @@ priv fn collect_gc_core(mut ctx: vein.abi.VmCtx, is_major_req: bool) needs { Sys
                 let nh: u64 = if marked == 0 { 0 } else { holes }
                 raw_write_u64(base, b.to_u64(), nst | (nh << 16) | (marked << 32) | (live_objs << 48))
             }
+            raw_write_u64(gs, SLOT_REFUSED, 0)
+            raw_write_u64(gs, SLOT_REFUSED_EVAC, 0)
         }
         sweep_los_blocks_major(mut ctx, poison)
     }
@@ -1214,6 +1216,11 @@ pub fn immix_block_hole_count(ctx: vein.abi.VmCtx, blk: u32) -> u16 needs { std.
         return 0
     }
     ((raw_read_u64(raw_read_u64(gs, SLOT_META_BASE), blk.to_u64()) >> 16) & 0xffff).to_u16()
+}
+
+/// Smallest promotion size in words already refused since the last sweep, or `0` if none was (`NoGC`).
+pub fn immix_refused_words(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    (vein.abi.LOS_THRESHOLD_WORDS - raw_read_u64(ctx.runtime_handle + OFF_GEN_SLOTS, SLOT_REFUSED)) % vein.abi.LOS_THRESHOLD_WORDS
 }
 
 /// Returns the number of marked 128 B lines in Immix block `blk` (`NoGC`).

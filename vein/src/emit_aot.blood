@@ -490,7 +490,7 @@ priv fn escape_llvm_bytes(bytes: [u8]) -> str {
     out
 }
 
-priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, emit_both_init: bool = false, inline_hot: bool = true) -> str {
+priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals: bool, inline_hot: bool = true) -> str {
     let out: str = ""
     out.push("%VmCtx = type { i64, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i32, i32, i64, i64, i32, i32, i64, i64, i64, i64 }\n")
     out.push("%PropDesc = type { i64, i64 }\n")
@@ -528,13 +528,12 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
     out.push("declare i32 @blood_last_trap_code()\n")
     out.push("declare ptr @blood_last_trap_msg()\n\n")
 
-    if emit_both_init {
-        out.push("declare i32 @vein_rt_init_default(ptr)\n")
-        out.push("declare i32 @vein_rt_init_stress(ptr, i64, i64, i32, i32)\n")
-    } else if gc_stress {
-        out.push("declare i32 @vein_rt_init_stress(ptr, i64, i64, i32, i32)\n")
-    } else {
-        out.push("declare i32 @vein_rt_init_default(ptr)\n")
+    for mode in gc_modes {
+        out.push(match mode {
+            .Default => "declare i32 @vein_rt_init_default(ptr)\n",
+            .CompactPoisoned => "declare i32 @vein_rt_init_generational(ptr, i64, i64, i64, i32, i32)\n",
+            .StressMoveAll => "declare i32 @vein_rt_init_stress(ptr, i64, i64, i32, i32)\n",
+        })
     }
     out.push("declare void @vein_rt_destroy(ptr)\n")
     out.push("declare void @vein_rt_set_stack_limit(ptr, i64)\n")
@@ -792,7 +791,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, e
     out.push("  call void @_Exit(i32 101)\n")
     out.push("  unreachable\n")
     out.push("}\n\n")
-    out.push(emit_m2_preamble_helpers(f, "", M2EmitOpts { external_linkage: false, inline_hot }))
+    out.push(emit_m2_preamble_helpers(f, "", M2EmitOpts { external_linkage: false, inline_hot, fast_path_counters: false }))
     out
 }
 
@@ -2461,20 +2460,49 @@ priv fn emit_run_program_fn(
     b.finish(sig)
 }
 
-priv fn emit_main_wrapper(pfx: str, gc_stress: bool, uses_argv: bool = false) -> str {
+/// Heap configuration a generated program runs under.
+@derive(Copy, Eq, Show)
+pub enum AotGcMode {
+    /// Production sizing: 4 MiB Nursery semispaces, 32 MiB Immix, 16 MiB LOS.
+    Default
+    /// 32 KiB Nursery, 1 MiB Immix and 2 MiB LOS, with every freed byte poisoned.
+    CompactPoisoned
+    /// Poisoned semispace heap that moves every live object at every allocation.
+    StressMoveAll
+}
+
+/// Name of `mode` in `vein-run` report lines.
+pub fn AotGcMode.name(mode: AotGcMode) -> str {
+    match mode {
+        .Default => "Default",
+        .CompactPoisoned => "CompactPoisoned",
+        .StressMoveAll => "StressMoveAll",
+    }
+}
+
+priv fn standalone_gc_mode(gc_stress: bool) -> AotGcMode {
+    if gc_stress { .StressMoveAll } else { .Default }
+}
+
+priv fn realm_init_call(mode: AotGcMode) -> str {
+    match mode {
+        .Default => "call i32 @vein_rt_init_default(ptr %ctx)",
+        .CompactPoisoned => "call i32 @vein_rt_init_generational(ptr %ctx, i64 4096, i64 131072, i64 262144, i32 262144, i32 1)",
+        .StressMoveAll => "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)",
+    }
+}
+
+priv fn emit_main_wrapper(pfx: str, gc_stress: bool, uses_argv: bool = false, report: bool = false) -> str {
     let b = IrFnBuilder.new("main", 0)
     b.push_line("entry:")
     b.push_line("  %ctx = alloca %VmCtx, align 8")
-    if gc_stress {
-        b.emit_rt_call(.Some("%ok"), "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)", .None)
-    } else {
-        b.emit_rt_call(.Some("%ok"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
-    }
+    b.emit_rt_call(.Some("%ok"), realm_init_call(standalone_gc_mode(gc_stress)), .None)
     if uses_argv {
         b.push_line("  %rc = call i32 @${pfx}run_program(ptr %ctx, i32 %argc, ptr %argv)")
     } else {
         b.push_line("  %rc = call i32 @${pfx}run_program(ptr %ctx)")
     }
+    if report { b.push_line("  call void @${pfx}report_run(ptr %ctx, i32 0, ptr @vein_mode_0)") }
     b.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
     b.push_line("  ret i32 %rc")
     if uses_argv {
@@ -2489,6 +2517,9 @@ priv fn emit_main_wrapper(pfx: str, gc_stress: bool, uses_argv: bool = false) ->
 pub struct AotEmitOptions {
     pub l2_mode: bool
     pub gc_stress: bool
+    /// Counts fast-path outcomes and reports them on `stderr` at exit. Only tests turn this on: the
+    /// cached build behind `vein build`, `vein run`, and `vein doctor` cannot request it.
+    pub fast_path_counters: bool
 }
 
 /// Emits complete reachability-gated LLVM IR for a single `MirProgram` (`F03, R01, T1, R04, R05`).
@@ -2504,15 +2535,22 @@ pub fn emit_aot_program_ll(
     let spec = vein.ir.analyze_program_spec(prog)
     let (ic_total, ic_sites) = compute_program_ic_sites(prog, spec)
     let pfx = "vein_aot_"
-    let out = emit_aot_preamble(f, gc_stress, true)
+    let mode = standalone_gc_mode(gc_stress)
+    let out = emit_aot_preamble(f, [mode], true)
     if f.uses_realm {
         out.push(emit_string_globals(prog, pfx))
+    }
+    if opts.fast_path_counters {
+        out.push("declare i32 @dprintf(i32, ptr, ...)\n")
+        out.push(emit_gc_mode_names([mode]))
+        out.push(emit_fast_path_table(pfx))
+        out.push(emit_run_report_fn(pfx, true))
     }
     out.push(emit_m2_program_tables(prog, spec, pfx, ic_total, false))
     out.push(emit_m2_class_guard_fn(spec, pfx, true))
     out.push(emit_aot_helpers(prog, f, pfx, false))
     for fi in 0u64..prog.functions.len() {
-        let fn_ir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: false, inline_hot: true }) {
+        let fn_ir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: false, inline_hot: true, fast_path_counters: opts.fast_path_counters }) {
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
@@ -2521,21 +2559,45 @@ pub fn emit_aot_program_ll(
     }
     out.push(emit_run_program_fn(prog, f, pfx, l2_mode, false, ic_total))
     out.push("\n")
-    out.push(emit_main_wrapper(pfx, gc_stress, f.uses_argv))
+    out.push(emit_main_wrapper(pfx, gc_stress, f.uses_argv, opts.fast_path_counters))
     .Ok(out)
 }
 
-/// Emits one isolated-Realm batch LLVM IR module executing each `progs[i]` twice in fresh Realms:
-/// first under normal GC (`vein_rt_init_default`) and then under `GC_STRESS_MOVE_ALL` (`move_all=1`),
-/// printing two canonical L2 JSON lines per case (`normal`, `stress`).
-pub fn emit_aot_batch_dual_ll(
+/// Options controlling isolated-Realm batch emission.
+pub struct AotBatchOptions {
+    /// Heap configurations every program runs under, in output order.
+    pub modes: Vec<AotGcMode>
+    /// Writes one `vein-run` line per run to `stderr` with the collections that run performed.
+    pub report_runs: bool
+    /// Adds fast-path outcome counters to the generated code and to every reported line.
+    pub fast_path_counters: bool
+}
+
+priv fn emit_gc_mode_names(modes: Vec<AotGcMode>) -> str {
+    let out: str = ""
+    for mi in 0u64..modes.len() {
+        let name = modes[mi].name()
+        out.push("@vein_mode_$mi = private unnamed_addr constant [${name.len() + 1} x i8] c\"$name\\00\"\n")
+    }
+    out
+}
+
+/// Emits one LLVM IR module executing each `progs[i]` once per `opts.modes` entry, every time in a fresh
+/// Realm and heap cage, printing one canonical L2 JSON line per run in `(case, mode)` order.
+pub fn emit_aot_batch_ll(
     progs: Vec<vein.ir.MirProgram>,
+    opts: AotBatchOptions,
 ) -> Result<str, EmitError> {
     let f = default_features(true, true)
     for p in progs {
         scan_program_features(p, mut f)
     }
-    let out = emit_aot_preamble(f, true, true, true)
+    let report = opts.report_runs || opts.fast_path_counters
+    let out = emit_aot_preamble(f, opts.modes, true)
+    if report {
+        out.push("declare i32 @dprintf(i32, ptr, ...)\n")
+        out.push(emit_gc_mode_names(opts.modes))
+    }
     let case_uses_argv: Vec<bool> = []
     for ci in 0u64..progs.len() {
         let p = vein.ir.compact_registers(vein.ir.inline_short_calls(progs[ci].clone()))
@@ -2546,12 +2608,18 @@ pub fn emit_aot_batch_dual_ll(
         let spec = vein.ir.analyze_program_spec(p)
         let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
         out.push(emit_string_globals(p, pfx))
+        if opts.fast_path_counters { out.push(emit_fast_path_table(pfx)) }
+        if report { out.push(emit_run_report_fn(pfx, opts.fast_path_counters)) }
         out.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
         out.push(emit_m2_class_guard_fn(spec, pfx, false))
         out.push(emit_aot_helpers(p, cf, pfx, false))
         for fi in 0u64..p.functions.len() {
             let is_user_fn = fi >= p.prelude_fn_end
-            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts { external_linkage: false, inline_hot: is_user_fn }) {
+            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts {
+                external_linkage: false,
+                inline_hot: is_user_fn,
+                fast_path_counters: opts.fast_path_counters,
+            }) {
                 .Ok(s) => s,
                 .Err(e) => return .Err(e),
             }
@@ -2567,71 +2635,21 @@ pub fn emit_aot_batch_dual_ll(
     bm.push_line("  %ctx = alloca %VmCtx, align 8")
     for ci in 0u64..progs.len() {
         let call_args = if case_uses_argv[ci] { "ptr %ctx, i32 0, ptr null" } else { "ptr %ctx" }
-        bm.emit_rt_call(.Some("%ok_n_$ci"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
-        bm.push_line("  %rc_n_$ci = call i32 @vein_c${ci}_run_program($call_args)")
-        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
-        bm.emit_rt_call(.Some("%ok_s_$ci"), "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)", .None)
-        bm.push_line("  %rc_s_$ci = call i32 @vein_c${ci}_run_program($call_args)")
-        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+        for mi in 0u64..opts.modes.len() {
+            bm.emit_rt_call(.Some("%ok_${ci}_$mi"), realm_init_call(opts.modes[mi]), .None)
+            bm.push_line("  %rc_${ci}_$mi = call i32 @vein_c${ci}_run_program($call_args)")
+            if report { bm.push_line("  call void @vein_c${ci}_report_run(ptr %ctx, i32 $ci, ptr @vein_mode_$mi)") }
+            bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+        }
     }
     bm.push_line("  ret i32 0")
     out.push(bm.finish("define i32 @main()"))
     .Ok(out)
 }
 
-/// Emits one isolated-Realm batch LLVM IR module executing `progs[0..N]` sequentially,
-/// creating a fresh `VmCtx` and heap cage per case and printing one canonical L2 JSON line per case.
-pub fn emit_aot_batch_ll(
-    progs: Vec<vein.ir.MirProgram>,
-    gc_stress: bool,
-) -> Result<str, EmitError> {
-    let f = default_features(true, gc_stress)
-    for p in progs {
-        scan_program_features(p, mut f)
-    }
-    let out = emit_aot_preamble(f, gc_stress, true)
-    let case_uses_argv: Vec<bool> = []
-    for ci in 0u64..progs.len() {
-        let p = vein.ir.compact_registers(vein.ir.inline_short_calls(progs[ci].clone()))
-        let pfx = "vein_c${ci}_"
-        let cf = default_features(true, gc_stress)
-        scan_program_features(p, mut cf)
-        case_uses_argv.push(cf.uses_argv)
-        let spec = vein.ir.analyze_program_spec(p)
-        let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
-        out.push(emit_string_globals(p, pfx))
-        out.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
-        out.push(emit_m2_class_guard_fn(spec, pfx, false))
-        out.push(emit_aot_helpers(p, cf, pfx, false))
-        for fi in 0u64..p.functions.len() {
-            let is_user_fn = fi >= p.prelude_fn_end
-            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts { external_linkage: false, inline_hot: is_user_fn }) {
-                .Ok(s) => s,
-                .Err(e) => return .Err(e),
-            }
-            out.push(fn_ir)
-            out.push("\n")
-        }
-        out.push(emit_run_program_fn(p, cf, pfx, true, false, ic_total))
-        out.push("\n")
-    }
-
-    let bm = IrFnBuilder.new("main", 0)
-    bm.push_line("entry:")
-    bm.push_line("  %ctx = alloca %VmCtx, align 8")
-    for ci in 0u64..progs.len() {
-        let call_args = if case_uses_argv[ci] { "ptr %ctx, i32 0, ptr null" } else { "ptr %ctx" }
-        if gc_stress {
-            bm.emit_rt_call(.Some("%ok_$ci"), "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)", .None)
-        } else {
-            bm.emit_rt_call(.Some("%ok_$ci"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
-        }
-        bm.push_line("  %rc_$ci = call i32 @vein_c${ci}_run_program($call_args)")
-        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
-    }
-    bm.push_line("  ret i32 0")
-    out.push(bm.finish("define i32 @main()"))
-    .Ok(out)
+/// Emits the two-run batch (`Default`, then `StressMoveAll`) used by the 4-way differential suites.
+pub fn emit_aot_batch_dual_ll(progs: Vec<vein.ir.MirProgram>) -> Result<str, EmitError> {
+    emit_aot_batch_ll(progs, AotBatchOptions { modes: [.Default, .StressMoveAll], report_runs: false, fast_path_counters: false })
 }
 
 priv fn bytes_to_hex(bytes: [u8]) -> str {
@@ -2945,7 +2963,7 @@ priv fn emit_fn_unit_lls(
     let has_prelude_unit = prog.prelude_fn_end > 0 && prog.prelude_fn_end <= prog.functions.len()
     for ui in 0u64..fn_units.len() {
         let is_prelude_u = has_prelude_unit && ui == 0
-        let u_ll = emit_aot_preamble(f, gc_stress, false, false, !is_prelude_u)
+        let u_ll = emit_aot_preamble(f, [standalone_gc_mode(gc_stress)], false, !is_prelude_u)
         u_ll.push(emit_unit_helper_decls(f, pfx))
         if prog.embed is .Some(ep) {
             u_ll.push(emit_embed_thunk_decls(ep))
@@ -2953,7 +2971,7 @@ priv fn emit_fn_unit_lls(
         u_ll.push(emit_m2_unit_decls(prog, spec, f, pfx, ic_total, fn_units[ui]))
         u_ll.push(emit_m2_class_guard_fn(spec, pfx, true))
         for fi in fn_units[ui] {
-            match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: true, inline_hot: !is_prelude_u }) {
+            match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: true, inline_hot: !is_prelude_u, fast_path_counters: false }) {
                 .Ok(fir) => {
                     u_ll.push(fir)
                     u_ll.push("\n")
@@ -3000,14 +3018,14 @@ pub fn build_aot_cached(
     let (ic_total, ic_sites) = compute_program_ic_sites(prog, spec)
     let pfx = "vein_aot_"
 
-    let full_ll = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: cfg.l2_mode, gc_stress: cfg.gc_stress }) {
+    let full_ll = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: cfg.l2_mode, gc_stress: cfg.gc_stress, fast_path_counters: false }) {
         .Ok(s) => s,
         .Err(e) => return .Err("LLVM IR emission error: $e"),
     }
 
     let unit_lls: Vec<str> = []
 
-    let glue_ll = emit_aot_preamble(f, cfg.gc_stress, true)
+    let glue_ll = emit_aot_preamble(f, [standalone_gc_mode(cfg.gc_stress)], true)
     if f.uses_realm {
         glue_ll.push(emit_string_globals(prog, pfx))
     }
@@ -3278,7 +3296,7 @@ pub fn write_repro_bundle(
         .Err(e) => return .Err(e),
     }
     let mir_txt = vein.ir.format_mir_program(prog)
-    let ll_normal = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: true, gc_stress: false }) {
+    let ll_normal = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: true, gc_stress: false, fast_path_counters: false }) {
         .Ok(s) => s,
         .Err(e) => return .Err("emit_aot_program_ll failed: $e"),
     }

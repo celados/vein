@@ -1,0 +1,97 @@
+namespace vein.emit
+
+/// Runtime outcomes of the specialized fast paths. Every `Enter` is one attempt; it produces at most one
+/// matching `Deopt`/`Fallback`, whether the preheader refused or a guard failed after work was committed.
+@derive(Copy, Eq, Show)
+pub enum FastPathEvent {
+    LoopEnter
+    LoopDeopt
+    RegionEnter
+    RegionDeopt
+    LeafEnter
+    LeafFallback
+    NumEnter
+    NumFallback
+}
+
+/// Whether a function body is emitted with counter updates.
+@derive(Copy)
+pub struct FastPathProbe {
+    pub on: bool
+}
+
+/// Report order of the counters; the position of an event is its index in the program's counter table.
+pub fn fast_path_events() -> Vec<(FastPathEvent, str)> {
+    [
+        (.LoopEnter, "spec_loop_enter"),
+        (.LoopDeopt, "spec_loop_deopt"),
+        (.RegionEnter, "spec_region_enter"),
+        (.RegionDeopt, "spec_region_deopt"),
+        (.LeafEnter, "leaf_fast_enter"),
+        (.LeafFallback, "leaf_fast_fallback"),
+        (.NumEnter, "num_fast_enter"),
+        (.NumFallback, "num_fast_fallback"),
+    ]
+}
+
+priv fn fast_path_slot(pfx: str, event: FastPathEvent) -> str {
+    let events = fast_path_events()
+    let index: u64 = 0
+    for i in 0u64..events.len() { if events[i].0 == event { index = i } }
+    "getelementptr inbounds ([${events.len()} x i64], ptr @${pfx}fast_path_counts, i64 0, i64 $index)"
+}
+
+/// Counts one `event`, or emits nothing at all when the build does not ask for counters.
+pub fn emit_fast_path_bump(mut fb: IrFnBuilder, probe: FastPathProbe, pfx: str, event: FastPathEvent) {
+    if !probe.on { return }
+    let id = fb.next_id
+    fb.next_id = id + 1
+    let slot = fast_path_slot(pfx, event)
+    fb.push_line("  %fpc_$id = load i64, ptr $slot, align 8")
+    fb.push_line("  %fpn_$id = add i64 %fpc_$id, 1")
+    fb.push_line("  store i64 %fpn_$id, ptr $slot, align 8")
+}
+
+/// Declares the zeroed counter table of one program.
+pub fn emit_fast_path_table(pfx: str) -> str {
+    "@${pfx}fast_path_counts = internal global [${fast_path_events().len()} x i64] zeroinitializer, align 8\n"
+}
+
+/// Emits `@${pfx}report_run`, which writes one `vein-run` line to `stderr` with the collections of the
+/// Realm behind `ctx` and, when counted, the fast-path outcomes since the previous report.
+pub fn emit_run_report_fn(pfx: str, counters: bool) -> str {
+    let gc: Vec<(str, u64)> = [
+        ("minor_gcs", vein.rt.GEN_STAT_MINOR_OFFSET),
+        ("major_gcs", vein.rt.GEN_STAT_MAJOR_OFFSET),
+        ("promoted", vein.rt.GEN_STAT_PROMOTED_OFFSET),
+    ]
+    let format: str = "vein-run case=%u mode=%s"
+    let args: str = ""
+    let b = IrFnBuilder.new("${pfx}report_run", 0)
+    b.push_line("entry:")
+    b.push_line("  %hp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 21")
+    b.push_line("  %h = load i64, ptr %hp, align 8")
+    b.push_line("  %side = inttoptr i64 %h to ptr")
+    for (name, offset) in gc {
+        b.push_line("  %${name}_p = getelementptr inbounds i8, ptr %side, i64 $offset")
+        b.push_line("  %$name = load i64, ptr %${name}_p, align 8")
+        format.push(" $name=%llu")
+        args.push(", i64 %$name")
+    }
+    if counters {
+        for (event, name) in fast_path_events() {
+            let slot = fast_path_slot(pfx, event)
+            b.push_line("  %$name = load i64, ptr $slot, align 8")
+            b.push_line("  store i64 0, ptr $slot, align 8")
+            format.push(" $name=%llu")
+            args.push(", i64 %$name")
+        }
+    }
+    b.push_line("  %w = call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @${pfx}report_format, i32 %case, ptr %mode$args)")
+    b.push_line("  ret void")
+    let bytes: [u8] = format
+    let out = "@${pfx}report_format = private unnamed_addr constant [${bytes.len() + 2} x i8] c\"$format\\0A\\00\"\n"
+    out.push(b.finish("define internal void @${pfx}report_run(ptr %ctx, i32 %case, ptr %mode) noinline"))
+    out.push("\n")
+    out
+}

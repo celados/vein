@@ -1,0 +1,488 @@
+namespace vein.verify
+
+priv struct RunReport {
+    pub case_index: u64
+    pub mode: str
+    pub stats: std.Map<str, u64>
+}
+
+priv fn run_stat(r: RunReport, key: str) -> u64 {
+    r.stats.lookup(key) ?? 0
+}
+
+priv fn parse_run_reports(stderr_text: str) -> Vec<RunReport> {
+    let out: Vec<RunReport> = []
+    for line in stderr_text.lines() {
+        if !line.starts_with("vein-run ") { continue }
+        let report = RunReport { case_index: 0, mode: "", stats: std.Map.new<str, u64>() }
+        for field in line.trim().split(" ") {
+            let parts = field.split("=")
+            if parts.len() != 2 { continue }
+            if parts[0] == "mode" {
+                report.mode = parts[1].clone()
+            } else if parts[0] == "case" {
+                report.case_index = parse_first_u64_in_str(parts[1])
+            } else {
+                report.stats.insert(parts[0].clone(), parse_first_u64_in_str(parts[1]))
+            }
+        }
+        out.push(move report)
+    }
+    out
+}
+
+priv fn run_five_way(
+    batch_name: str,
+    cases: Vec<DiffCase>,
+    work_dir: str,
+    rt_lib: str,
+    runner_path: str,
+    counters: bool,
+) -> Result<Vec<RunReport>, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let batch_dir = std.path.join(work_dir, batch_name)
+    let entries: Vec<str> = []
+    let progs: Vec<vein.ir.MirProgram> = []
+    let vm_lines: Vec<str> = []
+    for ci in 0u64..cases.len() {
+        let c = cases[ci]
+        let dir = std.path.join(batch_dir, "c_$ci")
+        let entry = std.path.join(dir, c.entry_file)
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            for (rel, text) in c.files { std.sys.write_text(std.path.join(dir, rel), text)? }
+        } catch {
+            std.sys.IoError { .. } => return .Err("cannot write the sources of ${c.name}")
+        }
+        let linked = match vein.fe.check_entry_file(entry) {
+            .Ok(lp) => lp,
+            .Err(diag) => return .Err("frontend error in ${c.name}: ${vein.fe.format_diag(diag)}"),
+        }
+        let prog = match vein.ir.lower_linked_program(move linked) {
+            .Ok(p) => p,
+            .Err(e) => return .Err("lowering error in ${c.name}: $e"),
+        }
+        let vm = vein.ir.MirVm.with_max_steps(prog, 200_000_000)
+        let outcome = vein.ir.run_mir_program(mut vm, prog)
+        vm_lines.push(vein.ir.format_l2_observation(vm, outcome))
+        progs.push(move prog)
+        entries.push(entry)
+    }
+
+    let modes: Vec<vein.emit.AotGcMode> = [.Default, .CompactPoisoned, .StressMoveAll]
+    let ll = match vein.emit.emit_aot_batch_ll(progs, vein.emit.AotBatchOptions { modes: modes.clone(), report_runs: true, fast_path_counters: counters }) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("emitting $batch_name failed: $e"),
+    }
+    let ll_path = std.path.join(batch_dir, "batch.ll")
+    let bin_path = std.path.join(batch_dir, "batch")
+    try { std.sys.write_text(ll_path, ll)? } catch { std.sys.IoError { .. } => return .Err("cannot write $ll_path") }
+    if vein.emit.link_native_pie([ll_path], rt_lib, "", bin_path, false) is .Err(e) {
+        return .Err("linking $batch_name failed: $e")
+    }
+    let run = match vein.emit.run_native_binary(bin_path, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("running $batch_name failed: $e"),
+    }
+    let native: Vec<str> = []
+    for line in run.stdout.lines() { if line.trim().len() > 0 { native.push(line.trim()) } }
+    if run.exit_code != 0 || run.signaled != 0 || native.len() != cases.len() * modes.len() {
+        let at = native.len() / modes.len()
+        let culprit = if at < cases.len() { "${cases[at].name} under ${modes[native.len() % modes.len()].name()}" } else { "exit" }
+        return .Err("$batch_name died at $culprit: code=${run.exit_code} signal=${run.signaled}\n${run.stderr}\n${if at < cases.len() { cases[at].files[0].1.clone() } else { "" }}")
+    }
+    let node = match run_node_batch(runner_path, entries) {
+        .Ok(lines) => lines,
+        .Err(e) => return .Err("node on $batch_name failed: $e"),
+    }
+    if node.len() != cases.len() { return .Err("$batch_name: node printed ${node.len()} lines for ${cases.len()} programs") }
+
+    for ci in 0u64..cases.len() {
+        let c = cases[ci]
+        let agree = vm_lines[ci] == node[ci]
+        for mi in 0u64..modes.len() { agree = agree && native[ci * modes.len() + mi] == node[ci] }
+        if !agree {
+            let shown: str = "node:   ${node[ci]}\n  mir vm: ${vm_lines[ci]}"
+            for mi in 0u64..modes.len() { shown.push("\n  ${modes[mi].name()}: ${native[ci * modes.len() + mi]}") }
+            return .Err("${c.name} differs between engines:\n  $shown\nsource:\n${c.files[0].1}")
+        }
+    }
+    let reports = parse_run_reports(run.stderr)
+    if reports.len() != native.len() { return .Err("$batch_name: ${reports.len()} run reports for ${native.len()} runs") }
+    .Ok(move reports)
+}
+
+priv fn five_way_lab(dir: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Process } {
+    let rt_dir = std.path.join(dir, "rt")
+    let runner = std.path.join(dir, "node_l2_runner.mjs")
+    try {
+        std.sys.Fs.make_dir_all(rt_dir)?
+        std.sys.write_text(runner, node_l2_runner_script())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("cannot prepare $dir")
+    }
+    match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Core) {
+        .Ok((lib, _)) => .Ok((lib, runner)),
+        .Err(e) => .Err("$e"),
+    }
+}
+
+priv const FUZZ_PRELUDE: str = r#"
+let digest = 17;
+const note = (x: number): void => { digest = (Math.imul(digest, 31) + (x === x ? Math.floor(x * 8) | 0 : 7919)) | 0; };
+class Base {
+  id: number;
+  w: number;
+  next: any = null;
+  constructor(id: number, w: number) { this.id = id; this.w = w; }
+  bump(k: number): number { this.w = this.w + k; return this.w; }
+  area(): number { return this.w * 2 + this.id; }
+  lerp(o: Base, t: number): number { const a = this.w, b = o.w; this.w = a + (b - a) * t; o.w = b - (b - a) * t; return this.w - o.w; }
+}
+class Mid extends Base {
+  h: number;
+  tag: any;
+  constructor(id: number, w: number, h: number) { super(id, w); this.h = h; this.tag = { k: id, s: "t" + (id % 7) }; }
+  area(): number { return this.w * this.h; }
+}
+class Sub extends Mid {
+  d: number;
+  pts: number[];
+  constructor(id: number, w: number, h: number, d: number) { super(id, w, h); this.d = d; this.pts = [w, h, d, w + h]; this.next = new Base(id + 1, d); }
+  area(): number { return super.area() + this.d * this.pts[3]; }
+}
+const make = (i: number): Base => i % 3 === 0 ? new Base(i, i % 11) : i % 3 === 1 ? new Mid(i, i % 13, 2 + i % 5) : new Sub(i, i % 17, 1 + i % 3, i % 4);
+const keep: any[] = [];
+for (let i = 0; i < @RING; i++) keep.push(make(i));
+let nums: any[] = [];
+for (let i = 0; i < @NUMS; i++) nums.push(i * 0.5 - @BIAS);
+let store: any = new ArrayBuffer(512);
+let f32: any = new Float32Array(store), f64: any = new Float64Array(store, 64, 32), i32: any = new Int32Array(store, 128), u8: any = f32.subarray(4, 100);
+u8 = new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength);
+const table: any[] = new Array(1100);
+for (let i = 0; i < 1100; i += 1) table[i] = i;
+const slabs: any[] = [null, null, null];
+const churn = (n: number): number => {
+  let acc = 0;
+  for (let i = 0; i < n; i++) { const t: any = new Array(48 + (i & 31)); t[i & 15] = [i, i + 1]; acc += t[i & 15][1] + t.length; }
+  return acc;
+};
+const pressure = (n: number): void => {
+  for (let i = 0; i < n; i++) { const v = new Float64Array(640 + i * 8); v[i] = i + 0.5; v[v.length - 1] = n; slabs[i % 3] = v; }
+};
+const weigh = (v: any): number => typeof v === "number" ? v : v === undefined ? -3 : v === null ? -4 : v.w ?? v.k ?? v.length;
+const sweep = (xs: any, step: number): void => { let s = xs.length; for (let i = 0; i < xs.length; i += step) s = s * 0.5 + weigh(xs[i]); note(s); };
+const audit = (): void => {
+  for (let i = 0; i < keep.length; i++) {
+    const o = keep[i];
+    let s = o.id + o.w, n = o.next;
+    if (o instanceof Mid) s += o.h + o.tag.k;
+    if (o instanceof Sub) s += o.d + o.pts[3];
+    for (let depth = 0; n && depth < 6; depth++) { s = s * 0.5 + n.w; n = n.next; }
+    note(s);
+  }
+  sweep(nums, 7); sweep(table, 13); sweep(f32, 5); sweep(u8, 9); sweep(slabs, 1);
+  for (let i = 0; i < 3; i++) if (slabs[i]) sweep(slabs[i], slabs[i].length - 1);
+};
+"#
+
+priv fn fuzz_phases() -> Vec<str> {
+    [
+        r#"
+function classes@Q(n: number): number {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    const o = make(i + @A), at = (i * @B1 + @C) % keep.length;
+    acc += o.area() + o.bump(@D) - keep[at].bump(1);
+    if (i % @B1 === 0) { o.next = keep[at].next ? new Mid(i, @A, @B) : keep[at]; keep[at] = o; if (o.next === keep[at]) o.next = null; }
+  }
+  return acc;
+}
+note(classes@Q(@N * 4));
+"#,
+        r#"
+for (let i = 0; i < keep.length; i++) { keep[i].extra@Q = { w: i * @A, next: null }; if (i % 3 === @C % 3) keep[i]["tail" + (i % 4)] = [i, "s" + i]; }
+note(churn(@N));
+for (let i = 0; i < keep.length; i++) {
+  const o = keep[i];
+  note(o.extra@Q.w + (o["tail" + (i % 4)] ? o["tail" + (i % 4)][0] : @B));
+  if (i % 2 === @D % 2) { delete o.extra@Q; o.after@Q = new Base(i, @B); } else o.extra@Q = o.after@Q = keep[(i + 1) % keep.length].id;
+}
+note(churn(@N));
+for (const o of keep) note(o.extra@Q === undefined ? -1 : o.extra@Q);
+for (const o of keep) note(typeof o.after@Q === "number" ? o.after@Q : o.after@Q.w);
+"#,
+        r#"
+const walk@Q = (k: number): number => { let s = 0; for (let i = 0; i < keep.length; i++) s += keep[i].bump(k) + keep[i].lerp(keep[(i + @B1) % keep.length], 0.25); return s; };
+note(walk@Q(@A));
+(Sub.prototype as any).bump = function (this: any, k: number) { this.w += k * @B; return { v: this.w }.v - @C; };
+note(walk@Q(@D));
+note(churn(@N));
+(Mid.prototype as any).lerp = function (this: any, o: any, t: number) { return this.h * t + o.id; };
+note(walk@Q(1));
+if (@A % 2) { delete (Sub.prototype as any).bump; note(walk@Q(2)); }
+"#,
+        r#"
+const sum@Q = (xs: any[]): number => { let s = 0; for (let i = 0; i < xs.length; i++) { const v = xs[i]; s += typeof v === "number" ? v : v === undefined ? 3 : v.w; } return s; };
+const scale@Q = (xs: any[], k: number): void => { for (let i = 0; i < xs.length; i++) xs[i] = xs[i] * k + 1; };
+nums = [];
+for (let i = 0; i < @B0 * 40 + 90; i++) nums.push(i * 0.25);
+note(churn(@N)); note(churn(@N));
+scale@Q(nums, 0.5);
+note(sum@Q(nums));
+nums[@I + 5] = new Base(@A, @B);
+note(churn(@N));
+note(sum@Q(nums));
+if (@C % 2) { nums[nums.length + @D] = @A; note(nums.length); note(@I + 1 in nums ? 1 : 0); note(nums.length - 2 in nums ? 1 : 0); }
+note(sum@Q(nums)); note(churn(@N)); note(sum@Q(nums));
+"#,
+        r#"
+nums = [];
+for (let i = 0; i < 1000; i++) nums.push(i);
+note(churn(@N)); note(churn(@N));
+for (let i = 0; i < 40 + @A * 6; i++) nums.push(i % @B1 === 0 ? new Base(i, i + 0.5) : i);
+note(churn(@N));
+{ let s = 0; for (let i = 990; i < nums.length; i++) s += typeof nums[i] === "number" ? nums[i] : nums[i].w; note(s); }
+nums.length = 1000 + @I; note(nums.length); note(nums.pop() === undefined ? 1 : 2); nums.push({ k: @D });
+"#,
+        r#"
+function copy@Q(src: any, dst: any, n: number): number {
+  let s = 0;
+  for (let i = 0; i < n; i++) { dst[i] = src[i] * 1.25 + i; s += src[i]; }
+  return s;
+}
+function cast@Q(src: any, dst: any, n: number, cap: number): number {
+  let s = 0;
+  for (let i = 0; i < n; i++) { const v = src[i] * 0.5 + i; dst[i] = v >= 0 && v < cap ? v : i; s += dst[i]; }
+  return s;
+}
+for (let i = 0; i < f32.length; i++) f32[i] = i * 0.5 - @A;
+note(churn(@N));
+const near@Q = f32.subarray(@A, @A + 40), mid@Q = f32.subarray(@A + 1, @A + 41);
+note(copy@Q(near@Q, mid@Q, 40)); note(cast@Q(f32, f32.subarray(2), 90, 1e6)); note(churn(@N));
+note(cast@Q(f64, f64.subarray(2), 30, 1e6)); note(cast@Q(i32, u8, 60, 60)); note(cast@Q(f32, i32, 90, 1e6)); note(cast@Q(u8, f32, 100, 1e6));
+note(churn(@N));
+note(copy@Q(mid@Q, near@Q, 40)); note(near@Q.length + (near@Q[41] === undefined ? 1 : 0));
+"#,
+        r#"
+{
+  const old = f32, hist: string[] = [];
+  let steps = 0;
+  try {
+    for (let i = 0; i < 24; i++) {
+      old[i] = i + 0.5; steps++;
+      if (i === @A) { store = store.transfer(@B % 2 ? 512 : 1024); note(churn(@N)); }
+      if (i === @A + 3) { hist.push(String(old[0]), String(old.length)); old.fill(1); }
+    }
+  } catch (e: any) { hist.push(e.name, String(steps)); const g = { a: [steps, { b: steps }] }; note(churn(@N)); hist.push(String((g.a[1] as any).b)); }
+  finally { f32 = new Float32Array(store); f64 = new Float64Array(store, 64, 32); i32 = new Int32Array(store, 128); u8 = new Uint8Array(store, 16, 384); }
+  console.log(hist, store.byteLength, old.byteLength);
+}
+"#,
+        r#"
+{
+  const plain: any[] = [], named: any = [@A, @B, @C], odd: any = [4, 5, 6];
+  const total = (xs: any): number => { let s = 0; for (const v of xs) s += weigh(v); return s; };
+  for (let i = 0; i < 24; i++) plain.push(i % 5 === 0 ? { w: i } : i);
+  named.label = { k: @D }; named[4] = 9;
+  Object.setPrototypeOf(odd, { __proto__: Array.prototype, extraMethod() { return this.length; } });
+  note(churn(@N));
+  let s = 0;
+  for (let r = 0; r < @B1; r++) {
+    s += total(plain) + total(named) + total(odd);
+    const [p, q = @D, , ...rest] = r % 2 ? plain : named;
+    const joined = [...plain, ...named, r, ...odd];
+    s += weigh(p) + q + rest.length + joined.length;
+    plain.push(joined[joined.length - 1]); note(churn(@A * 4));
+  }
+  note(s); note(named.label.k + odd.extraMethod()); console.log(named, Math.max(...odd));
+}
+"#,
+        r#"
+{
+  const trail: any[] = [];
+  const inner = (i: number): any => {
+    const local = { i, g: [i, i + 1] };
+    try {
+      if (i % 3 === 0) throw { code: i, box: [new Base(i, @A)] };
+      if (i % 3 === 1) throw new RangeError("r" + i);
+      return local.g[1];
+    } catch (e: any) {
+      const young = []; for (let k = 0; k < @B1 * 4; k++) young.push({ k, e });
+      if (i % 4 === 0) throw { again: e, n: young[3].k + local.g[0] };
+      return young[young.length - 1].k + (e.code ?? e.message.length) + local.i;
+    } finally {
+      const f = []; for (let k = 0; k < 12; k++) f.push([k, local]);
+      trail.push(f[5][0], local.g[0]);
+    }
+  };
+  let s = 0;
+  for (let i = 0; i < @N / 2; i++) {
+    try { s += inner(i); } catch (e: any) { s += e.n + (e.again.box ? e.again.box[0].w : e.again.message.length); note(churn(3)); } finally { s += new Mid(i, 1, 2).area(); }
+  }
+  note(s); note(trail.length); for (let i = 0; i < trail.length; i += 5) note(trail[i]);
+}
+"#,
+        r#"
+{
+  const order: any[] = [];
+  const work = async (i: number): Promise<number> => {
+    const root = { a: new Sub(i, i, 1, 2), n: 0 };
+    try {
+      await null; note(churn(@N / 8));
+      if (i % 2 === @A % 2) throw { at: i, a: root.a };
+      return root.a.area();
+    } catch (e: any) {
+      const young = [e, root]; note(churn(@N / 8)); await null;
+      root.n += young[0].a.pts[3];
+      if (i % 5 === @B % 5) throw young;
+      return root.n;
+    } finally { const f = { r: root }; await null; note(churn(8)); order.push(f.r.a.d + i); }
+  };
+  const parts = [0, 1, 2, 3, 4, 5, 6].map((i) => work(i).then((v) => v, (e) => e[1].n + 0.25));
+  for (let i = 0; i < 7; i++) note(await parts[i]);
+  console.log(order);
+}
+"#,
+        r#"
+{
+  class Mat {
+    e: number[] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    put(a: number, b: number, c: number): Mat { const e = this.e; e[0] = a; e[4] = b; e[8] = c; return this; }
+    mul(a: Mat, b: Mat): Mat {
+      const x = a.e, y = b.e, z = this.e;
+      const a0 = x[0], a1 = x[1], a2 = x[2], a3 = x[3], a4 = x[4], a5 = x[5], a6 = x[6], a7 = x[7], a8 = x[8];
+      const b0 = y[0], b1 = y[1], b2 = y[2], b3 = y[3], b4 = y[4], b5 = y[5], b6 = y[6], b7 = y[7], b8 = y[8];
+      z[0] = a0 * b0 + a1 * b3 + a2 * b6; z[1] = a0 * b1 + a1 * b4 + a2 * b7; z[2] = a0 * b2 + a1 * b5 + a2 * b8;
+      z[3] = a3 * b0 + a4 * b3 + a5 * b6; z[4] = a3 * b1 + a4 * b4 + a5 * b7; z[5] = a3 * b2 + a4 * b5 + a5 * b8;
+      z[6] = a6 * b0 + a7 * b3 + a8 * b6; z[7] = a6 * b1 + a7 * b4 + a8 * b7; z[8] = a6 * b2 + a7 * b5 + a8 * b8;
+      return this;
+    }
+    trace(): number { const e = this.e; return e[0] + e[4] + e[8]; }
+  }
+  const a = new Mat().put(1.5, @B1, 2), b = new Mat().put(0.5, 1, @A), out = new Mat();
+  let s = 0;
+  for (let i = 0; i < @N * 2; i++) { out.mul(a, b); s += out.trace(); a.mul(out, b).put(i % 7, 1, @D); if (i % 9 === 0) out.mul(out, out); }
+  note(s); note(churn(@N));
+  if (@C % 3 === 0) (b.e as any)[@A] = { valueOf() { return @B; } };
+  if (@C % 3 === 1) (b.e as any)[@A + 9] = 1;
+  if (@C % 3 === 2) b.e.length = @A;
+  for (let i = 0; i < 30; i++) { out.mul(a, b); s += i; }
+  console.log(s, out.e[0], out.e[4], out.e[8], a.trace());
+}
+"#,
+        r#"
+for (let i = 0; i < 1100; i += @B1) table[i] = make(i + @A);
+note(churn(@N));
+{ const wide: any[] = table.slice(0, 1060 + @A), other: any[] = new Array(1030); for (let i = 0; i < 20; i++) other[i * 25] = new Base(i, wide.length); note(churn(@N)); let s = 0; for (let i = 0; i < 20; i++) s += other[i * 25].w; note(s); table[@I] = other[25]; }
+for (let i = 0; i < 1100; i += @B1 * 2) table[i] = i;
+"#,
+        r#"
+{
+  const text = JSON.stringify(keep.slice(0, 6)), back = JSON.parse(text);
+  note(text.length); note(churn(@N));
+  let s = "";
+  for (let i = 0; i < @N * 3; i++) { s += back[i % 6].id + (i % 3 ? "-" : "ø"); if (s.length > 400) s = s.slice(200); }
+  const index: any = {};
+  for (let i = 0; i < keep.length; i++) index[i % 2 ? "k" + i : i * 3] = { w: i, o: keep[i] };
+  note(churn(@N));
+  for (const k of Object.keys(index)) note(k.length + index[k].w + index[k].o.id);
+  console.log(s, back[@A % 6]);
+}
+"#,
+        r#"
+{
+  const step = (p: any, q: any, n: number): number => { let s = 0; for (let i = 0; i < n; i++) { p.w = p.w + q.id * 0.5; q.w = q.w - p.id; s += p.w * 2 + q.w; } return s; };
+  const p = new Base(@A, 1), q = new Base(@B, 2);
+  note(step(p, q, @N * 4)); note(step(p, p, @N * 4)); note(churn(@N)); note(step(keep[@I], q, 50)); note(step(keep[@I], keep[@I], 50));
+  (q as any).w = "9"; note(step(q, p, 3)); note(Number(q.w));
+}
+"#,
+    ]
+}
+
+priv fn fuzz_program(idx: u64, mut rng: Rng64) -> DiffCase {
+    let phases = fuzz_phases()
+    let src = FUZZ_PRELUDE
+        .replace("@RING", "${24 + rng_range(mut rng, 24)}")
+        .replace("@NUMS", "${40 + rng_range(mut rng, 160)}")
+        .replace("@BIAS", "${rng_range(mut rng, 40)}")
+    let count = 3 + rng_range(mut rng, 2)
+    let kind = idx % phases.len()
+    let name: str = "fuzz_$idx"
+    for q in 0u64..count {
+        name.push("_$kind")
+        let body = phases[kind]
+            .replace("@Q", "$q")
+            .replace("@B0", "${1 + rng_range(mut rng, 12)}")
+            .replace("@B1", "${2 + rng_range(mut rng, 6)}")
+            .replace("@A", "${rng_range(mut rng, 9)}")
+            .replace("@B", "${1 + rng_range(mut rng, 9)}")
+            .replace("@C", "${rng_range(mut rng, 12)}")
+            .replace("@D", "${1 + rng_range(mut rng, 5)}")
+            .replace("@I", "${rng_range(mut rng, 24)}")
+            .replace("@N", "${24 + rng_range(mut rng, 40)}")
+        if q == 0 {
+            src.push(body)
+        } else if body.contains("await ") {
+            src.push("async function phase$q(): Promise<void> {$body}\nawait phase$q();\n")
+        } else {
+            src.push("function phase$q(): void {$body}\nphase$q();\n")
+        }
+        src.push("note(churn(${60 + rng_range(mut rng, 40)})); pressure(${12 + rng_range(mut rng, 5)}); audit(); console.log(digest);\n")
+        kind = (kind + 1 + rng_range(mut rng, phases.len() - 1)) % phases.len()
+    }
+    single_ts(name, src)
+}
+
+test "aot_gc_fuzz_five_way_multi_phase_programs" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_gc_fuzz_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (rt_lib, runner) = match five_way_lab(dir) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let batch_count: u64 = 48
+        let per_batch: u64 = 5
+        let rng = Rng64 { state: 0x2545_f491_4f6c_dd1d }
+        let batches: Vec<Vec<DiffCase>> = []
+        for b in 0u64..batch_count {
+            let cases: Vec<DiffCase> = []
+            for i in 0u64..per_batch { cases.push(fuzz_program(b * per_batch + i, mut rng)) }
+            batches.push(move cases)
+        }
+
+        let reports: Vec<RunReport> = []
+        let failures: Vec<str> = []
+        scope(max_concurrency = 5) {
+            let tasks = Vec.new_linear<std.tasks.Task<Result<Vec<RunReport>, str>, std.tasks.NoError>>()
+            for b in 0u64..batches.len() {
+                let t = fork { run_five_way("fuzz_$b", batches[b], dir, rt_lib, runner, false) }
+                tasks.push_linear(move t)
+            }
+            Vec.drain_with(move tasks) { move t =>
+                match std.tasks.Task.join_ok(move t) {
+                    .Ok(rs) => for r in rs { reports.push(r.clone()) },
+                    .Err(e) => failures.push(e),
+                }
+            }
+        }
+        for e in failures { std.sys.Stdio.eprintln(e) }
+        check_ok(failures.len() == 0, "${failures.len()} of ${batches.len()} batches failed")
+
+        let programs: u64 = 0
+        let totals = (0u64, 0u64, 0u64)
+        let floor = (std.u64.MAX, std.u64.MAX, std.u64.MAX)
+        for r in reports {
+            if r.mode != "CompactPoisoned" { continue }
+            let got = (run_stat(r, "minor_gcs"), run_stat(r, "major_gcs"), run_stat(r, "promoted"))
+            programs += 1
+            totals = (totals.0 + got.0, totals.1 + got.1, totals.2 + got.2)
+            floor = (std.num.min(floor.0, got.0), std.num.min(floor.1, got.1), std.num.min(floor.2, got.2))
+        }
+        std.sys.Stdio.eprintln("gc fuzz: $programs/${batch_count * per_batch} programs agree 5-way; compact heap minor=${totals.0} major=${totals.1} promoted=${totals.2}; per-program minimum minor=${floor.0} major=${floor.1} promoted=${floor.2}")
+        check_ok(programs == batch_count * per_batch, "only $programs programs reported")
+        check_ok(floor.0 >= 4 && floor.1 >= 1 && floor.2 >= 100, "a program never reached promotion and a Major GC")
+    }
+}

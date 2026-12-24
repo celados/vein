@@ -63,6 +63,18 @@ BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600
 # --staticlib C11 & Rust host embedding + packed array / TypedArray / leaf / inlining codegen
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embed_ -k m4_ --timeout 600
 
+# 240 randomized multi-phase programs: Node, MIR VM, and AOT on default, compact poisoned, and StressMoveAll heaps
+BLOOD_NO_VERDICT_CACHE=1 blood test vein -k aot_gc_fuzz --show-output --timeout 900
+
+# Fast-path hit rates, counter calibration, guard-by-guard deoptimization torture, codegen and footprint locks
+BLOOD_NO_VERDICT_CACHE=1 blood test vein -k deopt_ --show-output --timeout 900
+
+# 100,000-frame C11 --staticlib host soak: bit-exact output, resident memory, frame-time percentiles
+BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embedded_soak --show-output --timeout 900
+
+# Allocation soaks, allocation-failure countdown, and the refused-promotion regression test
+BLOOD_NO_VERDICT_CACHE=1 blood test rt -k soak -k OOM -k refused --show-output --timeout 900
+
 # Expanded dual-seed abstract heap graph refinement sweep
 blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32
 ```
@@ -84,9 +96,12 @@ blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32
 3. **L2 — Four-Way Isolated-Realm Differential Testing (`2,000+` Programs)**:
    - Compiles user functions with production `inline_hot: true` fast paths and verifies **`Node == MIR VM == AOT Normal == AOT StressMoveAll`** across `2,000` generated programs plus targeted edge suites (`R04–R10`, async `try/catch/finally` suspension, top-level `await` sibling evaluation order, ES2018 named capture groups, timer batch slot safety, and two-level BLAKE3 incremental cache invalidation).
    - Transcendental math functions (`Math.sin`, `Math.cos`, etc.) call system `libm` in AOT and Blood's float library in MIR VM, so differential assertions allow 1-ULP boundary tolerance on transcendentals.
+   - `240` multi-phase programs add a fifth engine, a compact GenImmix heap with poisoned free memory, so that optimized code runs across Minor GCs, promotions, and Major GCs. This suite compiles about 30 million lines of LLVM IR and takes about 5 minutes on an idle 12-core Apple M6.
+   - Deoptimization torture trips the first, middle, and last guard of speculative regions, loops, and leaf methods after warmup and requires every committed side effect to appear exactly once.
 4. **L3 & Host Embedding — Real Applications, Throughput Gates & C/Rust Hosts**:
    - End-to-end verification of `examples/cli_log_analyzer.ts` (`< 1.5 MiB` stripped PIE, exact JSON match with Node) and `examples/http_sqlite_service.ts` (live TCP HTTP/1.1 + malformed-packet resilience + WAL SQLite persistence + `/u` RegExp + gzip).
    - Five real C11 and Rust host binaries (`examples/embed/`) tested under normal GC and `VEIN_GC_STRESS=1`, covering all 9 `TypedArray` kinds, handle bounds, thread/re-entrancy guards, 1,024-job step budgets, adaptive nursery hysteresis, and pixel-exact `frame.ppm` output.
+   - A 100,000-frame C11 host soak checks every output float, resident memory, the nursery budget, and frame-time percentiles. Its limits apply to thread CPU time, so other load does not fail it; quote wall times only from an idle machine.
    - Structural IR specialization count checks (`sl_pre_` speculative loops and `lf_body` leaf entries) plus standalone compute throughput/RSS gates against Node (run `M2-2` in isolation on an idle machine after touching optimizer passes).
 
 ---

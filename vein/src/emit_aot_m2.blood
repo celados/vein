@@ -5,6 +5,7 @@ namespace vein.emit
 pub struct M2EmitOpts {
     pub external_linkage: bool
     pub inline_hot: bool
+    pub fast_path_counters: bool
 }
 
 /// Emits specialized LLVM intrinsic declarations, runtime exports, and `alwaysinline` fast-path helpers
@@ -861,6 +862,7 @@ pub fn emit_pure_num_fn(
     fn_idx: u64,
     pfx: str,
     external_linkage: bool,
+    counters: FastPathProbe,
 ) -> Result<str, EmitError> {
     let func = prog.functions[fn_idx]
     let link = if external_linkage { "define" } else { "define internal" }
@@ -874,6 +876,7 @@ pub fn emit_pure_num_fn(
         }
         fb.push_line("  store double 0.0, ptr %nr_$r, align 8")
     }
+    emit_fast_path_bump(mut fb, counters, pfx, .NumEnter)
     fb.push_line("  %fp_ptr = call ptr @llvm.frameaddress.p0(i32 0)")
     fb.push_line("  %fp_addr = ptrtoint ptr %fp_ptr to i64")
     fb.push_line("  %slim_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 15")
@@ -884,6 +887,7 @@ pub fn emit_pure_num_fn(
     fb.push_line("  br i1 %stack_ovf, label %on_stack_ovf, label %bb_${func.entry_block.raw}")
 
     fb.push_line("on_stack_ovf:")
+    emit_fast_path_bump(mut fb, counters, pfx, .NumFallback)
     fb.emit_rt_call(.None, "call void @vein_rt_throw_stack_overflow(ptr %ctx)", .None)
     fb.push_line("  ret %NumRes { i1 false, double 0.0 }")
 
@@ -1009,6 +1013,7 @@ pub fn emit_pure_num_fn(
             }
             .Complete { comp } => {
                 if reg_is_undef.contains(comp.val_reg.raw) {
+                    emit_fast_path_bump(mut fb, counters, pfx, .NumFallback)
                     fb.push_line("  ret %NumRes { i1 false, double 0.0 }")
                 } else {
                     fb.push_line("  %rv_$tid = load double, ptr %nr_${comp.val_reg.raw}, align 8")
@@ -1016,7 +1021,10 @@ pub fn emit_pure_num_fn(
                     fb.push_line("  ret %NumRes %nr_r_$tid")
                 }
             }
-            _ => fb.push_line("  ret %NumRes { i1 false, double 0.0 }"),
+            _ => {
+                emit_fast_path_bump(mut fb, counters, pfx, .NumFallback)
+                fb.push_line("  ret %NumRes { i1 false, double 0.0 }")
+            }
         }
     }
 
@@ -1649,6 +1657,7 @@ pub fn emit_mir_fn_m2(
 ) -> Result<str, EmitError> {
     let external_linkage = opts.external_linkage
     let inline_hot = opts.inline_hot
+    let counters = FastPathProbe { on: opts.fast_path_counters }
     let func = prog.functions[fn_idx]
     let fspec = spec.fn_specs[fn_idx]
     let link = if external_linkage { "define" } else { "define internal" }
@@ -1722,7 +1731,7 @@ pub fn emit_mir_fn_m2(
 
     let out_ir: str = ""
     if fspec.is_pure_num_fn {
-        let num_ir = match emit_pure_num_fn(prog, spec, fn_idx, pfx, external_linkage) {
+        let num_ir = match emit_pure_num_fn(prog, spec, fn_idx, pfx, external_linkage, counters) {
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
@@ -1785,7 +1794,14 @@ pub fn emit_mir_fn_m2(
                 cond_acc = "%pn_all_$pi"
             }
         }
-        fb.push_line("  br i1 $cond_acc, label %run_pure_num, label %check_stack")
+        let refused = if counters.on { "pn_refused" } else { "check_stack" }
+        fb.push_line("  br i1 $cond_acc, label %run_pure_num, label %$refused")
+        if counters.on {
+            fb.push_line("pn_refused:")
+            emit_fast_path_bump(mut fb, counters, pfx, .NumEnter)
+            emit_fast_path_bump(mut fb, counters, pfx, .NumFallback)
+            fb.push_line("  br label %check_stack")
+        }
         fb.push_line("run_pure_num:")
         let call_n: str = "  %pn_r = call %NumRes @${pfx}num_$fn_idx(ptr %ctx"
         for pi in 0u32..pc {
@@ -2273,6 +2289,7 @@ pub fn emit_mir_fn_m2(
                     live_after: live_after_arr.clone(),
                     maybe_tdz: pre_tdz_at.clone(),
                     leaf: false,
+                    counters,
                 }
                 let rx = emit_region_fast(mut fb, rctx, prog, spec, blk, env, skip_inst, fused_math_calls, known_dbl, func.reg_count)
                 fb.push_line("rg_slow_$rid:")
@@ -5099,7 +5116,7 @@ pub fn emit_mir_fn_m2(
     }
 
     if spec_loops.len() > 0 {
-        emit_spec_loops_body(mut fb, fspec, spec_loops, pfx, f_feat.uses_ta_op)
+        emit_spec_loops_body(mut fb, fspec, spec_loops, pfx, f_feat.uses_ta_op, counters)
     }
 
     if has_ctrl {
@@ -5352,7 +5369,7 @@ pub fn emit_mir_fn_m2(
         params.push(", i64 %callee_v)")
         let entry_sig = "$link %Comp @${pfx}fast_$fn_idx$params"
         let leaf: Option<str> = if inline_hot && !env_slot && !has_ctrl && has_tdz_info && !fspec.is_pure_num_fn {
-            emit_leaf_entry(prog, spec, fn_idx, block_tdz_in, pfx, f_feat.uses_ta_op, entry_sig, "${pfx}body_$fn_idx")
+            emit_leaf_entry(prog, spec, fn_idx, block_tdz_in, pfx, f_feat.uses_ta_op, entry_sig, "${pfx}body_$fn_idx", counters)
         } else {
             .None
         }
