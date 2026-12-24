@@ -1675,3 +1675,138 @@ test "m4_packed_views_and_short_calls_reach_their_fast_paths" {
         }
     }
 }
+
+priv const WAVE2_ADVERSARIAL_SRC: str = r#"
+class Reader {
+  tag: number = 1;
+  bump(): number { return this.tag + 1; }
+  readTa(a: Float32Array, i: number, flag: boolean): number {
+    const t = this.tag;
+    const x = a[i] + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t;
+    if (flag) {
+      return x + a[i + 1];
+    }
+    return x;
+  }
+  writeTa(a: Float32Array, i: number, flag: boolean, v: number): number {
+    const t = this.tag;
+    const x = a[i] + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t;
+    if (flag) {
+      a[i + 1] = v;
+      a[i + 2] = v + 1;
+    }
+    return x;
+  }
+  writeArr(a: number[], i: number, flag: boolean, v: number): number {
+    const t = this.tag;
+    const x = a[i] + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t;
+    if (flag) {
+      a[i + 1] = v;
+    }
+    return x;
+  }
+  writeTaInlined(a: Float32Array, i: number, v: number): number {
+    const t = this.tag;
+    const x = a[i] + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t + t;
+    const y = this.bump();
+    a[i + 1] = v;
+    return x + y;
+  }
+}
+
+const r = new Reader();
+const buf = new ArrayBuffer(16);
+const sub1 = new Float32Array(buf, 0, 2);
+const sub2 = new Float32Array(buf, 8, 2);
+sub1[0] = 1; sub1[1] = 2;
+sub2[0] = 42; sub2[1] = 43;
+console.log("ta_oob_read:", r.readTa(sub1, 1, true));
+r.writeTa(sub1, 1, true, 999);
+console.log("sub2_after_oob_write:", sub2[0], sub2[1]);
+r.writeTaInlined(sub1, 1, 888);
+console.log("sub2_after_inlined_oob:", sub2[0], sub2[1]);
+const arr = [10, 20];
+r.writeArr(arr, 1, true, 777);
+console.log("arr_after_oob_write:", arr.length, arr[0], arr[1], arr[2]);
+
+class Base {
+  x: number = 10;
+  m(k: number): number { return this.x + k; }
+  big(k: number): number {
+    let acc = this.x;
+    for (let i = 0; i < 3; i++) acc += k;
+    return acc;
+  }
+}
+class Sub extends Base {
+  y: number = 20;
+}
+function callM(o: Base, k: number): number { return o.m(k); }
+function callBig(o: Base, k: number): number { return o.big(k); }
+
+const b = new Base();
+const s = new Sub();
+console.log("before:", callM(b, 1), callM(s, 1), callBig(s, 1));
+(Sub.prototype as any).m = function (k: number) { return 900 + k; };
+(Sub.prototype as any).big = function (k: number) { return 800 + k; };
+console.log("after:", callM(b, 1), callM(s, 1), callBig(s, 1), s.m(1), s.big(1));
+Object.defineProperty(Sub.prototype, "m", { value: function (k: number) { return 700 + k; } });
+console.log("after defProp:", callM(s, 1), s.m(1));
+(Object.prototype as any).m = function () { return 555; };
+console.log("after obj.proto:", callM(b, 1), callM(s, 1));
+
+class LenOwner {
+  x: number = 10;
+  length(n: number): number {
+    let acc = this.x;
+    for (let i = 0; i < 3; i++) acc += n + i;
+    return acc;
+  }
+}
+class FieldA {
+  foo: number = 1;
+  bar: number = 2;
+}
+class MethodB {
+  x: number = 10;
+  foo(n: number): number {
+    let acc = this.x;
+    for (let i = 0; i < 3; i++) acc += n + i;
+    return acc;
+  }
+}
+function side(k: number): number {
+  let acc = k;
+  for (let i = 0; i < 2; i++) acc += i;
+  return acc;
+}
+function runLen(lo: LenOwner): number {
+  return lo.length(side(5));
+}
+function runRegionSplit(fa: FieldA, mb: MethodB): number {
+  const t = fa.foo + fa.bar + fa.foo + fa.bar + fa.foo + fa.bar + fa.foo + fa.bar + fa.foo + fa.bar;
+  return t + mb.foo(side(5));
+}
+console.log("split:", runLen(new LenOwner()), runRegionSplit(new FieldA(), new MethodB()));
+"#
+
+test "m4_wave2_adversarial_leaf_oob_subclass_proto_and_split_lookup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m4_wave2_adv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lab = match m4_lab(tmp.path()) {
+            .Ok(l) => l,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        m4_check_against_node(lab, "wave2_adv.ts", WAVE2_ADVERSARIAL_SRC, ["", "--gc-stress"])
+        let entry = std.path.join(lab.dir, "wave2_adv.ts")
+        let node_out = match m4_run("node", [entry.clone()], "") {
+            .Ok(s) => s,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        match m4_run(lab.cli, ["run", "--vm", entry], "") {
+            .Ok(vm_out) => check_ok(vm_out == node_out, "wave2_adv --vm differs from node:\ngot:\n$vm_out\nwant:\n$node_out"),
+            .Err(e) => check_ok(false, e),
+        }
+    }
+}
