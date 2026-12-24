@@ -104,6 +104,9 @@ pub struct FnSpec {
     pub owner_class_id: Option<u32>
     pub needs_callee_env: bool
     pub can_fast_args: bool
+    /// Takes arguments in registers, including functions that also need their closure's environment.
+    pub has_fast_entry: bool
+    pub is_class_ctor: bool
     pub is_pure_num_fn: bool
     pub use_local_shadow: bool
     pub shadow_slot_count: u32
@@ -169,6 +172,7 @@ priv fn inst_def_reg(inst: MirInst) -> Option<RegId> {
         .HasOwn { dst, .. } => .Some(dst),
         .OwnKeys { dst, .. } => .Some(dst),
         .IsArray { dst, .. } => .Some(dst),
+        .IsPristineArray { dst, .. } => .Some(dst),
         .IsObject { dst, .. } => .Some(dst),
         .IsCallable { dst, .. } => .Some(dst),
         .GetRealmProto { dst, .. } => .Some(dst),
@@ -255,6 +259,7 @@ pub fn mir_inst_use_mask(inst: MirInst) -> RegMask {
         .HasOwn { obj, key, .. } => { reg_mask_add(mut m, obj); reg_mask_add(mut m, key) }
         .OwnKeys { obj, .. } => reg_mask_add(mut m, obj),
         .IsArray { val, .. } => reg_mask_add(mut m, val),
+        .IsPristineArray { val, .. } => reg_mask_add(mut m, val),
         .IsObject { val, .. } => reg_mask_add(mut m, val),
         .IsCallable { val, .. } => reg_mask_add(mut m, val),
         .SetRealmProto { proto, .. } => reg_mask_add(mut m, proto),
@@ -466,27 +471,84 @@ priv fn fn_can_fast_args(prog: MirProgram, func: MirFn, needs_env: bool) -> bool
     true
 }
 
+/// Computes the control-flow successors of every block, including the edges a completion takes
+/// through the dynamic label/try stack: `break`/`continue` to their label targets, handler exits
+/// to their join blocks, and an exceptional edge from every block to every `try` handler.
+pub fn mir_block_succs(func: MirFn) -> Vec<Vec<u64>> {
+    let nb = func.blocks.len()
+    let handlers: Vec<u64> = []
+    let joins: Vec<u64> = []
+    let break_to: Vec<(u32, u64)> = []
+    let continue_to: Vec<(u32, u64)> = []
+    for blk in func.blocks {
+        for inst in blk.insts {
+            match inst {
+                .PushTry { catch_block, finally_block, after_block, .. } => {
+                    if catch_block is .Some(cb) { push_succ(mut handlers, cb, nb) }
+                    if finally_block is .Some(fb) { push_succ(mut handlers, fb, nb) }
+                    push_succ(mut joins, after_block, nb)
+                }
+                .PushLabel { label, break_block, continue_block } => {
+                    break_to.push((label, break_block.raw.to_u64()))
+                    continue_to.push((label, (continue_block ?? break_block).raw.to_u64()))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let out: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nb)
+    for blk in func.blocks {
+        let sc: Vec<u64> = []
+        match blk.term {
+            .Jump { target } => push_succ(mut sc, target, nb),
+            .Branch { then_block, else_block, .. } => {
+                push_succ(mut sc, then_block, nb)
+                push_succ(mut sc, else_block, nb)
+            }
+            .Complete { comp } => {
+                match comp.kind {
+                    .Break { label } => push_label_succs(mut sc, break_to, label, nb),
+                    .Continue { label } => push_label_succs(mut sc, continue_to, label, nb),
+                    _ => {}
+                }
+            }
+            .LeaveTry | .LeaveCatch => {
+                for j in joins { sc.push(j) }
+            }
+            .FinallyEnd => {
+                for j in joins { sc.push(j) }
+                for (_, t) in break_to { if t < nb { sc.push(t) } }
+                for (_, t) in continue_to { if t < nb { sc.push(t) } }
+            }
+        }
+        for h in handlers { sc.push(h) }
+        out.push(move sc)
+    }
+    out
+}
+
+priv fn push_succ(mut out: Vec<u64>, target: BlockId, nb: u64) {
+    if target.raw.to_u64() < nb {
+        out.push(target.raw.to_u64())
+    }
+}
+
+priv fn push_label_succs(mut out: Vec<u64>, targets: Vec<(u32, u64)>, label: u32, nb: u64) {
+    for (l, t) in targets {
+        if l == label && t < nb {
+            out.push(t)
+        }
+    }
+}
+
 priv fn compute_block_liveness(func: MirFn) -> (Vec<RegMask>, Vec<RegMask>) {
     let nb = func.blocks.len()
     let live_in: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
     let live_out: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
     let blk_use: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
     let blk_def: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
-    let succs: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nb)
-
-    let try_handlers: Vec<u64> = []
-    for blk in func.blocks {
-        for inst in blk.insts {
-            if inst is .PushTry { catch_block, finally_block, .. } {
-                if catch_block is .Some(cb) && (cb.raw.to_u64()) < nb {
-                    try_handlers.push(cb.raw.to_u64())
-                }
-                if finally_block is .Some(fb) && (fb.raw.to_u64()) < nb {
-                    try_handlers.push(fb.raw.to_u64())
-                }
-            }
-        }
-    }
+    let succs = mir_block_succs(func)
 
     for bi in 0u64..nb {
         live_in.push(reg_mask_zero())
@@ -503,20 +565,6 @@ priv fn compute_block_liveness(func: MirFn) -> (Vec<RegMask>, Vec<RegMask>) {
         u = reg_mask_or(u, reg_mask_and_not(tu, d))
         blk_use.push(u)
         blk_def.push(d)
-
-        let sc: Vec<u64> = []
-        match blk.term {
-            .Jump { target } => if target.raw.to_u64() < nb { sc.push(target.raw.to_u64()) },
-            .Branch { then_block, else_block, .. } => {
-                if then_block.raw.to_u64() < nb { sc.push(then_block.raw.to_u64()) }
-                if else_block.raw.to_u64() < nb { sc.push(else_block.raw.to_u64()) }
-            }
-            _ => {}
-        }
-        for th in try_handlers {
-            sc.push(th)
-        }
-        succs.push(move sc)
     }
 
     let changed = true
@@ -788,6 +836,7 @@ pub fn compute_block_may_be_tdz(func: MirFn) -> Vec<RegMask> {
         tdz_in.push(reg_mask_zero())
         tdz_out.push(reg_mask_zero())
     }
+    let succs = mir_block_succs(func)
     let changed = true
     let iter: u32 = 0
     while changed && iter < 64 {
@@ -820,27 +869,12 @@ pub fn compute_block_may_be_tdz(func: MirFn) -> Vec<RegMask> {
                 tdz_out[bi] = cur
                 changed = true
             }
-            match blk.term {
-                .Jump { target } => {
-                    let ti = target.raw.to_u64()
-                    if ti < nb {
-                        let ni = reg_mask_or(tdz_in[ti], cur)
-                        if ni != tdz_in[ti] { tdz_in[ti] = ni; changed = true }
-                    }
+            for ti in succs[bi] {
+                let ni = reg_mask_or(tdz_in[ti], cur)
+                if ni != tdz_in[ti] {
+                    tdz_in[ti] = ni
+                    changed = true
                 }
-                .Branch { then_block, else_block, .. } => {
-                    let t1 = then_block.raw.to_u64()
-                    let t2 = else_block.raw.to_u64()
-                    if t1 < nb {
-                        let ni = reg_mask_or(tdz_in[t1], cur)
-                        if ni != tdz_in[t1] { tdz_in[t1] = ni; changed = true }
-                    }
-                    if t2 < nb {
-                        let ni = reg_mask_or(tdz_in[t2], cur)
-                        if ni != tdz_in[t2] { tdz_in[t2] = ni; changed = true }
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -1192,6 +1226,10 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
     let (direct_esm_fns, prelude_math_slot) = analyze_direct_esm_fns(prog, fast_ok_list)
     let pure_num_list = compute_pure_num_fns(prog, fast_ok_list, direct_esm_fns)
 
+    let ctor_fns = std.Set.new<u64>()
+    for c in prog.classes {
+        if c.ctor_fn is .Some(cf) { let _ = ctor_fns.insert(cf.raw.to_u64()) }
+    }
     let fn_specs: Vec<FnSpec> = Vec.with_capacity<FnSpec>(nf)
     for fi in 0u64..nf {
         let func = prog.functions[fi]
@@ -1207,6 +1245,8 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
             owner_class_id: owner_class[fi],
             needs_callee_env: needs_env_list[fi],
             can_fast_args: fast_ok_list[fi],
+            has_fast_entry: fn_can_fast_args(prog, func, false),
+            is_class_ctor: ctor_fns.contains(fi),
             is_pure_num_fn: pure_num_list[fi],
             use_local_shadow: use_shadow,
             shadow_slot_count: s_cnt,

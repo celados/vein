@@ -1,0 +1,463 @@
+namespace vein.emit
+
+/// Emits the nursery bump allocators, pre-sized array builders, and barrier-filtered element store
+/// shared by every allocation site in a unit. They are outlined so a call site costs a few
+/// instructions, and they decline (return 0) whenever the runtime allocator has to decide.
+pub fn emit_alloc_helpers(f: AotFeatures) -> str {
+    let stress_s = "${vein.abi.GC_FLAG_STRESS_MOVE_ALL}"
+    let los_s = "${vein.abi.LOS_THRESHOLD_WORDS}"
+    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+    let obj_bits_s = u64_llvm_i64(vein.abi.TAG_OBJ << 48)
+    let hole_s = u64_llvm_i64(vein.abi.VAL_ARRAY_HOLE_BITS)
+    let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
+    let arr_tw = ((vein.abi.OBJ_FLAG_INIT_DONE.to_u64()) << 8) | ((vein.abi.KIND_ARRAY.to_u64()) << 1)
+    let rec_bits = (vein.abi.KIND_RECORD.to_u64()) << 1
+    let is_proto_bit = (vein.abi.OBJ_FLAG_IS_PROTO.to_u64()) << 8
+    let init_bit = (vein.abi.OBJ_FLAG_INIT_DONE.to_u64()) << 8
+    let out: str = ""
+
+    let bw = IrFnBuilder.new("vein_bump_words", 0)
+    bw.push_line("entry:")
+    bw.push_line("  %fp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 11")
+    bw.push_line("  %fl = load i32, ptr %fp, align 4, !tbaa !6")
+    bw.push_line("  %st = and i32 %fl, $stress_s")
+    bw.push_line("  %calm = icmp eq i32 %st, 0")
+    bw.push_line("  %tp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 4")
+    bw.push_line("  %top = load i32, ptr %tp, align 4, !tbaa !6")
+    bw.push_line("  %lp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 5")
+    bw.push_line("  %lim = load i32, ptr %lp, align 4, !tbaa !6")
+    bw.push_line("  %room = sub i32 %lim, %top")
+    bw.push_line("  %fits = icmp ule i32 %words, %room")
+    bw.push_line("  %small = icmp ult i32 %words, $los_s")
+    bw.push_line("  %o0 = and i1 %calm, %fits")
+    bw.push_line("  %ok = and i1 %o0, %small")
+    bw.push_line("  br i1 %ok, label %bump, label %no, !prof !0")
+    bw.push_line("bump:")
+    bw.push_line("  %nt = add i32 %top, %words")
+    bw.push_line("  store i32 %nt, ptr %tp, align 4, !tbaa !6")
+    bw.push_line("  ret i32 %top")
+    bw.push_line("no:")
+    bw.push_line("  ret i32 0")
+    out.push(bw.finish("define internal i32 @vein_bump_words(ptr %ctx, i32 %words) alwaysinline nounwind"))
+    out.push("\n")
+
+    let yg = IrFnBuilder.new("vein_is_young", 0)
+    yg.push_line("entry:")
+    yg.push_line("  %fp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 3")
+    yg.push_line("  %from = load i32, ptr %fp, align 4, !tbaa !6")
+    yg.push_line("  %tp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 4")
+    yg.push_line("  %top = load i32, ptr %tp, align 4, !tbaa !6")
+    yg.push_line("  %off = sub i32 %id, %from")
+    yg.push_line("  %len = sub i32 %top, %from")
+    yg.push_line("  %r = icmp ult i32 %off, %len")
+    yg.push_line("  ret i1 %r")
+    out.push(yg.finish("define internal i1 @vein_is_young(ptr %ctx, i32 %id) alwaysinline nounwind"))
+    out.push("\n")
+
+    let ai = IrFnBuilder.new("vein_alloc_inst", 0)
+    ai.push_line("entry:")
+    ai.push_line("  %tag = lshr i64 %proto, 48")
+    ai.push_line("  %is_o = icmp eq i64 %tag, $tag_obj_s")
+    ai.push_line("  %pid = trunc i64 %proto to i32")
+    ai.push_line("  %nz = icmp ne i32 %pid, 0")
+    ai.push_line("  %pok = and i1 %is_o, %nz")
+    ai.push_line("  br i1 %pok, label %chk, label %no, !prof !0")
+    ai.push_line("chk:")
+    ai.push_line("  %pp = call ptr @vein_obj_ptr(ptr %ctx, i32 %pid)")
+    ai.push_line("  %ptw = load i64, ptr %pp, align 8, !tbaa !7")
+    ai.push_line("  %pb = and i64 %ptw, $is_proto_bit")
+    ai.push_line("  %known = icmp ne i64 %pb, 0")
+    ai.push_line("  br i1 %known, label %alloc, label %no, !prof !0")
+    ai.push_line("alloc:")
+    ai.push_line("  %n = lshr i64 %tw, 32")
+    ai.push_line("  %n32 = trunc i64 %n to i32")
+    ai.push_line("  %words = add nuw i32 %n32, 2")
+    ai.push_line("  %id = call i32 @vein_bump_words(ptr %ctx, i32 %words)")
+    ai.push_line("  %got = icmp ne i32 %id, 0")
+    ai.push_line("  br i1 %got, label %init, label %no, !prof !0")
+    ai.push_line("init:")
+    ai.push_line("  %p = call ptr @vein_obj_ptr(ptr %ctx, i32 %id)")
+    ai.push_line("  store i64 %tw, ptr %p, align 8, !tbaa !7")
+    ai.push_line("  %mp = getelementptr inbounds i64, ptr %p, i64 1")
+    ai.push_line("  %mw = zext i32 %pid to i64")
+    ai.push_line("  store i64 %mw, ptr %mp, align 8, !tbaa !7")
+    ai.push_line("  br label %fill")
+    ai.push_line("fill:")
+    ai.push_line("  %i = phi i64 [ 0, %init ], [ %i1, %fill_one ]")
+    ai.push_line("  %more = icmp ult i64 %i, %n")
+    ai.push_line("  br i1 %more, label %fill_one, label %done")
+    ai.push_line("fill_one:")
+    ai.push_line("  %w = add nuw i64 %i, 2")
+    ai.push_line("  %sp = getelementptr inbounds i64, ptr %p, i64 %w")
+    ai.push_line("  store i64 $tdz_s, ptr %sp, align 8, !tbaa !9")
+    ai.push_line("  %i1 = add nuw i64 %i, 1")
+    ai.push_line("  br label %fill")
+    ai.push_line("done:")
+    ai.push_line("  %id64 = zext i32 %id to i64")
+    ai.push_line("  %v = or i64 %id64, $obj_bits_s")
+    ai.push_line("  ret i64 %v")
+    ai.push_line("no:")
+    ai.push_line("  ret i64 0")
+    out.push(ai.finish("define internal i64 @vein_alloc_inst(ptr %ctx, i64 %tw, i64 %proto) noinline nounwind"))
+    out.push("\n")
+
+    let mi = IrFnBuilder.new("vein_mark_init_done", 0)
+    mi.push_line("entry:")
+    mi.push_line("  %k = call i64 @vein_inline_obj_kind(ptr %ctx, i64 %v)")
+    mi.push_line("  %rec = icmp eq i64 %k, $rec_bits")
+    mi.push_line("  br i1 %rec, label %set, label %done, !prof !0")
+    mi.push_line("set:")
+    mi.push_line("  %p = call ptr @vein_val_ptr(ptr %ctx, i64 %v)")
+    mi.push_line("  %tw = load i64, ptr %p, align 8, !tbaa !7")
+    mi.push_line("  %ntw = or i64 %tw, $init_bit")
+    mi.push_line("  store i64 %ntw, ptr %p, align 8, !tbaa !7")
+    mi.push_line("  br label %done")
+    mi.push_line("done:")
+    mi.push_line("  ret void")
+    out.push(mi.finish("define internal void @vein_mark_init_done(ptr %ctx, i64 %v) nounwind"))
+    out.push("\n")
+
+    if f.uses_arrays || f.uses_calls || f.uses_prop_set || f.uses_prop_get {
+        out.push(emit_slot_barrier_helper())
+    }
+    if !f.uses_arrays && !f.uses_calls {
+        return out
+    }
+
+    let ba = IrFnBuilder.new("vein_bump_array", 0)
+    ba.push_line("entry:")
+    ba.push_line("  %lt2 = icmp ult i32 %n, 2")
+    ba.push_line("  %cap = select i1 %lt2, i32 2, i32 %n")
+    ba.push_line("  %words = add i32 %cap, 2")
+    ba.push_line("  %id = call i32 @vein_bump_words(ptr %ctx, i32 %words)")
+    ba.push_line("  %got = icmp ne i32 %id, 0")
+    ba.push_line("  br i1 %got, label %init, label %no, !prof !0")
+    ba.push_line("init:")
+    ba.push_line("  %p = call ptr @vein_obj_ptr(ptr %ctx, i32 %id)")
+    ba.push_line("  %n64 = zext i32 %n to i64")
+    ba.push_line("  %lhi = shl i64 %n64, 32")
+    ba.push_line("  %tw = or i64 %lhi, $arr_tw")
+    ba.push_line("  store i64 %tw, ptr %p, align 8, !tbaa !7")
+    ba.push_line("  %c64 = zext i32 %cap to i64")
+    ba.push_line("  %mw = shl i64 %c64, 32")
+    ba.push_line("  %mp = getelementptr inbounds i64, ptr %p, i64 1")
+    ba.push_line("  store i64 %mw, ptr %mp, align 8, !tbaa !7")
+    ba.push_line("  %p2 = getelementptr inbounds i64, ptr %p, i64 2")
+    ba.push_line("  %p3 = getelementptr inbounds i64, ptr %p, i64 3")
+    ba.push_line("  br i1 %lt2, label %pad, label %done")
+    ba.push_line("pad:")
+    ba.push_line("  store i64 $hole_s, ptr %p2, align 8, !tbaa !9")
+    ba.push_line("  store i64 $hole_s, ptr %p3, align 8, !tbaa !9")
+    ba.push_line("  br label %done")
+    ba.push_line("done:")
+    ba.push_line("  %id64 = zext i32 %id to i64")
+    ba.push_line("  %v = or i64 %id64, $obj_bits_s")
+    ba.push_line("  ret i64 %v")
+    ba.push_line("no:")
+    ba.push_line("  ret i64 0")
+    out.push(ba.finish("define internal i64 @vein_bump_array(ptr %ctx, i32 %n) noinline nounwind"))
+    out.push("\n")
+
+    let na = IrFnBuilder.new("vein_new_array", 0)
+    na.push_line("entry:")
+    na.push_line("  %fast = call i64 @vein_bump_array(ptr %ctx, i32 %n)")
+    na.push_line("  %hit = icmp ne i64 %fast, 0")
+    na.push_line("  br i1 %hit, label %ret_fast, label %slow, !prof !0")
+    na.push_line("ret_fast:")
+    na.push_line("  ret i64 %fast")
+    na.push_line("slow:")
+    na.emit_rt_call(.Some("%sv"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 %n) cold", .None)
+    na.push_line("  %tag = lshr i64 %sv, 48")
+    na.push_line("  %is_o = icmp eq i64 %tag, $tag_obj_s")
+    na.push_line("  br i1 %is_o, label %set_len, label %ret_slow")
+    na.push_line("set_len:")
+    na.push_line("  %p = call ptr @vein_val_ptr(ptr %ctx, i64 %sv)")
+    na.push_line("  %tw = load i64, ptr %p, align 8, !tbaa !7")
+    na.push_line("  %n64 = zext i32 %n to i64")
+    na.push_line("  %lhi = shl i64 %n64, 32")
+    na.push_line("  %ntw = or i64 %tw, %lhi")
+    na.push_line("  store i64 %ntw, ptr %p, align 8, !tbaa !7")
+    na.push_line("  br label %ret_slow")
+    na.push_line("ret_slow:")
+    na.push_line("  ret i64 %sv")
+    out.push(na.finish("define internal i64 @vein_new_array(ptr %ctx, i32 %n) noinline"))
+    out.push("\n")
+
+    let fe = IrFnBuilder.new("vein_fill_elem", 0)
+    fe.push_line("entry:")
+    fe.push_line("  %p = call ptr @vein_val_ptr(ptr %ctx, i64 %arr)")
+    fe.push_line("  %off = add nuw i32 %idx, 2")
+    fe.push_line("  %off64 = zext i32 %off to i64")
+    fe.push_line("  %ep = getelementptr inbounds i64, ptr %p, i64 %off64")
+    fe.push_line("  store i64 %v, ptr %ep, align 8, !tbaa !9")
+    fe.push_line("  %aid = trunc i64 %arr to i32")
+    fe.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %aid, i32 %off, i64 %v)")
+    fe.push_line("  ret void")
+    out.push(fe.finish("define internal void @vein_fill_elem(ptr %ctx, i64 %arr, i32 %idx, i64 %v) noinline"))
+    out.push("\n")
+
+    let ag = IrFnBuilder.new("vein_arg_at", 0)
+    ag.push_line("entry:")
+    ag.push_line("  %fd = uitofp i32 %idx to double")
+    ag.push_line("  %fb = bitcast double %fd to i64")
+    ag.push_line("  %r = call %ArrGetRes @vein_inline_arr_get(ptr %ctx, i64 %args, i64 %fb)")
+    ag.push_line("  %hit = extractvalue %ArrGetRes %r, 0")
+    ag.push_line("  br i1 %hit, label %fast, label %slow, !prof !0")
+    ag.push_line("fast:")
+    ag.push_line("  %v = extractvalue %ArrGetRes %r, 1")
+    ag.push_line("  ret i64 %v")
+    ag.push_line("slow:")
+    ag.emit_rt_call(.Some("%sv"), "call i64 @vein_rt_aot_array_get(ptr %ctx, i64 %args, i64 %fb)", .None)
+    ag.push_line("  ret i64 %sv")
+    out.push(ag.finish("define internal i64 @vein_arg_at(ptr %ctx, i64 %args, i32 %idx) noinline"))
+    out.push("\n")
+    let pr = IrFnBuilder.new("vein_push_reserve", 0)
+    pr.push_line("entry:")
+    pr.push_line("  %plain = call i1 @vein_inline_is_pristine_array(ptr %ctx, i64 %arr)")
+    pr.push_line("  br i1 %plain, label %hdr, label %slow, !prof !0")
+    pr.push_line("hdr:")
+    pr.push_line("  %op = call ptr @vein_val_ptr(ptr %ctx, i64 %arr)")
+    pr.push_line("  %tw = load i64, ptr %op, align 8, !tbaa !7")
+    pr.push_line("  %sh = and i64 %tw, 4294901760")
+    pr.push_line("  %dir = icmp eq i64 %sh, 0")
+    pr.push_line("  br i1 %dir, label %fit, label %ind")
+    pr.push_line("ind:")
+    pr.push_line("  %bs = getelementptr inbounds i64, ptr %op, i64 2")
+    pr.push_line("  %bv = load i64, ptr %bs, align 8, !tbaa !8")
+    pr.push_line("  br label %fit")
+    pr.push_line("fit:")
+    pr.push_line("  %t = phi i64 [ %arr, %hdr ], [ %bv, %ind ]")
+    pr.push_line("  %tp = call ptr @vein_val_ptr(ptr %ctx, i64 %t)")
+    pr.push_line("  %btw = load i64, ptr %tp, align 8, !tbaa !7")
+    pr.push_line("  %mp = getelementptr inbounds i64, ptr %tp, i64 1")
+    pr.push_line("  %mw = load i64, ptr %mp, align 8, !tbaa !7")
+    pr.push_line("  %len = lshr i64 %btw, 32")
+    pr.push_line("  %cap = lshr i64 %mw, 32")
+    pr.push_line("  %k64 = zext i32 %k to i64")
+    pr.push_line("  %nlen = add nuw i64 %len, %k64")
+    pr.push_line("  %has = icmp ule i64 %nlen, %cap")
+    pr.push_line("  br i1 %has, label %take, label %grow, !prof !0")
+    pr.push_line("take:")
+    pr.push_line("  %lo = and i64 %btw, 4294967295")
+    pr.push_line("  %hi = shl i64 %nlen, 32")
+    pr.push_line("  %ntw = or i64 %lo, %hi")
+    pr.push_line("  store i64 %ntw, ptr %tp, align 8, !tbaa !7")
+    pr.push_line("  br i1 %dir, label %done, label %mirror")
+    pr.push_line("mirror:")
+    pr.push_line("  %nd = uitofp i64 %nlen to double")
+    pr.push_line("  %ls = getelementptr inbounds i64, ptr %op, i64 3")
+    pr.push_line("  store double %nd, ptr %ls, align 8, !tbaa !9")
+    pr.push_line("  br label %done")
+    pr.push_line("done:")
+    pr.push_line("  %l32 = trunc i64 %len to i32")
+    pr.push_line("  %r0 = insertvalue %PushRes undef, i64 %t, 0")
+    pr.push_line("  %r1 = insertvalue %PushRes %r0, i32 %l32, 1")
+    pr.push_line("  ret %PushRes %r1")
+    pr.push_line("grow:")
+    pr.push_line("  ret %PushRes { i64 1, i32 0 }")
+    pr.push_line("slow:")
+    pr.push_line("  ret %PushRes zeroinitializer")
+    out.push(pr.finish("define internal %PushRes @vein_push_reserve(ptr %ctx, i64 %arr, i32 %k) noinline nounwind"))
+    out.push("\n")
+
+    let pg = IrFnBuilder.new("vein_push_grow", 0)
+    pg.push_line("entry:")
+    pg.emit_rt_call(.Some("%r"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %arr_root, i32 %val_root)", .None)
+    pg.push_line("  ret i64 %r")
+    out.push(pg.finish("define internal i64 @vein_push_grow(ptr %ctx, i32 %arr_root, i32 %val_root) noinline cold"))
+    out.push("\n")
+
+    out
+}
+
+/// Emits `arr.push(args...)`. The fast path reserves room for every argument at once and stores in place; growth goes through the
+/// runtime one element at a time, which no user code can observe; anything but a plain array with
+/// pristine prototypes takes the generic lookup and call.
+priv fn emit_m2_array_push(
+    mut fb: IrFnBuilder,
+    rctx: M2RegCtx,
+    cc: ClosureCallCtx,
+    call: PushSite,
+    iid: u32,
+) {
+    let k = call.args.len()
+    let pfx = cc.pfx
+    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+    if call.lookup is .Resolved { callee, builtin_fn } {
+        emit_m2_load_reg(mut fb, rctx, callee, "%pu_cv_$iid")
+        fb.push_line("  %pu_cf_$iid = call i64 @vein_inline_closure_fn(ptr %ctx, i64 %pu_cv_$iid)")
+        fb.push_line("  %pu_cb_$iid = icmp eq i64 %pu_cf_$iid, $builtin_fn")
+        fb.push_line("  br i1 %pu_cb_$iid, label %pu_go_$iid, label %pu_other_$iid, !prof !0")
+        fb.push_line("pu_other_$iid:")
+        emit_m2_flush_mask(mut fb, rctx, call.flush, call.reg_count)
+        fb.push_line("  br label %pu_slow_$iid")
+        fb.push_line("pu_go_$iid:")
+    }
+    emit_m2_load_reg(mut fb, rctx, call.arr, "%pu_av_$iid")
+    fb.push_line("  %pu_r_$iid = call %PushRes @vein_push_reserve(ptr %ctx, i64 %pu_av_$iid, i32 $k)")
+    fb.push_line("  %pu_h_$iid = extractvalue %PushRes %pu_r_$iid, 0")
+    fb.push_line("  %pu_i_$iid = extractvalue %PushRes %pu_r_$iid, 1")
+    fb.push_line("  %pu_ok_$iid = icmp ugt i64 %pu_h_$iid, 1")
+    fb.push_line("  br i1 %pu_ok_$iid, label %pu_st_$iid, label %pu_miss_$iid, !prof !0")
+    fb.push_line("pu_st_$iid:")
+    fb.push_line("  %pu_p_$iid = call ptr @vein_val_ptr(ptr %ctx, i64 %pu_h_$iid)")
+    fb.push_line("  %pu_i64_$iid = zext i32 %pu_i_$iid to i64")
+    fb.push_line("  %pu_ep_$iid = getelementptr inbounds i64, ptr %pu_p_$iid, i64 %pu_i64_$iid")
+    let any_obj: str = "false"
+    for ai in 0u64..k {
+        emit_m2_load_reg(mut fb, rctx, call.args[ai], "%pu_v_${iid}_$ai")
+        fb.push_line("  %pu_s_${iid}_$ai = getelementptr inbounds i64, ptr %pu_ep_$iid, i64 ${ai + 2}")
+        fb.push_line("  store i64 %pu_v_${iid}_$ai, ptr %pu_s_${iid}_$ai, align 8, !tbaa !9")
+        fb.push_line("  %pu_t_${iid}_$ai = lshr i64 %pu_v_${iid}_$ai, 48")
+        fb.push_line("  %pu_o_${iid}_$ai = icmp eq i64 %pu_t_${iid}_$ai, $tag_obj_s")
+        fb.push_line("  %pu_a_${iid}_$ai = or i1 $any_obj, %pu_o_${iid}_$ai")
+        any_obj = "%pu_a_${iid}_$ai"
+    }
+    fb.push_line("  br i1 $any_obj, label %pu_wb_$iid, label %pu_len_$iid")
+    fb.push_line("pu_wb_$iid:")
+    fb.push_line("  %pu_oid_$iid = trunc i64 %pu_av_$iid to i32")
+    fb.push_line("  %pu_hid_$iid = trunc i64 %pu_h_$iid to i32")
+    for ai in 0u64..k {
+        fb.push_line("  %pu_wi_${iid}_$ai = add nuw i32 %pu_i_$iid, ${ai + 2}")
+        fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 %pu_oid_$iid, i32 %pu_hid_$iid, i32 %pu_wi_${iid}_$ai, i64 %pu_v_${iid}_$ai)")
+    }
+    fb.push_line("  br label %pu_len_$iid")
+    fb.push_line("pu_len_$iid:")
+    fb.push_line("  %pu_nl_$iid = add nuw i32 %pu_i_$iid, $k")
+    fb.push_line("  %pu_nd_$iid = uitofp i32 %pu_nl_$iid to double")
+    fb.push_line("  %pu_nb_$iid = bitcast double %pu_nd_$iid to i64")
+    emit_m2_store_reg(mut fb, rctx, call.dst, "%pu_nb_$iid")
+    fb.push_line("  br label %pu_done_$iid")
+
+    fb.push_line("pu_miss_$iid:")
+    emit_m2_flush_mask(mut fb, rctx, call.flush, call.reg_count)
+    fb.push_line("  %pu_ar_$iid = add i32 %frame_base, ${call.arr.raw}")
+    fb.push_line("  %pu_gr_$iid = icmp eq i64 %pu_h_$iid, 1")
+    fb.push_line("  br i1 %pu_gr_$iid, label %pu_grow_$iid, label %pu_slow_$iid, !prof !0")
+    fb.push_line("pu_grow_$iid:")
+    for ai in 0u64..k {
+        fb.push_line("  %pu_vr_${iid}_$ai = add i32 %frame_base, ${call.args[ai].raw}")
+        fb.push_line("  %pu_na_${iid}_$ai = call i64 @vein_push_grow(ptr %ctx, i32 %pu_ar_$iid, i32 %pu_vr_${iid}_$ai)")
+        emit_fn_throw_from_ctx(mut fb, pfx, cc.has_ctrl, cc.sc_unwind_off)
+    }
+    fb.push_line("  %pu_gl_$iid = call %ArrGetRes @vein_inline_len_get(ptr %ctx, i64 %pu_na_${iid}_${k - 1})")
+    fb.push_line("  %pu_gv_$iid = extractvalue %ArrGetRes %pu_gl_$iid, 1")
+    emit_m2_reload_mask(mut fb, rctx, call.reload, call.reg_count)
+    emit_m2_store_reg(mut fb, rctx, call.dst, "%pu_gv_$iid")
+    fb.push_line("  br label %pu_done_$iid")
+
+    fb.push_line("pu_slow_$iid:")
+    fb.push_line("  %pu_or_$iid = add i32 %frame_base, ${call.arr.raw}")
+    let rc = match call.lookup {
+        .Fused { key, key_slot, fn_slot } => {
+            fb.push_line("  %pu_kv_$iid = call i64 @vein_inline_str(ptr %ctx, i64 ${key.raw})")
+            fb.push_line("  %pu_kr_$iid = add i32 %frame_base, $key_slot")
+            fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %pu_kr_$iid, i64 %pu_kv_$iid)")
+            fb.push_line("  %pu_gc_$iid = call %Comp @${pfx}get_prop(ptr %ctx, i32 %pu_or_$iid, i32 %pu_kr_$iid, i32 %pu_or_$iid) cold")
+            let fv = emit_fn_check_comp_throw(mut fb, "%pu_gc_$iid", cc.has_ctrl, cc.sc_unwind_off)
+            fb.push_line("  %pu_fr_$iid = add i32 %frame_base, $fn_slot")
+            fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %pu_fr_$iid, i64 $fv)")
+            let aslot = emit_build_args_array(mut fb, call.args, cc.sc_arr_off, pfx, cc.has_ctrl, cc.sc_unwind_off)
+            fb.push_line("  %pu_cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %pu_fr_$iid, i32 %pu_or_$iid, i32 $aslot) cold")
+            "%pu_cc_$iid"
+        }
+        .Resolved { callee, .. } => {
+            fb.push_line("  %pu_fr_$iid = add i32 %frame_base, ${callee.raw}")
+            emit_m2_closure_call(mut fb, "%pu_fr_$iid", "%pu_or_$iid", call.args, cc)
+        }
+    }
+    let rv = emit_fn_check_comp_throw(mut fb, rc, cc.has_ctrl, cc.sc_unwind_off)
+    emit_m2_reload_mask(mut fb, rctx, call.reload, call.reg_count)
+    emit_m2_store_reg(mut fb, rctx, call.dst, rv)
+    fb.push_line("  br label %pu_done_$iid")
+    fb.push_line("pu_done_$iid:")
+}
+
+/// How a push site obtained its callee. `Fused` sites skipped the lookup and prove it from the
+/// pristine prototype; `Resolved` sites hold the callee and compare it with the built-in.
+@derive(Copy)
+priv enum PushLookup {
+    Fused { key: vein.ir.StrId, key_slot: u32, fn_slot: u32 }
+    Resolved { callee: vein.ir.RegId, builtin_fn: u64 }
+}
+
+/// Call sites (`block << 32 | inst`) whose callee register was last written by a `push` lookup in the
+/// same block, or is never written by anything else: argument evaluation may have split the block.
+priv fn collect_push_sites(prog: vein.ir.MirProgram, func: vein.ir.MirFn) -> std.Set<u64> {
+    let writes = std.Map.new<u32, bool>()
+    let open_calls: Vec<(u64, u32)> = []
+    let out = std.Set.new<u64>()
+    for bi in 0u64..func.blocks.len() {
+        let push_keys = std.Set.new<u32>()
+        let local = std.Map.new<u32, bool>()
+        let insts = func.blocks[bi].insts
+        for ii in 0u64..insts.len() {
+            if insts[ii] is .Call { callee, .. } {
+                let site = (bi << 32) | ii
+                match local.lookup(callee.raw) {
+                    .Some(true) => { let _ = out.insert(site) }
+                    .Some(false) => {}
+                    .None => open_calls.push((site, callee.raw)),
+                }
+            }
+            let is_lookup = match insts[ii] {
+                .GetProp { key, .. } => push_keys.contains(key.raw),
+                _ => false,
+            }
+            if inst_def_reg_emit(insts[ii]) is .Some(d) {
+                local.insert(d.raw, is_lookup)
+                let is_blank = insts[ii] is .ConstUndefined { .. }
+                writes.insert(d.raw, (is_lookup || is_blank) && (writes.lookup(d.raw) ?? true))
+                let _ = push_keys.remove(d.raw)
+            }
+            if insts[ii] is .ConstStr { dst, str_id } && prog.strings[str_id.raw.to_u64()] == "push" {
+                let _ = push_keys.insert(dst.raw)
+            }
+        }
+    }
+    for (site, reg) in open_calls {
+        if writes.lookup(reg) ?? false { let _ = out.insert(site) }
+    }
+    out
+}
+
+priv fn find_builtin_push(prog: vein.ir.MirProgram) -> Option<u64> {
+    for fi in 0u64..prog.prelude_fn_end {
+        if prog.strings[prog.functions[fi].name.raw.to_u64()] == "Array.prototype.push" { return .Some(fi) }
+    }
+    .None
+}
+
+priv struct PushSite {
+    priv dst: vein.ir.RegId
+    priv arr: vein.ir.RegId
+    priv args: Vec<vein.ir.RegId>
+    priv lookup: PushLookup
+    priv flush: vein.ir.RegMask
+    priv reload: vein.ir.RegMask
+    priv reg_count: u32
+}
+
+/// Post-store barrier for `holder[off] = v`. Young holders, and values that are not objects, need
+/// none. `outer` names the array owning an indirect backing store, or 0 for a plain slot.
+priv fn emit_slot_barrier_helper() -> str {
+    let out: str = ""
+    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+
+    let sb = IrFnBuilder.new("vein_slot_barrier", 0)
+    sb.push_line("entry:")
+    sb.push_line("  %tag = lshr i64 %v, 48")
+    sb.push_line("  %is_o = icmp eq i64 %tag, $tag_obj_s")
+    sb.push_line("  %young = call i1 @vein_is_young(ptr %ctx, i32 %holder)")
+    sb.push_line("  %old = xor i1 %young, true")
+    sb.push_line("  %need = and i1 %is_o, %old")
+    sb.push_line("  br i1 %need, label %barrier, label %done")
+    sb.push_line("barrier:")
+    sb.emit_rt_call(.None, "call void @vein_rt_m2_array_wb(ptr %ctx, i32 %outer, i32 %holder, i32 %off, i64 %v) cold", .None)
+    sb.push_line("  br label %done")
+    sb.push_line("done:")
+    sb.push_line("  ret void")
+    out.push(sb.finish("define internal void @vein_slot_barrier(ptr %ctx, i32 %outer, i32 %holder, i32 %off, i64 %v) noinline"))
+    out.push("\n")
+    out
+}

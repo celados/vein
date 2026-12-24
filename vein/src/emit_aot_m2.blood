@@ -25,6 +25,7 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     let out: str = ""
     out.push("%NumRes = type { i1, double }\n")
     out.push("%ArrGetRes = type { i1, i64 }\n")
+    out.push("%PushRes = type { i64, i32 }\n")
     out.push("%IcHit = type { i32, i64 }\n")
     out.push(math_inline_declares())
     out.push("declare i32 @llvm.fptoui.sat.i32.f64(double) nounwind readnone\n")
@@ -33,9 +34,8 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
         out.push("declare i32 @vein_rt_aot_seal_static(ptr)\n")
         out.push("declare i32 @vein_rt_aot_patch_realm_proto(ptr, i32, i32, i32, i32)\n")
     }
-    if f.uses_arrays || f.uses_prop_set || f.uses_prop_get {
+    if f.uses_arrays || f.uses_calls || f.uses_prop_set || f.uses_prop_get {
         out.push("declare void @vein_rt_m2_array_wb(ptr, i32, i32, i32, i64)\n")
-        out.push("declare void @vein_rt_write_barrier(ptr, i32, i32, i64)\n")
     }
     if f.uses_prop_get {
         out.push("declare %PropDesc @vein_rt_m2_ic_get_prop(ptr, i32, i32, i64, i32)\n")
@@ -535,6 +535,7 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     out.push("miss:\n")
     out.push("  ret %IcHit { i32 0, i64 0 }\n")
     out.push("}\n\n")
+    out.push(emit_alloc_helpers(f))
     out.push("!0 = !{!\"branch_weights\", i32 2000, i32 1}\n")
     out.push("!1 = !{!\"vein_tbaa\"}\n")
     out.push("!2 = !{!\"ctx\", !1, i64 0}\n")
@@ -664,10 +665,10 @@ pub fn emit_m2_unit_decls(
         }
         let fspec = spec.fn_specs[fi]
         let pc = prog.functions[fi].param_count
-        if fspec.can_fast_args {
+        if fspec.has_fast_entry {
             let sig: str = "declare %Comp @${pfx}fast_$fi(ptr, i64"
             for _ in 0u32..pc { sig.push(", i64") }
-            sig.push(")\n")
+            sig.push(", i64)\n")
             out.push(sig)
         }
         if fspec.is_pure_num_fn {
@@ -681,16 +682,25 @@ pub fn emit_m2_unit_decls(
     out
 }
 
-/// Emits the inline Cohen Display + `INIT_DONE == 1` + `SEALED_CLASS == 1` guard helper for a program (`R04`).
+/// Emits the Cohen Display + `SEALED_CLASS == 1` guards for a program (`R04`). `check_sealed_cls` and
+/// `poly_word` also require `INIT_DONE == 1`. The `setup_` twins serve constructor bodies: they accept
+/// an unfinished instance without dynamic properties, and their callers must treat a slot that still
+/// holds `TDZ_UNINIT` as absent.
 pub fn emit_m2_class_guard_fn(spec: vein.ir.ProgramSpec, pfx: str, inline_hot: bool) -> str {
+    let hot_attr = if inline_hot { "alwaysinline nounwind" } else { "nounwind" }
+    let out: str = emit_class_guard_variant(spec, pfx, "", 2047, 1282, hot_attr)
+    out.push(emit_class_guard_variant(spec, pfx, "setup_", 1791, 1026, "noinline nounwind"))
+    out
+}
+
+priv fn emit_class_guard_variant(spec: vein.ir.ProgramSpec, pfx: str, twin: str, hdr_mask: u32, hdr_key: u32, hot_attr: str) -> str {
     let nc = spec.classes.len()
     if nc == 0 {
         return ""
     }
     let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
-    let hot_attr = if inline_hot { "alwaysinline nounwind" } else { "nounwind" }
     let out: str = ""
-    out.push("define internal i32 @${pfx}check_sealed_cls(ptr %ctx, i64 %obj_v, i32 %tgt_cid, i32 %tgt_depth, i1 %exact_only, i1 %req_no_ext) $hot_attr {\n")
+    out.push("define internal i32 @${pfx}${twin}check_sealed_cls(ptr %ctx, i64 %obj_v, i32 %tgt_cid, i32 %tgt_depth, i1 %exact_only, i1 %req_no_ext) $hot_attr {\n")
     out.push("entry:\n")
     out.push("  %otag = lshr i64 %obj_v, 48\n")
     out.push("  %oiso = icmp eq i64 %otag, $tag_obj_s\n")
@@ -702,8 +712,8 @@ pub fn emit_m2_class_guard_fn(spec: vein.ir.ProgramSpec, pfx: str, inline_hot: b
     out.push("chk_hdr:\n")
     out.push("  %op = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid)\n")
     out.push("  %tw = load i64, ptr %op, align 8, !tbaa !7\n")
-    out.push("  %lo = and i64 %tw, 2047\n")
-    out.push("  %hok = icmp eq i64 %lo, 1282\n")
+    out.push("  %lo = and i64 %tw, $hdr_mask\n")
+    out.push("  %hok = icmp eq i64 %lo, $hdr_key\n")
     out.push("  br i1 %hok, label %chk_cid, label %fail, !prof !0\n")
     out.push("chk_cid:\n")
     out.push("  %sh64 = lshr i64 %tw, 16\n")
@@ -749,9 +759,9 @@ pub fn emit_m2_class_guard_fn(spec: vein.ir.ProgramSpec, pfx: str, inline_hot: b
     out.push("fail:\n")
     out.push("  ret i32 -1\n")
     out.push("}\n\n")
-    out.push("define internal i64 @${pfx}poly_word(ptr %ctx, i64 %obj_v, ptr %words) $hot_attr {\n")
+    out.push("define internal i64 @${pfx}${twin}poly_word(ptr %ctx, i64 %obj_v, ptr %words) $hot_attr {\n")
     out.push("entry:\n")
-    out.push("  %cid = call i32 @${pfx}check_sealed_cls(ptr %ctx, i64 %obj_v, i32 ${vein.ir.FIELD_ANY_ROOT}, i32 0, i1 false, i1 false)\n")
+    out.push("  %cid = call i32 @${pfx}${twin}check_sealed_cls(ptr %ctx, i64 %obj_v, i32 ${vein.ir.FIELD_ANY_ROOT}, i32 0, i1 false, i1 ${twin.len() > 0})\n")
     out.push("  %ok = icmp sge i32 %cid, 0\n")
     out.push("  br i1 %ok, label %hit, label %none, !prof !0\n")
     out.push("hit:\n")
@@ -1280,6 +1290,7 @@ priv fn inst_def_reg_emit(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
         .HasOwn { dst, .. } => .Some(dst),
         .OwnKeys { dst, .. } => .Some(dst),
         .IsArray { dst, .. } => .Some(dst),
+        .IsPristineArray { dst, .. } => .Some(dst),
         .IsObject { dst, .. } => .Some(dst),
         .IsCallable { dst, .. } => .Some(dst),
         .GetRealmProto { dst, .. } => .Some(dst),
@@ -1469,11 +1480,48 @@ priv fn emit_m2_inline_math_fast(
     fb.push_line("  $out_reg = call i64 @vein_box_f64(double %mr_$iid)")
 }
 
+/// Diverts to `slow_label` while the slot behind `slot_ptr` is still uninitialized: until its own
+/// initializer runs, an assignment must consult the prototype chain (which may hold a setter).
+priv fn emit_slot_present_check(mut fb: IrFnBuilder, slot_ptr: str, slow_label: str, iid: u32) {
+    let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
+    fb.push_line("  %pr_old_$iid = load i64, ptr $slot_ptr, align 8, !tbaa !9")
+    fb.push_line("  %pr_ok_$iid = icmp ne i64 %pr_old_$iid, $tdz_s")
+    fb.push_line("  br i1 %pr_ok_$iid, label %pr_go_$iid, label %$slow_label, !prof !0")
+    fb.push_line("pr_go_$iid:")
+}
+
+/// Defines `%ks_$iid`, the root slot holding the property key as a primitive. A string constant is
+/// used in place; any other key runs `ToPrimitive` and is stored in the scratch slot `tmp_off`.
+priv fn emit_prop_key_slot(mut fb: IrFnBuilder, cc: ClosureCallCtx, key: vein.ir.RegId, is_const: bool, tmp_off: u32, iid: u32) {
+    if is_const {
+        fb.push_line("  %ks_$iid = add i32 %frame_base, ${key.raw}")
+        return
+    }
+    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
+    fb.push_line("  %tkc_$iid = call %Comp @${cc.pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
+    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", cc.has_ctrl, cc.sc_unwind_off)
+    fb.push_line("  %ks_$iid = add i32 %frame_base, $tmp_off")
+    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+}
+
+/// Only `MakeClosure` of a `ctor_fn` is ever tagged with this hidden key, so the fast table decides it.
+priv fn is_class_marker_key(prog: vein.ir.MirProgram, sid: Option<u32>) -> bool {
+    let .Some(i) = sid else { return false }
+    (i.to_u64()) < prog.strings.len() && prog.strings[i.to_u64()] == vein.ir.CLASS_MARKER_KEY
+}
+
+priv fn class_inst_tag_word(class_id: vein.ir.ClassId, sealed: bool, slot_count: u32) -> u64 {
+    let flags: u64 = if sealed { vein.abi.OBJ_FLAG_SEALED_CLASS.to_u64() } else { 0 }
+    let shape = vein.abi.SHAPE_CLASS_INST_BASE.to_u64() + class_id.raw.to_u64()
+    ((slot_count.to_u64()) << 32) | (shape << 16) | (flags << 8) | ((vein.abi.KIND_RECORD.to_u64()) << 1)
+}
+
 priv fn emit_m2_fn_wrapper(
     prog: vein.ir.MirProgram,
     fn_idx: u64,
     pfx: str,
     external_linkage: bool,
+    needs_env: bool,
 ) -> str {
     let func = prog.functions[fn_idx]
     let link = if external_linkage { "define" } else { "define internal" }
@@ -1485,26 +1533,17 @@ priv fn emit_m2_fn_wrapper(
         fb.push_line("  %av = call i64 @vein_root_load(ptr %ctx, i32 %args_root)")
     }
     for pi in 0u32..pc {
-        let idx_bits = u64_llvm_i64(vein.abi.box_f64(pi.to_f64()).bits)
-        fb.push_line("  %ar_$pi = call %ArrGetRes @vein_inline_arr_get(ptr %ctx, i64 %av, i64 $idx_bits)")
-        fb.push_line("  %ah_$pi = extractvalue %ArrGetRes %ar_$pi, 0")
-        fb.push_line("  br i1 %ah_$pi, label %p_hit_$pi, label %p_slow_$pi")
-        fb.push_line("p_hit_$pi:")
-        fb.push_line("  %phv_$pi = extractvalue %ArrGetRes %ar_$pi, 1")
-        fb.push_line("  br label %p_done_$pi")
-        fb.push_line("p_slow_$pi:")
-        fb.emit_rt_call(.Some("%psv_$pi"), "call i64 @vein_rt_aot_array_get(ptr %ctx, i64 %av, i64 $idx_bits)", .None)
-        fb.push_line("  br label %p_slow_end_$pi")
-        fb.push_line("p_slow_end_$pi:")
-        fb.push_line("  br label %p_done_$pi")
-        fb.push_line("p_done_$pi:")
-        fb.push_line("  %p_$pi = phi i64 [ %phv_$pi, %p_hit_$pi ], [ %psv_$pi, %p_slow_end_$pi ]")
+        fb.push_line("  %p_$pi = call i64 @vein_arg_at(ptr %ctx, i64 %av, i32 $pi)")
+    }
+    let callee_v = if needs_env { "%kv" } else { "undef" }
+    if needs_env {
+        fb.push_line("  %kv = call i64 @vein_root_load(ptr %ctx, i32 %callee_root)")
     }
     let cs: str = "  %res = call %Comp @${pfx}fast_$fn_idx(ptr %ctx, i64 %tv"
     for pi in 0u32..pc {
         cs.push(", i64 %p_$pi")
     }
-    cs.push(")")
+    cs.push(", i64 $callee_v)")
     fb.push_line(move cs)
     fb.push_line("  ret %Comp %res")
     fb.finish("$link %Comp @${pfx}fn_$fn_idx(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root) noinline")
@@ -1581,7 +1620,8 @@ pub fn emit_mir_fn_m2(
     } else {
         false
     }
-    let fast_args = fspec.can_fast_args
+    let fast_args = fspec.has_fast_entry
+    let env_slot = fast_args && fspec.needs_callee_env
     let pc = func.param_count
 
     let sc0_off: u32 = func.reg_count
@@ -1592,7 +1632,8 @@ pub fn emit_mir_fn_m2(
     let cc_ctx = ClosureCallCtx { sc_arr_off: sc0_off, pfx: pfx.clone(), has_ctrl, sc_unwind_off, inline_hot }
     let sc_this_off: u32 = saved_val_base + try_sites.len().to_u32()
     let sc_param_base: u32 = sc_this_off + 1
-    let total_roots: u32 = if fast_args { sc_param_base + pc } else { sc_this_off }
+    let sc_callee_off: u32 = sc_param_base + pc
+    let total_roots: u32 = if env_slot { sc_callee_off + 1 } else if fast_args { sc_callee_off } else { sc_this_off }
 
     let out_ir: str = ""
     if fspec.is_pure_num_fn {
@@ -1691,7 +1732,7 @@ pub fn emit_mir_fn_m2(
         fb.push_line("  %pn_ec = call %Comp @vein_make_comp(i32 2, i32 0, i64 %pn_ev)")
         fb.push_line("  ret %Comp %pn_ec")
         fb.push_line("check_stack:")
-    } else if inline_hot && fast_args && !has_ctrl && has_tdz_info {
+    } else if inline_hot && fast_args && !env_slot && !has_ctrl && has_tdz_info {
         let _ = emit_sealed_leaf_fast_entry(mut fb, spec, func, fspec, block_tdz_in, pfx)
     }
 
@@ -1780,6 +1821,10 @@ pub fn emit_mir_fn_m2(
             fb.push_line("  %sl_p_init_$pi = add i32 %frame_base, $po")
             fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sl_p_init_$pi, i64 %p_$pi)")
         }
+        if env_slot {
+            fb.push_line("  %sl_callee = add i32 %frame_base, $sc_callee_off")
+            fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sl_callee, i64 %callee_v)")
+        }
     }
     fb.push_line("  br label %bb_${func.entry_block.raw}")
 
@@ -1787,6 +1832,9 @@ pub fn emit_mir_fn_m2(
     let lbl_cursor: u32 = 0
     let dlog_globals: str = ""
     let nc = spec.classes.len()
+    let is_ctor = inline_hot && fspec.is_class_ctor
+    let builtin_push = if inline_hot { find_builtin_push(prog) } else { Option<u64>.None }
+    let push_sites = if builtin_push is .Some(_) { collect_push_sites(prog, func) } else { std.Set.new<u64>() }
 
     for bi in 0u64..func.blocks.len() {
         let blk = func.blocks[bi]
@@ -1982,8 +2030,8 @@ pub fn emit_mir_fn_m2(
                             let j = scan_i + 2
                             while j < b_len {
                                 let sj = blk.insts[j]
-                                if sj is .Call { dst: c_dst, callee, this_arg, args } && callee == r_f && this_arg == r_obj && args.len() == 1 {
-                                    let arg_t = args[0] == r_k || args[0] == r_f
+                                if sj is .Call { dst: c_dst, callee, this_arg, args } && callee == r_f && this_arg == r_obj && args.len() >= 1 && args.len() <= 8 {
+                                    let arg_t = for a in args { if a == r_k || a == r_f { break true } } else { false }
                                     let live_t = if use_shadow {
                                         let laj = live_after_arr[j]
                                         (vein.ir.reg_mask_has(laj, r_k.raw) && r_k != c_dst)
@@ -2208,7 +2256,7 @@ pub fn emit_mir_fn_m2(
                                                 cs.push(", i64 $undef_s")
                                             }
                                         }
-                                        cs.push(")")
+                                        cs.push(", i64 undef)")
                                         fb.push_line(move cs)
                                         let mrv = emit_fn_check_comp_throw(mut fb, "%cm_dc_$iid", has_ctrl, sc_unwind_off)
                                         emit_m2_reload_mask(mut fb, rctx, reload_f, func.reg_count)
@@ -2232,7 +2280,7 @@ pub fn emit_mir_fn_m2(
                                                 cs.push(", i64 $undef_s")
                                             }
                                         }
-                                        cs.push(")")
+                                        cs.push(", i64 undef)")
                                         fb.push_line(move cs)
                                         let mrv = emit_fn_check_comp_throw(mut fb, "%cm_vc_$iid", has_ctrl, sc_unwind_off)
                                         emit_m2_reload_mask(mut fb, rctx, reload_f, func.reg_count)
@@ -2309,7 +2357,7 @@ pub fn emit_mir_fn_m2(
                                 fb.push_line("cg_done_$iid:")
                             } else if spec.field_specs.lookup(ksid.raw) is .Some(fs) {
                                 emit_m2_load_reg(mut fb, rctx, gp_obj, "%cg_ov_$iid")
-                                let w_off = emit_field_guard(mut fb, pfx, "%cg_", iid, fs, ksid.raw)
+                                let w_off = emit_field_guard(mut fb, pfx, "%cg_", iid, fs, ksid.raw, is_ctor)
                                 fb.push_line("  br i1 %cg_cok_$iid, label %cg_ld_$iid, label %cg_slow_$iid, !prof !0")
                                 fb.push_line("cg_ld_$iid:")
                                 fb.push_line("  %cg_oid_$iid = trunc i64 %cg_ov_$iid to i32")
@@ -2358,12 +2406,13 @@ pub fn emit_mir_fn_m2(
                                 let flush_1 = vein.ir.reg_mask_and_not(vein.ir.reg_mask_or(reload_1, vein.ir.reg_mask_or(vein.ir.reg_mask_bit(sp_obj), vein.ir.reg_mask_bit(sp_val))), skipped_regs)
                                 emit_m2_load_reg(mut fb, rctx, sp_obj, "%cs_ov_$iid")
                                 emit_m2_load_reg(mut fb, rctx, sp_val, "%cs_vv_$iid")
-                                let w_off = emit_field_guard(mut fb, pfx, "%cs_", iid, fs, ksid.raw)
+                                let w_off = emit_field_guard(mut fb, pfx, "%cs_", iid, fs, ksid.raw, is_ctor)
                                 fb.push_line("  br i1 %cs_cok_$iid, label %cs_st_$iid, label %cs_slow_$iid, !prof !0")
                                 fb.push_line("cs_st_$iid:")
                                 fb.push_line("  %cs_oid_$iid = trunc i64 %cs_ov_$iid to i32")
                                 fb.push_line("  %cs_op_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %cs_oid_$iid)")
                                 fb.push_line("  %cs_fp_$iid = getelementptr inbounds i64, ptr %cs_op_$iid, i64 ${w_off.wide}")
+                                if is_ctor { emit_slot_present_check(mut fb, "%cs_fp_$iid", "cs_slow_$iid", iid) }
                                 fb.push_line("  store i64 %cs_vv_$iid, ptr %cs_fp_$iid, align 8, !tbaa !9")
                                 if known_dbl.lookup(sp_val.raw) is .Some(_) {
                                     fb.push_line("  br label %cs_done_$iid")
@@ -2372,7 +2421,7 @@ pub fn emit_mir_fn_m2(
                                     fb.push_line("  %cs_vo_$iid = icmp ne i64 %cs_vt_$iid, $tag_obj_s")
                                     fb.push_line("  br i1 %cs_vo_$iid, label %cs_done_$iid, label %cs_wb_$iid, !prof !0")
                                     fb.push_line("cs_wb_$iid:")
-                                    fb.emit_rt_call(.None, "call void @vein_rt_write_barrier(ptr %ctx, i32 %cs_oid_$iid, i32 ${w_off.narrow}, i64 %cs_vv_$iid) cold", .None)
+                                    fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %cs_oid_$iid, i32 ${w_off.narrow}, i64 %cs_vv_$iid)")
                                     fb.push_line("  br label %cs_done_$iid")
                                 }
                                 fb.push_line("cs_slow_$iid:")
@@ -2544,7 +2593,7 @@ pub fn emit_mir_fn_m2(
                                             cf.push(", i64 $undef_s")
                                         }
                                     }
-                                    cf.push(")")
+                                    cf.push(", i64 undef)")
                                     fb.push_line(move cf)
                                     let drv = emit_fn_check_comp_throw(mut fb, "%ec_fc_$iid", has_ctrl, sc_unwind_off)
                                     emit_m2_reload_mask(mut fb, rctx, reload_c, func.reg_count)
@@ -2568,7 +2617,7 @@ pub fn emit_mir_fn_m2(
                                             cf.push(", i64 $undef_s")
                                         }
                                     }
-                                    cf.push(")")
+                                    cf.push(", i64 undef)")
                                     fb.push_line(move cf)
                                     let drv = emit_fn_check_comp_throw(mut fb, "%ec_fc_$iid", has_ctrl, sc_unwind_off)
                                     emit_m2_reload_mask(mut fb, rctx, reload_c, func.reg_count)
@@ -2689,7 +2738,7 @@ pub fn emit_mir_fn_m2(
                                                             cs.push(", i64 $undef_s")
                                                         }
                                                     }
-                                                    cs.push(")")
+                                                    cs.push(", i64 undef)")
                                                     fb.push_line(move cs)
                                                     let mrv = emit_fn_check_comp_throw(mut fb, "%mc_dc_$iid", has_ctrl, sc_unwind_off)
                                                     emit_m2_reload_mask(mut fb, rctx, reload_fused, func.reg_count)
@@ -2713,7 +2762,7 @@ pub fn emit_mir_fn_m2(
                                                             cs.push(", i64 $undef_s")
                                                         }
                                                     }
-                                                    cs.push(")")
+                                                    cs.push(", i64 undef)")
                                                     fb.push_line(move cs)
                                                     let mrv = emit_fn_check_comp_throw(mut fb, "%mc_vc_$iid", has_ctrl, sc_unwind_off)
                                                     emit_m2_reload_mask(mut fb, rctx, reload_fused, func.reg_count)
@@ -3039,20 +3088,9 @@ pub fn emit_mir_fn_m2(
                             emit_m2_store_reg(mut fb, rctx, dst, undef_s)
                         }
                     } else {
-                        let idx_bits = u64_llvm_i64(vein.abi.box_f64(index.to_f64()).bits)
                         fb.push_line("  %ab_$iid = call i64 @vein_root_load(ptr %ctx, i32 %args_root)")
-                        fb.push_line("  %ar_$iid = call %ArrGetRes @vein_inline_arr_get(ptr %ctx, i64 %ab_$iid, i64 $idx_bits)")
-                        fb.push_line("  %ah_$iid = extractvalue %ArrGetRes %ar_$iid, 0")
-                        fb.push_line("  br i1 %ah_$iid, label %lp_hit_$iid, label %lp_slow_$iid")
-                        fb.push_line("lp_hit_$iid:")
-                        fb.push_line("  %lhv_$iid = extractvalue %ArrGetRes %ar_$iid, 1")
-                        emit_m2_store_reg(mut fb, rctx, dst, "%lhv_$iid")
-                        fb.push_line("  br label %lp_done_$iid")
-                        fb.push_line("lp_slow_$iid:")
-                        fb.emit_rt_call(.Some("%pv_$iid"), "call i64 @vein_rt_aot_array_get(ptr %ctx, i64 %ab_$iid, i64 $idx_bits)", .None)
+                        fb.push_line("  %pv_$iid = call i64 @vein_arg_at(ptr %ctx, i64 %ab_$iid, i32 $index)")
                         emit_m2_store_reg(mut fb, rctx, dst, "%pv_$iid")
-                        fb.push_line("  br label %lp_done_$iid")
-                        fb.push_line("lp_done_$iid:")
                     }
                     let _ = const_str_regs.remove(dst.raw)
                     let _ = direct_fn_regs.remove(dst.raw)
@@ -3090,10 +3128,11 @@ pub fn emit_mir_fn_m2(
                     let _ = math_obj_regs.remove(dst.raw)
                 }
                 .LoadCalleeEnv { dst } => {
-                    if fast_args {
+                    if fast_args && !env_slot {
                         emit_m2_store_reg(mut fb, rctx, dst, undef_s)
                     } else {
-                        fb.push_line("  %cv_$iid = call i64 @vein_root_load(ptr %ctx, i32 %callee_root)")
+                        let callee_sl = if env_slot { "%sl_callee" } else { "%callee_root" }
+                        fb.push_line("  %cv_$iid = call i64 @vein_root_load(ptr %ctx, i32 $callee_sl)")
                         fb.push_line("  %ctag_$iid = lshr i64 %cv_$iid, 48")
                         fb.push_line("  %ciso_$iid = icmp eq i64 %ctag_$iid, $tag_obj_s")
                         fb.push_line("  br i1 %ciso_$iid, label %ce_load_$iid, label %ce_undef_$iid")
@@ -3204,6 +3243,18 @@ pub fn emit_mir_fn_m2(
                     let _ = math_obj_regs.remove(dst.raw)
                 }
                 .NewClassInstance { dst, class_id, sealed, slot_count, proto } => {
+                    let inline_alloc = inline_hot && class_id.raw < 0x9000 && slot_count < 1000
+                    if proto is .Some(pr) && inline_alloc {
+                        let hdr = class_inst_tag_word(class_id, sealed, slot_count)
+                        emit_m2_load_reg(mut fb, rctx, pr, "%npv_$iid")
+                        fb.push_line("  %nfv_$iid = call i64 @vein_alloc_inst(ptr %ctx, i64 ${u64_llvm_i64(hdr)}, i64 %npv_$iid)")
+                        fb.push_line("  %nfo_$iid = icmp ne i64 %nfv_$iid, 0")
+                        fb.push_line("  br i1 %nfo_$iid, label %ni_fast_$iid, label %ni_slow_$iid, !prof !0")
+                        fb.push_line("ni_fast_$iid:")
+                        emit_m2_store_reg(mut fb, rctx, dst, "%nfv_$iid")
+                        fb.push_line("  br label %ni_done_$iid")
+                        fb.push_line("ni_slow_$iid:")
+                    }
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     let (hp, pr_str) = if proto is .Some(pr) {
                         fb.push_line("  %pr_$iid = add i32 %frame_base, ${pr.raw}")
@@ -3220,13 +3271,17 @@ pub fn emit_mir_fn_m2(
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                     emit_m2_store_reg(mut fb, rctx, dst, "%ov_$iid")
+                    if proto is .Some(_) && inline_alloc {
+                        fb.push_line("  br label %ni_done_$iid")
+                        fb.push_line("ni_done_$iid:")
+                    }
                     let _ = const_str_regs.remove(dst.raw)
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
                 }
                 .MarkInitDone { obj } => {
                     emit_m2_load_reg(mut fb, rctx, obj, "%ob_$iid")
-                    fb.emit_rt_call(.None, "call void @vein_rt_aot_mark_init_done(ptr %ctx, i64 %ob_$iid)", .None)
+                    fb.push_line("  call void @vein_mark_init_done(ptr %ctx, i64 %ob_$iid)")
                 }
                 .SealObject { obj, sealed_builtin, sealed_class } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
@@ -3256,7 +3311,7 @@ pub fn emit_mir_fn_m2(
                     let handled = false
                     if fused_field_gets.lookup(cur_ii) is .Some((fksid, fs)) {
                         emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
-                        let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, fksid)
+                        let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, fksid, is_ctor)
                         fb.push_line("  br i1 %cok_$iid, label %gp_ld_$iid, label %gp_slow_$iid, !prof !0")
                         fb.push_line("gp_ld_$iid:")
                         fb.push_line("  %oid_$iid = trunc i64 %ov_$iid to i32")
@@ -3305,7 +3360,7 @@ pub fn emit_mir_fn_m2(
                             handled = true
                         } else if nc > 0 && spec.field_specs.lookup(ksid) is .Some(fs) {
                             emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
-                            let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, ksid)
+                            let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, ksid, is_ctor)
                             fb.push_line("  br i1 %cok_$iid, label %gp_ld_$iid, label %gp_slow_$iid, !prof !0")
                             fb.push_line("gp_ld_$iid:")
                             fb.push_line("  %oid_$iid = trunc i64 %ov_$iid to i32")
@@ -3411,12 +3466,13 @@ pub fn emit_mir_fn_m2(
                     if fused_field_sets.lookup(cur_ii) is .Some((fksid, fs)) {
                         emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
                         emit_m2_load_reg(mut fb, rctx, val, "%vv_$iid")
-                        let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, fksid)
+                        let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, fksid, is_ctor)
                         fb.push_line("  br i1 %cok_$iid, label %sp_st_$iid, label %sp_slow_$iid, !prof !0")
                         fb.push_line("sp_st_$iid:")
                         fb.push_line("  %oid_$iid = trunc i64 %ov_$iid to i32")
                         fb.push_line("  %op_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid_$iid)")
                         fb.push_line("  %fp_$iid = getelementptr inbounds i64, ptr %op_$iid, i64 ${w_off.wide}")
+                        if is_ctor { emit_slot_present_check(mut fb, "%fp_$iid", "sp_slow_$iid", iid) }
                         fb.push_line("  store i64 %vv_$iid, ptr %fp_$iid, align 8, !tbaa !9")
                         if known_dbl.lookup(val.raw) is .Some(_) {
                             fb.push_line("  br label %sp_done_$iid")
@@ -3425,7 +3481,7 @@ pub fn emit_mir_fn_m2(
                             fb.push_line("  %vobj_$iid = icmp ne i64 %vtag_$iid, $tag_obj_s")
                             fb.push_line("  br i1 %vobj_$iid, label %sp_done_$iid, label %sp_wb_$iid, !prof !0")
                             fb.push_line("sp_wb_$iid:")
-                            fb.emit_rt_call(.None, "call void @vein_rt_write_barrier(ptr %ctx, i32 %oid_$iid, i32 ${w_off.narrow}, i64 %vv_$iid) cold", .None)
+                            fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %oid_$iid, i32 ${w_off.narrow}, i64 %vv_$iid)")
                             fb.push_line("  br label %sp_done_$iid")
                         }
                         fb.push_line("sp_slow_$iid:")
@@ -3445,12 +3501,13 @@ pub fn emit_mir_fn_m2(
                         if nc > 0 && spec.field_specs.lookup(ksid) is .Some(fs) {
                             emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
                             emit_m2_load_reg(mut fb, rctx, val, "%vv_$iid")
-                            let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, ksid)
+                            let w_off = emit_field_guard(mut fb, pfx, "%", iid, fs, ksid, is_ctor)
                             fb.push_line("  br i1 %cok_$iid, label %sp_st_$iid, label %sp_slow_$iid, !prof !0")
                             fb.push_line("sp_st_$iid:")
                             fb.push_line("  %oid_$iid = trunc i64 %ov_$iid to i32")
                             fb.push_line("  %op_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid_$iid)")
                             fb.push_line("  %fp_$iid = getelementptr inbounds i64, ptr %op_$iid, i64 ${w_off.wide}")
+                            if is_ctor { emit_slot_present_check(mut fb, "%fp_$iid", "sp_slow_$iid", iid) }
                             fb.push_line("  store i64 %vv_$iid, ptr %fp_$iid, align 8, !tbaa !9")
                             if known_dbl.lookup(val.raw) is .Some(_) {
                                 fb.push_line("  br label %sp_done_$iid")
@@ -3459,7 +3516,7 @@ pub fn emit_mir_fn_m2(
                                 fb.push_line("  %vobj_$iid = icmp ne i64 %vtag_$iid, $tag_obj_s")
                                 fb.push_line("  br i1 %vobj_$iid, label %sp_done_$iid, label %sp_wb_$iid, !prof !0")
                                 fb.push_line("sp_wb_$iid:")
-                                fb.emit_rt_call(.None, "call void @vein_rt_write_barrier(ptr %ctx, i32 %oid_$iid, i32 ${w_off.narrow}, i64 %vv_$iid) cold", .None)
+                                fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %oid_$iid, i32 ${w_off.narrow}, i64 %vv_$iid)")
                                 fb.push_line("  br label %sp_done_$iid")
                             }
                             fb.push_line("sp_slow_$iid:")
@@ -3488,7 +3545,7 @@ pub fn emit_mir_fn_m2(
                             fb.push_line("  %outer_$iid = trunc i64 %ov_$iid to i32")
                             fb.push_line("  %tid_$iid = load i32, ptr %wb_tid, align 4")
                             fb.push_line("  %off_$iid = load i32, ptr %wb_off, align 4")
-                            fb.emit_rt_call(.None, "call void @vein_rt_m2_array_wb(ptr %ctx, i32 %outer_$iid, i32 %tid_$iid, i32 %off_$iid, i64 %vv_$iid) cold", .None)
+                            fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 %outer_$iid, i32 %tid_$iid, i32 %off_$iid, i64 %vv_$iid)")
                             fb.push_line("  br label %sp_done_$iid")
                             fb.push_line("sp_slow_$iid:")
                             emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
@@ -3544,19 +3601,42 @@ pub fn emit_mir_fn_m2(
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                 }
                 .DefineDataProp { obj, key, val, writable, allow_sealed_setup } => {
+                    let own_field: Option<(u32, vein.ir.FieldSpec)> = if is_ctor && writable && allow_sealed_setup
+                        && const_str_regs.lookup(key.raw) is .Some(dk) && spec.field_specs.lookup(dk) is .Some(dfs)
+                    {
+                        .Some((dk, dfs))
+                    } else {
+                        .None
+                    }
+                    if own_field is .Some((dk, dfs)) {
+                        emit_m2_load_reg(mut fb, rctx, obj, "%ov_$iid")
+                        emit_m2_load_reg(mut fb, rctx, val, "%vv_$iid")
+                        let w = emit_field_guard(mut fb, pfx, "%", iid, dfs, dk, true)
+                        fb.push_line("  br i1 %cok_$iid, label %dd_st_$iid, label %dd_slow_$iid, !prof !0")
+                        fb.push_line("dd_st_$iid:")
+                        fb.push_line("  %oid_$iid = trunc i64 %ov_$iid to i32")
+                        fb.push_line("  %op_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid_$iid)")
+                        fb.push_line("  %fp_$iid = getelementptr inbounds i64, ptr %op_$iid, i64 ${w.wide}")
+                        fb.push_line("  store i64 %vv_$iid, ptr %fp_$iid, align 8, !tbaa !9")
+                        if known_dbl.lookup(val.raw) is .None {
+                            fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %oid_$iid, i32 ${w.narrow}, i64 %vv_$iid)")
+                        }
+                        fb.push_line("  br label %dd_done_$iid")
+                        fb.push_line("dd_slow_$iid:")
+                    }
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     let wr = if writable { 1i32 } else { 0i32 }
                     let asu = if allow_sealed_setup { 1i32 } else { 0i32 }
                     fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
                     fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
                     fb.emit_rt_call(.Some("%dd_$iid"), "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $wr, i32 1, i32 $asu)", .None)
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    if own_field is .Some(_) {
+                        fb.push_line("  br label %dd_done_$iid")
+                        fb.push_line("dd_done_$iid:")
+                    }
                 }
                 .DefineAccessor { obj, key, getter, setter, allow_sealed_setup } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
@@ -3574,11 +3654,7 @@ pub fn emit_mir_fn_m2(
                     }
                     let asu = if allow_sealed_setup { 1i32 } else { 0i32 }
                     fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
                     fb.emit_rt_call(
                         .Some("%da_$iid"),
                         "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 1, i32 $asu)",
@@ -3590,11 +3666,7 @@ pub fn emit_mir_fn_m2(
                 .DefinePropDesc { obj, key, val, getter, setter, is_accessor, writable, configurable } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
                     if is_accessor {
                         let (hg, gr_s) = if getter is .Some(gr) {
                             fb.push_line("  %gr_$iid = add i32 %frame_base, ${gr.raw}")
@@ -3627,11 +3699,7 @@ pub fn emit_mir_fn_m2(
                 .DeleteProp { dst, obj, key } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
                     fb.emit_rt_call(.Some("%dl_$iid"), "call i32 @vein_rt_aot_delete_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid)", .None)
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     fb.push_line("  %dlb_$iid = icmp ne i32 %dl_$iid, 0")
@@ -3661,14 +3729,19 @@ pub fn emit_mir_fn_m2(
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
                 }
+                .HasOwn { dst, obj, key } if inline_hot && is_class_marker_key(prog, const_str_regs.lookup(key.raw)) => {
+                    emit_m2_load_reg(mut fb, rctx, obj, "%ob_$iid")
+                    fb.push_line("  %hob_$iid = call i1 @vein_inline_is_class(ptr %ctx, i64 %ob_$iid, ptr @${pfx}fast_table)")
+                    fb.push_line("  %hov_$iid = select i1 %hob_$iid, i64 $true_s, i64 $false_s")
+                    emit_m2_store_reg(mut fb, rctx, dst, "%hov_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
                 .HasOwn { dst, obj, key } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    fb.push_line("  %kr_$iid = add i32 %frame_base, ${key.raw}")
-                    fb.push_line("  %tkc_$iid = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %kr_$iid, i32 2)")
-                    let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", has_ctrl, sc_unwind_off)
-                    fb.push_line("  %ks_$iid = add i32 %frame_base, $sc0_off")
-                    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
+                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
                     fb.emit_rt_call(.Some("%ho_$iid"), "call i32 @vein_rt_aot_has_own(ptr %ctx, i32 %or_$iid, i32 %ks_$iid)", .None)
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     fb.push_line("  %hob_$iid = icmp ne i32 %ho_$iid, 0")
@@ -3686,6 +3759,15 @@ pub fn emit_mir_fn_m2(
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                     emit_m2_store_reg(mut fb, rctx, dst, "%ok_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .IsPristineArray { dst, val } => {
+                    emit_m2_load_reg(mut fb, rctx, val, "%vb_$iid")
+                    fb.push_line("  %iab_$iid = call i1 @vein_inline_is_pristine_array(ptr %ctx, i64 %vb_$iid)")
+                    fb.push_line("  %iav_$iid = select i1 %iab_$iid, i64 $true_s, i64 $false_s")
+                    emit_m2_store_reg(mut fb, rctx, dst, "%iav_$iid")
                     let _ = const_str_regs.remove(dst.raw)
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
@@ -3733,11 +3815,33 @@ pub fn emit_mir_fn_m2(
                     let _ = math_obj_regs.remove(dst.raw)
                 }
                 .NewArray { dst, elems } => {
+                    let inline_store = inline_hot && elems.len() <= 32
+                    if inline_store {
+                        fb.push_line("  %naf_$iid = call i64 @vein_bump_array(ptr %ctx, i32 ${elems.len()})")
+                        fb.push_line("  %nao_$iid = icmp ne i64 %naf_$iid, 0")
+                        fb.push_line("  br i1 %nao_$iid, label %na_fast_$iid, label %na_slow_$iid, !prof !0")
+                        fb.push_line("na_fast_$iid:")
+                        if elems.len() > 0 {
+                            fb.push_line("  %nap_$iid = call ptr @vein_val_ptr(ptr %ctx, i64 %naf_$iid)")
+                        }
+                        for ei in 0u64..elems.len() {
+                            emit_m2_load_reg(mut fb, rctx, elems[ei], "%nae_${iid}_$ei")
+                            fb.push_line("  %nas_${iid}_$ei = getelementptr inbounds i64, ptr %nap_$iid, i64 ${ei + 2}")
+                            fb.push_line("  store i64 %nae_${iid}_$ei, ptr %nas_${iid}_$ei, align 8, !tbaa !9")
+                        }
+                        emit_m2_store_reg(mut fb, rctx, dst, "%naf_$iid")
+                        fb.push_line("  br label %na_done_$iid")
+                        fb.push_line("na_slow_$iid:")
+                    }
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     let aslot = emit_build_args_array(mut fb, elems, sc0_off, pfx, has_ctrl, sc_unwind_off)
                     fb.push_line("  %av_$iid = call i64 @vein_root_load(ptr %ctx, i32 $aslot)")
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                     emit_m2_store_reg(mut fb, rctx, dst, "%av_$iid")
+                    if inline_store {
+                        fb.push_line("  br label %na_done_$iid")
+                        fb.push_line("na_done_$iid:")
+                    }
                     let _ = const_str_regs.remove(dst.raw)
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
@@ -3790,7 +3894,7 @@ pub fn emit_mir_fn_m2(
                     fb.push_line("  %outer_$iid = trunc i64 %ab_$iid to i32")
                     fb.push_line("  %tid_$iid = load i32, ptr %wb_tid, align 4")
                     fb.push_line("  %off_$iid = load i32, ptr %wb_off, align 4")
-                    fb.emit_rt_call(.None, "call void @vein_rt_m2_array_wb(ptr %ctx, i32 %outer_$iid, i32 %tid_$iid, i32 %off_$iid, i64 %vb_$iid)", .None)
+                    fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 %outer_$iid, i32 %tid_$iid, i32 %off_$iid, i64 %vb_$iid)")
                     fb.push_line("  br label %as_done_$iid")
                     fb.push_line("as_slow_$iid:")
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
@@ -3913,7 +4017,7 @@ pub fn emit_mir_fn_m2(
                                     cs.push(", i64 $undef_s")
                                 }
                             }
-                            cs.push(")")
+                            cs.push(", i64 undef)")
                             fb.push_line(move cs)
                             let mrv = emit_fn_check_comp_throw(mut fb, "%fc_dc_$iid", has_ctrl, sc_unwind_off)
                             emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
@@ -3937,7 +4041,7 @@ pub fn emit_mir_fn_m2(
                                     cs.push(", i64 $undef_s")
                                 }
                             }
-                            cs.push(")")
+                            cs.push(", i64 undef)")
                             fb.push_line(move cs)
                             let mrv = emit_fn_check_comp_throw(mut fb, "%fc_vc_$iid", has_ctrl, sc_unwind_off)
                             emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
@@ -3962,94 +4066,15 @@ pub fn emit_mir_fn_m2(
                         fb.push_line("  br label %fc_done_$iid")
                         fb.push_line("fc_done_$iid:")
                     } else if fused_push_calls.lookup(cur_ii) is .Some((arr_obj, psid)) {
-                        let val_reg = args[0]
-                        emit_m2_load_reg(mut fb, rctx, arr_obj, "%fp_av_$iid")
-                        emit_m2_load_reg(mut fb, rctx, val_reg, "%fp_vv_$iid")
-                        fb.push_line("  %fp_epp_$iid = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 19")
-                        fb.push_line("  %fp_ep_$iid = load i64, ptr %fp_epp_$iid, align 8, !tbaa !6")
-                        fb.push_line("  %fp_ep0_$iid = icmp sge i64 %fp_ep_$iid, 0")
-                        fb.push_line("  %fp_at_$iid = lshr i64 %fp_av_$iid, 48")
-                        fb.push_line("  %fp_ao_$iid = icmp eq i64 %fp_at_$iid, $tag_obj_s")
-                        fb.push_line("  %fp_p0_$iid = and i1 %fp_ep0_$iid, %fp_ao_$iid")
-                        fb.push_line("  br i1 %fp_p0_$iid, label %fp_c1_$iid, label %fp_slow_$iid, !prof !0")
-                        fb.push_line("fp_c1_$iid:")
-                        fb.push_line("  %fp_aid_$iid = trunc i64 %fp_av_$iid to i32")
-                        fb.push_line("  %fp_anz_$iid = icmp ne i32 %fp_aid_$iid, 0")
-                        fb.push_line("  br i1 %fp_anz_$iid, label %fp_c2_$iid, label %fp_slow_$iid, !prof !0")
-                        fb.push_line("fp_c2_$iid:")
-                        fb.push_line("  %fp_op_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %fp_aid_$iid)")
-                        fb.push_line("  %fp_tw_$iid = load i64, ptr %fp_op_$iid, align 8, !tbaa !7")
-                        fb.push_line("  %fp_kl_$iid = and i64 %fp_tw_$iid, 1023")
-                        fb.push_line("  %fp_isa_$iid = icmp eq i64 %fp_kl_$iid, 260")
-                        fb.push_line("  %fp_mp_$iid = getelementptr inbounds i8, ptr %fp_op_$iid, i64 8")
-                        fb.push_line("  %fp_mw_$iid = load i64, ptr %fp_mp_$iid, align 8, !tbaa !7")
-                        fb.push_line("  %fp_ext_$iid = and i64 %fp_mw_$iid, 4294967295")
-                        fb.push_line("  %fp_noext_$iid = icmp eq i64 %fp_ext_$iid, 0")
-                        fb.push_line("  %fp_aok_$iid = and i1 %fp_isa_$iid, %fp_noext_$iid")
-                        fb.push_line("  br i1 %fp_aok_$iid, label %fp_c3_$iid, label %fp_slow_$iid, !prof !0")
-                        fb.push_line("fp_c3_$iid:")
-                        fb.push_line("  %fp_sh64_$iid = lshr i64 %fp_tw_$iid, 16")
-                        fb.push_line("  %fp_sh_$iid = and i64 %fp_sh64_$iid, 65535")
-                        fb.push_line("  %fp_ind_$iid = icmp eq i64 %fp_sh_$iid, 1")
-                        fb.push_line("  %fp_vt_$iid = lshr i64 %fp_vv_$iid, 48")
-                        fb.push_line("  %fp_vno_$iid = icmp ne i64 %fp_vt_$iid, $tag_obj_s")
-                        fb.push_line("  %fp_uf_$iid = and i1 %fp_ind_$iid, %fp_vno_$iid")
-                        fb.push_line("  br i1 %fp_uf_$iid, label %fp_fast_$iid, label %fp_med_$iid, !prof !0")
-                        fb.push_line("fp_fast_$iid:")
-                        fb.push_line("  %fp_bps_$iid = getelementptr inbounds i8, ptr %fp_op_$iid, i64 16")
-                        fb.push_line("  %fp_bv_$iid = load i64, ptr %fp_bps_$iid, align 8, !tbaa !8")
-                        fb.push_line("  %fp_bid_$iid = trunc i64 %fp_bv_$iid to i32")
-                        fb.push_line("  %fp_bp_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %fp_bid_$iid)")
-                        fb.push_line("  %fp_btw_$iid = load i64, ptr %fp_bp_$iid, align 8, !tbaa !7")
-                        fb.push_line("  %fp_bmp_$iid = getelementptr inbounds i8, ptr %fp_bp_$iid, i64 8")
-                        fb.push_line("  %fp_bmw_$iid = load i64, ptr %fp_bmp_$iid, align 8, !tbaa !7")
-                        fb.push_line("  %fp_len64_$iid = lshr i64 %fp_btw_$iid, 32")
-                        fb.push_line("  %fp_cap64_$iid = lshr i64 %fp_bmw_$iid, 32")
-                        fb.push_line("  %fp_hascap_$iid = icmp ult i64 %fp_len64_$iid, %fp_cap64_$iid")
-                        fb.push_line("  br i1 %fp_hascap_$iid, label %fp_st_$iid, label %fp_med_$iid, !prof !0")
-                        fb.push_line("fp_st_$iid:")
-                        fb.push_line("  %fp_ow_$iid = add nuw i64 %fp_len64_$iid, 2")
-                        fb.push_line("  %fp_ep2_$iid = getelementptr inbounds i64, ptr %fp_bp_$iid, i64 %fp_ow_$iid")
-                        fb.push_line("  store i64 %fp_vv_$iid, ptr %fp_ep2_$iid, align 8, !tbaa !9")
-                        fb.push_line("  %fp_nlen_$iid = add nuw i64 %fp_len64_$iid, 1")
-                        fb.push_line("  %fp_lo32_$iid = and i64 %fp_btw_$iid, 4294967295")
-                        fb.push_line("  %fp_nhi_$iid = shl i64 %fp_nlen_$iid, 32")
-                        fb.push_line("  %fp_ntw_$iid = or i64 %fp_lo32_$iid, %fp_nhi_$iid")
-                        fb.push_line("  store i64 %fp_ntw_$iid, ptr %fp_bp_$iid, align 8, !tbaa !7")
-                        fb.push_line("  %fp_nld_$iid = uitofp i64 %fp_nlen_$iid to double")
-                        fb.push_line("  %fp_nlb_$iid = call i64 @vein_box_f64(double %fp_nld_$iid)")
-                        fb.push_line("  %fp_olp_$iid = getelementptr inbounds i64, ptr %fp_op_$iid, i64 3")
-                        fb.push_line("  store i64 %fp_nlb_$iid, ptr %fp_olp_$iid, align 8, !tbaa !9")
-                        emit_m2_store_reg(mut fb, rctx, dst, "%fp_nlb_$iid")
-                        fb.push_line("  br label %fp_done_$iid")
-                        fb.push_line("fp_med_$iid:")
-                        emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
-                        fb.push_line("  %fp_ar_$iid = add i32 %frame_base, ${arr_obj.raw}")
-                        fb.push_line("  %fp_vr_$iid = add i32 %frame_base, ${val_reg.raw}")
-                        fb.emit_rt_call(.Some("%fp_na_$iid"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %fp_ar_$iid, i32 %fp_vr_$iid) cold", .None)
-                        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  %fp_mlr_$iid = call %ArrGetRes @vein_inline_len_get(ptr %ctx, i64 %fp_na_$iid)")
-                        fb.push_line("  %fp_ml_$iid = extractvalue %ArrGetRes %fp_mlr_$iid, 1")
-                        emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
-                        emit_m2_store_reg(mut fb, rctx, dst, "%fp_ml_$iid")
-                        fb.push_line("  br label %fp_done_$iid")
-                        fb.push_line("fp_slow_$iid:")
-                        emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
-                        fb.push_line("  %fp_kv_$iid = call i64 @vein_inline_str(ptr %ctx, i64 ${psid.raw})")
-                        fb.push_line("  %fp_kr_$iid = add i32 %frame_base, $sc1_off")
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %fp_kr_$iid, i64 %fp_kv_$iid)")
-                        fb.push_line("  %fp_or_$iid = add i32 %frame_base, ${arr_obj.raw}")
-                        fb.push_line("  %fp_gc_$iid = call %Comp @${pfx}get_prop(ptr %ctx, i32 %fp_or_$iid, i32 %fp_kr_$iid, i32 %fp_or_$iid) cold")
-                        let pgv = emit_fn_check_comp_throw(mut fb, "%fp_gc_$iid", has_ctrl, sc_unwind_off)
-                        fb.push_line("  %fp_fr_$iid = add i32 %frame_base, $sc2_off")
-                        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %fp_fr_$iid, i64 $pgv)")
-                        let aslot = emit_build_args_array(mut fb, args, sc0_off, pfx, has_ctrl, sc_unwind_off)
-                        fb.push_line("  %fp_cc_$iid = call %Comp @${pfx}call_arr(ptr %ctx, i32 %fp_fr_$iid, i32 %fp_or_$iid, i32 $aslot) cold")
-                        let pcv = emit_fn_check_comp_throw(mut fb, "%fp_cc_$iid", has_ctrl, sc_unwind_off)
-                        emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
-                        emit_m2_store_reg(mut fb, rctx, dst, pcv)
-                        fb.push_line("  br label %fp_done_$iid")
-                        fb.push_line("fp_done_$iid:")
+                        emit_m2_array_push(mut fb, rctx, cc_ctx, PushSite {
+                            dst,
+                            arr: arr_obj,
+                            args: args.clone(),
+                            lookup: .Fused { key: psid, key_slot: sc1_off, fn_slot: sc2_off },
+                            flush: flush_cur,
+                            reload: reload_cur,
+                            reg_count: func.reg_count,
+                        }, iid)
                     } else if (if fused_direct_calls.lookup(cur_ii) is .Some(ftf) { Option.Some(ftf) } else { direct_fn_regs.lookup(callee.raw) }) is .Some(tfid) && (tfid.to_u64()) < spec.fn_specs.len() {
                         let tspec = spec.fn_specs[tfid.to_u64()]
                         let tpc = prog.functions[tfid.to_u64()].param_count
@@ -4099,7 +4124,7 @@ pub fn emit_mir_fn_m2(
                                         cf.push(", i64 $undef_s")
                                     }
                                 }
-                                cf.push(")")
+                                cf.push(", i64 undef)")
                                 fb.push_line(move cf)
                                 let drv = emit_fn_check_comp_throw(mut fb, "%dc_fc_$iid", has_ctrl, sc_unwind_off)
                                 emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
@@ -4123,7 +4148,7 @@ pub fn emit_mir_fn_m2(
                                         cf.push(", i64 $undef_s")
                                     }
                                 }
-                                cf.push(")")
+                                cf.push(", i64 undef)")
                                 fb.push_line(move cf)
                                 let drv = emit_fn_check_comp_throw(mut fb, "%dc_fc_$iid", has_ctrl, sc_unwind_off)
                                 emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
@@ -4138,6 +4163,16 @@ pub fn emit_mir_fn_m2(
                             emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                             emit_m2_store_reg(mut fb, rctx, dst, rv)
                         }
+                    } else if builtin_push is .Some(bpf) && push_sites.contains((bi << 32) | cur_ii) && args.len() >= 1 && args.len() <= 8 {
+                        emit_m2_array_push(mut fb, rctx, cc_ctx, PushSite {
+                            dst,
+                            arr: this_arg,
+                            args: args.clone(),
+                            lookup: .Resolved { callee, builtin_fn: bpf },
+                            flush: flush_cur,
+                            reload: reload_cur,
+                            reg_count: func.reg_count,
+                        }, iid)
                     } else {
                         emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                         fb.push_line("  %cr_$iid = add i32 %frame_base, ${callee.raw}")
@@ -5131,7 +5166,7 @@ pub fn emit_mir_fn_m2(
         for pi in 0u32..pc {
             s.push(", i64 %p_$pi")
         }
-        s.push(")$fn_attr")
+        s.push(", i64 %callee_v)$fn_attr")
         s
     } else {
         "$link %Comp @${pfx}fn_$fn_idx(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root) noinline"
@@ -5144,7 +5179,7 @@ pub fn emit_mir_fn_m2(
     out_ir.push(body_ir)
     if fast_args {
         out_ir.push("\n")
-        out_ir.push(emit_m2_fn_wrapper(prog, fn_idx, pfx, external_linkage))
+        out_ir.push(emit_m2_fn_wrapper(prog, fn_idx, pfx, external_linkage, fspec.needs_callee_env))
     }
     .Ok(out_ir)
 }
