@@ -16,6 +16,18 @@ Expected result:
 - Exits `0` and prints `vein doctor: ok (stripped PIE = <bytes> bytes, ...)`.
 - `<bytes>` must remain **`< 81,920` (`80 KiB`)** (currently `~68,208 B` on macOS arm64), proving that Tier 1 (`regex_rt`) and Tier 2 (`io_rt`) do not bloat the Tier 0 microkernel binary floor, and that no C++ `libunwind` dependency leaked into the link line.
 
+### Runtime lookup
+
+`build`, `run`, `repro` and `doctor` take the runtime archive for the program's tier from the first of these that exists:
+
+1. `--rt-lib <path>` (an error if the file is missing)
+2. `VEIN_WORKSPACE=<checkout>` (an error if it has no `rt/package.blood`)
+3. `<exe_dir>/../lib/libvein_{rt,regex,io}.a`: an installed release, linked as is, without `blood`
+4. the current directory, if it is a Vein checkout
+5. `<exe_dir>/..`, if it is a Vein checkout: `target/vein`, also through a symlink such as `~/.local/bin/vein`
+
+`<exe_dir>` is the directory of the real executable, with symlinks followed. A checkout's runtime is compiled with `blood` and cached by source hash.
+
 Build and run the end-to-end sample applications:
 
 ```sh
@@ -90,5 +102,14 @@ To dump a self-contained 4-layer diagnostic bundle (source, HIR/MIR, emitted LLV
 All automated tests use `std.r#test.TempDir` for automatic cleanup. Before committing, remove local build caches so `git status` stays clean:
 
 ```sh
-rm -rf target .vein-cache bench/threert_circuit/target
+rm -rf target dist .vein-cache bench/threert_circuit/target
 ```
+
+---
+
+## 5. Releasing
+
+1. Set the same version in `vein/package.blood` and `VEIN_VERSION` (`vein/src/main.blood`); `blood test vein -k cli_version` checks that they agree.
+2. Push the tag `v<version>`. [`release.yml`](../.github/workflows/release.yml) builds each platform, and publishes the GitHub Release once every archive is uploaded. Dispatching the workflow without a tag builds and tests without publishing.
+
+[`scripts/package-release.sh`](../scripts/package-release.sh) builds the archive for the current platform into `dist/`, after running `doctor` and one program per runtime tier from the staged files with no `blood` on `PATH`. [`install.sh`](../install.sh) downloads, verifies and installs a published archive.
