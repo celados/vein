@@ -113,6 +113,8 @@ pub struct FnSpec {
     pub shadow_slot_map: Vec<u32>
     pub block_live_in: Vec<RegMask>
     pub block_live_out: Vec<RegMask>
+    /// Expected register shapes at block entry; empty for prelude functions.
+    pub block_hints: Vec<Vec<u8>>
 }
 
 /// Complete closed-world M2-B specialization analysis for a `MirProgram` (`R04, R05, T6`).
@@ -125,7 +127,7 @@ pub struct ProgramSpec {
     pub fn_specs: Vec<FnSpec>
     pub direct_esm_fns: std.Map<u64, u32>
     pub prelude_math_slot: Option<(u32, u32)>
-    pub array_fields: std.Set<u32>
+    pub hints: ValueHints
 }
 
 priv fn reg_mask_add(mut m: RegMask, r: RegId) {
@@ -173,6 +175,7 @@ priv fn inst_def_reg(inst: MirInst) -> Option<RegId> {
         .OwnKeys { dst, .. } => .Some(dst),
         .IsArray { dst, .. } => .Some(dst),
         .IsPristineArray { dst, .. } => .Some(dst),
+        .IsClassDirect { dst, .. } => .Some(dst),
         .IsObject { dst, .. } => .Some(dst),
         .IsCallable { dst, .. } => .Some(dst),
         .GetRealmProto { dst, .. } => .Some(dst),
@@ -260,6 +263,7 @@ pub fn mir_inst_use_mask(inst: MirInst) -> RegMask {
         .OwnKeys { obj, .. } => reg_mask_add(mut m, obj),
         .IsArray { val, .. } => reg_mask_add(mut m, val),
         .IsPristineArray { val, .. } => reg_mask_add(mut m, val),
+        .IsClassDirect { val, .. } => reg_mask_add(mut m, val),
         .IsObject { val, .. } => reg_mask_add(mut m, val),
         .IsCallable { val, .. } => reg_mask_add(mut m, val),
         .SetRealmProto { proto, .. } => reg_mask_add(mut m, proto),
@@ -1078,7 +1082,8 @@ priv fn compute_pure_num_fns(
     pure
 }
 
-priv fn class_is_ancestor(classes: Vec<ClassSpec>, anc: u32, sub: u32) -> bool {
+/// Returns true iff class `sub` is `anc` or derives from it.
+pub fn class_is_ancestor(classes: Vec<ClassSpec>, anc: u32, sub: u32) -> bool {
     let si = sub.to_u64()
     if si >= classes.len() { return false }
     for cid in classes[si].display {
@@ -1108,46 +1113,6 @@ priv fn class_find_own_method(prog: MirProgram, cid: u32, name_sid: StrId) -> Op
         }
     }
     .None
-}
-
-priv fn find_array_fields(prog: MirProgram) -> std.Set<u32> {
-    let yes = std.Set.new<u32>()
-    let no = std.Set.new<u32>()
-    for func in prog.functions {
-        for blk in func.blocks {
-            let names = std.Map.new<u32, u32>()
-            let arrays = std.Set.new<u32>()
-            for inst in blk.insts {
-                let store: Option<(RegId, RegId)> = match inst {
-                    .SetProp { key, val, .. } => .Some((key, val)),
-                    .DefineDataProp { key, val, .. } => .Some((key, val)),
-                    _ => .None,
-                }
-                if store is .Some((key, val)) && names.lookup(key.raw) is .Some(sid) {
-                    let _ = if arrays.contains(val.raw) { yes.insert(sid) } else { no.insert(sid) }
-                }
-                if inst_def_reg(inst) is .Some(d) {
-                    let sid: Option<u32> = match inst {
-                        .ConstStr { str_id, .. } => .Some(str_id.raw),
-                        .Copy { src, .. } => names.lookup(src.raw),
-                        _ => .None,
-                    }
-                    let is_arr = match inst {
-                        .NewArray { .. } => true,
-                        .Copy { src, .. } => arrays.contains(src.raw),
-                        _ => false,
-                    }
-                    if sid is .Some(v) { names.insert(d.raw, v) } else { let _ = names.remove(d.raw) }
-                    let _ = if is_arr { arrays.insert(d.raw) } else { arrays.remove(d.raw) }
-                }
-            }
-        }
-    }
-    let out = std.Set.new<u32>()
-    for sid in 0u32..prog.strings.len().to_u32() {
-        if yes.contains(sid) && !no.contains(sid) { let _ = out.insert(sid) }
-    }
-    out
 }
 
 priv fn resolve_multi_root_method(
@@ -1230,6 +1195,7 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
     for c in prog.classes {
         if c.ctor_fn is .Some(cf) { let _ = ctor_fns.insert(cf.raw.to_u64()) }
     }
+    let hints = collect_value_hints(prog)
     let fn_specs: Vec<FnSpec> = Vec.with_capacity<FnSpec>(nf)
     for fi in 0u64..nf {
         let func = prog.functions[fi]
@@ -1253,6 +1219,7 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
             shadow_slot_map: s_map,
             block_live_in: lin,
             block_live_out: lout,
+            block_hints: if fi >= prog.prelude_fn_end && func.reg_count <= 256 { fn_hints(prog, hints, func) } else { [] },
         })
     }
 
@@ -1513,6 +1480,6 @@ pub fn analyze_program_spec(prog: MirProgram) -> ProgramSpec {
         fn_specs,
         direct_esm_fns,
         prelude_math_slot,
-        array_fields: find_array_fields(prog),
+        hints,
     }
 }

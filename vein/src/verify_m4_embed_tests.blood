@@ -1055,7 +1055,7 @@ custom().then((v) => { console.log(v); });
 }
 
 priv fn m4_program_ll(dir: str, name: str, source: str) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
-    let path = std.path.join(dir, "$name.mjs")
+    let path = std.path.join(dir, if name.ends_with(".ts") { name.clone() } else { "$name.mjs" })
     try { std.sys.write_text(path, source)? } catch { std.sys.IoError { .. } => return .Err("cannot write $path") }
     let linked = match vein.fe.check_entry_file(path) {
         .Ok(lp) => lp,
@@ -1097,7 +1097,7 @@ test "m4_init_paths_reach_their_inline_fast_paths" {
                     .Err(e) => { check_ok(false, "$name: $e"); return }
                 }
             }
-            check_ok(counts[1] - counts[0] == want, "$name: $needle sites = ${counts[0]} -> ${counts[1]}, want +$want")
+            check_ok(counts[1] - counts[0] == want, "$name: $needle sites = ${counts[0]} -> ${counts[1]}, want $want more")
         }
     }
 }
@@ -1189,6 +1189,489 @@ console.log("1D:", beforeD1, beforeD2, afterD, g5 > 0, g6 > 0);
                 .Ok(out) => check_ok(out == node_out, "mismatch vs node:\ngot:\n$out\nwant:\n$node_out"),
                 .Err(e) => check_ok(false, e),
             }
+        }
+    }
+}
+
+priv fn m4_check_against_node(lab: EmbedLab, file: str, src: str, gc_flags: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let entry = std.path.join(lab.dir, file)
+    let exe = "${entry}_bin"
+    try { std.sys.write_text(entry, src)? } catch { std.sys.IoError { .. } => { check_ok(false, "cannot write $entry"); return } }
+    let node_out = match m4_run("node", [entry.clone()], "") {
+        .Ok(s) => s,
+        .Err(e) => { check_ok(false, e); return }
+    }
+    for flag in gc_flags {
+        let args: Vec<str> = ["build", entry.clone(), "-o", exe.clone(), "--cache-dir", std.path.join(lab.dir, "cache")]
+        if flag != "" { args.push(flag.clone()) }
+        if m4_run(lab.cli, move args, "") is .Err(e) {
+            check_ok(false, e)
+            return
+        }
+        match m4_run(exe, [], "") {
+            .Ok(out) => check_ok(out == node_out, "$file $flag differs from node:\ngot:\n$out\nwant:\n$node_out"),
+            .Err(e) => check_ok(false, "$file $flag: $e"),
+        }
+    }
+}
+
+priv const PACKED_EDITS_SRC: str = r#"const show = (a) => {
+  let s = a.length + "[";
+  for (let i = 0; i < a.length && i < 24; i++) {
+    const v = a[i];
+    s += (i in a ? typeof v + ":" + (v === 0 && 1 / v < 0 ? "-0" : String(v)) : "hole") + " ";
+  }
+  return s + "]";
+};
+const poke = (o, key, x) => { o[key] = x; return o; };
+class Box {
+  v = [9, 8, 7, 6];
+  dot() { const v = this.v; return v[0] * 1 + v[1] * 10 + v[2] * 100 + v[3] * 1000; }
+  copy(o) { const t = this.v, s = o.v; t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3]; return this; }
+  mix(o, k) { const t = this.v, s = o.v; t[0] = s[3] * k; t[1] = s[2] - k; t[2] = s[1] / k; t[3] = s[0] + k; return this; }
+  loop(o) { const t = this.v, s = o.v; for (let i = 0; i < 4; i++) t[i] = s[i]; return this; }
+  wash(raw) { const t = this.v; t[0] = raw[0] * 2; t[1] = raw[1] + 1; t[2] = -raw[0]; t[3] = raw[2] - raw[2]; return this; }
+  rinse(raw) { const t = this.v; for (let i = 0; i < 3; i++) t[i] = raw[i] * 3; return this; }
+  total() { let t = 0; const v = this.v; for (let i = 0; i < v.length; i++) t += v[i]; return t; }
+}
+const attempt = (f) => { try { return f(); } catch (e) { return e.name; } };
+const probe = (name, a) => {
+  const b = poke(new Box(), "v", a);
+  const seen = [attempt(() => String(b.dot())), attempt(() => String(b.total()))];
+  for (const step of [(o) => o.copy(b), (o) => o.loop(b), (o) => o.mix(b, 2), (o) => o.mix(o, 3)]) {
+    const o = new Box();
+    seen.push(attempt(() => show(step(o).v)));
+  }
+  console.log(name, show(a), seen.join(" | "));
+};
+const f64 = new Float64Array(1), u32 = new Uint32Array(f64.buffer);
+u32[1] = 0xfff80001;
+u32[0] = 7;
+const f32 = new Float32Array(1);
+new Uint32Array(f32.buffer)[0] = 0xffc12345;
+const object = { toString() { return "o"; }, valueOf() { return 4; } };
+const raws = [new Float32Array(3), new Float64Array(3)];
+const words = [new Uint32Array(raws[0].buffer), new Uint32Array(raws[1].buffer)];
+words[0][0] = 0xffc12345;
+words[0][1] = 0xffffffff;
+raws[0][2] = Infinity;
+words[1][1] = 0xfffb0001;
+words[1][3] = 0xfff90001;
+raws[1][2] = Infinity;
+for (const raw of raws) console.log(show(new Box().wash(raw).v), show(new Box().rinse(raw).v), typeof raw[0], typeof raw[1]);
+const edits = {
+  none(a) {}, string(a) { a[1] = "s"; }, digits(a) { a[2] = "12"; }, object(a) { a[2] = object; }, empty(a) { a[0] = {}; },
+  undef(a) { a[0] = undefined; }, nul(a) { a[0] = null; }, bool(a) { a[3] = true; },
+  sparse(a) { a[10] = 1; }, next(a) { a[4] = 1; }, longer(a) { a.length = 20; }, shorter(a) { a.length = 2; a.push(5); },
+  del(a) { delete a[1]; }, delback(a) { delete a[1]; a[1] = 6; }, push(a) { a.push(5, 6.5); }, pushmix(a) { a.push(5, "y"); },
+  pop(a) { a.pop(); }, shift(a) { a.shift(); }, unshift(a) { a.unshift(0.5); }, unshiftmix(a) { a.unshift("u"); },
+  reverse(a) { a.reverse(); }, nan(a) { a[0] = 0 / 0; }, minusnan(a) { a[0] = -(0 / 0); }, rawnan(a) { a[1] = f64[0]; },
+  rawnan32(a) { a[1] = f32[0]; }, mulnan(a) { a[2] = f32[0] * 2; }, zero(a) { a[0] = -0; }, inf(a) { a[3] = -Infinity; },
+  key(a) { a.extra = 1; }, strkey(a) { a["1"] = "k"; }, negkey(a) { a[-1] = 3; }, frac(a) { a[1.5] = 3; },
+};
+for (const name of Object.keys(edits)) {
+  const a = [1.5, -2, 3, 4];
+  edits[name](a);
+  probe(name, a);
+}
+probe("elision", [1, , 3, 4]);
+probe("mixed", [1, "2", 3, 4]);
+probe("fresh", (() => { const a = []; for (let i = 0; i < 4; i++) a.push(i + 0.25); return a; })());
+probe("indexed", (() => { const a = []; for (let i = 0; i < 4; i++) a[i] = i * i; return a; })());
+probe("backward", (() => { const a = []; for (let i = 3; i >= 0; i--) a[i] = i; return a; })());
+probe("mapped", [1, 2, 3, 4].map((x) => (x === 3 ? "three" : x)));
+probe("sliced", [0, 1, 2, 3, 4, 5].slice(1, 5));
+probe("joined", [1, 2].concat([3, "4"]));
+probe("numbers", [1, 2].concat([3, 4]));
+probe("typed", Array.from(new Uint8Array([1, 2, 300, 4])));
+for (const v of ["abcd", null, { 0: 1, 1: 2, 2: 3, 3: 4, length: 4 }]) {
+  const b = poke(new Box(), "v", v), o = new Box();
+  console.log(attempt(() => String(b.dot())), attempt(() => String(b.total())), attempt(() => show(o.copy(b).v)), attempt(() => show(o.loop(b).v)));
+}
+
+"#
+
+priv const PACKED_GROWTH_SRC: str = r#"
+const sum = (a) => { let t = 0; for (let i = 0; i < a.length; i++) t += a[i]; return t; };
+const big = [];
+for (let i = 0; i < 1500; i++) big.push(i * 0.5);
+const keep = [];
+const churn = (n) => { let t = 0; for (let i = 0; i < n; i++) { const o = [i, { i }]; t += o[1].i; } return t; };
+console.log(sum(big), big.length, churn(load));
+big[1250] = { valueOf() { return 1; } };
+console.log(sum(big), churn(load), typeof big[1250], big[1249], big[1251]);
+big[1250] = 0.5;
+console.log(sum(big), churn(load));
+delete big[1100];
+console.log(sum(big), 1100 in big, big.length);
+for (let i = 0; i < 700; i++) big.pop();
+big[600] = "tail";
+for (let i = 0; i < 40; i++) keep.push([i, i + 0.5, i % 7 === 0 ? { tag: "t" + i } : i]);
+churn(load);
+let tags = "";
+for (const k of keep) tags += typeof k[2] === "object" ? k[2].tag + ";" : k[2];
+console.log(typeof sum(big), big[600], big[599], tags);
+const late = [];
+for (let i = 0; i < 1100; i++) late[i] = i;
+late[1099] = [late[1098], "inner" + late.length];
+churn(load);
+console.log(late[1099][1], sum(late.slice(0, 1099)), late.length);
+class Grow { v = [1, 2, 3]; put(x) { this.v[this.v.length] = x; } at(i) { return this.v[i]; } }
+const g = new Grow();
+for (let i = 0; i < 1030; i++) g.put(i);
+g.put("end");
+churn(load);
+console.log(g.at(1032), g.at(1033), g.at(1034), g.v.length, g.at(-1), g.at(0.5));
+"#
+
+priv const VIEW_KINDS_SRC: str = r#"const kinds = [Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array, Int32Array, Uint32Array, Float32Array, Float64Array];
+const poke = (o: any, key: string, x: any): void => { o[key] = x; };
+const text = (a: any): string => { let s = ""; for (let i = 0; i < a.length; i++) s += (a[i] === 0 && 1 / a[i] < 0 ? "-0" : String(a[i])) + ","; return s; };
+class Trs {
+    e: number[] = [1.5, -2.25, 300.75, 4e10, 0.1, -0, NaN, -Infinity];
+    pack(out: Float32Array, at: number): void {
+        const e = this.e;
+        out[at] = e[0]; out[at + 1] = e[1]; out[at + 2] = e[2]; out[at + 3] = e[3];
+        out[at + 4] = e[4]; out[at + 5] = e[5]; out[at + 6] = e[6]; out[at + 7] = e[7];
+    }
+    sweep(out: Float32Array): void { const e = this.e; for (let i = 0; i < 8; i++) out[i] = e[i]; }
+}
+function scale(out: Float32Array, k: number): number { let t = 0; for (let i = 0; i < out.length; i++) { out[i] = out[i] * k; t += out[i]; } return t; }
+const run = (name: string, f: () => any): void => { try { console.log(name, f()); } catch (e: any) { console.log(name, e.name); } };
+const trs = new Trs();
+const names = ["i8", "u8", "u8c", "i16", "u16", "i32", "u32", "f32", "f64"];
+for (let n = 0; n < 9; n++) {
+    const K = kinds[n], kind = names[n];
+    run("pack " + kind, () => { const a = new K(8); trs.pack(a as any, 0); return text(a); });
+    run("sweep " + kind, () => { const a = new K(8); trs.sweep(a as any); return text(a); });
+    run("scale " + kind, () => { const a = new K([1, 2, 3, 100, 200, 250]); const t = scale(a as any, 1.5); return t + " " + text(a); });
+    run("over " + kind, () => { const a = new K(6); trs.pack(a as any, 0); trs.sweep(a as any); return text(a); });
+    run("under " + kind, () => { const a = new K(6); trs.pack(a as any, -3); return text(a) + Object.keys(a).length + (a as any)[-3]; });
+    run("sub " + kind, () => { const a = new K(12), s = a.subarray(2, 11); trs.pack(s as any, 1); trs.sweep(s as any); scale(s as any, 0.5); return text(a) + s.byteOffset; });
+}
+run("array", () => { const a: any = [0, 0, 0]; trs.pack(a, 0); return text(a) + a.length; });
+run("array far", () => { const a: any = [0]; trs.pack(a, 3); return a.length + " " + (1 in a) + " " + a[3]; });
+run("object", () => { const a: any = {}; trs.pack(a, 0); return Object.keys(a).join() + a[3]; });
+run("object scale", () => { const a: any = { length: 2, 0: 3, 1: "4" }; return scale(a, 2) + " " + a[1]; });
+run("null", () => { trs.pack(null as any, 0); return 1; });
+run("string at", () => { const a = new Float32Array(9); trs.pack(a, "1" as any); return text(a) + (a as any)["11"]; });
+run("half at", () => { const a = new Float32Array(9); trs.pack(a, 0.5); return text(a); });
+run("numeric string", () => { const t = new Trs(); poke(t, "e", ["7", null, undefined, true, 5, 6, 7, 8]); const a = new Float32Array(8); t.pack(a, 0); t.sweep(a); return text(a); });
+run("order", () => {
+    const log: string[] = [], t = new Trs();
+    poke(t, "e", [1, { valueOf() { log.push("v" + out[0]); return 2; } }, 3, 4, 5, 6, 7, 8]);
+    const out = new Float32Array(8);
+    t.pack(out, 0);
+    return log.join() + text(out);
+});
+run("throwing", () => {
+    const t = new Trs(), out = new Float32Array(8);
+    poke(t, "e", [1, 2, { valueOf() { throw new RangeError("stop"); } }, 4, 5, 6, 7, 8]);
+    try { t.pack(out, 0); } catch (e: any) { return e.name + text(out); }
+    return "no";
+});
+run("transfer", () => {
+    const a = new Float32Array(8), before = a.buffer;
+    trs.pack(a, 0);
+    const first = text(a);
+    const b = new Float32Array((before as any).transfer());
+    trs.pack(a, 0); trs.sweep(a);
+    const t = scale(a, 2);
+    const u = scale(b, 2);
+    return first + a.length + " " + a.byteLength + " " + t + " " + (a as any)[0] + " " + u + text(b);
+});
+run("shared buffer", () => {
+    const buf = new ArrayBuffer(64), a = new Float32Array(buf, 0, 8), b = new Float64Array(buf);
+    trs.pack(a, 0); trs.pack(b as any, 0); scale(a, 2);
+    return text(b) + text(a);
+});
+run("overlap", () => { const a = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9]); const t = new Trs(); poke(t, "e", a.subarray(0, 8)); t.sweep(a.subarray(1)); return text(a); });
+run("overlap pack", () => { const a = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8, 9]); const t = new Trs(); poke(t, "e", a); t.pack(a, 1); return text(a); });
+function smear(out: Float32Array, src: Float32Array): number { out[1] = src[0]; out[2] = src[1]; out[3] = src[2] * 2; return src[3]; }
+function smearAll(out: Float32Array, src: Float32Array): void { for (let i = 0; i < 6; i++) out[i + 1] = src[i]; }
+const helpers = [smear, smearAll];
+for (const view of [(a: any) => a, (a: any) => a.subarray(1), (a: any) => new Float32Array(8), (a: any) => new Uint8Array(a.buffer, 1, 20)]) {
+    run("smear", () => { const a = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]); const r = smear(a, view(a)); return r + " " + text(a) + helpers[0](view(a), a) + " " + text(a) + helpers[0](a, view(a)) + text(a); });
+    run("smear all", () => { const a = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]); smearAll(a, view(a)); const first = text(a); smearAll(view(a), a); return first + text(a); });
+}
+run("transfer mid", () => {
+    const a = new Float32Array(8), t = new Trs(), buf: any = a.buffer;
+    poke(t, "e", [1, 2, { valueOf() { buf.transfer(); return 3; } }, 4, 5, 6, 7, 8]);
+    t.pack(a, 0); t.sweep(a);
+    return a.length + " " + (a as any)[0];
+});
+const uniforms = new Float32Array(20);
+const table: number[] = [];
+for (let i = 0; i < 16; i++) table.push(i / 3);
+function upload(): void { for (let i = 0; i < 16; i++) uniforms[i] = table[i]; uniforms[16] = table[12]; uniforms[17] = table[99]; }
+run("upload", () => { upload(); const s = text(uniforms); (table as any)[5] = "9.5"; (table as any)[6] = undefined; upload(); return s + text(uniforms); });
+"#
+
+priv const SHORT_CALLS_SRC: str = r#"const show = (v) => (v === 0 && 1 / v < 0 ? "-0" : String(v));
+const run = (name, f) => { try { console.log(name, f()); } catch (e) { console.log(name, e.name); } };
+class Vec {
+  x; y; z;
+  constructor(x, y, z) { this.x = x; this.y = y; this.z = z; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+  length() { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
+  scale(k) { return this.set(this.x * k, this.y * k, this.z * k); }
+  normalize() { const n = this.length(); return n > 0 ? this.scale(1 / n) : this; }
+  sub(a, b) { return this.set(a.x - b.x, a.y - b.y, a.z - b.z); }
+  cross(a, b) { return this.set(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x); }
+  text() { return show(this.x) + "," + show(this.y) + "," + show(this.z); }
+  early(k) { if (k < 0) return; this.x = k; }
+  pick(a) { return a; }
+  count(a, b) { return a + "/" + b; }
+}
+const place = (v, a, b) => { v.sub(a, b); v.normalize(); return v.length(); };
+const fix = (x) => Math.round(x * 1e9) / 1e9;
+run("plain", () => { const v = new Vec(0, 0, 0); return fix(place(v, new Vec(5, 6, 7), new Vec(1, 2, 0))) + " " + fix(v.x); });
+run("zero", () => { const v = new Vec(1, 1, 1); return place(v, new Vec(1, 2, 3), new Vec(1, 2, 3)) + " " + v.text(); });
+run("alias", () => { const v = new Vec(1, 2, 3); v.cross(v, new Vec(3, 1, 2)); return v.text(); });
+run("strings", () => { const v = new Vec("1", null, true); return fix(v.length()) + " " + v.scale(2).text(); });
+run("undefined args", () => { const v = new Vec(1, 2, 3); v.set(9); return v.text(); });
+run("extra args", () => { const v = new Vec(1, 2, 3); return v.set(4, 5, 6, 7).text() + v.pick(1, 2); });
+run("few args", () => new Vec(1, 2, 3).count(1));
+run("bare return", () => { const v = new Vec(1, 2, 3); return String(v.early(-1)) + v.early(8) + v.text(); });
+for (const bad of [null, undefined, 5, "s", {}, [], { set() { return "own"; } }]) run("receiver", () => { const f = (o) => o.set(1, 2, 3); f(new Vec(0, 0, 0)); return typeof f(bad); });
+class Tall { h = 1; y = 2; grow(k) { this.h = this.h + k; this.y = this.h; return this; } }
+const both = (a, b, c) => { a.set(c.grow(1).h, b.length(), c.y); c.grow(a.x); b.set(a.y, a.z, c.h); return a.text() + ";" + (b.text ? b.text() : typeof b.x) + ";" + c.h + c.y; };
+for (const pick of [0, 1, 2, 3]) run("two receivers", () => {
+  const odd = { h: 5, y: 6, x: 7, z: 8, set(x) { this.x = "set" + x; }, length() { return 40; }, grow(k) { this.h += "g" + k; return this; }, text() { return "odd" + this.x; } };
+  return both(pick === 1 ? odd : new Vec(1, 2, 3), pick === 2 ? odd : new Vec(4, 5, 6), pick === 3 ? odd : new Tall());
+});
+run("own override", () => {
+  const f = (o) => o.length();
+  const v = new Vec(3, 4, 0), w = new Vec(3, 4, 0);
+  const first = f(v);
+  v.length = () => "mine";
+  return first + " " + f(v) + " " + f(w);
+});
+run("override while evaluating arguments", () => {
+  const v = new Vec(1, 2, 3);
+  const r = v.set((() => { v.set = () => "late"; return 7; })(), 8, 9);
+  return typeof r + " " + v.text() + " " + v.set(0, 0, 0);
+});
+run("throwing argument", () => {
+  const v = new Vec(1, 2, 3);
+  const boom = () => { throw new RangeError("no"); };
+  try { v.set(5, boom(), 6); } catch (e) { return e.name + v.text(); }
+  return "missed";
+});
+run("null receiver evaluates nothing", () => {
+  const log = [];
+  const f = (o) => o.set(log.push("a"), 0, 0);
+  f(new Vec(0, 0, 0));
+  try { f(null); } catch (e) { log.push(e.name); }
+  return log.join();
+});
+run("argument order", () => {
+  const log = [], n = (x) => { log.push(x); return x; };
+  const v = new Vec(0, 0, 0);
+  v.set(n(1), n(2), n(3)).set(n(v.x + 3), n(5), n(6));
+  return log.join() + v.text();
+});
+class Unit extends Vec {
+  tag = "";
+  constructor() { super(1, 0, 0); this.tag = "u"; }
+  set(x, y, z) { super.set(x, y, z); this.tag = "set"; return this; }
+}
+run("override in subclass", () => { const u = new Unit(); u.scale(3); return u.tag + u.text() + fix(u.normalize().length()); });
+class Plain extends Vec { k; constructor(k) { super(k, k, k); this.k = k; } }
+run("inherited", () => { const p = new Plain(2); return p.scale(2).text() + p.k + fix(p.length()); });
+class Late extends Vec {
+  sum;
+  constructor(when) {
+    if (when === "before") { try { this.set(1, 1, 1); } catch (e) { console.log("before super", e.name); } }
+    super(1, 2, 3);
+    this.sum = this.length();
+    this.set(4, 5, 6);
+  }
+}
+run("before super", () => { const l = new Late("before"); return fix(l.sum) + l.text(); });
+class Setup {
+  constructor() { this.a = 1; this.fill(this.b); this.b = 2; this.fill(3); }
+  fill(v) { this.c = v; return this.a; }
+}
+run("unfinished receiver", () => { const s = new Setup(); return Object.keys(s).join() + s.c; });
+run("prototype writes elsewhere", () => {
+  const v = new Vec(3, 4, 0), f = () => v.length();
+  const a = f();
+  class Other { constructor() { this.q = 1; } }
+  Other.prototype.length = 7;
+  const b = f();
+  Other.prototype.scale = () => 1;
+  return a + " " + b + " " + f() + new Other().length;
+});
+class Even { is(n) { return n === 0 ? true : this.other.is(n - 1); } }
+class Odd { is(n) { return n === 0 ? false : this.other.is(n - 1); } }
+class Pair { constructor() { this.n = 0; } ping(k) { return k <= 0 ? this.n : this.pong(k - 1); } pong(k) { this.n += k; return this.ping(k - 1); } }
+run("mutual recursion", () => { const e = new Even(), o = new Odd(); e.other = o; o.other = e; return e.is(10) + " " + e.is(7) + " " + new Pair().ping(9); });
+const table = new Float32Array(8);
+function put(at, v, w) { table[at] = v.x; table[at + 1] = v.y; table[at + 2] = v.z; table[at + 3] = w; }
+function twice(v) { put(0, v, 1); put(4, v, 0.1); put(6, v, 2); }
+run("helper", () => { twice(new Vec(0.1, -0, 3)); return Array.from(table).map(show).join(); });
+run("helper bad", () => { twice(null); return 1; });
+run("helper dynamic", () => { twice({ x: "4", y: undefined }); return Array.from(table).join(); });
+let stage = 0;
+function bump(by) { stage = stage + by; return stage; }
+run("module state", () => bump(1) + bump(stage + 1) + " " + stage);
+const hoisted = () => { try { return use(); } catch (e) { return e.name; } };
+run("dead zone", hoisted);
+const limit = 5;
+function use() { return limit + 1; }
+run("live", hoisted);
+let last = 0;
+async function later(x) { last = x; return x; }
+function byDefault(x = 5) { last = x; return x; }
+function rest(...xs) { last = xs.length; return last; }
+function unpack({ x }) { last = x; return x; }
+class Forms {
+  n = 1;
+  orDefault(x = 7) { this.n = x; return x; }
+  get twice() { return this.n * 2; }
+  static make(x) { last = x; return last; }
+  capture(x) { const f = () => this.n + x; return f(); }
+  own() { return this.n; }
+}
+class MoreForms extends Forms { own() { return super.own() + 1; } }
+const forms = (k) => [typeof later(1).then, last, byDefault(), byDefault(undefined), byDefault(null), rest(1, 2, 3), rest(), unpack({ x: 4 }),
+  k.orDefault(), k.orDefault(2), k.twice, k.n, Forms.make(6), k.capture(1), k.own()].join();
+run("callee forms", () => forms(new Forms()) + ";" + forms(new MoreForms()));
+const pows = [];
+const xs = [0, -0, 1, -1, 2, -2, 0.5, NaN, Infinity, -Infinity, 1e300, 5e-324], ys = [0, -0, 1, -1, 2, 3, 0.5, -0.5, NaN, Infinity, -Infinity, 1023.5];
+const power = (x, y) => Math.pow(x, y);
+for (const x of xs) for (const y of ys) { const p = power(x, y); pows.push(show(p)); const q = x ** y; if (show(p) !== show(q)) pows.push("differs"); }
+console.log(pows.join(" "));
+console.log(power("3", "2"), power(2), power(null, 0), power({ valueOf() { return 3; } }, 3), Math.pow(2, 3, 4), Math.pow(), String(Math.pow(2)));
+run("pow symbol", () => power(Symbol("s"), 1));
+run("receiver variable reassigned", () => {
+  const a = new Vec(1, 1, 1), b = new Vec(2, 2, 2);
+  let v = a;
+  v.set((v = b, 7), v.x, 9);
+  return a.text() + b.text();
+});
+const step = (n) => { n = n + 1; return n; };
+function next(n) { n = n + 1; return n * 2; }
+run("parameters are copies", () => { let k = 1; const r = next(k) + next(k); k = next(k); return r + " " + k + " " + step(k); });
+run("allocating arguments in a loop", () => {
+  const v = new Vec(0, 0, 0), box = (x) => ({ x, pad: [x, x + 1] });
+  let t = 0;
+  for (let i = 0; i < 400; i++) { v.set(box(i).x, box(i + 1).pad[1], [i][0]); t += v.length() > 0 ? v.y : 0; }
+  return t + v.text();
+});
+"#
+
+test "m4_packed_views_and_short_calls_match_node_in_every_gc_mode" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m4_fruit_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let lab = match m4_lab(tmp.path()) {
+            .Ok(l) => l,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        m4_check_against_node(lab, "packed_edits.mjs", PACKED_EDITS_SRC, ["", "--gc-stress"])
+        m4_check_against_node(lab, "packed_growth.mjs", "const load = 60000;\n$PACKED_GROWTH_SRC", [""])
+        m4_check_against_node(lab, "packed_growth_stress.mjs", "const load = 20;\n$PACKED_GROWTH_SRC", ["--gc-stress"])
+        m4_check_against_node(lab, "views.ts", VIEW_KINDS_SRC, ["", "--gc-stress"])
+        m4_check_against_node(lab, "short_calls.mjs", SHORT_CALLS_SRC, ["", "--gc-stress"])
+        m4_check_sealed_prototypes(lab)
+    }
+}
+
+test "m4_packed_and_short_calls_four_way_diff" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m4_fruit_vm_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        m4_four_way(tmp.path(), "m4_fruit", [
+            M3DiffCase { name: "packed_edits", source: PACKED_EDITS_SRC, ignore_node_err_msg: false },
+            M3DiffCase { name: "short_calls", source: SHORT_CALLS_SRC, ignore_node_err_msg: false },
+        ])
+    }
+}
+
+priv fn m4_check_sealed_prototypes(lab: EmbedLab) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let src = r#"
+class Vec {
+  x;
+  constructor(x) { this.x = x; }
+  set(x) { this.x = x; return this; }
+  twice() { return this.set(this.x * 2).x; }
+}
+const call = (v, x) => v.set(x).x + v.twice();
+const refused = (f) => { try { f(); return "allowed"; } catch (e) { return e.name; } };
+const v = new Vec(1);
+console.log(call(v, 2));
+console.log(refused(() => { Vec.prototype.set = function () { return { x: "patched" }; }; }), call(v, 3));
+console.log(refused(() => { delete Vec.prototype.set; }), call(v, 4));
+console.log(refused(() => { Object.setPrototypeOf(v, { set() { return { x: "other" }; }, twice() { return 1; } }); }), call(v, 5));
+"#
+    let entry = std.path.join(lab.dir, "sealed.mjs")
+    let exe = std.path.join(lab.dir, "sealed_bin")
+    try { std.sys.write_text(entry, src)? } catch { std.sys.IoError { .. } => { check_ok(false, "cannot write $entry"); return } }
+    if m4_run(lab.cli, ["build", entry, "-o", exe.clone(), "--cache-dir", std.path.join(lab.dir, "cache")], "") is .Err(e) {
+        check_ok(false, e)
+        return
+    }
+    m4_expect(m4_run(exe, [], ""), "6\nTypeError 9\nTypeError 12\nTypeError 15\n")
+}
+
+priv fn m4_fns_with(ll: str, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in ll.split("\ndefine ") {
+        let body = part.split("\n}\n")[0]
+        if body.contains(needle) { out.push(body.clone()) }
+    }
+    out
+}
+
+priv fn matrix_double_src(n: u32) -> str {
+    let zeros: str = "0"
+    let moves: str = ""
+    for i in 0u32..n {
+        zeros.push(", 0")
+        moves.push(" t[$i] = s[$i] * 2;")
+    }
+    "class Mat { e = [$zeros]; double(o) { const t = this.e, s = o.e;$moves } }\nconst m = new Mat();\nm.double(new Mat());\nconsole.log(m.e[0]);\n"
+}
+
+test "m4_packed_views_and_short_calls_reach_their_fast_paths" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m4_fruit_ir_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let guards: Vec<i64> = []
+        for n in [4u32, 12u32] {
+            let ll = match m4_program_ll(tmp.path(), "mat_$n", matrix_double_src(n)) {
+                .Ok(t) => t,
+                .Err(e) => { check_ok(false, "mat_$n: $e"); return }
+            }
+            let leaf = m4_fns_with(ll, "lf_body:")
+            check_ok(leaf.len() == 1, "mat_$n: leaf entries = ${leaf.len()}, want 1")
+            if leaf.len() != 1 { return }
+            check_ok(m4_count(leaf[0], "call double @vein_canon_f64(") == n.to_i64(), "mat_$n: every computed double must be made canonical")
+            check_ok(m4_count(leaf[0], " = load double,") >= n.to_i64(), "mat_$n: elements must load as plain doubles")
+            guards.push(m4_count(leaf[0], " br i1 "))
+        }
+        check_ok(guards[0] == guards[1], "branches grow with element accesses: ${guards[0]} -> ${guards[1]}")
+
+        let vec = "class V { x = 1; set(x) { this.x = x; } fold(x) { for (let i = 0; i < x; i++) this.x += i; } }\n"
+        let pack = "class P { e: number[] = [1, 2, 3, 4]; pack(out: Float32Array, at: number): void { const e = this.e; TAIL } }\nconst f = new P(), out = new Float32Array(4);\nf.pack(out, 0);\n"
+        let table = "const out = new Float32Array(16), src = [];\nfor (let i = 0; i < 16; i++) src.push(i);\n"
+        let probes: Vec<(str, str, str, str, i64)> = [
+            ("method", "${vec}const f = (v) => { v.fold(3); return v.x; };", "${vec}const f = (v) => { v.set(3); return v.x; };", " = icmp sge i32 %icc_", 1),
+            ("helper", "let s = 0;\nfunction g(x) { for (let i = 0; i < 2; i++) s = x; }\nconst f = (x) => { g(x); g(1); };", "let s = 0;\nfunction g(x) { s = x; }\nconst f = (x) => { g(x); g(1); };", "call %Comp @vein_aot_fast_", -2),
+            ("f32_pack.ts", pack.replace("TAIL", "e[0] = at;"), pack.replace("TAIL", "out[at] = e[0]; out[at + 1] = e[1];"), "  store float ", 2),
+            ("f32_loop", "${table}const f = () => { for (let i = 0; i < 16; i++) src[i] = src[i]; };", "${table}const f = () => { for (let i = 0; i < 16; i++) out[i] = src[i]; };", "  store float ", 1),
+        ]
+        for (name, control, body, needle, want) in probes {
+            let counts: Vec<i64> = []
+            for code in [control.clone(), body.clone()] {
+                match m4_program_ll(tmp.path(), "${counts.len()}_$name", "$code\nconsole.log(typeof f);\n") {
+                    .Ok(ll) => counts.push(m4_count(ll, needle)),
+                    .Err(e) => { check_ok(false, "$name: $e"); return }
+                }
+            }
+            check_ok(counts[1] - counts[0] == want, "$name: $needle sites = ${counts[0]} -> ${counts[1]}, want $want more")
         }
     }
 }

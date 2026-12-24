@@ -18,27 +18,145 @@ priv struct RegionEnv {
     priv this_off: u32
     priv has_views: bool
     priv key_sids: Vec<Option<u32>>
+    priv base_hints: Vec<u8>
     priv live_after: Vec<vein.ir.RegMask>
     priv maybe_tdz: Vec<vein.ir.RegMask>
+    priv leaf: bool
 }
 
 priv struct RegionView {
     priv base: str
     priv len: str
-    priv kind: str
+    priv kind: ViewKind
     priv checked: u32
+}
+
+priv enum ViewKind {
+    Dynamic { tag: str }
+    Array { tag: str }
+    Packed
+    Typed { elem: u32 }
 }
 
 priv struct RegionState {
     priv vals: std.Map<u32, str>
     priv dbls: std.Map<u32, str>
-    priv ints: std.Map<u32, u32>
     priv dirty: Vec<u32>
     priv pending: Vec<str>
     priv resume_at: u64
     priv resumes: std.Set<u64>
     priv views: std.Map<str, RegionView>
     priv objs: std.Map<str, str>
+    priv affine: AffineSlots
+    priv root_ssa: std.Map<u32, str>
+    priv root_int: std.Map<u32, str>
+    priv ranges: std.Set<str>
+    priv deferred: Vec<RegionStore>
+    priv clash: bool
+}
+
+@derive(Eq)
+priv enum StoreCell {
+    Field { slot: u32 }
+    SharedField
+    Elem { index: str, elem: u32 }
+}
+
+priv struct RegionStore {
+    priv owner: str
+    priv cell: StoreCell
+    priv ptr: str
+    priv val: str
+    priv num: bool
+}
+
+priv enum PriorStore {
+    Clear
+    Held { val: str, num: bool }
+    Unknown
+}
+
+priv fn region_state(start: u64) -> RegionState {
+    RegionState {
+        vals: std.Map.new<u32, str>(),
+        dbls: std.Map.new<u32, str>(),
+        dirty: [],
+        pending: [],
+        resume_at: start,
+        resumes: std.Set.new<u64>(),
+        views: std.Map.new<str, RegionView>(),
+        objs: std.Map.new<str, str>(),
+        affine: affine_new(),
+        root_ssa: std.Map.new<u32, str>(),
+        root_int: std.Map.new<u32, str>(),
+        ranges: std.Set.new<str>(),
+        deferred: [],
+        clash: false,
+    }
+}
+
+priv fn rg_prior(st: RegionState, owner: str, cell: StoreCell) -> PriorStore {
+    let i = st.deferred.len()
+    while i > 0 {
+        i -= 1
+        let d = st.deferred[i]
+        match (d.cell, cell) {
+            (.Field { slot: a }, .Field { slot: b }) => {
+                if a != b { continue }
+                return if d.owner == owner { .Held { val: d.val.clone(), num: d.num } } else { .Unknown }
+            }
+            (.Elem { index: a, elem: ea }, .Elem { index: b, elem: eb }) => {
+                if (ea == 0) != (eb == 0) { continue }
+                if ea != 0 { return .Unknown }
+                if a != b && !a.starts_with("%") && !b.starts_with("%") { continue }
+                return if a == b && d.owner == owner { .Held { val: d.val.clone(), num: d.num } } else { .Unknown }
+            }
+            (.Elem { .. }, _) => {}
+            (_, .Elem { .. }) => {}
+            _ => return .Unknown,
+        }
+    }
+    .Clear
+}
+
+priv fn rg_load_word(mut fb: IrFnBuilder, env: RegionEnv, mut st: RegionState, owner: str, cell: StoreCell, ptr: str, out: str) -> str {
+    if env.leaf {
+        match rg_prior(st, owner, cell) {
+            .Held { val, num } => {
+                if !num { return val.clone() }
+                fb.push_line("  $out = call i64 @vein_box_f64(double $val)")
+                return out.clone()
+            }
+            .Unknown => { st.clash = true }
+            .Clear => {}
+        }
+    }
+    fb.push_line("  $out = load i64, ptr $ptr, align 8, !tbaa !9")
+    out.clone()
+}
+
+priv fn rg_store(mut fb: IrFnBuilder, env: RegionEnv, mut st: RegionState, w: RegionStore) {
+    if env.leaf { st.deferred.push(w.clone()) } else { rg_put(mut fb, w) }
+}
+
+priv fn rg_put(mut fb: IrFnBuilder, w: RegionStore) {
+    if w.cell is .Elem { index, elem } && elem != 0 {
+        let id = rg_id(mut fb)
+        emit_ta_elem_store(mut fb, "%rge_$id", w.ptr, index, elem, w.val)
+        return
+    }
+    if w.num {
+        let id = rg_id(mut fb)
+        fb.push_line("  %rgcn_$id = call double @vein_canon_f64(double ${w.val})")
+        fb.push_line("  store double %rgcn_$id, ptr ${w.ptr}, align 8, !tbaa !9")
+    } else {
+        fb.push_line("  store i64 ${w.val}, ptr ${w.ptr}, align 8, !tbaa !9")
+    }
+}
+
+priv fn rg_store_word(mut fb: IrFnBuilder, rctx: M2RegCtx, env: RegionEnv, mut st: RegionState, val: vein.ir.RegId) -> (str, bool) {
+    if st.dbls.lookup(val.raw) is .Some(d) && !st.vals.contains(val.raw) { return (d.clone(), true) }
+    (rg_val(mut fb, rctx, env, mut st, val), false)
 }
 
 /// Result of emitting the speculative copy: generic resume points and registers left holding numbers.
@@ -75,7 +193,7 @@ pub fn block_key_sids(blk: vein.ir.MirBlock) -> Vec<Option<u32>> {
 }
 
 priv fn region_unary_ok(op: vein.ir.MirUnaryOp) -> bool {
-    op == .Neg || op == .Pos || op == .LogNot || op == .Void
+    op == .Neg || op == .Pos || op == .BitNot || op == .LogNot || op == .Void
 }
 
 priv fn region_supports(
@@ -88,7 +206,7 @@ priv fn region_supports(
 ) -> bool {
     match inst {
         .ConstF64 { .. } | .ConstBool { .. } | .ConstNull { .. } | .ConstUndefined { .. }
-        | .ConstStr { .. } | .Copy { .. } | .CheckTdz { .. } | .EsmGetBinding { .. } | .EnvLoad { .. } => true,
+        | .ConstTdzUninit { .. } | .ConstStr { .. } | .Copy { .. } | .CheckTdz { .. } | .EsmGetBinding { .. } | .EnvLoad { .. } => true,
         .LoadParam { .. } | .LoadThis { .. } => fast_args,
         .BinOp { op, .. } => binop_has_inline_num_fast(op),
         .UnaryOp { op, .. } => region_unary_ok(op),
@@ -106,6 +224,8 @@ priv fn region_supports(
 }
 
 priv const REGION_MIN_GUARDS: u32 = 8
+
+priv const REGION_PACKED: i32 = -1
 
 /// Splits `blk` into maximal speculative regions worth compiling twice.
 pub fn plan_block_regions(
@@ -164,15 +284,17 @@ pub fn emit_region_helpers(has_views: bool) -> str {
     out.push("  %ext = and i64 %mw, 4294967295\n  %noext = icmp eq i64 %ext, 0\n")
     out.push("  br i1 %noext, label %shape, label %miss, !prof !0\nshape:\n")
     out.push("  %sh0 = lshr i64 %tw, 16\n  %sh = and i64 %sh0, 65535\n")
-    out.push("  switch i64 %sh, label %miss [ i64 0, label %elems i64 1, label %via ]\nvia:\n")
+    out.push("  switch i64 %sh, label %miss [ i64 0, label %flat i64 1, label %via i64 2, label %flat ]\nflat:\n  br label %elems\nvia:\n")
     out.push("  %bs = getelementptr inbounds i8, ptr %op, i64 16\n  %bv = load i64, ptr %bs, align 8, !tbaa !8\n")
     out.push("  %bp = call ptr @vein_val_ptr(ptr %ctx, i64 %bv)\n  %btw = load i64, ptr %bp, align 8, !tbaa !7\n")
     out.push("  br label %elems\nelems:\n")
-    out.push("  %tp = phi ptr [ %op, %shape ], [ %bp, %via ]\n  %ttw = phi i64 [ %tw, %shape ], [ %btw, %via ]\n")
+    out.push("  %tp = phi ptr [ %op, %flat ], [ %bp, %via ]\n  %ttw = phi i64 [ %tw, %flat ], [ %btw, %via ]\n")
     out.push("  %len64 = lshr i64 %ttw, 32\n  %len = trunc i64 %len64 to i32\n")
     out.push("  %eb = getelementptr inbounds i8, ptr %tp, i64 16\n")
     out.push("  %r0 = insertvalue %RgView undef, ptr %eb, 0\n  %r1 = insertvalue %RgView %r0, i32 %len, 1\n")
-    out.push("  %r2 = insertvalue %RgView %r1, i32 0, 2\n  ret %RgView %r2\n")
+    out.push("  %psh = and i64 %ttw, 4294901760\n  %pk = icmp eq i64 %psh, ${vein.abi.ARRAY_SHAPE_PACKED_F64.to_u64() << 16}\n")
+    out.push("  %kd = select i1 %pk, i32 $REGION_PACKED, i32 0\n")
+    out.push("  %r2 = insertvalue %RgView %r1, i32 %kd, 2\n  ret %RgView %r2\n")
     if has_views {
         out.push("view:\n  %tv = call %TaView @vein_ta_view(ptr %ctx, ptr %op, i64 %tw)\n")
         out.push("  %vb = extractvalue %TaView %tv, 0\n  %vn = extractvalue %TaView %tv, 1\n  %vk = extractvalue %TaView %tv, 2\n")
@@ -182,13 +304,13 @@ pub fn emit_region_helpers(has_views: bool) -> str {
     out.push("miss:\n  ret %RgView { ptr null, i32 0, i32 0 }\n}\n\n")
     if has_views {
         out.push("define internal i64 @vein_region_load(ptr %base, i32 %idx, i32 %kind) alwaysinline nounwind {\nentry:\n")
-        out.push("  %plain = icmp eq i32 %kind, 0\n  br i1 %plain, label %arr, label %view\narr:\n")
+        out.push("  %plain = icmp sle i32 %kind, 0\n  br i1 %plain, label %arr, label %view\narr:\n")
         out.push("  %i = zext i32 %idx to i64\n  %p = getelementptr inbounds i64, ptr %base, i64 %i\n")
         out.push("  %v = load i64, ptr %p, align 8, !tbaa !9\n  ret i64 %v\nview:\n")
         out.push("  %d = call double @vein_ta_load(ptr %base, i32 %idx, i32 %kind)\n")
         out.push("  %b = call i64 @vein_box_f64(double %d)\n  ret i64 %b\n}\n\n")
         out.push("define internal void @vein_region_store(ptr %base, i32 %idx, i32 %kind, double %x) alwaysinline nounwind {\nentry:\n")
-        out.push("  %plain = icmp eq i32 %kind, 0\n  br i1 %plain, label %arr, label %view\narr:\n")
+        out.push("  %plain = icmp sle i32 %kind, 0\n  br i1 %plain, label %arr, label %view\narr:\n")
         out.push("  %i = zext i32 %idx to i64\n  %p = getelementptr inbounds i64, ptr %base, i64 %i\n")
         out.push("  %b = call i64 @vein_box_f64(double %x)\n  store i64 %b, ptr %p, align 8, !tbaa !9\n  ret void\nview:\n")
         out.push("  call void @vein_ta_store(ptr %base, i32 %idx, i32 %kind, double %x)\n  ret void\n}\n\n")
@@ -202,12 +324,15 @@ priv fn rg_id(mut fb: IrFnBuilder) -> u32 {
     id
 }
 
-priv fn rg_val(mut fb: IrFnBuilder, rctx: M2RegCtx, mut st: RegionState, r: vein.ir.RegId) -> str {
+priv fn rg_val(mut fb: IrFnBuilder, rctx: M2RegCtx, env: RegionEnv, mut st: RegionState, r: vein.ir.RegId) -> str {
     if st.vals.lookup(r.raw) is .Some(v) { return v.clone() }
     let id = rg_id(mut fb)
     let v = "%rgv_$id"
     if st.dbls.lookup(r.raw) is .Some(d) {
         fb.push_line("  $v = call i64 @vein_box_f64(double $d)")
+    } else if env.leaf {
+        st.clash = true
+        return "0"
     } else {
         emit_m2_load_reg(mut fb, rctx, r, v)
     }
@@ -218,7 +343,6 @@ priv fn rg_val(mut fb: IrFnBuilder, rctx: M2RegCtx, mut st: RegionState, r: vein
 priv fn rg_drop(mut st: RegionState, r: vein.ir.RegId) {
     let _ = st.vals.remove(r.raw)
     let _ = st.dbls.remove(r.raw)
-    let _ = st.ints.remove(r.raw)
     let seen = for d in st.dirty { if d == r.raw { break true } } else { false }
     if !seen { st.dirty.push(r.raw) }
 }
@@ -241,7 +365,7 @@ priv fn rg_sync(mut fb: IrFnBuilder, rctx: M2RegCtx, env: RegionEnv, mut st: Reg
             left.push(r)
         } else if at == 0 || vein.ir.reg_mask_has(env.live_after[at - 1], r) {
             let reg = vein.ir.RegId { raw: r }
-            let v = rg_val(mut fb, rctx, mut st, reg)
+            let v = rg_val(mut fb, rctx, env, mut st, reg)
             emit_m2_store_reg(mut fb, rctx, reg, v)
         }
     }
@@ -257,7 +381,7 @@ priv fn rg_guard(
     k: u64,
     cond: str,
 ) {
-    if st.pending.len() == 0 {
+    if st.pending.len() == 0 && !env.leaf {
         let key: Option<vein.ir.RegId> = match blk.insts[k] {
             .GetProp { key, .. } => .Some(key),
             .SetProp { key, .. } => .Some(key),
@@ -284,7 +408,8 @@ priv fn rg_commit(mut fb: IrFnBuilder, env: RegionEnv, mut st: RegionState) {
         acc = "%rga_$id"
     }
     let id = rg_id(mut fb)
-    fb.push_line("  br i1 $acc, label %rg_ok_$id, label %rg_s_${env.rid}_${st.resume_at}, !prof !0")
+    let miss = if env.leaf { "lf_miss" } else { "rg_s_${env.rid}_${st.resume_at}" }
+    fb.push_line("  br i1 $acc, label %rg_ok_$id, label %$miss, !prof !0")
     fb.push_line("rg_ok_$id:")
     let _ = st.resumes.insert(st.resume_at)
     st.pending = []
@@ -300,7 +425,7 @@ priv fn rg_dbl(
     r: vein.ir.RegId,
 ) -> str {
     if st.dbls.lookup(r.raw) is .Some(d) { return d.clone() }
-    let v = rg_val(mut fb, rctx, mut st, r)
+    let v = rg_val(mut fb, rctx, env, mut st, r)
     let id = rg_id(mut fb)
     fb.push_line("  %rgn_$id = icmp ult i64 $v, -2251799813685248")
     rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgn_$id")
@@ -366,6 +491,7 @@ priv fn rg_def_loaded(
         rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgn_$id")
         fb.push_line("  %rgd_$id = bitcast i64 $v to double")
         rg_def_dbl(mut st, dst, "%rgd_$id")
+        st.vals.insert(dst.raw, v.clone())
     } else {
         fb.push_line("  %rgn_$id = icmp ne i64 $v, $absent")
         rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgn_$id")
@@ -373,27 +499,65 @@ priv fn rg_def_loaded(
     }
 }
 
-priv fn rg_max_index(blk: vein.ir.MirBlock, env: RegionEnv, k: u64, base: vein.ir.RegId) -> u32 {
-    let nums = std.Map.new<u32, u32>()
-    let max: u32 = 0
-    for i in env.start..env.end {
-        let inst = blk.insts[i]
-        let key: Option<vein.ir.RegId> = match inst {
-            .GetProp { obj, key, .. } => if obj == base { .Some(key) } else { .None },
-            .SetProp { obj, key, .. } => if obj == base { .Some(key) } else { .None },
-            _ => .None,
-        }
-        if i >= k && key is .Some(kr) && nums.lookup(kr.raw) is .Some(c) && c > max { max = c }
-        if inst_def_reg_emit(inst) is .Some(d) {
-            if i >= k && d == base { break }
-            if const_index_of(inst) is .Some(c) {
-                nums.insert(d.raw, c)
-            } else {
-                let _ = nums.remove(d.raw)
-            }
+priv fn rg_max_offset(blk: vein.ir.MirBlock, env: RegionEnv, st: RegionState, k: u64, obj_val: str, root: u32) -> u32 {
+    let slots: Vec<u32> = []
+    let same = vein.ir.reg_mask_zero()
+    for r in 0u32..256 {
+        slots.push(r)
+        if st.vals.lookup(r) is .Some(v) && v == obj_val {
+            same = vein.ir.reg_mask_or(same, vein.ir.reg_mask_bit(vein.ir.RegId { raw: r }))
         }
     }
+    let a = AffineSlots { sums: st.affine.sums.clone(), consts: st.affine.consts.clone(), roots: st.affine.roots }
+    let max: u32 = 0
+    for i in k..env.end {
+        let inst = blk.insts[i]
+        let access: Option<(vein.ir.RegId, vein.ir.RegId)> = match inst {
+            .GetProp { obj, key, .. } => .Some((obj, key)),
+            .SetProp { obj, key, .. } => .Some((obj, key)),
+            _ => .None,
+        }
+        if access is .Some((obj, key)) && env.key_sids[i] is .None && vein.ir.reg_mask_has(same, obj.raw) {
+            let (r, c) = affine_of(mut a, key.raw)
+            if r == root && c > max { max = c }
+        }
+        let _ = affine_step(mut a, slots, inst)
+        if inst_def_reg_emit(inst) is .Some(d) {
+            let bit = vein.ir.reg_mask_bit(d)
+            let keeps = if inst is .Copy { src, .. } { vein.ir.reg_mask_has(same, src.raw) } else { false }
+            same = if keeps { vein.ir.reg_mask_or(same, bit) } else { vein.ir.reg_mask_and_not(same, bit) }
+        }
+        if vein.ir.reg_mask_is_zero(same) { break }
+    }
     max
+}
+
+priv fn rg_later_view(blk: vein.ir.MirBlock, env: RegionEnv, k: u64) -> Option<(vein.ir.RegId, u8)> {
+    let dst = match blk.insts[k] {
+        .GetProp { dst, .. } => dst,
+        .EsmGetBinding { dst, .. } => dst,
+        _ => return .None,
+    }
+    let names = vein.ir.reg_mask_bit(dst)
+    for i in (k + 1)..env.end {
+        let inst = blk.insts[i]
+        let base: Option<vein.ir.RegId> = match inst {
+            .GetProp { obj, .. } => .Some(obj),
+            .SetProp { obj, .. } => .Some(obj),
+            _ => .None,
+        }
+        if base is .Some(b) && env.key_sids[i] is .None && vein.ir.reg_mask_has(names, b.raw) {
+            let h = env.base_hints[i]
+            return if h == vein.ir.HINT_PACKED || vein.ir.hint_view_kind(h) is .Some(_) { .Some((dst, h)) } else { .None }
+        }
+        if inst_def_reg_emit(inst) is .Some(d) {
+            let keeps = if inst is .Copy { src, .. } { vein.ir.reg_mask_has(names, src.raw) } else { false }
+            let bit = vein.ir.reg_mask_bit(d)
+            names = if keeps { vein.ir.reg_mask_or(names, bit) } else { vein.ir.reg_mask_and_not(names, bit) }
+            if vein.ir.reg_mask_is_zero(names) { return .None }
+        }
+    }
+    .None
 }
 
 priv fn const_index_of(inst: vein.ir.MirInst) -> Option<u32> {
@@ -406,65 +570,50 @@ priv fn rg_view(
     mut fb: IrFnBuilder,
     rctx: M2RegCtx,
     env: RegionEnv,
-    spec: vein.ir.ProgramSpec,
     blk: vein.ir.MirBlock,
     mut st: RegionState,
     k: u64,
     obj: vein.ir.RegId,
+    hint: u8,
 ) -> (str, RegionView) {
-    let v = rg_val(mut fb, rctx, mut st, obj)
+    let v = rg_val(mut fb, rctx, env, mut st, obj)
     if st.views.lookup(v) is .Some(known) { return (v, known.clone()) }
     let id = rg_id(mut fb)
-    let need = rg_max_index(blk, env, k, obj)
+    let need = rg_max_offset(blk, env, st, k, v, AFFINE_CONST)
     fb.push_line("  %rgw_$id = call %RgView @vein_region_view(ptr %ctx, i64 $v)")
     fb.push_line("  %rgb_$id = extractvalue %RgView %rgw_$id, 0")
     fb.push_line("  %rgl_$id = extractvalue %RgView %rgw_$id, 1")
     fb.push_line("  %rgk_$id = extractvalue %RgView %rgw_$id, 2")
     fb.push_line("  %rgc_$id = icmp ugt i32 %rgl_$id, $need")
     rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
-    let plain = !env.has_views || region_base_is_plain(spec, blk, env, k, obj)
-    if plain && env.has_views {
-        fb.push_line("  %rgp_$id = icmp eq i32 %rgk_$id, 0")
+    let tag = "%rgk_$id"
+    let kind: ViewKind = if hint == vein.ir.HINT_PACKED {
+        fb.push_line("  %rgp_$id = icmp eq i32 $tag, $REGION_PACKED")
         rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgp_$id")
+        .Packed
+    } else if vein.ir.hint_view_kind(hint) is .Some(elem) && env.has_views {
+        fb.push_line("  %rgp_$id = icmp eq i32 $tag, $elem")
+        rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgp_$id")
+        .Typed { elem }
+    } else if !env.has_views {
+        .Array { tag }
+    } else if hint == vein.ir.HINT_ARRAY {
+        fb.push_line("  %rgp_$id = icmp sle i32 $tag, 0")
+        rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgp_$id")
+        .Array { tag }
+    } else {
+        .Dynamic { tag }
     }
     rg_commit(mut fb, env, mut st)
-    let w = RegionView {
-        base: "%rgb_$id",
-        len: "%rgl_$id",
-        kind: if plain { "0" } else { "%rgk_$id" },
-        checked: need + 1,
-    }
+    let w = RegionView { base: "%rgb_$id", len: "%rgl_$id", kind, checked: need + 1 }
     st.views.insert(v.clone(), w.clone())
     (v, w)
 }
 
-priv fn region_base_is_plain(
-    spec: vein.ir.ProgramSpec,
-    blk: vein.ir.MirBlock,
-    env: RegionEnv,
-    k: u64,
-    obj: vein.ir.RegId,
-) -> bool {
-    let want = obj
-    let i = k
-    while i > 0 {
-        i -= 1
-        match blk.insts[i] {
-            .Copy { dst, src } => {
-                if dst == want { want = src }
-            }
-            .GetProp { dst, .. } => {
-                if dst == want {
-                    let .Some(sid) = env.key_sids[i] else { return false }
-                    return spec.array_fields.contains(sid)
-                }
-            }
-            _ => {
-                if inst_def_reg_emit(blk.insts[i]) is .Some(d) && d == want { return false }
-            }
-        }
-    }
-    false
+priv fn rg_elem_ptr(mut fb: IrFnBuilder, id: u32, w: RegionView, ix: str, ty: str) -> str {
+    fb.push_line("  %rgx_$id = zext i32 $ix to i64")
+    fb.push_line("  %rgp_$id = getelementptr inbounds $ty, ptr ${w.base}, i64 %rgx_$id")
+    "%rgp_$id"
 }
 
 priv fn rg_index(
@@ -479,7 +628,8 @@ priv fn rg_index(
     w: RegionView,
 ) -> str {
     let id = rg_id(mut fb)
-    if st.ints.lookup(key.raw) is .Some(c) {
+    let (root, c) = affine_of(mut st.affine, key.raw)
+    if root == AFFINE_CONST {
         if c >= w.checked {
             fb.push_line("  %rgc_$id = icmp ugt i32 ${w.len}, $c")
             rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
@@ -490,15 +640,32 @@ priv fn rg_index(
         }
         return "$c"
     }
-    let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, key)
-    fb.push_line("  %rgi_$id = call i32 @llvm.fptoui.sat.i32.f64(double $d)")
-    fb.push_line("  %rgf_$id = uitofp i32 %rgi_$id to double")
-    fb.push_line("  %rge_$id = fcmp oeq double %rgf_$id, $d")
-    fb.push_line("  %rgc_$id = icmp ult i32 %rgi_$id, ${w.len}")
-    rg_guard(mut fb, rctx, env, blk, mut st, k, "%rge_$id")
-    rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
+    if c == 0 && !st.root_ssa.contains(root) {
+        let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, key)
+        st.root_ssa.insert(root, d)
+    }
+    let known = st.root_int.lookup(root)
+    let ri: str = if known is .Some(r) { r.clone() } else {
+        let d = st.root_ssa.lookup(root) ?? "0.0"
+        fb.push_line("  %rgi_$id = call i32 @llvm.fptoui.sat.i32.f64(double $d)")
+        fb.push_line("  %rgf_$id = uitofp i32 %rgi_$id to double")
+        fb.push_line("  %rge_$id = fcmp oeq double %rgf_$id, $d")
+        rg_guard(mut fb, rctx, env, blk, mut st, k, "%rge_$id")
+        st.root_int.insert(root, "%rgi_$id")
+        "%rgi_$id"
+    }
+    if st.ranges.insert("$vkey#$root") {
+        let need = rg_max_offset(blk, env, st, k, vkey, root)
+        fb.push_line("  %rgiw_$id = zext i32 $ri to i64")
+        fb.push_line("  %rgim_$id = add nuw nsw i64 %rgiw_$id, $need")
+        fb.push_line("  %rglw_$id = zext i32 ${w.len} to i64")
+        fb.push_line("  %rgc_$id = icmp ult i64 %rgim_$id, %rglw_$id")
+        rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
+    }
     rg_commit(mut fb, env, mut st)
-    "%rgi_$id"
+    if c == 0 { return ri }
+    fb.push_line("  %rgix_$id = add nuw i32 $ri, $c")
+    "%rgix_$id"
 }
 
 priv fn rg_field_ptr(
@@ -512,13 +679,13 @@ priv fn rg_field_ptr(
     fs: vein.ir.FieldSpec,
     sid: u32,
 ) -> str {
-    let v = rg_val(mut fb, rctx, mut st, obj)
+    let v = rg_val(mut fb, rctx, env, mut st, obj)
     let id = rg_id(mut fb)
     let shared = fs.root_class_id == vein.ir.FIELD_ANY_ROOT
     let gk = if shared { "$v:any:$sid" } else { "$v:${fs.root_class_id}:${fs.exact_only}" }
     if st.objs.lookup(gk) is .None {
         fb.push_line("  %rgov_$id = add i64 $v, 0")
-        let w = emit_field_guard(mut fb, env.pfx, "%rg", id, fs, sid, false)
+        let w = emit_field_guard(mut fb, env.pfx, "%rg", id, fs, sid, false, "")
         rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgcok_$id")
         rg_commit(mut fb, env, mut st)
         fb.push_line("  %rgo_$id = call ptr @vein_val_ptr(ptr %ctx, i64 $v)")
@@ -543,16 +710,299 @@ priv fn rg_plain_store_val(
     mut st: RegionState,
     k: u64,
     val: vein.ir.RegId,
-) -> str {
+) -> (str, bool) {
     let is_num = st.dbls.contains(val.raw)
-    let v = rg_val(mut fb, rctx, mut st, val)
+    let (v, num) = rg_store_word(mut fb, rctx, env, mut st, val)
     if !is_num {
         let id = rg_id(mut fb)
         fb.push_line("  %rgt_$id = lshr i64 $v, 48")
         fb.push_line("  %rgc_$id = icmp ne i64 %rgt_$id, ${u64_llvm_i64(vein.abi.TAG_OBJ)}")
         rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
     }
-    v
+    (v, num)
+}
+
+priv fn emit_region_inst(
+    mut fb: IrFnBuilder,
+    rctx: M2RegCtx,
+    prog: vein.ir.MirProgram,
+    spec: vein.ir.ProgramSpec,
+    blk: vein.ir.MirBlock,
+    env: RegionEnv,
+    skipped: std.Set<u64>,
+    math_calls: std.Map<u64, vein.ir.MirMathOp>,
+    slots: Vec<u32>,
+    mut st: RegionState,
+    k: u64,
+) {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    let true_s = u64_llvm_i64(vein.abi.VAL_TRUE_BITS)
+    let false_s = u64_llvm_i64(vein.abi.VAL_FALSE_BITS)
+    let hole_s = u64_llvm_i64(vein.abi.VAL_ARRAY_HOLE_BITS)
+    let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
+    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+    if k > env.start && rg_later_view(blk, env, k - 1) is .Some((base, hint)) && !st.dbls.contains(base.raw) {
+        let _ = rg_view(mut fb, rctx, env, blk, mut st, k, base, hint)
+    }
+    if skipped.contains(k) {
+        let _ = affine_step(mut st.affine, slots, blk.insts[k])
+        return
+    }
+    let id = rg_id(mut fb)
+    match blk.insts[k] {
+        .ConstF64 { dst, bits } => {
+            let b_s = u64_llvm_i64(vein.abi.box_f64_bits(bits).bits)
+            fb.push_line("  %rgd_$id = bitcast i64 $b_s to double")
+            rg_def_dbl(mut st, dst, "%rgd_$id")
+            st.vals.insert(dst.raw, b_s)
+        }
+        .ConstBool { dst, val } => {
+            let bits = if val { vein.abi.VAL_TRUE_BITS } else { vein.abi.VAL_FALSE_BITS }
+            rg_def_val(mut st, dst, u64_llvm_i64(bits))
+        }
+        .ConstNull { dst } => rg_def_val(mut st, dst, u64_llvm_i64(vein.abi.VAL_NULL_BITS)),
+        .ConstUndefined { dst } => rg_def_val(mut st, dst, undef_s),
+        .ConstStr { dst, str_id } => {
+            fb.push_line("  %rgv_$id = call i64 @vein_inline_str(ptr %ctx, i64 ${str_id.raw})")
+            rg_def_val(mut st, dst, "%rgv_$id")
+        }
+        .Copy { dst, src } => {
+            let d = st.dbls.lookup(src.raw)
+            if d is .Some(ds) {
+                let boxed = st.vals.lookup(src.raw)
+                rg_def_dbl(mut st, dst, ds)
+                if boxed is .Some(bv) { st.vals.insert(dst.raw, bv) }
+            } else {
+                let v = rg_val(mut fb, rctx, env, mut st, src)
+                rg_def_val(mut st, dst, v)
+            }
+        }
+        .CheckTdz { val } => {
+            if !st.dbls.contains(val.raw) && vein.ir.reg_mask_has(env.maybe_tdz[k], val.raw) {
+                let v = rg_val(mut fb, rctx, env, mut st, val)
+                fb.push_line("  %rgc_$id = icmp ne i64 $v, $tdz_s")
+                rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
+            }
+        }
+        .ConstTdzUninit { dst } => rg_def_val(mut st, dst, tdz_s),
+        .LoadCalleeEnv { dst } => rg_def_val(mut st, dst, undef_s),
+        .LoadParam { dst, index } if env.leaf => rg_def_val(mut st, dst, if index < env.param_count { "%p_$index" } else { undef_s }),
+        .LoadThis { dst } if env.leaf => rg_def_val(mut st, dst, "%this_arg_v"),
+        .IsClassDirect { dst, val, root_class_id, root_depth, is_leaf } => {
+            let v = rg_val(mut fb, rctx, env, mut st, val)
+            fb.push_line("  %rgcid_$id = call i32 @${env.pfx}check_sealed_cls(ptr %ctx, i64 $v, i32 $root_class_id, i32 $root_depth, i1 $is_leaf, i1 true)")
+            fb.push_line("  %rgcok_$id = icmp sge i32 %rgcid_$id, 0")
+            rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgcok_$id")
+            rg_def_val(mut st, dst, true_s)
+        }
+        .LoadParam { dst, index } => {
+            if index < env.param_count {
+                fb.push_line("  %rgs_$id = add i32 %frame_base, ${env.param_base + index}")
+                fb.push_line("  %rgv_$id = call i64 @vein_root_load(ptr %ctx, i32 %rgs_$id)")
+                rg_def_val(mut st, dst, "%rgv_$id")
+            } else {
+                rg_def_val(mut st, dst, undef_s)
+            }
+        }
+        .LoadThis { dst } => {
+            fb.push_line("  %rgs_$id = add i32 %frame_base, ${env.this_off}")
+            fb.push_line("  %rgv_$id = call i64 @vein_root_load(ptr %ctx, i32 %rgs_$id)")
+            rg_def_val(mut st, dst, "%rgv_$id")
+        }
+        .EsmGetBinding { dst, mod_id, slot } => {
+            fb.push_line("  %rgv_$id = call i64 @vein_inline_esm_get(ptr %ctx, i64 ${mod_id.raw}, i64 $slot)")
+            rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, "%rgv_$id", tdz_s)
+        }
+        .EnvLoad { dst, env: ereg, depth, slot } => {
+            let ev = rg_val(mut fb, rctx, env, mut st, ereg)
+            fb.push_line("  %rgt_$id = lshr i64 $ev, 48")
+            fb.push_line("  %rgq_$id = icmp eq i64 %rgt_$id, $tag_obj_s")
+            fb.push_line("  %rgu0_$id = trunc i64 $ev to i32")
+            fb.push_line("  %rgu_$id = select i1 %rgq_$id, i32 %rgu0_$id, i32 0")
+            let cur: str = "%rgu_$id"
+            for di in 0u32..depth {
+                fb.push_line("  %rgup_${id}_$di = call i32 @vein_inline_env_up(ptr %ctx, i32 $cur)")
+                cur = "%rgup_${id}_$di"
+            }
+            fb.push_line("  %rgv_$id = call i64 @vein_inline_env_get(ptr %ctx, i32 $cur, i64 $slot)")
+            rg_def_val(mut st, dst, "%rgv_$id")
+        }
+        .BinOp { dst, op, lhs, rhs } => {
+            let identity = (op == .StrictEq || op == .StrictNe) && !(st.dbls.contains(lhs.raw) && st.dbls.contains(rhs.raw))
+            if identity {
+                let lv = rg_val(mut fb, rctx, env, mut st, lhs)
+                let rv = rg_val(mut fb, rctx, env, mut st, rhs)
+                let (hit, miss) = if op == .StrictNe { (false_s.clone(), true_s.clone()) } else { (true_s.clone(), false_s.clone()) }
+                fb.push_line("  %rgln_$id = icmp ult i64 $lv, -2251799813685248")
+                fb.push_line("  %rgrn_$id = icmp ult i64 $rv, -2251799813685248")
+                fb.push_line("  %rgbn_$id = and i1 %rgln_$id, %rgrn_$id")
+                fb.push_line("  %rgld_$id = bitcast i64 $lv to double")
+                fb.push_line("  %rgrd_$id = bitcast i64 $rv to double")
+                fb.push_line("  %rgne_$id = fcmp oeq double %rgld_$id, %rgrd_$id")
+                fb.push_line("  %rgnz_$id = zext i1 %rgne_$id to i32")
+                fb.push_line("  %rgid_$id = call i32 @vein_inline_strict_eq(ptr %ctx, i64 $lv, i64 $rv)")
+                fb.push_line("  %rgq_$id = select i1 %rgbn_$id, i32 %rgnz_$id, i32 %rgid_$id")
+                fb.push_line("  %rgc_$id = icmp ult i32 %rgq_$id, 2")
+                rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
+                fb.push_line("  %rgh_$id = icmp eq i32 %rgq_$id, 1")
+                fb.push_line("  %rgv_$id = select i1 %rgh_$id, i64 $hit, i64 $miss")
+                rg_def_val(mut st, dst, "%rgv_$id")
+            } else {
+                let ld = rg_dbl(mut fb, rctx, env, blk, mut st, k, lhs)
+                let rd = rg_dbl(mut fb, rctx, env, blk, mut st, k, rhs)
+                if affine_step(mut st.affine, slots, blk.insts[k]) is .Some((root, left)) {
+                    st.root_ssa.insert(root, if left { ld.clone() } else { rd.clone() })
+                }
+                if binop_returns_num(op) {
+                    emit_num_binop_double(mut fb, id, op, ld, rd, "%rgd_$id")
+                    rg_def_dbl(mut st, dst, "%rgd_$id")
+                } else {
+                    emit_inline_boxed_binop(mut fb, id, op, ld, rd, "%rgv_$id")
+                    rg_def_val(mut st, dst, "%rgv_$id")
+                }
+                return
+            }
+        }
+        .UnaryOp { dst, op, src } => {
+            if op == .Void {
+                rg_def_val(mut st, dst, undef_s)
+            } else if op == .LogNot {
+                let v = rg_val(mut fb, rctx, env, mut st, src)
+                fb.push_line("  %rgq_$id = call i1 @vein_to_bool_inline(ptr %ctx, i64 $v)")
+                fb.push_line("  %rgv_$id = select i1 %rgq_$id, i64 $false_s, i64 $true_s")
+                rg_def_val(mut st, dst, "%rgv_$id")
+            } else {
+                let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, src)
+                if op == .Neg {
+                    fb.push_line("  %rgd_$id = fneg double $d")
+                    rg_def_dbl(mut st, dst, "%rgd_$id")
+                } else if op == .BitNot {
+                    fb.push_line("  %rgi_$id = call i32 @vein_to_int32(double $d)")
+                    fb.push_line("  %rgx_$id = xor i32 %rgi_$id, -1")
+                    fb.push_line("  %rgd_$id = sitofp i32 %rgx_$id to double")
+                    rg_def_dbl(mut st, dst, "%rgd_$id")
+                } else {
+                    rg_def_dbl(mut st, dst, d)
+                }
+            }
+        }
+        .Call { dst, args, .. } => {
+            if math_calls.lookup(k) is .Some(mop) {
+                let ds: Vec<str> = []
+                for a in args { ds.push(rg_dbl(mut fb, rctx, env, blk, mut st, k, a)) }
+                emit_math_double(mut fb, "rg$id", mop, ds, "%rgd_$id")
+                rg_def_dbl(mut st, dst, "%rgd_$id")
+            }
+        }
+        .GetProp { dst, obj, key } => {
+            if env.key_sids[k] is .Some(sid) {
+                if spec.field_specs.lookup(sid) is .Some(fs) && prog.strings[sid.to_u64()] != "length" {
+                    let fp = rg_field_ptr(mut fb, rctx, env, blk, mut st, k, obj, fs, sid)
+                    let cell: StoreCell = if fs.root_class_id == vein.ir.FIELD_ANY_ROOT { .SharedField } else { .Field { slot: fs.slot_idx } }
+                    let owner = rg_val(mut fb, rctx, env, mut st, obj)
+                    let lv = rg_load_word(mut fb, env, mut st, owner, cell, fp, "%rgv_$id")
+                    rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, lv, tdz_s)
+                } else {
+                    let v = rg_val(mut fb, rctx, env, mut st, obj)
+                    fb.push_line("  %rgr_$id = call %ArrGetRes @vein_inline_len_get(ptr %ctx, i64 $v)")
+                    fb.push_line("  %rgc_$id = extractvalue %ArrGetRes %rgr_$id, 0")
+                    rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
+                    fb.push_line("  %rgv_$id = extractvalue %ArrGetRes %rgr_$id, 1")
+                    fb.push_line("  %rgd_$id = bitcast i64 %rgv_$id to double")
+                    rg_def_dbl(mut st, dst, "%rgd_$id")
+                }
+            } else {
+                let (vk, w) = rg_view(mut fb, rctx, env, blk, mut st, k, obj, env.base_hints[k])
+                let ix = rg_index(mut fb, rctx, env, blk, mut st, k, key, vk, w)
+                match w.kind {
+                    .Packed => {
+                        let ep = rg_elem_ptr(mut fb, id, w, ix, "double")
+                        let prior: PriorStore = if env.leaf { rg_prior(st, vk, .Elem { index: ix.clone(), elem: 0 }) } else { .Clear }
+                        let v = if prior is .Held { val, num } {
+                            let word = if num {
+                                fb.push_line("  %rgv_$id = call i64 @vein_box_f64(double $val)")
+                                "%rgv_$id"
+                            } else {
+                                val.clone()
+                            }
+                            fb.push_line("  %rgd_$id = bitcast i64 $word to double")
+                            word
+                        } else {
+                            if prior is .Unknown { st.clash = true }
+                            fb.push_line("  %rgd_$id = load double, ptr $ep, align 8, !tbaa !9")
+                            fb.push_line("  %rgv_$id = bitcast double %rgd_$id to i64")
+                            "%rgv_$id"
+                        }
+                        rg_def_dbl(mut st, dst, "%rgd_$id")
+                        st.vals.insert(dst.raw, v)
+                    }
+                    .Array { .. } => {
+                        let ep = rg_elem_ptr(mut fb, id, w, ix, "i64")
+                        let lv = rg_load_word(mut fb, env, mut st, vk, .Elem { index: ix.clone(), elem: 0 }, ep, "%rgv_$id")
+                        rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, lv, hole_s)
+                    }
+                    .Typed { elem } => {
+                        if env.leaf && !(rg_prior(st, vk, .Elem { index: ix.clone(), elem }) is .Clear) { st.clash = true }
+                        rg_def_dbl(mut st, dst, emit_ta_elem_load(mut fb, "%rgd_$id", w.base, ix, elem))
+                    }
+                    .Dynamic { tag } => {
+                        for d in st.deferred { if d.cell is .Elem { .. } { st.clash = true } }
+                        fb.push_line("  %rgv_$id = call i64 @vein_region_load(ptr ${w.base}, i32 $ix, i32 $tag)")
+                        rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, "%rgv_$id", hole_s)
+                    }
+                }
+            }
+        }
+        .SetProp { obj, key, val } => {
+            if env.key_sids[k] is .Some(sid) {
+                if spec.field_specs.lookup(sid) is .Some(fs) {
+                    let fp = rg_field_ptr(mut fb, rctx, env, blk, mut st, k, obj, fs, sid)
+                    let (v, num) = rg_plain_store_val(mut fb, rctx, env, blk, mut st, k, val)
+                    rg_commit(mut fb, env, mut st)
+                    let cell: StoreCell = if fs.root_class_id == vein.ir.FIELD_ANY_ROOT { .SharedField } else { .Field { slot: fs.slot_idx } }
+                    let owner = rg_val(mut fb, rctx, env, mut st, obj)
+                    rg_store(mut fb, env, mut st, RegionStore { owner, cell, ptr: fp, val: v, num })
+                }
+            } else {
+                let (vk, w) = rg_view(mut fb, rctx, env, blk, mut st, k, obj, env.base_hints[k])
+                let ix = rg_index(mut fb, rctx, env, blk, mut st, k, key, vk, w)
+                match w.kind {
+                    .Packed => {
+                        let _ = rg_dbl(mut fb, rctx, env, blk, mut st, k, val)
+                        let (v, num) = rg_store_word(mut fb, rctx, env, mut st, val)
+                        rg_commit(mut fb, env, mut st)
+                        let ep = rg_elem_ptr(mut fb, id, w, ix, "i64")
+                        rg_store(mut fb, env, mut st, RegionStore { owner: vk, cell: .Elem { index: ix.clone(), elem: 0 }, ptr: ep, val: v, num })
+                    }
+                    .Array { tag } => {
+                        let (v, num) = rg_plain_store_val(mut fb, rctx, env, blk, mut st, k, val)
+                        if !st.dbls.contains(val.raw) {
+                            fb.push_line("  %rgvn_$id = icmp ult i64 $v, -2251799813685248")
+                            fb.push_line("  %rgvu_$id = icmp ne i32 $tag, $REGION_PACKED")
+                            fb.push_line("  %rgvo_$id = or i1 %rgvn_$id, %rgvu_$id")
+                            rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgvo_$id")
+                        }
+                        rg_commit(mut fb, env, mut st)
+                        let ep = rg_elem_ptr(mut fb, id, w, ix, "i64")
+                        rg_store(mut fb, env, mut st, RegionStore { owner: vk, cell: .Elem { index: ix.clone(), elem: 0 }, ptr: ep, val: v, num })
+                    }
+                    .Typed { elem } => {
+                        let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, val)
+                        rg_commit(mut fb, env, mut st)
+                        rg_store(mut fb, env, mut st, RegionStore { owner: vk, cell: .Elem { index: ix.clone(), elem }, ptr: w.base.clone(), val: d, num: true })
+                    }
+                    .Dynamic { tag } => {
+                        let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, val)
+                        rg_commit(mut fb, env, mut st)
+                        if env.leaf { st.clash = true }
+                        fb.push_line("  call void @vein_region_store(ptr ${w.base}, i32 $ix, i32 $tag, double $d)")
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let _ = affine_step(mut st.affine, slots, blk.insts[k])
 }
 
 /// Emits the speculative copy of `[start, end)`, ending in a branch to the region join.
@@ -568,211 +1018,14 @@ pub fn emit_region_fast(
     known_dbl: std.Map<u32, str>,
     reg_count: u32,
 ) -> RegionExit {
-    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
-    let true_s = u64_llvm_i64(vein.abi.VAL_TRUE_BITS)
-    let false_s = u64_llvm_i64(vein.abi.VAL_FALSE_BITS)
-    let hole_s = u64_llvm_i64(vein.abi.VAL_ARRAY_HOLE_BITS)
-    let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
-    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
-    let st = RegionState {
-        vals: std.Map.new<u32, str>(),
-        dbls: std.Map.new<u32, str>(),
-        ints: std.Map.new<u32, u32>(),
-        dirty: [],
-        pending: [],
-        resume_at: env.start,
-        resumes: std.Set.new<u64>(),
-        views: std.Map.new<str, RegionView>(),
-        objs: std.Map.new<str, str>(),
-    }
+    let st = region_state(env.start)
+    let slots: Vec<u32> = Vec.with_capacity<u32>(reg_count.to_u64())
+    for r in 0u32..reg_count { slots.push(r) }
     for r in 0u32..reg_count {
         if known_dbl.lookup(r) is .Some(d) { st.dbls.insert(r, d.clone()) }
     }
     for k in env.start..env.end {
-        if skipped.contains(k) { continue }
-        let id = rg_id(mut fb)
-        match blk.insts[k] {
-            .ConstF64 { dst, bits } => {
-                let b_s = u64_llvm_i64(vein.abi.box_f64_bits(bits).bits)
-                fb.push_line("  %rgd_$id = bitcast i64 $b_s to double")
-                rg_def_dbl(mut st, dst, "%rgd_$id")
-                st.vals.insert(dst.raw, b_s)
-                if const_index_of(blk.insts[k]) is .Some(c) { st.ints.insert(dst.raw, c) }
-            }
-            .ConstBool { dst, val } => {
-                let bits = if val { vein.abi.VAL_TRUE_BITS } else { vein.abi.VAL_FALSE_BITS }
-                rg_def_val(mut st, dst, u64_llvm_i64(bits))
-            }
-            .ConstNull { dst } => rg_def_val(mut st, dst, u64_llvm_i64(vein.abi.VAL_NULL_BITS)),
-            .ConstUndefined { dst } => rg_def_val(mut st, dst, undef_s),
-            .ConstStr { dst, str_id } => {
-                fb.push_line("  %rgv_$id = call i64 @vein_inline_str(ptr %ctx, i64 ${str_id.raw})")
-                rg_def_val(mut st, dst, "%rgv_$id")
-            }
-            .Copy { dst, src } => {
-                let d = st.dbls.lookup(src.raw)
-                let c = st.ints.lookup(src.raw)
-                if d is .Some(ds) {
-                    let boxed = st.vals.lookup(src.raw)
-                    rg_def_dbl(mut st, dst, ds)
-                    if boxed is .Some(bv) { st.vals.insert(dst.raw, bv) }
-                } else {
-                    let v = rg_val(mut fb, rctx, mut st, src)
-                    rg_def_val(mut st, dst, v)
-                }
-                if c is .Some(cv) { st.ints.insert(dst.raw, cv) }
-            }
-            .CheckTdz { val } => {
-                if !st.dbls.contains(val.raw) && vein.ir.reg_mask_has(env.maybe_tdz[k], val.raw) {
-                    let v = rg_val(mut fb, rctx, mut st, val)
-                    fb.push_line("  %rgc_$id = icmp ne i64 $v, $tdz_s")
-                    rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
-                }
-            }
-            .LoadParam { dst, index } => {
-                if index < env.param_count {
-                    fb.push_line("  %rgs_$id = add i32 %frame_base, ${env.param_base + index}")
-                    fb.push_line("  %rgv_$id = call i64 @vein_root_load(ptr %ctx, i32 %rgs_$id)")
-                    rg_def_val(mut st, dst, "%rgv_$id")
-                } else {
-                    rg_def_val(mut st, dst, undef_s)
-                }
-            }
-            .LoadThis { dst } => {
-                fb.push_line("  %rgs_$id = add i32 %frame_base, ${env.this_off}")
-                fb.push_line("  %rgv_$id = call i64 @vein_root_load(ptr %ctx, i32 %rgs_$id)")
-                rg_def_val(mut st, dst, "%rgv_$id")
-            }
-            .EsmGetBinding { dst, mod_id, slot } => {
-                fb.push_line("  %rgv_$id = call i64 @vein_inline_esm_get(ptr %ctx, i64 ${mod_id.raw}, i64 $slot)")
-                rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, "%rgv_$id", tdz_s)
-            }
-            .EnvLoad { dst, env: ereg, depth, slot } => {
-                let ev = rg_val(mut fb, rctx, mut st, ereg)
-                fb.push_line("  %rgt_$id = lshr i64 $ev, 48")
-                fb.push_line("  %rgq_$id = icmp eq i64 %rgt_$id, $tag_obj_s")
-                fb.push_line("  %rgu0_$id = trunc i64 $ev to i32")
-                fb.push_line("  %rgu_$id = select i1 %rgq_$id, i32 %rgu0_$id, i32 0")
-                let cur: str = "%rgu_$id"
-                for di in 0u32..depth {
-                    fb.push_line("  %rgup_${id}_$di = call i32 @vein_inline_env_up(ptr %ctx, i32 $cur)")
-                    cur = "%rgup_${id}_$di"
-                }
-                fb.push_line("  %rgv_$id = call i64 @vein_inline_env_get(ptr %ctx, i32 $cur, i64 $slot)")
-                rg_def_val(mut st, dst, "%rgv_$id")
-            }
-            .BinOp { dst, op, lhs, rhs } => {
-                let identity = (op == .StrictEq || op == .StrictNe) && !(st.dbls.contains(lhs.raw) && st.dbls.contains(rhs.raw))
-                if identity {
-                    let lv = rg_val(mut fb, rctx, mut st, lhs)
-                    let rv = rg_val(mut fb, rctx, mut st, rhs)
-                    let (hit, miss) = if op == .StrictNe { (false_s.clone(), true_s.clone()) } else { (true_s.clone(), false_s.clone()) }
-                    fb.push_line("  %rgln_$id = icmp ult i64 $lv, -2251799813685248")
-                    fb.push_line("  %rgrn_$id = icmp ult i64 $rv, -2251799813685248")
-                    fb.push_line("  %rgbn_$id = and i1 %rgln_$id, %rgrn_$id")
-                    fb.push_line("  %rgld_$id = bitcast i64 $lv to double")
-                    fb.push_line("  %rgrd_$id = bitcast i64 $rv to double")
-                    fb.push_line("  %rgne_$id = fcmp oeq double %rgld_$id, %rgrd_$id")
-                    fb.push_line("  %rgnz_$id = zext i1 %rgne_$id to i32")
-                    fb.push_line("  %rgid_$id = call i32 @vein_inline_strict_eq(ptr %ctx, i64 $lv, i64 $rv)")
-                    fb.push_line("  %rgq_$id = select i1 %rgbn_$id, i32 %rgnz_$id, i32 %rgid_$id")
-                    fb.push_line("  %rgc_$id = icmp ult i32 %rgq_$id, 2")
-                    rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
-                    fb.push_line("  %rgh_$id = icmp eq i32 %rgq_$id, 1")
-                    fb.push_line("  %rgv_$id = select i1 %rgh_$id, i64 $hit, i64 $miss")
-                    rg_def_val(mut st, dst, "%rgv_$id")
-                } else {
-                    let ld = rg_dbl(mut fb, rctx, env, blk, mut st, k, lhs)
-                    let rd = rg_dbl(mut fb, rctx, env, blk, mut st, k, rhs)
-                    if binop_returns_num(op) {
-                        emit_num_binop_double(mut fb, id, op, ld, rd, "%rgd_$id")
-                        rg_def_dbl(mut st, dst, "%rgd_$id")
-                    } else {
-                        emit_inline_boxed_binop(mut fb, id, op, ld, rd, "%rgv_$id")
-                        rg_def_val(mut st, dst, "%rgv_$id")
-                    }
-                }
-            }
-            .UnaryOp { dst, op, src } => {
-                if op == .Void {
-                    rg_def_val(mut st, dst, undef_s)
-                } else if op == .LogNot {
-                    let v = rg_val(mut fb, rctx, mut st, src)
-                    fb.push_line("  %rgq_$id = call i1 @vein_to_bool_inline(ptr %ctx, i64 $v)")
-                    fb.push_line("  %rgv_$id = select i1 %rgq_$id, i64 $false_s, i64 $true_s")
-                    rg_def_val(mut st, dst, "%rgv_$id")
-                } else {
-                    let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, src)
-                    if op == .Neg {
-                        fb.push_line("  %rgd_$id = fneg double $d")
-                        rg_def_dbl(mut st, dst, "%rgd_$id")
-                    } else {
-                        rg_def_dbl(mut st, dst, d)
-                    }
-                }
-            }
-            .Call { dst, args, .. } => {
-                if math_calls.lookup(k) is .Some(mop) {
-                    let ds: Vec<str> = []
-                    for a in args { ds.push(rg_dbl(mut fb, rctx, env, blk, mut st, k, a)) }
-                    emit_math_double(mut fb, "rg$id", mop, ds, "%rgd_$id")
-                    rg_def_dbl(mut st, dst, "%rgd_$id")
-                }
-            }
-            .GetProp { dst, obj, key } => {
-                if env.key_sids[k] is .Some(sid) {
-                    if spec.field_specs.lookup(sid) is .Some(fs) && prog.strings[sid.to_u64()] != "length" {
-                        let fp = rg_field_ptr(mut fb, rctx, env, blk, mut st, k, obj, fs, sid)
-                        fb.push_line("  %rgv_$id = load i64, ptr $fp, align 8, !tbaa !9")
-                        rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, "%rgv_$id", tdz_s)
-                    } else {
-                        let v = rg_val(mut fb, rctx, mut st, obj)
-                        fb.push_line("  %rgr_$id = call %ArrGetRes @vein_inline_len_get(ptr %ctx, i64 $v)")
-                        fb.push_line("  %rgc_$id = extractvalue %ArrGetRes %rgr_$id, 0")
-                        rg_guard(mut fb, rctx, env, blk, mut st, k, "%rgc_$id")
-                        fb.push_line("  %rgv_$id = extractvalue %ArrGetRes %rgr_$id, 1")
-                        fb.push_line("  %rgd_$id = bitcast i64 %rgv_$id to double")
-                        rg_def_dbl(mut st, dst, "%rgd_$id")
-                    }
-                } else {
-                    let (vk, w) = rg_view(mut fb, rctx, env, spec, blk, mut st, k, obj)
-                    let ix = rg_index(mut fb, rctx, env, blk, mut st, k, key, vk, w)
-                    if w.kind == "0" {
-                        fb.push_line("  %rgx_$id = zext i32 $ix to i64")
-                        fb.push_line("  %rgp_$id = getelementptr inbounds i64, ptr ${w.base}, i64 %rgx_$id")
-                        fb.push_line("  %rgv_$id = load i64, ptr %rgp_$id, align 8, !tbaa !9")
-                    } else {
-                        fb.push_line("  %rgv_$id = call i64 @vein_region_load(ptr ${w.base}, i32 $ix, i32 ${w.kind})")
-                    }
-                    rg_def_loaded(mut fb, rctx, env, blk, mut st, k, dst, "%rgv_$id", hole_s)
-                }
-            }
-            .SetProp { obj, key, val } => {
-                if env.key_sids[k] is .Some(sid) {
-                    if spec.field_specs.lookup(sid) is .Some(fs) {
-                        let fp = rg_field_ptr(mut fb, rctx, env, blk, mut st, k, obj, fs, sid)
-                        let v = rg_plain_store_val(mut fb, rctx, env, blk, mut st, k, val)
-                        rg_commit(mut fb, env, mut st)
-                        fb.push_line("  store i64 $v, ptr $fp, align 8, !tbaa !9")
-                    }
-                } else {
-                    let (vk, w) = rg_view(mut fb, rctx, env, spec, blk, mut st, k, obj)
-                    let ix = rg_index(mut fb, rctx, env, blk, mut st, k, key, vk, w)
-                    if w.kind == "0" {
-                        let v = rg_plain_store_val(mut fb, rctx, env, blk, mut st, k, val)
-                        rg_commit(mut fb, env, mut st)
-                        fb.push_line("  %rgx_$id = zext i32 $ix to i64")
-                        fb.push_line("  %rgp_$id = getelementptr inbounds i64, ptr ${w.base}, i64 %rgx_$id")
-                        fb.push_line("  store i64 $v, ptr %rgp_$id, align 8, !tbaa !9")
-                    } else {
-                        let d = rg_dbl(mut fb, rctx, env, blk, mut st, k, val)
-                        rg_commit(mut fb, env, mut st)
-                        fb.push_line("  call void @vein_region_store(ptr ${w.base}, i32 $ix, i32 ${w.kind}, double $d)")
-                    }
-                }
-            }
-            _ => {}
-        }
+        emit_region_inst(mut fb, rctx, prog, spec, blk, env, skipped, math_calls, slots, mut st, k)
     }
     rg_commit(mut fb, env, mut st)
     let num_regs = std.Set.new<u32>()

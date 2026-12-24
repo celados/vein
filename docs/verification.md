@@ -37,6 +37,7 @@ status: accepted
   - `BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600`
 - 定向运行 M4 嵌入与代码生成测试（C11 与 Rust 宿主，普通 GC 与 `VEIN_GC_STRESS=1`）：
   - `BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embed_ -k m4_ --timeout 600`
+  - `VEIN_GC_STRESS` 和 `VEIN_GC_NURSERY` 只对嵌入宿主生效。独立程序要用 `vein build --gc-stress` 才会进入压力模式。
 - 复现 ThreeRT Circuit 三引擎对拍（全程离屏，不创建窗口，环境变量见 [embedding.md](./embedding.md#threert-circuit-基准)）：
   - `bun bench/threert_circuit/run.ts`
 - 扩大随机探索种子扫掠（L1 双种子 `AbstractGraphModel` 精化对拍）：
@@ -50,7 +51,7 @@ status: accepted
     - L1：Semispace + GenImmix（Nursery/Immix/512B Card Table/`los_dirty_set`）精化对拍、`ReachTracker`、变异注入 `verify.assert_all_break` 与 10,000 步原生 `clang -O2` 帧压测；
     - L2：隔离 Realm 四路差分（`Node == MIR VM == AOT Normal == AOT StressMoveAll`），覆盖 `R04–R10`、两级 BLAKE3 缓存失效测试与 M3 JS `/u` RegExp + `String.prototype.*` + `setTimeout`/`clearTimeout`/`Promise` 微任务时序；
     - M3 E2E：`examples/cli_log_analyzer.ts`（`< 1.5 MB` 剥离 PIE 且与 Node JSON 100% 一致）与 `examples/http_sqlite_service.ts`（真实 TCP HTTP/1.1 + WAL SQLite `RETURNING` + `/u` 正则过滤 + gzip 解压校验 + 持久化重开验真）。
-    - M4 嵌入：`examples/embed` 的 4 个 C11 宿主和 1 个 Rust 宿主，覆盖初始化失败、9 种视图、句柄边界、重入与错线程、1,024 作业上限、预算迟滞和 `frame.ppm` 像素；`m4_codegen` 用 Node、MIR VM、AOT 与 AOT 压力模式四方对拍推测区间、寄存器压缩和类型化数组；`m4_register_compaction` 按六项基准核对推测循环和叶子入口的数量。全量并发运行时，M2-2 的吞吐比值会受负载影响，可能掩盖回退，所以改动优化器后要在空闲机器上单独跑一次。
+    - M4 嵌入：`examples/embed` 的 4 个 C11 宿主和 1 个 Rust 宿主，覆盖初始化失败、9 种视图、句柄边界、重入与错线程、1,024 作业上限、预算迟滞和 `frame.ppm` 像素；`m4_codegen` 用 Node、MIR VM、AOT 与 AOT 压力模式四方对拍推测区间、寄存器压缩和类型化数组；`m4_packed_*` 覆盖 `PACKED` 数组的建立与降级、9 种视图的重叠和 `transfer`、短调用内联，在默认模式和 `--gc-stress` 构建下与 Node 对拍，并检查快路径确实出现在 IR 里；`m4_register_compaction` 按六项基准核对推测循环和叶子入口的数量。全量并发运行时，M2-2 的吞吐比值会受负载影响，可能掩盖回退，所以改动优化器后要在空闲机器上单独跑一次。
     - 数学函数：AOT 调用系统 libm，MIR VM 用 Blood 浮点库，超越函数可能相差 1 ulp，所以差分用例不比较它们的完整打印值。
   - `blood lint abi/ rt/ regex_rt/ io_rt/ vein/` 输出 `ok: 0 lint findings`。
   - `./target/vein doctor` 实测 Tier 0 `stripped PIE < 81,920 bytes`。

@@ -1,0 +1,371 @@
+namespace vein.ir
+
+priv const INLINE_MAX_CALLEE_WORK: u32 = 28
+priv const INLINE_MAX_CALLEE_BLOCKS: u64 = 4
+priv const INLINE_MAX_CALLER_WORK: u32 = 220
+priv const INLINE_MAX_GROWTH: u32 = 40
+priv const INLINE_MAX_REGS: u32 = 200
+priv const INLINE_MAX_DEPTH: u32 = 2
+
+@derive(Copy)
+priv struct InlineSite {
+    priv lookup: u64
+    priv call: u64
+    priv target: u64
+    priv class: Option<ClassGuard>
+}
+
+@derive(Copy)
+priv struct ClassGuard {
+    priv recv: RegId
+    priv root: u32
+    priv depth: u32
+    priv is_leaf: bool
+}
+
+priv fn inst_work(inst: MirInst) -> u32 {
+    match inst {
+        .ConstF64 { .. } | .ConstBool { .. } | .ConstNull { .. } | .ConstUndefined { .. } | .ConstStr { .. }
+        | .ConstTdzUninit { .. } | .CheckTdz { .. } | .Copy { .. } | .LoadParam { .. } | .LoadThis { .. }
+        | .LoadCalleeEnv { .. } | .EnvLoad { .. } => 0,
+        _ => 1,
+    }
+}
+
+priv fn fn_work(func: MirFn) -> u32 {
+    let n: u32 = 0
+    for blk in func.blocks {
+        for inst in blk.insts { n += inst_work(inst) }
+    }
+    n
+}
+
+priv fn inlinable_inst(inst: MirInst) -> bool {
+    match inst {
+        .ConstF64 { .. } | .ConstBool { .. } | .ConstNull { .. } | .ConstUndefined { .. } | .ConstStr { .. }
+        | .ConstTdzUninit { .. } | .CheckTdz { .. } | .Copy { .. } | .LoadParam { .. } | .LoadThis { .. }
+        | .LoadCalleeEnv { .. } | .BinOp { .. } | .UnaryOp { .. } | .GetProp { .. } | .SetProp { .. }
+        | .ArrayGet { .. } | .ArraySet { .. } | .ArrayLen { .. } | .Call { .. } | .EsmGetBinding { .. }
+        | .EsmSetBinding { .. } | .MathOp { .. } => true,
+        .EnvLoad { depth, slot, .. } => depth == 0 && (slot == 0 || slot == 2),
+        _ => false,
+    }
+}
+
+priv fn fn_is_inlinable(func: MirFn, fspec: FnSpec) -> bool {
+    if !fspec.can_fast_args || fspec.needs_callee_env || fspec.is_class_ctor || fspec.is_pure_num_fn { return false }
+    let nb = func.blocks.len()
+    if nb > INLINE_MAX_CALLEE_BLOCKS || fn_work(func) > INLINE_MAX_CALLEE_WORK { return false }
+    for blk in func.blocks {
+        for inst in blk.insts { if !inlinable_inst(inst) { return false } }
+        let ok = match blk.term {
+            .Jump { .. } => true,
+            .Branch { .. } => true,
+            .Complete { comp } => comp.kind == .Return || comp.kind == .Normal,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    let succs = mir_block_succs(func)
+    let indeg: Vec<u32> = []
+    for _ in 0u64..nb { indeg.push(0) }
+    for ss in succs { for s in ss { indeg[s] += 1 } }
+    let ready: Vec<u64> = []
+    for bi in 0u64..nb { if indeg[bi] == 0 { ready.push(bi) } }
+    let done: u64 = 0
+    while done < ready.len() {
+        let bi = ready[done]
+        done += 1
+        for s in succs[bi] {
+            indeg[s] -= 1
+            if indeg[s] == 0 { ready.push(s) }
+        }
+    }
+    done == nb
+}
+
+priv fn count_uses(func: MirFn, r: RegId) -> u32 {
+    let n: u32 = 0
+    for blk in func.blocks {
+        for inst in blk.insts {
+            for u in inst_use_regs(inst) { if u == r { n += 1 } }
+        }
+        match blk.term {
+            .Branch { cond, .. } => { if cond == r { n += 1 } }
+            .Complete { comp } => { if comp.val_reg == r { n += 1 } }
+            _ => {}
+        }
+    }
+    n
+}
+
+priv fn block_defs(insts: Vec<MirInst>, from: u64, to: u64, r: RegId) -> bool {
+    for i in from..to {
+        for d in inst_dst_regs(insts[i]) { if d == r { return true } }
+    }
+    false
+}
+
+priv fn find_inline_site(prog: MirProgram, spec: ProgramSpec, can: Vec<bool>, func: MirFn, blk: MirBlock, from: u64) -> Option<InlineSite> {
+    let n = blk.insts.len()
+    for g in from..n {
+        let (callee, key, target, class): (RegId, Option<RegId>, u64, Option<ClassGuard>) = match blk.insts[g] {
+            .EsmGetBinding { dst, mod_id, slot } => {
+                let Option.Some(t) = spec.direct_esm_fns.lookup((mod_id.raw.to_u64() << 32) | slot.to_u64()) else { continue }
+                (dst, .None, t.to_u64(), .None)
+            }
+            .GetProp { dst, obj, key } => {
+                if g == 0 { continue }
+                let .ConstStr { dst: kd, str_id } = blk.insts[g - 1] else { continue }
+                if kd != key { continue }
+                let Option.Some(.Direct { root_class_id, root_depth, is_leaf, fn_id, .. }) = spec.method_specs.lookup(str_id.raw) else { continue }
+                (dst, .Some(key), fn_id.to_u64(), .Some(ClassGuard { recv: obj, root: root_class_id, depth: root_depth, is_leaf }))
+            }
+            _ => continue,
+        }
+        if target >= can.len() || !can[target] || target == func.id.raw.to_u64() { continue }
+        if count_uses(func, callee) != 1 { continue }
+        if key is .Some(k) && count_uses(func, k) != 1 { continue }
+        for c in (g + 1)..n {
+            let .Call { callee: cr, this_arg, args, .. } = blk.insts[c] else { continue }
+            if cr != callee { continue }
+            if block_defs(blk.insts, g + 1, c, callee) { break }
+            if class is .Some(cg) && (this_arg != cg.recv || block_defs(blk.insts, g + 1, c, cg.recv)) { break }
+            if args.len().to_u32() > prog.functions[target].param_count { break }
+            return .Some(InlineSite { lookup: g, call: c, target, class })
+        }
+    }
+    .None
+}
+
+priv fn next_reg(mut func: MirFn) -> RegId {
+    let r = RegId { raw: func.reg_count }
+    func.reg_count += 1
+    r
+}
+
+priv fn splice_body(mut func: MirFn, mut depth: Vec<u32>, body: MirFn, call: MirInst, level: u32, after: BlockId) -> BlockId {
+    let base = func.blocks.len().to_u32()
+    let .Call { dst, this_arg, args, .. } = call else { return after }
+    let map: Vec<u32> = Vec.with_capacity<u32>(body.reg_count.to_u64())
+    for r in 0u32..body.reg_count { map.push(func.reg_count + r) }
+    func.reg_count += body.reg_count
+    for blk in body.blocks {
+        let insts: Vec<MirInst> = Vec.with_capacity<MirInst>(blk.insts.len() + 1)
+        for inst in blk.insts {
+            let moved: MirInst = match rename_inst(inst, map) {
+                .LoadParam { dst: d, index } => if index.to_u64() < args.len() { .Copy { dst: d, src: args[index.to_u64()] } } else { .ConstUndefined { dst: d } },
+                .LoadThis { dst: d } => .Copy { dst: d, src: this_arg },
+                .LoadCalleeEnv { dst: d } => .ConstUndefined { dst: d },
+                .EnvLoad { dst: d, .. } => .ConstUndefined { dst: d },
+                other => other.clone(),
+            }
+            insts.push(move moved)
+        }
+        let term: MirTerm = match rename_term(blk.term, map) {
+            .Jump { target } => .Jump { target: BlockId { raw: base + target.raw } },
+            .Branch { cond, then_block, else_block } => .Branch {
+                cond,
+                then_block: BlockId { raw: base + then_block.raw },
+                else_block: BlockId { raw: base + else_block.raw },
+            },
+            .Complete { comp } => {
+                insts.push(.Copy { dst, src: comp.val_reg })
+                .Jump { target: after }
+            }
+            other => other,
+        }
+        func.blocks.push(MirBlock { id: BlockId { raw: func.blocks.len().to_u32() }, insts, term })
+        depth.push(level)
+    }
+    BlockId { raw: base + body.entry_block.raw }
+}
+
+priv fn add_block(mut func: MirFn, mut depth: Vec<u32>, level: u32, move insts: Vec<MirInst>, term: MirTerm) -> BlockId {
+    let id = BlockId { raw: func.blocks.len().to_u32() }
+    func.blocks.push(MirBlock { id, insts, term })
+    depth.push(level)
+    id
+}
+
+priv fn inline_site(mut func: MirFn, mut depth: Vec<u32>, body: MirFn, bi: u64, s: InlineSite) {
+    let level = depth[bi]
+    let old = func.blocks[bi].clone()
+    let call = old.insts[s.call].clone()
+    let lookup = old.insts[s.lookup].clone()
+    let tail: Vec<MirInst> = []
+    for i in (s.call + 1)..old.insts.len() { tail.push(old.insts[i].clone()) }
+    let after = add_block(mut func, mut depth, level, move tail, old.term)
+    let args: Vec<MirInst> = []
+    for i in (s.lookup + 1)..s.call { args.push(old.insts[i].clone()) }
+    let entry = splice_body(mut func, mut depth, body, call, level + 1, after)
+    let head: Vec<MirInst> = []
+    let kept = if s.class is .Some(_) { s.lookup - 1 } else { s.lookup }
+    for i in 0u64..kept { head.push(old.insts[i].clone()) }
+    let .Some(cg) = s.class else {
+        for a in args { head.push(a.clone()) }
+        func.blocks[bi] = MirBlock { id: old.id, insts: head, term: .Jump { target: entry } }
+        return
+    }
+    let fits = next_reg(mut func)
+    head.push(.IsClassDirect { dst: fits, val: cg.recv, root_class_id: cg.root, root_depth: cg.depth, is_leaf: cg.is_leaf })
+    let real_call = add_block(mut func, mut depth, level, [call], .Jump { target: after })
+    let eval = add_block(mut func, mut depth, level, move args, .Branch { cond: fits, then_block: entry, else_block: real_call })
+    let find = add_block(mut func, mut depth, level, [old.insts[s.lookup - 1].clone(), lookup.clone()], .Jump { target: eval })
+    for d in inst_dst_regs(lookup) { head.push(.ConstUndefined { dst: d }) }
+    func.blocks[bi] = MirBlock { id: old.id, insts: head, term: .Branch { cond: fits, then_block: eval, else_block: find } }
+}
+
+priv fn inline_into(prog: MirProgram, spec: ProgramSpec, can: Vec<bool>, source: MirFn) -> Option<MirFn> {
+    for blk in source.blocks {
+        for inst in blk.insts { if inst is .PushTry { .. } { return .None } }
+    }
+    let func = source.clone()
+    let work = fn_work(func)
+    let limit = if work + INLINE_MAX_GROWTH < INLINE_MAX_CALLER_WORK { work + INLINE_MAX_GROWTH } else { INLINE_MAX_CALLER_WORK }
+    let depth: Vec<u32> = []
+    for _ in 0u64..func.blocks.len() { depth.push(0) }
+    let changed = false
+    let bi: u64 = 0
+    while bi < func.blocks.len() {
+        let from: u64 = 0
+        while depth[bi] < INLINE_MAX_DEPTH {
+            let .Some(s) = find_inline_site(prog, spec, can, func, func.blocks[bi], from) else { break }
+            let body = prog.functions[s.target]
+            let grown = work + fn_work(body) + 1
+            if grown > limit {
+                from = s.lookup + 1
+                continue
+            }
+            work = grown
+            inline_site(mut func, mut depth, body, bi, s)
+            changed = true
+        }
+        bi += 1
+    }
+    if !changed || compact_fn(func).reg_count >= INLINE_MAX_REGS { return .None }
+    .Some(func)
+}
+
+priv fn known_targets(spec: ProgramSpec, func: MirFn) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for blk in func.blocks {
+        for inst in blk.insts {
+            match inst {
+                .EsmGetBinding { mod_id, slot, .. } => {
+                    if spec.direct_esm_fns.lookup((mod_id.raw.to_u64() << 32) | slot.to_u64()) is .Some(t) { out.push(t.to_u64()) }
+                }
+                .ConstStr { str_id, .. } => {
+                    if spec.method_specs.lookup(str_id.raw) is .Some(.Direct { fn_id, .. }) { out.push(fn_id.to_u64()) }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+priv fn is_recursive(edges: Vec<Vec<u64>>, can: Vec<bool>, fi: u64) -> bool {
+    let seen = std.Set.new<u64>()
+    let work: Vec<u64> = edges[fi].clone()
+    while work.len() > 0 {
+        let t = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        if t == fi { return true }
+        if t >= can.len() || !can[t] || !seen.insert(t) { continue }
+        for next in edges[t] { work.push(next) }
+    }
+    false
+}
+
+/// Replaces calls to short, loop-free, non-recursive helpers and methods of sealed classes with their bodies.
+/// Program behavior is unchanged.
+pub fn inline_short_calls(move prog: MirProgram) -> MirProgram {
+    let spec = analyze_program_spec(prog)
+    let small: Vec<bool> = Vec.with_capacity<bool>(prog.functions.len())
+    let edges: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(prog.functions.len())
+    for fi in 0u64..prog.functions.len() {
+        let ok = fi >= prog.prelude_fn_end && fn_is_inlinable(prog.functions[fi], spec.fn_specs[fi])
+        small.push(ok)
+        edges.push(if ok { known_targets(spec, prog.functions[fi]) } else { [] })
+    }
+    let can: Vec<bool> = Vec.with_capacity<bool>(prog.functions.len())
+    for fi in 0u64..prog.functions.len() { can.push(small[fi] && !is_recursive(edges, small, fi)) }
+    let out = prog
+    let swaps: Vec<(u64, MirFn)> = []
+    for fi in out.prelude_fn_end..out.functions.len() {
+        if inline_into(out, spec, can, out.functions[fi]) is .Some(f) { swaps.push((fi, f)) }
+    }
+    for (fi, f) in swaps { out.functions[fi] = f.clone() }
+    out
+}
+
+/// Register `reg` holds a finished instance of `class_id` or a subclass. With `cond` set, that is only so
+/// where register `cond` is true. `of_this` marks copies of the receiver, whose class is checked at entry.
+@derive(Copy, Eq)
+pub struct ClassFact {
+    pub reg: u32
+    pub class_id: u32
+    pub of_this: bool
+    pub cond: Option<u32>
+}
+
+/// Updates `facts` across `inst`. `owner` is the class whose method is being compiled.
+pub fn class_facts_step(mut facts: Vec<ClassFact>, owner: Option<u32>, inst: MirInst) {
+    let gen: Vec<ClassFact> = []
+    match inst {
+        .LoadThis { dst } => { if owner is .Some(c) { gen.push(ClassFact { reg: dst.raw, class_id: c, of_this: true, cond: .None }) } }
+        .Copy { dst, src } => {
+            for f in facts { if f.reg == src.raw && f.cond is .None { gen.push(ClassFact { reg: dst.raw, class_id: f.class_id, of_this: f.of_this, cond: .None }) } }
+        }
+        .IsClassDirect { dst, val, root_class_id, .. } => {
+            if dst != val { gen.push(ClassFact { reg: val.raw, class_id: root_class_id, of_this: false, cond: .Some(dst.raw) }) }
+        }
+        _ => {}
+    }
+    for d in inst_dst_regs(inst) {
+        let kept: Vec<ClassFact> = []
+        for f in facts { if f.reg != d.raw && f.cond != Option.Some(d.raw) { kept.push(f) } }
+        facts = kept
+    }
+    for f in gen { facts.push(f) }
+}
+
+/// Class facts that hold on entry to each block, on every path that reaches it.
+pub fn block_class_facts(func: MirFn, owner: Option<u32>) -> Vec<Vec<ClassFact>> {
+    let nb = func.blocks.len()
+    let succs = mir_block_succs(func)
+    let at: Vec<Vec<ClassFact>> = Vec.with_capacity<Vec<ClassFact>>(nb)
+    let seen: Vec<bool> = Vec.with_capacity<bool>(nb)
+    for _ in 0u64..nb {
+        at.push([])
+        seen.push(false)
+    }
+    let entry = func.entry_block.raw.to_u64()
+    if entry >= nb { return at }
+    seen[entry] = true
+    let work: Vec<u64> = [entry]
+    while work.len() > 0 {
+        let bi = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let out = at[bi].clone()
+        for inst in func.blocks[bi].insts { class_facts_step(mut out, owner, inst) }
+        let (taken, cond): (u64, Option<u32>) = match func.blocks[bi].term {
+            .Branch { cond, then_block, else_block } if then_block != else_block => (then_block.raw.to_u64(), .Some(cond.raw)),
+            _ => (nb, .None),
+        }
+        for s in succs[bi] {
+            let edge = out.clone()
+            if s == taken {
+                for f in out { if f.cond is .Some(_) && f.cond == cond { edge.push(ClassFact { reg: f.reg, class_id: f.class_id, of_this: false, cond: .None }) } }
+            }
+            let next = if seen[s] { at[s].clone() } else { edge.clone() }
+            next.retain(|f| edge.contains(f))
+            if seen[s] && next.len() == at[s].len() { continue }
+            seen[s] = true
+            at[s] = next
+            work.push(s)
+        }
+    }
+    at
+}

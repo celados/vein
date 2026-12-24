@@ -1,5 +1,9 @@
 namespace vein.emit
 
+priv fn packed_clear_mask() -> str {
+    u64_llvm_i64(0xffff_ffff_ffff_ffff ^ (vein.abi.ARRAY_SHAPE_PACKED_F64.to_u64() << 16))
+}
+
 /// Emits the nursery bump allocators, pre-sized array builders, and barrier-filtered element store
 /// shared by every allocation site in a unit. They are outlined so a call site costs a few
 /// instructions, and they decline (return 0) whenever the runtime allocator has to decide.
@@ -9,8 +13,11 @@ pub fn emit_alloc_helpers(f: AotFeatures) -> str {
     let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
     let obj_bits_s = u64_llvm_i64(vein.abi.TAG_OBJ << 48)
     let hole_s = u64_llvm_i64(vein.abi.VAL_ARRAY_HOLE_BITS)
+    let num_limit_s = u64_llvm_i64(vein.abi.NUM_LIMIT_BITS)
+    let indirect_bit = vein.abi.ARRAY_SHAPE_INDIRECT.to_u64() << 16
     let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
-    let arr_tw = ((vein.abi.OBJ_FLAG_INIT_DONE.to_u64()) << 8) | ((vein.abi.KIND_ARRAY.to_u64()) << 1)
+    let packed_bit = vein.abi.ARRAY_SHAPE_PACKED_F64.to_u64() << 16
+    let arr_tw = packed_bit | ((vein.abi.OBJ_FLAG_INIT_DONE.to_u64()) << 8) | ((vein.abi.KIND_ARRAY.to_u64()) << 1)
     let rec_bits = (vein.abi.KIND_RECORD.to_u64()) << 1
     let is_proto_bit = (vein.abi.OBJ_FLAG_IS_PROTO.to_u64()) << 8
     let init_bit = (vein.abi.OBJ_FLAG_INIT_DONE.to_u64()) << 8
@@ -124,6 +131,15 @@ pub fn emit_alloc_helpers(f: AotFeatures) -> str {
         return out
     }
 
+    let up = IrFnBuilder.new("vein_array_unpack", 0)
+    up.push_line("entry:")
+    up.push_line("  %tw = load i64, ptr %p, align 8, !tbaa !7")
+    up.push_line("  %ntw = and i64 %tw, ${packed_clear_mask()}")
+    up.push_line("  store i64 %ntw, ptr %p, align 8, !tbaa !7")
+    up.push_line("  ret void")
+    out.push(up.finish("define internal void @vein_array_unpack(ptr %p) alwaysinline nounwind"))
+    out.push("\n")
+
     let ba = IrFnBuilder.new("vein_bump_array", 0)
     ba.push_line("entry:")
     ba.push_line("  %lt2 = icmp ult i32 %n, 2")
@@ -175,7 +191,8 @@ pub fn emit_alloc_helpers(f: AotFeatures) -> str {
     na.push_line("  %tw = load i64, ptr %p, align 8, !tbaa !7")
     na.push_line("  %n64 = zext i32 %n to i64")
     na.push_line("  %lhi = shl i64 %n64, 32")
-    na.push_line("  %ntw = or i64 %tw, %lhi")
+    na.push_line("  %ltw = or i64 %tw, %lhi")
+    na.push_line("  %ntw = or i64 %ltw, $packed_bit")
     na.push_line("  store i64 %ntw, ptr %p, align 8, !tbaa !7")
     na.push_line("  br label %ret_slow")
     na.push_line("ret_slow:")
@@ -190,8 +207,14 @@ pub fn emit_alloc_helpers(f: AotFeatures) -> str {
     fe.push_line("  %off64 = zext i32 %off to i64")
     fe.push_line("  %ep = getelementptr inbounds i64, ptr %p, i64 %off64")
     fe.push_line("  store i64 %v, ptr %ep, align 8, !tbaa !9")
+    fe.push_line("  %num = icmp ult i64 %v, $num_limit_s")
+    fe.push_line("  br i1 %num, label %done, label %boxed")
+    fe.push_line("boxed:")
+    fe.push_line("  call void @vein_array_unpack(ptr %p)")
     fe.push_line("  %aid = trunc i64 %arr to i32")
     fe.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %aid, i32 %off, i64 %v)")
+    fe.push_line("  br label %done")
+    fe.push_line("done:")
     fe.push_line("  ret void")
     out.push(fe.finish("define internal void @vein_fill_elem(ptr %ctx, i64 %arr, i32 %idx, i64 %v) noinline"))
     out.push("\n")
@@ -219,8 +242,8 @@ pub fn emit_alloc_helpers(f: AotFeatures) -> str {
     pr.push_line("  %op = call ptr @vein_val_ptr(ptr %ctx, i64 %arr)")
     pr.push_line("  %tw = load i64, ptr %op, align 8, !tbaa !7")
     pr.push_line("  %sh = and i64 %tw, 4294901760")
-    pr.push_line("  %dir = icmp eq i64 %sh, 0")
-    pr.push_line("  br i1 %dir, label %fit, label %ind")
+    pr.push_line("  %is_ind = icmp eq i64 %sh, $indirect_bit")
+    pr.push_line("  br i1 %is_ind, label %ind, label %fit")
     pr.push_line("ind:")
     pr.push_line("  %bs = getelementptr inbounds i64, ptr %op, i64 2")
     pr.push_line("  %bv = load i64, ptr %bs, align 8, !tbaa !8")
@@ -242,7 +265,7 @@ pub fn emit_alloc_helpers(f: AotFeatures) -> str {
     pr.push_line("  %hi = shl i64 %nlen, 32")
     pr.push_line("  %ntw = or i64 %lo, %hi")
     pr.push_line("  store i64 %ntw, ptr %tp, align 8, !tbaa !7")
-    pr.push_line("  br i1 %dir, label %done, label %mirror")
+    pr.push_line("  br i1 %is_ind, label %mirror, label %done")
     pr.push_line("mirror:")
     pr.push_line("  %nd = uitofp i64 %nlen to double")
     pr.push_line("  %ls = getelementptr inbounds i64, ptr %op, i64 3")
@@ -283,6 +306,7 @@ priv fn emit_m2_array_push(
     let k = call.args.len()
     let pfx = cc.pfx
     let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+    let num_limit_s = u64_llvm_i64(vein.abi.NUM_LIMIT_BITS)
     if call.lookup is .Resolved { callee, builtin_fn } {
         emit_m2_load_reg(mut fb, rctx, callee, "%pu_cv_$iid")
         fb.push_line("  %pu_cf_$iid = call i64 @vein_inline_closure_fn(ptr %ctx, i64 %pu_cv_$iid)")
@@ -304,6 +328,7 @@ priv fn emit_m2_array_push(
     fb.push_line("  %pu_i64_$iid = zext i32 %pu_i_$iid to i64")
     fb.push_line("  %pu_ep_$iid = getelementptr inbounds i64, ptr %pu_p_$iid, i64 %pu_i64_$iid")
     let any_obj: str = "false"
+    let all_num: str = "true"
     for ai in 0u64..k {
         emit_m2_load_reg(mut fb, rctx, call.args[ai], "%pu_v_${iid}_$ai")
         fb.push_line("  %pu_s_${iid}_$ai = getelementptr inbounds i64, ptr %pu_ep_$iid, i64 ${ai + 2}")
@@ -312,7 +337,13 @@ priv fn emit_m2_array_push(
         fb.push_line("  %pu_o_${iid}_$ai = icmp eq i64 %pu_t_${iid}_$ai, $tag_obj_s")
         fb.push_line("  %pu_a_${iid}_$ai = or i1 $any_obj, %pu_o_${iid}_$ai")
         any_obj = "%pu_a_${iid}_$ai"
+        fb.push_line("  %pu_f_${iid}_$ai = icmp ult i64 %pu_v_${iid}_$ai, $num_limit_s")
+        fb.push_line("  %pu_n_${iid}_$ai = and i1 $all_num, %pu_f_${iid}_$ai")
+        all_num = "%pu_n_${iid}_$ai"
     }
+    fb.push_line("  br i1 $all_num, label %pu_len_$iid, label %pu_bx_$iid")
+    fb.push_line("pu_bx_$iid:")
+    fb.push_line("  call void @vein_array_unpack(ptr %pu_p_$iid)")
     fb.push_line("  br i1 $any_obj, label %pu_wb_$iid, label %pu_len_$iid")
     fb.push_line("pu_wb_$iid:")
     fb.push_line("  %pu_oid_$iid = trunc i64 %pu_av_$iid to i32")
