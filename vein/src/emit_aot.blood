@@ -1,0 +1,3350 @@
+namespace vein.emit
+
+/// Build configuration for two-level BLAKE3 cached AOT native compilation.
+pub struct AotBuildConfig {
+    pub cache_dir: str
+    pub out_path: str
+    pub rt_staticlib_path: str
+    pub l2_mode: bool
+    pub gc_stress: bool
+    pub strip_pie: bool
+}
+
+/// Metrics returned by a cached AOT build.
+pub struct AotBuildReport {
+    pub obj_hits: u32
+    pub obj_misses: u32
+    pub link_hit: bool
+    pub binary_bytes: u64
+    pub ll_text: str
+}
+
+@derive(Copy)
+priv struct AotFeatures {
+    pub uses_binop: bool
+    pub uses_unaryop: bool
+    pub uses_typeof: bool
+    pub uses_env: bool
+    pub uses_objects: bool
+    pub uses_classes: bool
+    pub uses_prop_get: bool
+    pub uses_prop_set: bool
+    pub uses_prop_set_recv: bool
+    pub uses_define_data: bool
+    pub uses_define_acc: bool
+    pub uses_delete_prop: bool
+    pub uses_proto_ops: bool
+    pub uses_has_own: bool
+    pub uses_own_keys: bool
+    pub uses_type_checks: bool
+    pub uses_realm_proto: bool
+    pub uses_arrays: bool
+    pub uses_calls: bool
+    pub uses_cjs: bool
+    pub uses_iter_close: bool
+    pub uses_promises: bool
+    pub uses_json_parse: bool
+    pub uses_json_stringify: bool
+    pub uses_str_op: bool
+    pub uses_math_op: bool
+    pub uses_ta_op: bool
+    pub uses_host_call: bool
+    pub uses_symbol_new: bool
+    pub uses_log: bool
+    pub uses_tdz_check: bool
+    pub uses_make_error: bool
+    pub uses_slots: bool
+    pub uses_esm: bool
+    pub uses_const_str: bool
+    pub uses_realm: bool
+    pub uses_l2_obs: bool
+    pub uses_to_prim: bool
+    pub uses_ctrl: bool
+    pub uses_argv: bool
+    pub uses_regexp: bool
+    pub uses_io_ext: bool
+    pub uses_io_timer: bool
+    pub uses_io_sqlite: bool
+    pub uses_io_time_basic: bool
+    pub uses_io_time_zone: bool
+    pub uses_io_gzip: bool
+    pub uses_io_deflate: bool
+    pub uses_io_utf8: bool
+    pub uses_io_http: bool
+    pub allow_direct_log: bool
+}
+
+priv fn default_features(l2_mode: bool, gc_stress: bool) -> AotFeatures {
+    AotFeatures {
+        uses_binop: false,
+        uses_unaryop: false,
+        uses_typeof: false,
+        uses_env: false,
+        uses_objects: false,
+        uses_classes: false,
+        uses_prop_get: false,
+        uses_prop_set: false,
+        uses_prop_set_recv: false,
+        uses_define_data: false,
+        uses_define_acc: false,
+        uses_delete_prop: false,
+        uses_proto_ops: false,
+        uses_has_own: false,
+        uses_own_keys: false,
+        uses_type_checks: false,
+        uses_realm_proto: false,
+        uses_arrays: false,
+        uses_calls: false,
+        uses_cjs: false,
+        uses_iter_close: false,
+        uses_promises: false,
+        uses_json_parse: false,
+        uses_json_stringify: false,
+        uses_str_op: false,
+        uses_math_op: false,
+        uses_ta_op: false,
+        uses_host_call: false,
+        uses_symbol_new: false,
+        uses_log: false,
+        uses_tdz_check: false,
+        uses_make_error: false,
+        uses_slots: false,
+        uses_esm: false,
+        uses_const_str: false,
+        uses_realm: l2_mode,
+        uses_l2_obs: l2_mode,
+        uses_to_prim: false,
+        uses_ctrl: false,
+        uses_argv: false,
+        uses_regexp: false,
+        uses_io_ext: false,
+        uses_io_timer: false,
+        uses_io_sqlite: false,
+        uses_io_time_basic: false,
+        uses_io_time_zone: false,
+        uses_io_gzip: false,
+        uses_io_deflate: false,
+        uses_io_utf8: false,
+        uses_io_http: false,
+        allow_direct_log: !l2_mode && !gc_stress,
+    }
+}
+
+priv fn reg_mentioned_in_term(term: vein.ir.MirTerm, reg: vein.ir.RegId) -> bool {
+    match term {
+        .Branch { cond, .. } => cond == reg
+        .Complete { comp } => comp.val_reg == reg
+        _ => false
+    }
+}
+
+priv fn is_direct_literal_log_at(func: vein.ir.MirFn, bi: u64, ii: u64) -> Option<u32> {
+    let blk = func.blocks[bi]
+    if ii + 1 >= blk.insts.len() { return .None }
+    let .ConstStr { dst, str_id } = blk.insts[ii] else { return .None }
+    let .Log { val } = blk.insts[ii + 1] else { return .None }
+    if val != dst { return .None }
+    if func.blocks.len() != 1 { return .None }
+    let redefined = false
+    for k in (ii + 2)..blk.insts.len() {
+        let def: Option<vein.ir.RegId> = match blk.insts[k] {
+            .ConstUndefined { dst: d } => .Some(d),
+            .ConstF64 { dst: d, .. } => .Some(d),
+            .ConstBool { dst: d, .. } => .Some(d),
+            .ConstNull { dst: d } => .Some(d),
+            .ConstStr { dst: d, .. } => .Some(d),
+            .Log { val: lv } if lv != dst || redefined => .None,
+            _ => return .None,
+        }
+        if def is .Some(d) && d == dst { redefined = true }
+    }
+    if !redefined && reg_mentioned_in_term(blk.term, dst) { return .None }
+    .Some(str_id.raw)
+}
+
+priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
+    if prog.classes.len() > 0 {
+        f.uses_classes = true
+    }
+    for m in prog.modules {
+        if m.kind == .Esm {
+            if m.esm_bindings.len() > 0 {
+                f.uses_esm = true
+            }
+        } else {
+            f.uses_cjs = true
+        }
+    }
+    let entry_fn_idx = if prog.entry_module.raw.to_u64() < prog.modules.len() {
+        prog.modules[prog.entry_module.raw.to_u64()].init_fn.raw.to_u64()
+    } else {
+        0u64
+    }
+    let reachable_only_entry = prog.functions.len() > entry_fn_idx
+    let _ = reachable_only_entry
+    for fi in 0u64..prog.functions.len() {
+        let func = prog.functions[fi]
+        for bi in 0u64..func.blocks.len() {
+            let blk = func.blocks[bi]
+            let ii: u64 = 0
+            while ii < blk.insts.len() {
+                if f.allow_direct_log && is_direct_literal_log_at(func, bi, ii) is .Some(_) {
+                    ii += 2
+                    continue
+                }
+                let inst = blk.insts[ii]
+                ii += 1
+                match inst {
+                    .ConstStr { .. } => f.uses_const_str = true,
+                    .CheckTdz { .. } => f.uses_tdz_check = true,
+                    .BinOp { .. } => f.uses_binop = true,
+                    .UnaryOp { op, .. } => {
+                        if op == .TypeOf {
+                            f.uses_typeof = true
+                        } else {
+                            f.uses_unaryop = true
+                        }
+                    }
+                    .LoadParam { .. } => f.uses_arrays = true,
+                    .LoadParamCount { .. } => f.uses_arrays = true,
+                    .LoadRestParams { .. } => f.uses_arrays = true,
+                    .LoadCalleeEnv { .. } => f.uses_env = true,
+                    .MakeEnv { .. } => f.uses_env = true,
+                    .EnvLoad { .. } => f.uses_env = true,
+                    .EnvStore { .. } => f.uses_env = true,
+                    .MakeClosure { .. } => f.uses_calls = true,
+                    .NewObject { .. } => f.uses_objects = true,
+                    .NewClassInstance { .. } => {
+                        f.uses_classes = true
+                        f.uses_objects = true
+                    }
+                    .MarkInitDone { .. } => f.uses_classes = true,
+                    .SealObject { .. } => f.uses_objects = true,
+                    .GetSlot { .. } => f.uses_slots = true,
+                    .SetSlot { .. } => f.uses_slots = true,
+                    .GetProp { .. } => {
+                        f.uses_prop_get = true
+                        f.uses_calls = true
+                    }
+                    .GetPropReceiver { .. } => {
+                        f.uses_prop_get = true
+                        f.uses_calls = true
+                    }
+                    .SetProp { .. } => {
+                        f.uses_prop_set = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                    }
+                    .SetPropReceiver { .. } => {
+                        f.uses_prop_set_recv = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                    }
+                    .DefineDataProp { .. } => f.uses_define_data = true,
+                    .DefineAccessor { .. } => f.uses_define_acc = true,
+                    .DefinePropDesc { .. } => {
+                        f.uses_define_data = true
+                        f.uses_define_acc = true
+                        f.uses_to_prim = true
+                    }
+                    .DeleteProp { .. } => f.uses_delete_prop = true,
+                    .SetPrototypeOf { .. } => f.uses_proto_ops = true,
+                    .GetPrototypeOf { .. } => f.uses_proto_ops = true,
+                    .HasOwn { .. } => f.uses_has_own = true,
+                    .OwnKeys { .. } => f.uses_own_keys = true,
+                    .IsArray { .. } => f.uses_type_checks = true,
+                    .IsObject { .. } => f.uses_type_checks = true,
+                    .IsCallable { .. } => f.uses_type_checks = true,
+                    .SetRealmProto { .. } => f.uses_realm_proto = true,
+                    .GetRealmProto { .. } => f.uses_realm_proto = true,
+                    .PatchRealmProto { .. } => {
+                        f.uses_prop_set = true
+                        f.uses_realm_proto = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                        f.uses_realm = true
+                    }
+                    .NewArray { .. } => f.uses_arrays = true,
+                    .ArrayPush { .. } => f.uses_arrays = true,
+                    .ArrayGet { .. } => f.uses_arrays = true,
+                    .ArrayGetRaw { .. } => f.uses_arrays = true,
+                    .ArraySet { .. } => f.uses_arrays = true,
+                    .ArrayLen { .. } => f.uses_arrays = true,
+                    .ArraySetLen { .. } => f.uses_arrays = true,
+                    .Call { .. } => {
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                    }
+                    .CallSpread { .. } => {
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                    }
+                    .Construct { .. } => {
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_objects = true
+                        f.uses_type_checks = true
+                    }
+                    .ConstructSpread { .. } => {
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_objects = true
+                        f.uses_type_checks = true
+                    }
+                    .ConstructWithThis { .. } => {
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .ConstructWithThisSpread { .. } => {
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .EsmGetBinding { .. } => f.uses_esm = true,
+                    .EsmSetBinding { .. } => f.uses_esm = true,
+                    .CjsRequire { .. } => {
+                        f.uses_cjs = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                    }
+                    .IteratorClose { .. } => {
+                        f.uses_iter_close = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .EnqueueJob { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseNew { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseResolve { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseReject { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseResolveExisting { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseRejectExisting { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseMakeResolvers { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .PromiseThen { .. } => {
+                        f.uses_promises = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .DrainMicrotasks => {}
+                    .JsonParse { .. } => {
+                        f.uses_json_parse = true
+                        f.uses_prop_get = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                        f.uses_type_checks = true
+                    }
+                    .JsonStringify { .. } => {
+                        f.uses_json_stringify = true
+                        f.uses_calls = true
+                        f.uses_arrays = true
+                    }
+                    .StrOp { .. } => {
+                        f.uses_str_op = true
+                        f.uses_arrays = true
+                    }
+                    .MathOp { .. } => {
+                        f.uses_math_op = true
+                        f.uses_arrays = true
+                    }
+                    .TaOp { .. } => {
+                        f.uses_ta_op = true
+                        f.uses_arrays = true
+                        f.uses_prop_get = true
+                        f.uses_prop_set = true
+                    }
+                    .HostCall { .. } => {
+                        f.uses_host_call = true
+                        f.uses_ta_op = true
+                        f.uses_realm = true
+                    }
+                    .SymbolNew { .. } => f.uses_symbol_new = true,
+                    .MakeError { .. } => f.uses_make_error = true,
+                    .Log { .. } => f.uses_log = true,
+                    .LogArgs { .. } => f.uses_log = true,
+                    .GetArgv { .. } => {
+                        f.uses_argv = true
+                        f.uses_arrays = true
+                        f.uses_realm = true
+                    }
+                    .RegexNew { .. } => {
+                        f.uses_regexp = true
+                        f.uses_objects = true
+                        f.uses_realm = true
+                    }
+                    .RegexExec { .. } => {
+                        f.uses_regexp = true
+                        f.uses_arrays = true
+                        f.uses_realm = true
+                    }
+                    .RegexAdvance { .. } => {
+                        f.uses_regexp = true
+                        f.uses_realm = true
+                    }
+                    .IoOp { op, .. } => {
+                        f.uses_io_ext = true
+                        f.uses_arrays = true
+                        f.uses_objects = true
+                        f.uses_realm = true
+                        let ord = ioop_ordinal(op)
+                        if ord <= 2 { f.uses_io_timer = true }
+                        else if ord <= 6 { f.uses_io_sqlite = true }
+                        else if ord <= 10 || ord == 12 || ord == 13 { f.uses_io_time_basic = true }
+                        else if ord == 11 || ord == 14 { f.uses_io_time_zone = true }
+                        else if ord <= 16 { f.uses_io_gzip = true }
+                        else if ord <= 20 { f.uses_io_deflate = true }
+                        else if ord <= 22 { f.uses_io_utf8 = true }
+                        else { f.uses_io_http = true }
+                    }
+                    .PushTry { .. } => f.uses_ctrl = true,
+                    .PushLabel { .. } => f.uses_ctrl = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if prog.embed.is_some() {
+        f.uses_to_prim = true
+        f.uses_esm = true
+    }
+    if f.uses_to_prim || f.uses_binop || f.uses_unaryop || f.uses_str_op || f.uses_math_op || f.uses_prop_get
+        || f.uses_prop_set || f.uses_prop_set_recv || f.uses_define_data || f.uses_define_acc
+        || f.uses_delete_prop || f.uses_has_own || f.uses_ta_op || f.uses_host_call
+    {
+        f.uses_to_prim = true
+        f.uses_prop_get = true
+        f.uses_calls = true
+        f.uses_arrays = true
+        f.uses_type_checks = true
+    }
+    if f.uses_l2_obs || f.uses_const_str || f.uses_esm || f.uses_cjs || f.uses_classes
+        || f.uses_objects || f.uses_arrays || f.uses_calls || f.uses_env || f.uses_prop_get
+        || f.uses_prop_set || f.uses_prop_set_recv || f.uses_define_data || f.uses_define_acc
+        || f.uses_delete_prop || f.uses_proto_ops || f.uses_has_own || f.uses_own_keys
+        || f.uses_type_checks || f.uses_realm_proto || f.uses_iter_close || f.uses_promises
+        || f.uses_json_parse || f.uses_json_stringify || f.uses_str_op || f.uses_math_op || f.uses_symbol_new || f.uses_log
+        || f.uses_tdz_check || f.uses_make_error || f.uses_slots || f.uses_binop
+        || f.uses_unaryop || f.uses_typeof || f.uses_to_prim
+    {
+        f.uses_realm = true
+    }
+}
+
+@overflow(wrap)
+priv fn u64_llvm_i64(bits: u64) -> str {
+    let signed: i64 = bits.to_i64()
+    "$signed"
+}
+
+priv fn escape_llvm_bytes(bytes: [u8]) -> str {
+    let hex_digits = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b >= 32u8 && b <= 126u8 && b != 34u8 && b != 92u8 {
+            out.push(std.text.from_utf8_lossy([b]))
+        } else {
+            let hi = (b >> 4).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push("\\")
+            out.push(std.text.from_utf8_lossy([hex_digits.byte(hi), hex_digits.byte(lo)]))
+        }
+    }
+    out
+}
+
+priv fn emit_aot_preamble(f: AotFeatures, gc_stress: bool, emit_globals: bool, emit_both_init: bool = false, inline_hot: bool = true) -> str {
+    let out: str = ""
+    out.push("%VmCtx = type { i64, i64, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i64, i32, i32, i64, i64, i32, i32, i64, i64, i64, i64 }\n")
+    out.push("%PropDesc = type { i64, i64 }\n")
+    out.push("%Comp = type { i32, i32, i64 }\n\n")
+    out.push("declare ptr @llvm.frameaddress.p0(i32 immarg) nounwind readnone\n")
+    out.push("declare void @_Exit(i32) noreturn nounwind\n")
+    out.push("declare i64 @strlen(ptr) nounwind readonly\n")
+    out.push("declare i64 @write(i32, ptr, i64)\n")
+    if f.uses_ctrl {
+        out.push("declare ptr @malloc(i64) nounwind\n")
+        out.push("declare ptr @realloc(ptr, i64) nounwind\n")
+        out.push("declare void @free(ptr) nounwind\n")
+        out.push("declare void @llvm.memcpy.p0.p0.i64(ptr noalias nocapture writeonly, ptr noalias nocapture readonly, i64, i1 immarg) nounwind\n")
+    }
+    out.push("\n")
+    if emit_globals {
+        out.push("@vein_trap_prefix = private unnamed_addr constant [19 x i8] c\"vein runtime trap: \"\n")
+        out.push("@vein_trap_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n")
+        out.push("@vein_err_not_callable = private unnamed_addr constant [22 x i8] c\"Value is not callable\\00\"\n")
+        out.push("@vein_err_iter_res = private unnamed_addr constant [32 x i8] c\"Iterator result is not an object\"\n")
+        if f.uses_to_prim {
+            out.push("@vein_str_default = private unnamed_addr constant [7 x i8] c\"default\"\n")
+            out.push("@vein_str_number = private unnamed_addr constant [6 x i8] c\"number\"\n")
+            out.push("@vein_str_string = private unnamed_addr constant [6 x i8] c\"string\"\n")
+            out.push("@vein_str_toString = private unnamed_addr constant [8 x i8] c\"toString\"\n")
+            out.push("@vein_str_valueOf = private unnamed_addr constant [7 x i8] c\"valueOf\"\n")
+            out.push("@vein_err_toprim_nf = private unnamed_addr constant [36 x i8] c\"Symbol.toPrimitive is not a function\"\n")
+            out.push("@vein_err_toprim_obj = private unnamed_addr constant [40 x i8] c\"Cannot convert object to primitive value\"\n")
+        }
+        out.push("\n")
+    } else {
+        out.push("@vein_trap_prefix = private unnamed_addr constant [19 x i8] c\"vein runtime trap: \"\n")
+        out.push("@vein_trap_nl = private unnamed_addr constant [2 x i8] c\"\\0A\\00\"\n\n")
+    }
+    out.push("declare i32 @blood_last_trap_code()\n")
+    out.push("declare ptr @blood_last_trap_msg()\n\n")
+
+    if emit_both_init {
+        out.push("declare i32 @vein_rt_init_default(ptr)\n")
+        out.push("declare i32 @vein_rt_init_stress(ptr, i64, i64, i32, i32)\n")
+    } else if gc_stress {
+        out.push("declare i32 @vein_rt_init_stress(ptr, i64, i64, i32, i32)\n")
+    } else {
+        out.push("declare i32 @vein_rt_init_default(ptr)\n")
+    }
+    out.push("declare void @vein_rt_destroy(ptr)\n")
+    out.push("declare void @vein_rt_set_stack_limit(ptr, i64)\n")
+    out.push("declare void @vein_rt_throw_stack_overflow(ptr)\n")
+    out.push("declare void @vein_rt_throw_root_oom(ptr)\n")
+    out.push("declare i32 @vein_rt_grow_roots(ptr, i32)\n")
+    if f.uses_realm {
+        out.push("declare i32 @vein_rt_aot_realm_init(ptr, i32, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_realm_init_esm_mod(ptr, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_realm_reg_str(ptr, i32, i64, i64)\n")
+        out.push("declare i64 @vein_rt_aot_get_str(ptr, i32)\n")
+        out.push("declare i64 @vein_rt_aot_ensure_exc_obj(ptr)\n")
+        out.push("declare i32 @vein_rt_aot_throw_exit_code(ptr, i32)\n")
+        out.push("declare i64 @vein_rt_aot_format_uncaught_err(ptr, i32)\n")
+        out.push("declare void @vein_rt_aot_throw_error(ptr, i32, i64, i64)\n")
+        out.push("declare i32 @vein_rt_js_to_boolean(ptr, i64)\n")
+    }
+    if f.uses_to_prim {
+        out.push("declare i64 @vein_rt_aot_str_const(ptr, i64, i64)\n")
+        out.push("declare i64 @vein_rt_aot_fallback_prim(ptr, i32)\n")
+    }
+
+    if f.uses_log || f.uses_l2_obs || f.uses_realm {
+        out.push("declare i32 @vein_rt_str_byte_len(ptr, i32)\n")
+    }
+    if f.uses_log {
+        out.push("declare i64 @vein_rt_aot_log(ptr, i32)\n")
+        out.push("declare i64 @vein_rt_aot_log_args(ptr, i32)\n")
+    }
+    if f.uses_l2_obs {
+        out.push("declare i64 @vein_rt_aot_format_l2_obs(ptr, i32, i32)\n")
+    }
+    if f.uses_esm {
+        out.push("declare i64 @vein_rt_aot_esm_get(ptr, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_esm_set(ptr, i32, i32, i64)\n")
+    }
+    if f.uses_cjs {
+        out.push("declare i32 @vein_rt_aot_cjs_begin(ptr, i32, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_cjs_finish(ptr, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_cjs_abort(ptr, i32)\n")
+    }
+    if f.uses_classes {
+        out.push("declare i32 @vein_rt_aot_realm_reg_class(ptr, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_realm_reg_class_slot(ptr, i32, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_new_class_inst(ptr, i32, i32, i32, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_mark_init_done(ptr, i64)\n")
+    }
+    if f.uses_objects {
+        out.push("declare i64 @vein_rt_aot_new_object(ptr, i32, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_seal_object(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_slots {
+        out.push("declare i64 @vein_rt_record_get_slot(ptr, i32, i32)\n")
+        out.push("declare i32 @vein_rt_record_set_slot(ptr, i32, i32, i64)\n")
+    }
+    if f.uses_calls {
+        out.push("declare i64 @vein_rt_js_alloc_closure(ptr, i32, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_closure_fn_id(ptr, i64)\n")
+    }
+    if f.uses_env {
+        out.push("declare i64 @vein_rt_js_alloc_env(ptr, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_js_env_store(ptr, i32, i32, i32, i64)\n")
+    }
+    if f.uses_arrays || f.uses_calls {
+        out.push("declare i64 @vein_rt_js_alloc_array_cap(ptr, i32)\n")
+        out.push("declare i64 @vein_rt_js_array_push_rooted(ptr, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_array_get(ptr, i64, i64)\n")
+        out.push("declare i64 @vein_rt_aot_array_get_raw(ptr, i64, i64)\n")
+        out.push("declare i64 @vein_rt_aot_array_set(ptr, i32, i64, i32)\n")
+        out.push("declare i64 @vein_rt_aot_array_len(ptr, i64)\n")
+        out.push("declare void @vein_rt_aot_array_set_len(ptr, i32, i64)\n")
+        out.push("declare i64 @vein_rt_aot_array_slice_from(ptr, i32, i32)\n")
+    }
+    if f.uses_prop_get {
+        out.push("declare %PropDesc @vein_rt_aot_prop_get_step(ptr, i32, i32)\n")
+    }
+    if f.uses_prop_set {
+        out.push("declare %PropDesc @vein_rt_aot_prop_set_step(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_prop_set_recv {
+        out.push("declare %PropDesc @vein_rt_aot_prop_set_recv_step(ptr, i32, i32, i32, i32)\n")
+    }
+    if f.uses_define_data {
+        out.push("declare i32 @vein_rt_aot_define_data_prop(ptr, i32, i32, i32, i32, i32, i32)\n")
+    }
+    if f.uses_define_acc {
+        out.push("declare i32 @vein_rt_aot_define_accessor(ptr, i32, i32, i32, i32, i32, i32, i32, i32)\n")
+    }
+    if f.uses_delete_prop {
+        out.push("declare i32 @vein_rt_aot_delete_prop(ptr, i32, i32)\n")
+    }
+    if f.uses_proto_ops {
+        out.push("declare i32 @vein_rt_aot_set_proto(ptr, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_get_proto(ptr, i32)\n")
+    }
+    if f.uses_has_own {
+        out.push("declare i32 @vein_rt_aot_has_own(ptr, i32, i32)\n")
+    }
+    if f.uses_own_keys {
+        out.push("declare i64 @vein_rt_aot_own_keys(ptr, i32)\n")
+    }
+    if f.uses_type_checks {
+        out.push("declare i32 @vein_rt_aot_is_array(ptr, i64)\n")
+        out.push("declare i32 @vein_rt_aot_is_object(ptr, i64)\n")
+        out.push("declare i32 @vein_rt_aot_is_callable(ptr, i64)\n")
+    }
+    if f.uses_realm_proto {
+        out.push("declare void @vein_rt_aot_set_realm_proto(ptr, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_get_realm_proto(ptr, i32)\n")
+    }
+    if f.uses_binop {
+        out.push("declare i64 @vein_rt_aot_binop(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_unaryop {
+        out.push("declare i64 @vein_rt_aot_unaryop(ptr, i32, i32)\n")
+    }
+    if f.uses_typeof {
+        out.push("declare i64 @vein_rt_aot_typeof(ptr, i32)\n")
+    }
+    if f.uses_tdz_check {
+        out.push("declare i32 @vein_rt_aot_check_tdz(ptr, i64)\n")
+    }
+    if f.uses_make_error {
+        out.push("declare i64 @vein_rt_aot_make_error(ptr, i32, i32)\n")
+    }
+    if f.uses_symbol_new {
+        out.push("declare i64 @vein_rt_aot_symbol_new(ptr)\n")
+    }
+    if f.uses_str_op {
+        out.push("declare i64 @vein_rt_aot_str_op(ptr, i32, i32)\n")
+    }
+    if f.uses_ta_op {
+        out.push("declare i64 @vein_rt_aot_ta_op(ptr, i32, i32)\n")
+    }
+    if f.uses_math_op {
+        out.push("declare i64 @vein_rt_aot_math_op(ptr, i32, i32)\n")
+    }
+    if f.uses_iter_close {
+        out.push("declare %PropDesc @vein_rt_aot_iter_close_lookup(ptr, i32)\n")
+    }
+    if f.uses_promises {
+        out.push("declare i64 @vein_rt_aot_promise_new(ptr)\n")
+        out.push("declare i64 @vein_rt_aot_promise_reject_new(ptr, i32)\n")
+        out.push("declare void @vein_rt_aot_promise_reject_existing(ptr, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_promise_is_promise(ptr, i64)\n")
+        out.push("declare %PropDesc @vein_rt_aot_promise_resolve_step(ptr, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_promise_resolve_after_then(ptr, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_promise_make_resolvers(ptr, i32, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_promise_reject_guarded(ptr, i32, i32, i32)\n")
+        out.push("declare %PropDesc @vein_rt_aot_builtin_cb_step(ptr, i32, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_promise_then(ptr, i32, i32, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_enqueue_job(ptr, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_microtask_pop(ptr, i32, i32, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_check_unhandled_rejections(ptr)\n")
+    }
+    if f.uses_json_parse {
+        out.push("declare i64 @vein_rt_aot_json_parse(ptr, i32)\n")
+        out.push("declare i64 @vein_rt_aot_json_revive_init(ptr, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_json_revive_step(ptr, i32, i32, i32, i32, i32, i32, i32)\n")
+    }
+    if f.uses_json_stringify {
+        out.push("declare i64 @vein_rt_aot_json_stringify_init(ptr, i32, i32, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_json_stringify_step(ptr, i32, i32, i32, i32, i32, i32, i32)\n")
+    }
+    if f.uses_argv {
+        out.push("declare i32 @vein_rt_aot_set_argv(ptr, i32, i64, i64)\n")
+        out.push("declare i64 @vein_rt_aot_get_argv(ptr)\n")
+    }
+    if f.uses_regexp {
+        out.push("declare i64 @vein_rt_regex_aot_new(ptr, i32, i32)\n")
+        out.push("declare i64 @vein_rt_regex_aot_exec(ptr, i32, i32, i64, i32)\n")
+        out.push("declare i64 @vein_rt_regex_aot_advance(ptr, i32, i64, i64)\n")
+        out.push("declare void @vein_rt_regex_aot_realm_free(ptr)\n")
+    }
+    if f.uses_io_ext {
+        out.push("declare void @vein_rt_io_ext_aot_realm_free(ptr)\n")
+    }
+    if f.uses_io_timer {
+        out.push("declare i64 @vein_rt_io_ext_aot_timer_op(ptr, i32, i32)\n")
+        out.push("declare void @vein_rt_io_ext_aot_timer_free(ptr)\n")
+    }
+    if f.uses_io_sqlite {
+        out.push("declare i64 @vein_rt_io_ext_aot_sqlite_op(ptr, i32, i32)\n")
+        out.push("declare void @vein_rt_io_ext_aot_sqlite_free(ptr)\n")
+    }
+    if f.uses_io_time_basic {
+        out.push("declare i64 @vein_rt_io_ext_aot_time_basic_op(ptr, i32, i32)\n")
+    }
+    if f.uses_io_time_zone {
+        out.push("declare i64 @vein_rt_io_ext_aot_time_zone_op(ptr, i32, i32)\n")
+    }
+    if f.uses_io_time_basic || f.uses_io_time_zone {
+        out.push("declare void @vein_rt_io_ext_aot_time_free(ptr)\n")
+    }
+    if f.uses_io_gzip {
+        out.push("declare i64 @vein_rt_io_ext_aot_gzip_op(ptr, i32, i32)\n")
+    }
+    if f.uses_io_deflate {
+        out.push("declare i64 @vein_rt_io_ext_aot_deflate_op(ptr, i32, i32)\n")
+    }
+    if f.uses_io_utf8 {
+        out.push("declare i64 @vein_rt_io_ext_aot_utf8_op(ptr, i32, i32)\n")
+    }
+    if f.uses_io_http {
+        out.push("declare i64 @vein_rt_io_ext_aot_http_op(ptr, i32, i32)\n")
+        out.push("declare void @vein_rt_io_ext_aot_http_free(ptr)\n")
+    }
+
+    out.push("\n")
+    out.push("define internal ptr @vein_obj_ptr(ptr %ctx, i32 %obj_id) alwaysinline nounwind {\n")
+    out.push("  %hb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 0\n")
+    out.push("  %hb = load i64, ptr %hb_ptr, align 8, !tbaa !6\n")
+    out.push("  %id64 = zext i32 %obj_id to i64\n")
+    out.push("  %off = shl nuw i64 %id64, 3\n")
+    out.push("  %addr = add i64 %hb, %off\n")
+    out.push("  %p = inttoptr i64 %addr to ptr\n")
+    out.push("  ret ptr %p\n")
+    out.push("}\n\n")
+    out.push("define internal i64 @vein_root_load(ptr %ctx, i32 %slot) alwaysinline nounwind {\n")
+    out.push("  %rb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 12\n")
+    out.push("  %rb = load i64, ptr %rb_ptr, align 8, !tbaa !6\n")
+    out.push("  %bp = inttoptr i64 %rb to ptr\n")
+    out.push("  %s64 = zext i32 %slot to i64\n")
+    out.push("  %ep = getelementptr inbounds i64, ptr %bp, i64 %s64\n")
+    out.push("  %v = load i64, ptr %ep, align 8, !tbaa !11\n")
+    out.push("  ret i64 %v\n")
+    out.push("}\n\n")
+    out.push("define internal void @vein_root_store(ptr %ctx, i32 %slot, i64 %val) alwaysinline nounwind {\n")
+    out.push("  %rb_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 12\n")
+    out.push("  %rb = load i64, ptr %rb_ptr, align 8, !tbaa !6\n")
+    out.push("  %bp = inttoptr i64 %rb to ptr\n")
+    out.push("  %s64 = zext i32 %slot to i64\n")
+    out.push("  %ep = getelementptr inbounds i64, ptr %bp, i64 %s64\n")
+    out.push("  store i64 %val, ptr %ep, align 8, !tbaa !11\n")
+    out.push("  ret void\n")
+    out.push("}\n\n")
+    out.push("define internal %Comp @vein_make_comp(i32 %k, i32 %l, i64 %v) alwaysinline nounwind {\n")
+    out.push("  %c0 = insertvalue %Comp undef, i32 %k, 0\n")
+    out.push("  %c1 = insertvalue %Comp %c0, i32 %l, 1\n")
+    out.push("  %c2 = insertvalue %Comp %c1, i64 %v, 2\n")
+    out.push("  ret %Comp %c2\n")
+    out.push("}\n\n")
+    out.push("define internal void @vein_trap_abort() cold noreturn noinline {\n")
+    out.push("entry:\n")
+    out.push("  %w0 = call i64 @write(i32 2, ptr @vein_trap_prefix, i64 19)\n")
+    out.push("  %msg = call ptr @blood_last_trap_msg()\n")
+    out.push("  %has_msg = icmp ne ptr %msg, null\n")
+    out.push("  br i1 %has_msg, label %write_msg, label %do_exit\n")
+    out.push("write_msg:\n")
+    out.push("  %mlen = call i64 @strlen(ptr %msg)\n")
+    out.push("  %w1 = call i64 @write(i32 2, ptr %msg, i64 %mlen)\n")
+    out.push("  br label %do_exit\n")
+    out.push("do_exit:\n")
+    out.push("  %w2 = call i64 @write(i32 2, ptr @vein_trap_nl, i64 1)\n")
+    out.push("  call void @_Exit(i32 101)\n")
+    out.push("  unreachable\n")
+    out.push("}\n\n")
+    out.push(emit_m2_preamble_helpers(f, "", M2EmitOpts { external_linkage: false, inline_hot }))
+    out
+}
+
+priv fn emit_helper_prologue(mut fb: IrFnBuilder, k: u32) {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    fb.push_line("entry:")
+    fb.push_line("  %rtop_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 13")
+    fb.push_line("  %rcap_ptr = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 14")
+    fb.push_line("  %frame_base = load i32, ptr %rtop_ptr, align 4")
+    fb.push_line("  %rcap = load i32, ptr %rcap_ptr, align 4")
+    fb.push_line("  %avail = sub i32 %rcap, %frame_base")
+    fb.push_line("  %roots_ovf = icmp ugt i32 $k, %avail")
+    fb.push_line("  br i1 %roots_ovf, label %on_roots_ovf, label %init_roots")
+    fb.push_line("on_roots_ovf:")
+    fb.push_line("  %fb64 = zext i32 %frame_base to i64")
+    fb.push_line("  %need64 = add i64 %fb64, $k")
+    fb.push_line("  %need_hi = icmp ugt i64 %need64, 16777216")
+    fb.push_line("  br i1 %need_hi, label %on_roots_oom, label %try_grow_roots")
+    fb.push_line("try_grow_roots:")
+    fb.push_line("  %need32 = trunc i64 %need64 to i32")
+    fb.emit_rt_call(.Some("%grew_r"), "call i32 @vein_rt_grow_roots(ptr %ctx, i32 %need32)", .None)
+    fb.push_line("  %grew_ok = icmp ne i32 %grew_r, 0")
+    fb.push_line("  br i1 %grew_ok, label %init_roots, label %on_roots_oom")
+    fb.push_line("on_roots_oom:")
+    fb.emit_rt_call(.None, "call void @vein_rt_throw_root_oom(ptr %ctx)", .None)
+    fb.emit_rt_call(.Some("%ovf_e"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx)", .None)
+    fb.push_line("  %ovf_ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+    fb.push_line("  store i32 0, ptr %ovf_ep, align 4")
+    fb.push_line("  %ovf_c = call %Comp @vein_make_comp(i32 2, i32 0, i64 %ovf_e)")
+    fb.push_line("  ret %Comp %ovf_c")
+    fb.push_line("init_roots:")
+    fb.push_line("  %frame_end = add i32 %frame_base, $k")
+    fb.push_line("  store i32 %frame_end, ptr %rtop_ptr, align 4")
+    if k > 0 {
+        fb.push_line("  br label %init_loop")
+        fb.push_line("init_loop:")
+        fb.push_line("  %init_i = phi i32 [ 0, %init_roots ], [ %init_next, %init_loop ]")
+        fb.push_line("  %init_sl = add i32 %frame_base, %init_i")
+        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %init_sl, i64 $undef_s)")
+        fb.push_line("  %init_next = add i32 %init_i, 1")
+        fb.push_line("  %init_more = icmp ult i32 %init_next, $k")
+        fb.push_line("  br i1 %init_more, label %init_loop, label %body")
+    } else {
+        fb.push_line("  br label %body")
+    }
+    fb.push_line("body:")
+}
+
+priv fn emit_helper_ret(mut fb: IrFnBuilder, kind: str, lbl: str, val: str) {
+    let id = fb.next_id
+    fb.next_id = id + 1
+    fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
+    fb.push_line("  %ret_c_$id = call %Comp @vein_make_comp(i32 $kind, i32 $lbl, i64 $val)")
+    fb.push_line("  ret %Comp %ret_c_$id")
+}
+
+priv fn emit_helper_ret_comp(mut fb: IrFnBuilder, comp_reg: str) {
+    fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
+    fb.push_line("  ret %Comp $comp_reg")
+}
+
+priv struct SetStepShape {
+    priv sym: str
+    priv lead: str
+    priv tail: str
+    priv done: str
+}
+
+priv fn emit_set_step(mut fb: IrFnBuilder, pfx: str, st: SetStepShape, coerce: bool) {
+    let again = if coerce { ", [ %eff_k, %store_num ]" } else { "" }
+    fb.push_line("  %eff_k = phi i32 [ %key_root, %fast_k ], [ %sc_k, %store_tk ]$again")
+    if coerce {
+        fb.push_line("  %eff_v = phi i32 [ %val_root, %fast_k ], [ %val_root, %store_tk ], [ %sc_v, %store_num ]")
+    }
+    let v = if coerce { "%eff_v" } else { "%val_root" }
+    fb.emit_rt_call(.Some("%desc"), "call %PropDesc @${st.sym}(ptr %ctx, i32 ${st.lead}, i32 %eff_k, i32 $v${st.tail})", .None)
+    emit_helper_check_exc_ret(mut fb, pfx)
+    fb.push_line("  %kf = extractvalue %PropDesc %desc, 0")
+    fb.push_line("  %k = and i64 %kf, 255")
+    fb.push_line("  %pv = extractvalue %PropDesc %desc, 1")
+    fb.push_line("  %is_acc = icmp eq i64 %k, ${vein.abi.PROP_ACCESSOR}")
+    if !coerce {
+        fb.push_line("  br i1 %is_acc, label %call_set, label %${st.done}")
+        return
+    }
+    fb.push_line("  br i1 %is_acc, label %call_set, label %chk_num")
+    fb.push_line("chk_num:")
+    fb.push_line("  %is_num = icmp eq i64 %k, ${vein.abi.PROP_NEEDS_NUMBER}")
+    fb.push_line("  br i1 %is_num, label %conv_num, label %${st.done}")
+    fb.push_line("conv_num:")
+    fb.push_line("  %nc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %val_root, i32 1)")
+    fb.push_line("  %nck = extractvalue %Comp %nc, 0")
+    fb.push_line("  %ncv = extractvalue %Comp %nc, 2")
+    fb.push_line("  %ncth = icmp eq i32 %nck, 2")
+    fb.push_line("  br i1 %ncth, label %prop_num, label %store_num")
+    fb.push_line("prop_num:")
+    emit_helper_ret_comp(mut fb, "%nc")
+    fb.push_line("store_num:")
+    fb.push_line("  %sc_v = add i32 %frame_base, 3")
+    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_v, i64 %ncv)")
+    fb.push_line("  br label %do_step")
+}
+
+priv fn emit_helper_check_exc_ret(mut fb: IrFnBuilder, pfx: str) {
+    let id = fb.next_id
+    fb.next_id = id + 1
+    fb.push_line("  %ex_p_$id = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+    fb.push_line("  %ex_f_$id = load i32, ptr %ex_p_$id, align 4")
+    fb.push_line("  %ex_b_$id = icmp ne i32 %ex_f_$id, 0")
+    fb.push_line("  br i1 %ex_b_$id, label %ex_hit_$id, label %ex_ok_$id")
+    fb.push_line("ex_hit_$id:")
+    fb.push_line("  %ex_v_$id = call i64 @${pfx}take_exc(ptr %ctx)")
+    emit_helper_ret(mut fb, "2", "0", "%ex_v_$id")
+    fb.push_line("ex_ok_$id:")
+}
+
+priv fn emit_microtask_pump_fn(pfx: str, link: str, single_step: bool) -> str {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    let true_s = u64_llvm_i64(vein.abi.VAL_TRUE_BITS)
+    let name = if single_step { "${pfx}microtask_step" } else { "${pfx}drain_microtasks" }
+    let next = if single_step { "%mt_ran" } else { "%mt_loop" }
+    let b_dm = IrFnBuilder.new(name, 7)
+    emit_helper_prologue(mut b_dm, 7)
+    b_dm.push_line("  %sc0 = add i32 %frame_base, 0")
+    b_dm.push_line("  %sc1 = add i32 %frame_base, 1")
+    b_dm.push_line("  %sc2 = add i32 %frame_base, 2")
+    b_dm.push_line("  %sc3 = add i32 %frame_base, 3")
+    b_dm.push_line("  %sc4 = add i32 %frame_base, 4")
+    b_dm.push_line("  %sc5 = add i32 %frame_base, 5")
+    b_dm.push_line("  %sc6 = add i32 %frame_base, 6")
+    b_dm.push_line("  br label %mt_loop")
+    b_dm.push_line("mt_loop:")
+    b_dm.emit_rt_call(.Some("%mk"), "call i32 @vein_rt_aot_microtask_pop(ptr %ctx, i32 %sc0, i32 %sc1, i32 %sc2, i32 %sc3)", .None)
+    b_dm.push_line("  switch i32 %mk, label %mt_done [ i32 1, label %mt_call i32 2, label %mt_thenable i32 3, label %mt_react ]")
+    b_dm.push_line("mt_call:")
+    b_dm.push_line("  %mc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %sc1, i32 %sc2)")
+    b_dm.push_line("  %mck = extractvalue %Comp %mc, 0")
+    b_dm.push_line("  %mcth = icmp eq i32 %mck, 2")
+    b_dm.push_line("  br i1 %mcth, label %mt_call_th, label $next")
+    b_dm.push_line("mt_call_th:")
+    emit_helper_ret_comp(mut b_dm, "%mc")
+    b_dm.push_line("mt_thenable:")
+    b_dm.emit_rt_call(.Some("%gid"), "call i32 @vein_rt_aot_promise_make_resolvers(ptr %ctx, i32 %sc0, i32 %sc3, i32 %sc4)", .None)
+    b_dm.emit_rt_call(.Some("%ta0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 2)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc5, i64 %ta0)")
+    b_dm.emit_rt_call(.Some("%ta1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc5, i32 %sc3)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc5, i64 %ta1)")
+    b_dm.emit_rt_call(.Some("%ta2"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc5, i32 %sc4)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc5, i64 %ta2)")
+    b_dm.push_line("  %tc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc2, i32 %sc1, i32 %sc5)")
+    b_dm.push_line("  %tk = extractvalue %Comp %tc, 0")
+    b_dm.push_line("  %tth = icmp eq i32 %tk, 2")
+    b_dm.push_line("  br i1 %tth, label %mt_th_rej, label $next")
+    b_dm.push_line("mt_th_rej:")
+    b_dm.push_line("  %tv = extractvalue %Comp %tc, 2")
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc6, i64 %tv)")
+    b_dm.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_guarded(ptr %ctx, i32 %sc0, i32 %gid, i32 %sc6)", .None)
+    b_dm.push_line("  br label $next")
+    b_dm.push_line("mt_react:")
+    b_dm.push_line("  %hv = call i64 @vein_root_load(ptr %ctx, i32 %sc0)")
+    b_dm.emit_rt_call(.Some("%hc"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %hv)", .None)
+    b_dm.push_line("  %has_h = icmp ne i32 %hc, 0")
+    b_dm.push_line("  br i1 %has_h, label %mt_run_h, label %mt_fwd")
+    b_dm.push_line("mt_run_h:")
+    b_dm.emit_rt_call(.Some("%ra0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 1)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc4, i64 %ra0)")
+    b_dm.emit_rt_call(.Some("%ra1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc4, i32 %sc1)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc4, i64 %ra1)")
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc5, i64 $undef_s)")
+    b_dm.push_line("  %rc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %sc5, i32 %sc4)")
+    b_dm.push_line("  %rk = extractvalue %Comp %rc, 0")
+    b_dm.push_line("  %rv = extractvalue %Comp %rc, 2")
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc6, i64 %rv)")
+    b_dm.push_line("  %rth = icmp eq i32 %rk, 2")
+    b_dm.push_line("  br i1 %rth, label %mt_h_rej, label %mt_h_res")
+    b_dm.push_line("mt_h_rej:")
+    b_dm.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_existing(ptr %ctx, i32 %sc2, i32 %sc6)", .None)
+    b_dm.push_line("  br label $next")
+    b_dm.push_line("mt_h_res:")
+    b_dm.push_line("  %pr_ig = call %Comp @${pfx}promise_resolve(ptr %ctx, i32 %sc2, i32 %sc6)")
+    b_dm.push_line("  br label $next")
+    b_dm.push_line("mt_fwd:")
+    b_dm.push_line("  %isf_v = call i64 @vein_root_load(ptr %ctx, i32 %sc3)")
+    b_dm.push_line("  %isf = icmp eq i64 %isf_v, $true_s")
+    b_dm.push_line("  br i1 %isf, label %mt_fwd_res, label %mt_fwd_rej")
+    b_dm.push_line("mt_fwd_res:")
+    b_dm.push_line("  %pr_ig2 = call %Comp @${pfx}promise_resolve(ptr %ctx, i32 %sc2, i32 %sc1)")
+    b_dm.push_line("  br label $next")
+    b_dm.push_line("mt_fwd_rej:")
+    b_dm.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_existing(ptr %ctx, i32 %sc2, i32 %sc1)", .None)
+    b_dm.push_line("  br label $next")
+    b_dm.push_line("mt_done:")
+    emit_helper_ret(mut b_dm, "1", "0", undef_s)
+    if single_step {
+        b_dm.push_line("mt_ran:")
+        emit_helper_ret(mut b_dm, "1", "1", undef_s)
+    }
+    b_dm.finish("$link %Comp @$name(ptr %ctx) noinline")
+}
+
+priv fn emit_aot_helpers(
+    prog: vein.ir.MirProgram,
+    f: AotFeatures,
+    pfx: str,
+    external_linkage: bool,
+) -> str {
+    let link = if external_linkage { "define" } else { "define internal" }
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    let null_s = u64_llvm_i64(vein.abi.VAL_NULL_BITS)
+    let true_s = u64_llvm_i64(vein.abi.VAL_TRUE_BITS)
+    let false_s = u64_llvm_i64(vein.abi.VAL_FALSE_BITS)
+    let zero_f_s = u64_llvm_i64(0.0f64.to_bits())
+    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+    let out: str = ""
+
+    if f.uses_realm {
+        let b_te = IrFnBuilder.new("${pfx}take_exc", 0)
+        b_te.push_line("entry:")
+        b_te.emit_rt_call(.Some("%ev"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx)", .None)
+        b_te.push_line("  %ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+        b_te.push_line("  store i32 0, ptr %ep, align 4")
+        b_te.push_line("  ret i64 %ev")
+        out.push(b_te.finish("$link i64 @${pfx}take_exc(ptr %ctx) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_log || f.uses_l2_obs {
+        let b_ws = IrFnBuilder.new("${pfx}write_str", 0)
+        b_ws.push_line("entry:")
+        b_ws.push_line("  %tag = lshr i64 %val, 48")
+        b_ws.push_line("  %is_obj = icmp eq i64 %tag, $tag_obj_s")
+        b_ws.push_line("  br i1 %is_obj, label %chk_id, label %done")
+        b_ws.push_line("chk_id:")
+        b_ws.push_line("  %oid = trunc i64 %val to i32")
+        b_ws.push_line("  %nz = icmp ne i32 %oid, 0")
+        b_ws.push_line("  br i1 %nz, label %do_len, label %done")
+        b_ws.push_line("do_len:")
+        b_ws.emit_rt_call(.Some("%blen"), "call i32 @vein_rt_str_byte_len(ptr %ctx, i32 %oid)", .None)
+        b_ws.push_line("  %has_b = icmp ugt i32 %blen, 0")
+        b_ws.push_line("  br i1 %has_b, label %do_w, label %done")
+        b_ws.push_line("do_w:")
+        b_ws.push_line("  %op = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid)")
+        b_ws.push_line("  %pay = getelementptr inbounds i8, ptr %op, i64 16")
+        b_ws.push_line("  %len64 = zext i32 %blen to i64")
+        b_ws.push_line("  %wr = call i64 @write(i32 1, ptr %pay, i64 %len64)")
+        b_ws.push_line("  br label %done")
+        b_ws.push_line("done:")
+        b_ws.push_line("  ret void")
+        out.push(b_ws.finish("$link void @${pfx}write_str(ptr %ctx, i64 %val) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_realm {
+        let b_we = IrFnBuilder.new("${pfx}write_stderr_str", 0)
+        b_we.push_line("entry:")
+        b_we.push_line("  %tag = lshr i64 %val, 48")
+        b_we.push_line("  %is_obj = icmp eq i64 %tag, $tag_obj_s")
+        b_we.push_line("  br i1 %is_obj, label %chk_id, label %done")
+        b_we.push_line("chk_id:")
+        b_we.push_line("  %oid = trunc i64 %val to i32")
+        b_we.push_line("  %nz = icmp ne i32 %oid, 0")
+        b_we.push_line("  br i1 %nz, label %do_len, label %done")
+        b_we.push_line("do_len:")
+        b_we.emit_rt_call(.Some("%blen"), "call i32 @vein_rt_str_byte_len(ptr %ctx, i32 %oid)", .None)
+        b_we.push_line("  %has_b = icmp ugt i32 %blen, 0")
+        b_we.push_line("  br i1 %has_b, label %do_w, label %done")
+        b_we.push_line("do_w:")
+        b_we.push_line("  %op = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid)")
+        b_we.push_line("  %pay = getelementptr inbounds i8, ptr %op, i64 16")
+        b_we.push_line("  %len64 = zext i32 %blen to i64")
+        b_we.push_line("  %wr = call i64 @write(i32 2, ptr %pay, i64 %len64)")
+        b_we.push_line("  br label %done")
+        b_we.push_line("done:")
+        b_we.push_line("  ret void")
+        out.push(b_we.finish("$link void @${pfx}write_stderr_str(ptr %ctx, i64 %val) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_calls {
+        let b_ca = IrFnBuilder.new("${pfx}call_arr", 5)
+        emit_helper_prologue(mut b_ca, 5)
+        b_ca.push_line("  %cval = call i64 @vein_root_load(ptr %ctx, i32 %callee_root)")
+        b_ca.emit_rt_call(.Some("%fid"), "call i64 @vein_rt_aot_closure_fn_id(ptr %ctx, i64 %cval)", .None)
+        b_ca.push_line("  %is_bad = icmp eq i64 %fid, -1")
+        b_ca.push_line("  br i1 %is_bad, label %not_callable, label %chk_builtin")
+        b_ca.push_line("not_callable:")
+        b_ca.push_line("  %mptr = ptrtoint ptr @vein_err_not_callable to i64")
+        b_ca.emit_rt_call(.None, "call void @vein_rt_aot_throw_error(ptr %ctx, i32 1, i64 %mptr, i64 21)", .None)
+        b_ca.push_line("  %nc_e = call i64 @${pfx}take_exc(ptr %ctx)")
+        emit_helper_ret(mut b_ca, "2", "0", "%nc_e")
+        b_ca.push_line("chk_builtin:")
+        if f.uses_promises {
+            b_ca.push_line("  %is_bi = icmp eq i64 %fid, -2")
+            b_ca.push_line("  br i1 %is_bi, label %do_builtin, label %do_switch")
+            b_ca.push_line("do_builtin:")
+            b_ca.push_line("  %sc0 = add i32 %frame_base, 0")
+            b_ca.push_line("  %sc1 = add i32 %frame_base, 1")
+            b_ca.push_line("  %sc2 = add i32 %frame_base, 2")
+            b_ca.push_line("  %sc3 = add i32 %frame_base, 3")
+            b_ca.push_line("  %sc4 = add i32 %frame_base, 4")
+            b_ca.push_line("  %abits = call i64 @vein_root_load(ptr %ctx, i32 %args_root)")
+            b_ca.emit_rt_call(.Some("%a0"), "call i64 @vein_rt_aot_array_get(ptr %ctx, i64 %abits, i64 $zero_f_s)", .None)
+            b_ca.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %a0)")
+            b_ca.emit_rt_call(.Some("%bdesc"), "call %PropDesc @vein_rt_aot_builtin_cb_step(ptr %ctx, i32 %callee_root, i32 %sc0, i32 %sc1)", .None)
+            emit_helper_check_exc_ret(mut b_ca, pfx)
+            b_ca.push_line("  %bkf = extractvalue %PropDesc %bdesc, 0")
+            b_ca.push_line("  %bk = and i64 %bkf, 255")
+            b_ca.push_line("  %bis_acc = icmp eq i64 %bk, 2")
+            b_ca.push_line("  br i1 %bis_acc, label %bi_get_then, label %bi_done")
+            b_ca.push_line("bi_get_then:")
+            b_ca.push_line("  %bg = extractvalue %PropDesc %bdesc, 1")
+            b_ca.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc2, i64 %bg)")
+            b_ca.emit_rt_call(.Some("%bea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+            b_ca.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc3, i64 %bea)")
+            b_ca.push_line("  %bg_c = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc2, i32 %sc0, i32 %sc3)")
+            b_ca.push_line("  %bg_k = extractvalue %Comp %bg_c, 0")
+            b_ca.push_line("  %bg_v = extractvalue %Comp %bg_c, 2")
+            b_ca.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc4, i64 %bg_v)")
+            b_ca.push_line("  %bg_th = icmp eq i32 %bg_k, 2")
+            b_ca.push_line("  br i1 %bg_th, label %bi_rej, label %bi_after")
+            b_ca.push_line("bi_rej:")
+            b_ca.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_existing(ptr %ctx, i32 %sc1, i32 %sc4)", .None)
+            b_ca.push_line("  br label %bi_done")
+            b_ca.push_line("bi_after:")
+            b_ca.emit_rt_call(.None, "call void @vein_rt_aot_promise_resolve_after_then(ptr %ctx, i32 %sc1, i32 %sc0, i32 %sc4)", .None)
+            b_ca.push_line("  br label %bi_done")
+            b_ca.push_line("bi_done:")
+            emit_helper_ret(mut b_ca, "1", "0", undef_s)
+        } else {
+            b_ca.push_line("  br label %do_switch")
+        }
+        b_ca.push_line("do_switch:")
+        let sw_hdr: str = "  switch i64 %fid, label %not_callable ["
+        for fi in 0u64..prog.functions.len() {
+            sw_hdr.push(" i64 $fi, label %fn_case_$fi")
+        }
+        sw_hdr.push(" ]")
+        b_ca.push_line(move sw_hdr)
+        for fi in 0u64..prog.functions.len() {
+            b_ca.push_line("fn_case_$fi:")
+            b_ca.push_line("  %r_$fi = call %Comp @${pfx}fn_$fi(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root)")
+            emit_helper_ret_comp(mut b_ca, "%r_$fi")
+        }
+        out.push(b_ca.finish("$link %Comp @${pfx}call_arr(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_ctrl {
+        out.push("$link void @${pfx}ctrl_ensure_cap(ptr %ptr_slot, ptr %cap_slot, ptr %inline_ptr, i32 %needed) noinline nounwind {\n")
+        out.push("entry:\n")
+        out.push("  %cap = load i32, ptr %cap_slot, align 4\n")
+        out.push("  %ok = icmp ult i32 %needed, %cap\n")
+        out.push("  br i1 %ok, label %done, label %grow\n")
+        out.push("grow:\n")
+        out.push("  %new_cap = shl i32 %cap, 1\n")
+        out.push("  %nc64 = zext i32 %new_cap to i64\n")
+        out.push("  %new_bytes = shl i64 %nc64, 4\n")
+        out.push("  %cur = load ptr, ptr %ptr_slot, align 8\n")
+        out.push("  %is_inl = icmp eq ptr %cur, %inline_ptr\n")
+        out.push("  br i1 %is_inl, label %do_malloc, label %do_realloc\n")
+        out.push("do_malloc:\n")
+        out.push("  %mp = call ptr @malloc(i64 %new_bytes)\n")
+        out.push("  %oc64 = zext i32 %cap to i64\n")
+        out.push("  %old_bytes = shl i64 %oc64, 4\n")
+        out.push("  call void @llvm.memcpy.p0.p0.i64(ptr %mp, ptr %inline_ptr, i64 %old_bytes, i1 false)\n")
+        out.push("  store ptr %mp, ptr %ptr_slot, align 8\n")
+        out.push("  store i32 %new_cap, ptr %cap_slot, align 4\n")
+        out.push("  ret void\n")
+        out.push("do_realloc:\n")
+        out.push("  %rp = call ptr @realloc(ptr %cur, i64 %new_bytes)\n")
+        out.push("  store ptr %rp, ptr %ptr_slot, align 8\n")
+        out.push("  store i32 %new_cap, ptr %cap_slot, align 4\n")
+        out.push("  ret void\n")
+        out.push("done:\n")
+        out.push("  ret void\n")
+        out.push("}\n\n")
+    }
+
+    if f.uses_prop_get {
+        let b_gpr = IrFnBuilder.new("${pfx}get_prop_raw", 2)
+        emit_helper_prologue(mut b_gpr, 2)
+        b_gpr.emit_rt_call(.Some("%desc"), "call %PropDesc @vein_rt_aot_prop_get_step(ptr %ctx, i32 %obj_root, i32 %key_root)", .None)
+        emit_helper_check_exc_ret(mut b_gpr, pfx)
+        b_gpr.push_line("  %kf = extractvalue %PropDesc %desc, 0")
+        b_gpr.push_line("  %k = and i64 %kf, 255")
+        b_gpr.push_line("  %pv = extractvalue %PropDesc %desc, 1")
+        b_gpr.push_line("  %is_acc = icmp eq i64 %k, 2")
+        b_gpr.push_line("  br i1 %is_acc, label %call_get, label %chk_data")
+        b_gpr.push_line("call_get:")
+        b_gpr.push_line("  %sc0 = add i32 %frame_base, 0")
+        b_gpr.push_line("  %sc1 = add i32 %frame_base, 1")
+        b_gpr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
+        b_gpr.emit_rt_call(.Some("%ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b_gpr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea)")
+        b_gpr.push_line("  %gc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %recv_root, i32 %sc1)")
+        emit_helper_ret_comp(mut b_gpr, "%gc")
+        b_gpr.push_line("chk_data:")
+        b_gpr.push_line("  %is_d = icmp eq i64 %k, 1")
+        b_gpr.push_line("  %out_v = select i1 %is_d, i64 %pv, i64 $undef_s")
+        emit_helper_ret(mut b_gpr, "1", "0", "%out_v")
+        out.push(b_gpr.finish("$link %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %obj_root, i32 %key_root, i32 %recv_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_to_prim {
+        let sym_tp_s = u64_llvm_i64((vein.abi.TAG_SYMBOL << 48) | 2u64)
+        let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
+        let b_tp = IrFnBuilder.new("${pfx}to_primitive", 4)
+        emit_helper_prologue(mut b_tp, 4)
+        b_tp.push_line("  %sc_k = add i32 %frame_base, 0")
+        b_tp.push_line("  %sc_fn = add i32 %frame_base, 1")
+        b_tp.push_line("  %sc_arg = add i32 %frame_base, 2")
+        b_tp.push_line("  %sc_arr = add i32 %frame_base, 3")
+        b_tp.push_line("  %v0 = call i64 @vein_root_load(ptr %ctx, i32 %val_root)")
+        b_tp.push_line("  %iso0_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %v0)")
+        b_tp.push_line("  %iso0 = zext i1 %iso0_b to i32")
+        b_tp.push_line("  %is_o0 = icmp ne i32 %iso0, 0")
+        b_tp.push_line("  br i1 %is_o0, label %chk_sym, label %ret_orig")
+        b_tp.push_line("ret_orig:")
+        emit_helper_ret(mut b_tp, "1", "0", "%v0")
+        b_tp.push_line("chk_sym:")
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 $sym_tp_s)")
+        b_tp.push_line("  %sg = call %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %val_root, i32 %sc_k, i32 %val_root)")
+        b_tp.push_line("  %sgk = extractvalue %Comp %sg, 0")
+        b_tp.push_line("  %sgv = extractvalue %Comp %sg, 2")
+        b_tp.push_line("  %sgth = icmp eq i32 %sgk, 2")
+        b_tp.push_line("  br i1 %sgth, label %prop_sg, label %chk_exo")
+        b_tp.push_line("prop_sg:")
+        emit_helper_ret_comp(mut b_tp, "%sg")
+        b_tp.push_line("chk_exo:")
+        b_tp.push_line("  %exo_u = icmp eq i64 %sgv, $undef_s")
+        b_tp.push_line("  %exo_n = icmp eq i64 %sgv, $null_s")
+        b_tp.push_line("  %exo_none = or i1 %exo_u, %exo_n")
+        b_tp.push_line("  br i1 %exo_none, label %ord_m1, label %exo_chk_call")
+        b_tp.push_line("exo_chk_call:")
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_fn, i64 %sgv)")
+        b_tp.emit_rt_call(.Some("%exo_ic"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %sgv)", .None)
+        b_tp.push_line("  %exo_ok = icmp ne i32 %exo_ic, 0")
+        b_tp.push_line("  br i1 %exo_ok, label %exo_call, label %exo_not_fn")
+        b_tp.push_line("exo_not_fn:")
+        b_tp.push_line("  %nf_p = ptrtoint ptr @vein_err_toprim_nf to i64")
+        b_tp.emit_rt_call(.None, "call void @vein_rt_aot_throw_error(ptr %ctx, i32 1, i64 %nf_p, i64 36)", .None)
+        b_tp.push_line("  %nf_e = call i64 @${pfx}take_exc(ptr %ctx)")
+        emit_helper_ret(mut b_tp, "2", "0", "%nf_e")
+        b_tp.push_line("exo_call:")
+        b_tp.push_line("  %is_h1 = icmp eq i32 %hint, 1")
+        b_tp.push_line("  %is_h2 = icmp eq i32 %hint, 2")
+        b_tp.push_line("  %hp1 = select i1 %is_h1, ptr @vein_str_number, ptr @vein_str_default")
+        b_tp.push_line("  %hl1 = select i1 %is_h1, i64 6, i64 7")
+        b_tp.push_line("  %hp2 = select i1 %is_h2, ptr @vein_str_string, ptr %hp1")
+        b_tp.push_line("  %hl2 = select i1 %is_h2, i64 6, i64 %hl1")
+        b_tp.push_line("  %hpi = ptrtoint ptr %hp2 to i64")
+        b_tp.emit_rt_call(.Some("%hs"), "call i64 @vein_rt_aot_str_const(ptr %ctx, i64 %hpi, i64 %hl2)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_arg, i64 %hs)")
+        b_tp.emit_rt_call(.Some("%ea0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 1)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_arr, i64 %ea0)")
+        b_tp.emit_rt_call(.Some("%ea1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc_arr, i32 %sc_arg)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_arr, i64 %ea1)")
+        b_tp.push_line("  %ec = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc_fn, i32 %val_root, i32 %sc_arr)")
+        b_tp.push_line("  %eck = extractvalue %Comp %ec, 0")
+        b_tp.push_line("  %ecv = extractvalue %Comp %ec, 2")
+        b_tp.push_line("  %ecth = icmp eq i32 %eck, 2")
+        b_tp.push_line("  br i1 %ecth, label %prop_ec, label %exo_chk_res")
+        b_tp.push_line("prop_ec:")
+        emit_helper_ret_comp(mut b_tp, "%ec")
+        b_tp.push_line("exo_chk_res:")
+        b_tp.push_line("  %er_iso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %ecv)")
+        b_tp.push_line("  %er_iso = zext i1 %er_iso_b to i32")
+        b_tp.push_line("  %er_bad = icmp ne i32 %er_iso, 0")
+        b_tp.push_line("  br i1 %er_bad, label %throw_conv, label %exo_ret")
+        b_tp.push_line("exo_ret:")
+        emit_helper_ret(mut b_tp, "1", "0", "%ecv")
+        b_tp.push_line("ord_m1:")
+        b_tp.push_line("  %m1_str = icmp eq i32 %hint, 2")
+        b_tp.push_line("  %m1_p = select i1 %m1_str, ptr @vein_str_toString, ptr @vein_str_valueOf")
+        b_tp.push_line("  %m1_l = select i1 %m1_str, i64 8, i64 7")
+        b_tp.push_line("  %m1_pi = ptrtoint ptr %m1_p to i64")
+        b_tp.emit_rt_call(.Some("%m1_ks"), "call i64 @vein_rt_aot_str_const(ptr %ctx, i64 %m1_pi, i64 %m1_l)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %m1_ks)")
+        b_tp.push_line("  %m1g = call %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %val_root, i32 %sc_k, i32 %val_root)")
+        b_tp.push_line("  %m1gk = extractvalue %Comp %m1g, 0")
+        b_tp.push_line("  %m1gv = extractvalue %Comp %m1g, 2")
+        b_tp.push_line("  %m1gth = icmp eq i32 %m1gk, 2")
+        b_tp.push_line("  br i1 %m1gth, label %prop_m1g, label %m1_chk_call")
+        b_tp.push_line("prop_m1g:")
+        emit_helper_ret_comp(mut b_tp, "%m1g")
+        b_tp.push_line("m1_chk_call:")
+        b_tp.emit_rt_call(.Some("%m1_ic"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %m1gv)", .None)
+        b_tp.push_line("  %m1_ok = icmp ne i32 %m1_ic, 0")
+        b_tp.push_line("  br i1 %m1_ok, label %m1_call, label %ord_m2")
+        b_tp.push_line("m1_call:")
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_fn, i64 %m1gv)")
+        b_tp.emit_rt_call(.Some("%m1_ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_arr, i64 %m1_ea)")
+        b_tp.push_line("  %m1c = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc_fn, i32 %val_root, i32 %sc_arr)")
+        b_tp.push_line("  %m1ck = extractvalue %Comp %m1c, 0")
+        b_tp.push_line("  %m1cv = extractvalue %Comp %m1c, 2")
+        b_tp.push_line("  %m1cth = icmp eq i32 %m1ck, 2")
+        b_tp.push_line("  br i1 %m1cth, label %prop_m1c, label %m1_chk_res")
+        b_tp.push_line("prop_m1c:")
+        emit_helper_ret_comp(mut b_tp, "%m1c")
+        b_tp.push_line("m1_chk_res:")
+        b_tp.push_line("  %m1_iso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %m1cv)")
+        b_tp.push_line("  %m1_iso = zext i1 %m1_iso_b to i32")
+        b_tp.push_line("  %m1_is_prim = icmp eq i32 %m1_iso, 0")
+        b_tp.push_line("  br i1 %m1_is_prim, label %m1_ret, label %ord_m2")
+        b_tp.push_line("m1_ret:")
+        emit_helper_ret(mut b_tp, "1", "0", "%m1cv")
+        b_tp.push_line("ord_m2:")
+        b_tp.push_line("  %m2_p = select i1 %m1_str, ptr @vein_str_valueOf, ptr @vein_str_toString")
+        b_tp.push_line("  %m2_l = select i1 %m1_str, i64 7, i64 8")
+        b_tp.push_line("  %m2_pi = ptrtoint ptr %m2_p to i64")
+        b_tp.emit_rt_call(.Some("%m2_ks"), "call i64 @vein_rt_aot_str_const(ptr %ctx, i64 %m2_pi, i64 %m2_l)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %m2_ks)")
+        b_tp.push_line("  %m2g = call %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %val_root, i32 %sc_k, i32 %val_root)")
+        b_tp.push_line("  %m2gk = extractvalue %Comp %m2g, 0")
+        b_tp.push_line("  %m2gv = extractvalue %Comp %m2g, 2")
+        b_tp.push_line("  %m2gth = icmp eq i32 %m2gk, 2")
+        b_tp.push_line("  br i1 %m2gth, label %prop_m2g, label %m2_chk_call")
+        b_tp.push_line("prop_m2g:")
+        emit_helper_ret_comp(mut b_tp, "%m2g")
+        b_tp.push_line("m2_chk_call:")
+        b_tp.emit_rt_call(.Some("%m2_ic"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %m2gv)", .None)
+        b_tp.push_line("  %m2_ok = icmp ne i32 %m2_ic, 0")
+        b_tp.push_line("  br i1 %m2_ok, label %m2_call, label %try_fb")
+        b_tp.push_line("m2_call:")
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_fn, i64 %m2gv)")
+        b_tp.emit_rt_call(.Some("%m2_ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b_tp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_arr, i64 %m2_ea)")
+        b_tp.push_line("  %m2c = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc_fn, i32 %val_root, i32 %sc_arr)")
+        b_tp.push_line("  %m2ck = extractvalue %Comp %m2c, 0")
+        b_tp.push_line("  %m2cv = extractvalue %Comp %m2c, 2")
+        b_tp.push_line("  %m2cth = icmp eq i32 %m2ck, 2")
+        b_tp.push_line("  br i1 %m2cth, label %prop_m2c, label %m2_chk_res")
+        b_tp.push_line("prop_m2c:")
+        emit_helper_ret_comp(mut b_tp, "%m2c")
+        b_tp.push_line("m2_chk_res:")
+        b_tp.push_line("  %m2_iso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %m2cv)")
+        b_tp.push_line("  %m2_iso = zext i1 %m2_iso_b to i32")
+        b_tp.push_line("  %m2_is_prim = icmp eq i32 %m2_iso, 0")
+        b_tp.push_line("  br i1 %m2_is_prim, label %m2_ret, label %try_fb")
+        b_tp.push_line("m2_ret:")
+        emit_helper_ret(mut b_tp, "1", "0", "%m2cv")
+        b_tp.push_line("try_fb:")
+        b_tp.emit_rt_call(.Some("%fbv"), "call i64 @vein_rt_aot_fallback_prim(ptr %ctx, i32 %val_root)", .None)
+        b_tp.push_line("  %has_fb = icmp ne i64 %fbv, $tdz_s")
+        b_tp.push_line("  br i1 %has_fb, label %fb_ret, label %throw_conv")
+        b_tp.push_line("fb_ret:")
+        emit_helper_ret(mut b_tp, "1", "0", "%fbv")
+        b_tp.push_line("throw_conv:")
+        b_tp.push_line("  %co_p = ptrtoint ptr @vein_err_toprim_obj to i64")
+        b_tp.emit_rt_call(.None, "call void @vein_rt_aot_throw_error(ptr %ctx, i32 1, i64 %co_p, i64 40)", .None)
+        b_tp.push_line("  %co_e = call i64 @${pfx}take_exc(ptr %ctx)")
+        emit_helper_ret(mut b_tp, "2", "0", "%co_e")
+        out.push(b_tp.finish("$link %Comp @${pfx}to_primitive(ptr %ctx, i32 %val_root, i32 %hint) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_prop_get {
+        let b_gp = IrFnBuilder.new("${pfx}get_prop", 1)
+        emit_helper_prologue(mut b_gp, 1)
+        b_gp.push_line("  %sc_k = add i32 %frame_base, 0")
+        b_gp.push_line("  %kv = call i64 @vein_root_load(ptr %ctx, i32 %key_root)")
+        b_gp.push_line("  %kiso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %kv)")
+        b_gp.push_line("  %kiso = zext i1 %kiso_b to i32")
+        b_gp.push_line("  %k_is_o = icmp ne i32 %kiso, 0")
+        b_gp.push_line("  br i1 %k_is_o, label %conv_k, label %fast_k")
+        b_gp.push_line("conv_k:")
+        b_gp.push_line("  %tk = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %key_root, i32 2)")
+        b_gp.push_line("  %tkk = extractvalue %Comp %tk, 0")
+        b_gp.push_line("  %tkv = extractvalue %Comp %tk, 2")
+        b_gp.push_line("  %tkth = icmp eq i32 %tkk, 2")
+        b_gp.push_line("  br i1 %tkth, label %prop_tk, label %do_conv_get")
+        b_gp.push_line("prop_tk:")
+        emit_helper_ret_comp(mut b_gp, "%tk")
+        b_gp.push_line("do_conv_get:")
+        b_gp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %tkv)")
+        b_gp.push_line("  %gc1 = call %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %obj_root, i32 %sc_k, i32 %recv_root)")
+        emit_helper_ret_comp(mut b_gp, "%gc1")
+        b_gp.push_line("fast_k:")
+        b_gp.push_line("  %gc0 = call %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %obj_root, i32 %key_root, i32 %recv_root)")
+        emit_helper_ret_comp(mut b_gp, "%gc0")
+        out.push(b_gp.finish("$link %Comp @${pfx}get_prop(ptr %ctx, i32 %obj_root, i32 %key_root, i32 %recv_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_prop_set {
+        let set_roots: u32 = if f.uses_ta_op { 4 } else { 3 }
+        let b_sp = IrFnBuilder.new("${pfx}set_prop", set_roots)
+        emit_helper_prologue(mut b_sp, set_roots)
+        b_sp.push_line("  %sc_k = add i32 %frame_base, 2")
+        b_sp.push_line("  %kv = call i64 @vein_root_load(ptr %ctx, i32 %key_root)")
+        b_sp.push_line("  %kiso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %kv)")
+        b_sp.push_line("  %kiso = zext i1 %kiso_b to i32")
+        b_sp.push_line("  %k_is_o = icmp ne i32 %kiso, 0")
+        b_sp.push_line("  br i1 %k_is_o, label %conv_k, label %fast_k")
+        b_sp.push_line("fast_k:")
+        b_sp.push_line("  br label %do_step")
+        b_sp.push_line("conv_k:")
+        b_sp.push_line("  %tk = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %key_root, i32 2)")
+        b_sp.push_line("  %tkk = extractvalue %Comp %tk, 0")
+        b_sp.push_line("  %tkv = extractvalue %Comp %tk, 2")
+        b_sp.push_line("  %tkth = icmp eq i32 %tkk, 2")
+        b_sp.push_line("  br i1 %tkth, label %prop_tk, label %store_tk")
+        b_sp.push_line("prop_tk:")
+        emit_helper_ret_comp(mut b_sp, "%tk")
+        b_sp.push_line("store_tk:")
+        b_sp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %tkv)")
+        b_sp.push_line("  br label %do_step")
+        b_sp.push_line("do_step:")
+        emit_set_step(mut b_sp, pfx, SetStepShape { sym: "vein_rt_aot_prop_set_step", lead: "%obj_root", tail: "", done: "done_ok" }, f.uses_ta_op)
+        b_sp.push_line("call_set:")
+        b_sp.push_line("  %sc0 = add i32 %frame_base, 0")
+        b_sp.push_line("  %sc1 = add i32 %frame_base, 1")
+        b_sp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
+        b_sp.emit_rt_call(.Some("%a0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 1)", .None)
+        b_sp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %a0)")
+        b_sp.emit_rt_call(.Some("%a1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc1, i32 %val_root)", .None)
+        b_sp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %a1)")
+        b_sp.push_line("  %sc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %obj_root, i32 %sc1)")
+        b_sp.push_line("  %sck = extractvalue %Comp %sc, 0")
+        b_sp.push_line("  %is_th = icmp eq i32 %sck, 2")
+        b_sp.push_line("  br i1 %is_th, label %ret_th, label %done_ok")
+        b_sp.push_line("ret_th:")
+        emit_helper_ret_comp(mut b_sp, "%sc")
+        b_sp.push_line("done_ok:")
+        emit_helper_ret(mut b_sp, "1", "0", true_s)
+        out.push(b_sp.finish("$link %Comp @${pfx}set_prop(ptr %ctx, i32 %obj_root, i32 %key_root, i32 %val_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_prop_set_recv {
+        let set_roots: u32 = if f.uses_ta_op { 4 } else { 3 }
+        let b_sr = IrFnBuilder.new("${pfx}set_prop_recv", set_roots)
+        emit_helper_prologue(mut b_sr, set_roots)
+        b_sr.push_line("  %sc_k = add i32 %frame_base, 2")
+        b_sr.push_line("  %kv = call i64 @vein_root_load(ptr %ctx, i32 %key_root)")
+        b_sr.push_line("  %kiso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %kv)")
+        b_sr.push_line("  %kiso = zext i1 %kiso_b to i32")
+        b_sr.push_line("  %k_is_o = icmp ne i32 %kiso, 0")
+        b_sr.push_line("  br i1 %k_is_o, label %conv_k, label %fast_k")
+        b_sr.push_line("fast_k:")
+        b_sr.push_line("  br label %do_step")
+        b_sr.push_line("conv_k:")
+        b_sr.push_line("  %tk = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %key_root, i32 2)")
+        b_sr.push_line("  %tkk = extractvalue %Comp %tk, 0")
+        b_sr.push_line("  %tkv = extractvalue %Comp %tk, 2")
+        b_sr.push_line("  %tkth = icmp eq i32 %tkk, 2")
+        b_sr.push_line("  br i1 %tkth, label %prop_tk, label %store_tk")
+        b_sr.push_line("prop_tk:")
+        emit_helper_ret_comp(mut b_sr, "%tk")
+        b_sr.push_line("store_tk:")
+        b_sr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %tkv)")
+        b_sr.push_line("  br label %do_step")
+        b_sr.push_line("do_step:")
+        emit_set_step(mut b_sr, pfx, SetStepShape { sym: "vein_rt_aot_prop_set_recv_step", lead: "%tgt_root", tail: ", i32 %recv_root", done: "ret_data" }, f.uses_ta_op)
+        b_sr.push_line("call_set:")
+        b_sr.push_line("  %sc0 = add i32 %frame_base, 0")
+        b_sr.push_line("  %sc1 = add i32 %frame_base, 1")
+        b_sr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
+        b_sr.emit_rt_call(.Some("%a0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 1)", .None)
+        b_sr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %a0)")
+        b_sr.emit_rt_call(.Some("%a1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc1, i32 %val_root)", .None)
+        b_sr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %a1)")
+        b_sr.push_line("  %sc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %recv_root, i32 %sc1)")
+        b_sr.push_line("  %sck = extractvalue %Comp %sc, 0")
+        b_sr.push_line("  %is_th = icmp eq i32 %sck, 2")
+        b_sr.push_line("  br i1 %is_th, label %ret_th, label %ret_true")
+        b_sr.push_line("ret_th:")
+        emit_helper_ret_comp(mut b_sr, "%sc")
+        b_sr.push_line("ret_true:")
+        emit_helper_ret(mut b_sr, "1", "0", true_s)
+        b_sr.push_line("ret_data:")
+        b_sr.push_line("  %is_t = icmp eq i64 %pv, $true_s")
+        b_sr.push_line("  %out_b = select i1 %is_t, i64 $true_s, i64 $false_s")
+        emit_helper_ret(mut b_sr, "1", "0", "%out_b")
+        out.push(b_sr.finish("$link %Comp @${pfx}set_prop_recv(ptr %ctx, i32 %tgt_root, i32 %key_root, i32 %val_root, i32 %recv_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_binop {
+        let b_bo = IrFnBuilder.new("${pfx}binop", 2)
+        emit_helper_prologue(mut b_bo, 2)
+        b_bo.push_line("  %sc_l = add i32 %frame_base, 0")
+        b_bo.push_line("  %sc_r = add i32 %frame_base, 1")
+        b_bo.push_line("  %lv0 = call i64 @vein_root_load(ptr %ctx, i32 %lhs_root)")
+        b_bo.push_line("  %rv0 = call i64 @vein_root_load(ptr %ctx, i32 %rhs_root)")
+        b_bo.push_line("  %liso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %lv0)")
+        b_bo.push_line("  %liso = zext i1 %liso_b to i32")
+        b_bo.push_line("  %riso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %rv0)")
+        b_bo.push_line("  %riso = zext i1 %riso_b to i32")
+        b_bo.push_line("  %l_is_o = icmp ne i32 %liso, 0")
+        b_bo.push_line("  %r_is_o = icmp ne i32 %riso, 0")
+        b_bo.push_line("  %any_o = or i1 %l_is_o, %r_is_o")
+        b_bo.push_line("  br i1 %any_o, label %chk_op, label %do_fast")
+        b_bo.push_line("do_fast:")
+        b_bo.emit_rt_call(.Some("%fv"), "call i64 @vein_rt_aot_binop(ptr %ctx, i32 %op, i32 %lhs_root, i32 %rhs_root)", .None)
+        emit_helper_check_exc_ret(mut b_bo, pfx)
+        emit_helper_ret(mut b_bo, "1", "0", "%fv")
+        b_bo.push_line("chk_op:")
+        b_bo.push_line("  %is_add = icmp eq i32 %op, 0")
+        b_bo.push_line("  br i1 %is_add, label %conv_both_def, label %chk_num")
+        b_bo.push_line("chk_num:")
+        b_bo.push_line("  %is_num = icmp ule i32 %op, 15")
+        b_bo.push_line("  br i1 %is_num, label %conv_both_num, label %chk_loose")
+        b_bo.push_line("chk_loose:")
+        b_bo.push_line("  %is_leq = icmp eq i32 %op, 18")
+        b_bo.push_line("  %is_lne = icmp eq i32 %op, 19")
+        b_bo.push_line("  %is_le = or i1 %is_leq, %is_lne")
+        b_bo.push_line("  br i1 %is_le, label %do_loose, label %chk_in")
+        b_bo.push_line("chk_in:")
+        b_bo.push_line("  %is_in = icmp eq i32 %op, 20")
+        b_bo.push_line("  br i1 %is_in, label %chk_in_rhs, label %do_fast")
+        b_bo.push_line("chk_in_rhs:")
+        b_bo.push_line("  br i1 %r_is_o, label %chk_in_lhs, label %do_fast")
+        b_bo.push_line("chk_in_lhs:")
+        b_bo.push_line("  br i1 %l_is_o, label %conv_in_l, label %do_fast")
+        b_bo.push_line("conv_both_def:")
+        b_bo.push_line("  br label %conv_both")
+        b_bo.push_line("conv_both_num:")
+        b_bo.push_line("  br label %conv_both")
+        b_bo.push_line("conv_both:")
+        b_bo.push_line("  %bhint = phi i32 [ 0, %conv_both_def ], [ 1, %conv_both_num ]")
+        b_bo.push_line("  %lc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %lhs_root, i32 %bhint)")
+        b_bo.push_line("  %lck = extractvalue %Comp %lc, 0")
+        b_bo.push_line("  %lcv = extractvalue %Comp %lc, 2")
+        b_bo.push_line("  %lth = icmp eq i32 %lck, 2")
+        b_bo.push_line("  br i1 %lth, label %prop_lc, label %conv_r")
+        b_bo.push_line("prop_lc:")
+        emit_helper_ret_comp(mut b_bo, "%lc")
+        b_bo.push_line("conv_r:")
+        b_bo.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_l, i64 %lcv)")
+        b_bo.push_line("  %rc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %rhs_root, i32 %bhint)")
+        b_bo.push_line("  %rck = extractvalue %Comp %rc, 0")
+        b_bo.push_line("  %rcv = extractvalue %Comp %rc, 2")
+        b_bo.push_line("  %rth = icmp eq i32 %rck, 2")
+        b_bo.push_line("  br i1 %rth, label %prop_rc, label %do_conv_both")
+        b_bo.push_line("prop_rc:")
+        emit_helper_ret_comp(mut b_bo, "%rc")
+        b_bo.push_line("do_conv_both:")
+        b_bo.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_r, i64 %rcv)")
+        b_bo.emit_rt_call(.Some("%cv2"), "call i64 @vein_rt_aot_binop(ptr %ctx, i32 %op, i32 %sc_l, i32 %sc_r)", .None)
+        emit_helper_check_exc_ret(mut b_bo, pfx)
+        emit_helper_ret(mut b_bo, "1", "0", "%cv2")
+        b_bo.push_line("do_loose:")
+        b_bo.push_line("  %both_o = and i1 %l_is_o, %r_is_o")
+        b_bo.push_line("  br i1 %both_o, label %do_fast, label %loose_one")
+        b_bo.push_line("loose_one:")
+        b_bo.push_line("  br i1 %l_is_o, label %loose_l, label %loose_r")
+        b_bo.push_line("loose_l:")
+        b_bo.push_line("  %r_nu1 = icmp eq i64 %rv0, $null_s")
+        b_bo.push_line("  %r_nu2 = icmp eq i64 %rv0, $undef_s")
+        b_bo.push_line("  %r_nu = or i1 %r_nu1, %r_nu2")
+        b_bo.push_line("  br i1 %r_nu, label %do_fast, label %loose_conv_l")
+        b_bo.push_line("loose_conv_l:")
+        b_bo.push_line("  %llc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %lhs_root, i32 0)")
+        b_bo.push_line("  %llck = extractvalue %Comp %llc, 0")
+        b_bo.push_line("  %llcv = extractvalue %Comp %llc, 2")
+        b_bo.push_line("  %llth = icmp eq i32 %llck, 2")
+        b_bo.push_line("  br i1 %llth, label %prop_llc, label %loose_l_go")
+        b_bo.push_line("prop_llc:")
+        emit_helper_ret_comp(mut b_bo, "%llc")
+        b_bo.push_line("loose_l_go:")
+        b_bo.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_l, i64 %llcv)")
+        b_bo.emit_rt_call(.Some("%lv_res"), "call i64 @vein_rt_aot_binop(ptr %ctx, i32 %op, i32 %sc_l, i32 %rhs_root)", .None)
+        emit_helper_check_exc_ret(mut b_bo, pfx)
+        emit_helper_ret(mut b_bo, "1", "0", "%lv_res")
+        b_bo.push_line("loose_r:")
+        b_bo.push_line("  %l_nu1 = icmp eq i64 %lv0, $null_s")
+        b_bo.push_line("  %l_nu2 = icmp eq i64 %lv0, $undef_s")
+        b_bo.push_line("  %l_nu = or i1 %l_nu1, %l_nu2")
+        b_bo.push_line("  br i1 %l_nu, label %do_fast, label %loose_conv_r")
+        b_bo.push_line("loose_conv_r:")
+        b_bo.push_line("  %lrc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %rhs_root, i32 0)")
+        b_bo.push_line("  %lrck = extractvalue %Comp %lrc, 0")
+        b_bo.push_line("  %lrcv = extractvalue %Comp %lrc, 2")
+        b_bo.push_line("  %lrth = icmp eq i32 %lrck, 2")
+        b_bo.push_line("  br i1 %lrth, label %prop_lrc, label %loose_r_go")
+        b_bo.push_line("prop_lrc:")
+        emit_helper_ret_comp(mut b_bo, "%lrc")
+        b_bo.push_line("loose_r_go:")
+        b_bo.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_r, i64 %lrcv)")
+        b_bo.emit_rt_call(.Some("%rv_res"), "call i64 @vein_rt_aot_binop(ptr %ctx, i32 %op, i32 %lhs_root, i32 %sc_r)", .None)
+        emit_helper_check_exc_ret(mut b_bo, pfx)
+        emit_helper_ret(mut b_bo, "1", "0", "%rv_res")
+        b_bo.push_line("conv_in_l:")
+        b_bo.push_line("  %ilc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %lhs_root, i32 2)")
+        b_bo.push_line("  %ilck = extractvalue %Comp %ilc, 0")
+        b_bo.push_line("  %ilcv = extractvalue %Comp %ilc, 2")
+        b_bo.push_line("  %ilth = icmp eq i32 %ilck, 2")
+        b_bo.push_line("  br i1 %ilth, label %prop_ilc, label %in_go")
+        b_bo.push_line("prop_ilc:")
+        emit_helper_ret_comp(mut b_bo, "%ilc")
+        b_bo.push_line("in_go:")
+        b_bo.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_l, i64 %ilcv)")
+        b_bo.emit_rt_call(.Some("%in_res"), "call i64 @vein_rt_aot_binop(ptr %ctx, i32 %op, i32 %sc_l, i32 %rhs_root)", .None)
+        emit_helper_check_exc_ret(mut b_bo, pfx)
+        emit_helper_ret(mut b_bo, "1", "0", "%in_res")
+        out.push(b_bo.finish("$link %Comp @${pfx}binop(ptr %ctx, i32 %op, i32 %lhs_root, i32 %rhs_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_unaryop {
+        let b_uo = IrFnBuilder.new("${pfx}unaryop", 1)
+        emit_helper_prologue(mut b_uo, 1)
+        b_uo.push_line("  %sc_s = add i32 %frame_base, 0")
+        b_uo.push_line("  %is_num = icmp ule i32 %op, 2")
+        b_uo.push_line("  br i1 %is_num, label %chk_obj, label %do_fast")
+        b_uo.push_line("chk_obj:")
+        b_uo.push_line("  %sv0 = call i64 @vein_root_load(ptr %ctx, i32 %src_root)")
+        b_uo.push_line("  %siso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %sv0)")
+        b_uo.push_line("  %siso = zext i1 %siso_b to i32")
+        b_uo.push_line("  %s_is_o = icmp ne i32 %siso, 0")
+        b_uo.push_line("  br i1 %s_is_o, label %conv_s, label %do_fast")
+        b_uo.push_line("conv_s:")
+        b_uo.push_line("  %tc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %src_root, i32 1)")
+        b_uo.push_line("  %tck = extractvalue %Comp %tc, 0")
+        b_uo.push_line("  %tcv = extractvalue %Comp %tc, 2")
+        b_uo.push_line("  %tth = icmp eq i32 %tck, 2")
+        b_uo.push_line("  br i1 %tth, label %prop_tc, label %do_conv")
+        b_uo.push_line("prop_tc:")
+        emit_helper_ret_comp(mut b_uo, "%tc")
+        b_uo.push_line("do_conv:")
+        b_uo.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_s, i64 %tcv)")
+        b_uo.emit_rt_call(.Some("%uv1"), "call i64 @vein_rt_aot_unaryop(ptr %ctx, i32 %op, i32 %sc_s)", .None)
+        emit_helper_check_exc_ret(mut b_uo, pfx)
+        emit_helper_ret(mut b_uo, "1", "0", "%uv1")
+        b_uo.push_line("do_fast:")
+        b_uo.emit_rt_call(.Some("%uv0"), "call i64 @vein_rt_aot_unaryop(ptr %ctx, i32 %op, i32 %src_root)", .None)
+        emit_helper_check_exc_ret(mut b_uo, pfx)
+        emit_helper_ret(mut b_uo, "1", "0", "%uv0")
+        out.push(b_uo.finish("$link %Comp @${pfx}unaryop(ptr %ctx, i32 %op, i32 %src_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_cjs {
+        let b_cj = IrFnBuilder.new("${pfx}cjs_require", 4)
+        emit_helper_prologue(mut b_cj, 4)
+        b_cj.push_line("  %sc_mod = add i32 %frame_base, 0")
+        b_cj.push_line("  %sc_exp = add i32 %frame_base, 1")
+        b_cj.push_line("  %sc_args = add i32 %frame_base, 2")
+        b_cj.push_line("  %sc_undef = add i32 %frame_base, 3")
+        b_cj.emit_rt_call(.Some("%st"), "call i32 @vein_rt_aot_cjs_begin(ptr %ctx, i32 %mod_id, i32 %sc_mod, i32 %sc_exp)", .None)
+        emit_helper_check_exc_ret(mut b_cj, pfx)
+        b_cj.push_line("  %is_cached = icmp eq i32 %st, 1")
+        b_cj.push_line("  br i1 %is_cached, label %ret_cached, label %run_fac")
+        b_cj.push_line("ret_cached:")
+        b_cj.push_line("  %cv = call i64 @vein_root_load(ptr %ctx, i32 %sc_exp)")
+        emit_helper_ret(mut b_cj, "1", "0", "%cv")
+        b_cj.push_line("run_fac:")
+        b_cj.emit_rt_call(.Some("%a0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 2)", .None)
+        b_cj.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_args, i64 %a0)")
+        b_cj.emit_rt_call(.Some("%a1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc_args, i32 %sc_mod)", .None)
+        b_cj.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_args, i64 %a1)")
+        b_cj.emit_rt_call(.Some("%a2"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc_args, i32 %sc_exp)", .None)
+        b_cj.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_args, i64 %a2)")
+        let csw: str = "  switch i32 %mod_id, label %fac_done ["
+        for m in prog.modules {
+            if m.kind == .Cjs {
+                csw.push(" i32 ${m.id.raw}, label %cjs_m_${m.id.raw}")
+            }
+        }
+        csw.push(" ]")
+        b_cj.push_line(move csw)
+        for m in prog.modules {
+            if m.kind == .Cjs {
+                b_cj.push_line("cjs_m_${m.id.raw}:")
+                b_cj.push_line("  %fc_${m.id.raw} = call %Comp @${pfx}fn_${m.init_fn.raw}(ptr %ctx, i32 %sc_undef, i32 %sc_exp, i32 %sc_args)")
+                b_cj.push_line("  %fk_${m.id.raw} = extractvalue %Comp %fc_${m.id.raw}, 0")
+                b_cj.push_line("  %ft_${m.id.raw} = icmp eq i32 %fk_${m.id.raw}, 2")
+                b_cj.push_line("  br i1 %ft_${m.id.raw}, label %cjs_abort_${m.id.raw}, label %fac_done")
+                b_cj.push_line("cjs_abort_${m.id.raw}:")
+                b_cj.emit_rt_call(.None, "call void @vein_rt_aot_cjs_abort(ptr %ctx, i32 %mod_id)", .None)
+                emit_helper_ret_comp(mut b_cj, "%fc_${m.id.raw}")
+            }
+        }
+        b_cj.push_line("fac_done:")
+        b_cj.emit_rt_call(.Some("%fv"), "call i64 @vein_rt_aot_cjs_finish(ptr %ctx, i32 %mod_id, i32 %sc_mod)", .None)
+        emit_helper_check_exc_ret(mut b_cj, pfx)
+        emit_helper_ret(mut b_cj, "1", "0", "%fv")
+        out.push(b_cj.finish("$link %Comp @${pfx}cjs_require(ptr %ctx, i32 %mod_id) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_promises {
+        let b_pr = IrFnBuilder.new("${pfx}promise_resolve", 3)
+        emit_helper_prologue(mut b_pr, 3)
+        b_pr.push_line("  %sc0 = add i32 %frame_base, 0")
+        b_pr.push_line("  %sc1 = add i32 %frame_base, 1")
+        b_pr.push_line("  %sc2 = add i32 %frame_base, 2")
+        b_pr.emit_rt_call(.Some("%desc"), "call %PropDesc @vein_rt_aot_promise_resolve_step(ptr %ctx, i32 %prom_root, i32 %val_root)", .None)
+        b_pr.push_line("  %exp = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+        b_pr.push_line("  %exf = load i32, ptr %exp, align 4")
+        b_pr.push_line("  %has_ex = icmp ne i32 %exf, 0")
+        b_pr.push_line("  br i1 %has_ex, label %on_ex, label %chk_desc")
+        b_pr.push_line("on_ex:")
+        b_pr.push_line("  %ev = call i64 @${pfx}take_exc(ptr %ctx)")
+        b_pr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc2, i64 %ev)")
+        b_pr.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_existing(ptr %ctx, i32 %prom_root, i32 %sc2)", .None)
+        emit_helper_ret(mut b_pr, "1", "0", undef_s)
+        b_pr.push_line("chk_desc:")
+        b_pr.push_line("  %kf = extractvalue %PropDesc %desc, 0")
+        b_pr.push_line("  %k = and i64 %kf, 255")
+        b_pr.push_line("  %is_acc = icmp eq i64 %k, 2")
+        b_pr.push_line("  br i1 %is_acc, label %call_then_get, label %done")
+        b_pr.push_line("call_then_get:")
+        b_pr.push_line("  %gf = extractvalue %PropDesc %desc, 1")
+        b_pr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %gf)")
+        b_pr.emit_rt_call(.Some("%ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b_pr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea)")
+        b_pr.push_line("  %gc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %val_root, i32 %sc1)")
+        b_pr.push_line("  %gk = extractvalue %Comp %gc, 0")
+        b_pr.push_line("  %gv = extractvalue %Comp %gc, 2")
+        b_pr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc2, i64 %gv)")
+        b_pr.push_line("  %gth = icmp eq i32 %gk, 2")
+        b_pr.push_line("  br i1 %gth, label %get_th, label %get_ok")
+        b_pr.push_line("get_th:")
+        b_pr.emit_rt_call(.None, "call void @vein_rt_aot_promise_reject_existing(ptr %ctx, i32 %prom_root, i32 %sc2)", .None)
+        b_pr.push_line("  br label %done")
+        b_pr.push_line("get_ok:")
+        b_pr.emit_rt_call(.None, "call void @vein_rt_aot_promise_resolve_after_then(ptr %ctx, i32 %prom_root, i32 %val_root, i32 %sc2)", .None)
+        b_pr.push_line("  br label %done")
+        b_pr.push_line("done:")
+        emit_helper_ret(mut b_pr, "1", "0", undef_s)
+        out.push(b_pr.finish("$link %Comp @${pfx}promise_resolve(ptr %ctx, i32 %prom_root, i32 %val_root) noinline"))
+        out.push("\n")
+
+        out.push(emit_microtask_pump_fn(pfx, link, false))
+        out.push("\n")
+    }
+
+    if f.uses_iter_close {
+        let b_ic = IrFnBuilder.new("${pfx}iter_close", 3)
+        emit_helper_prologue(mut b_ic, 3)
+        b_ic.push_line("  %sc0 = add i32 %frame_base, 0")
+        b_ic.push_line("  %sc1 = add i32 %frame_base, 1")
+        b_ic.push_line("  %sc2 = add i32 %frame_base, 2")
+        b_ic.push_line("  %is_act_th = icmp ne i32 %active_is_throw, 0")
+        b_ic.emit_rt_call(.Some("%desc"), "call %PropDesc @vein_rt_aot_iter_close_lookup(ptr %ctx, i32 %iter_root)", .None)
+        b_ic.push_line("  %ex_p = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+        b_ic.push_line("  %ex_f = load i32, ptr %ex_p, align 4")
+        b_ic.push_line("  %has_ex = icmp ne i32 %ex_f, 0")
+        b_ic.push_line("  br i1 %has_ex, label %on_lookup_ex, label %chk_kind")
+        b_ic.push_line("on_lookup_ex:")
+        b_ic.push_line("  %lex = call i64 @${pfx}take_exc(ptr %ctx)")
+        b_ic.push_line("  br i1 %is_act_th, label %done_ok, label %prop_lex")
+        b_ic.push_line("prop_lex:")
+        emit_helper_ret(mut b_ic, "2", "0", "%lex")
+        b_ic.push_line("chk_kind:")
+        b_ic.push_line("  %kf = extractvalue %PropDesc %desc, 0")
+        b_ic.push_line("  %k = and i64 %kf, 255")
+        b_ic.push_line("  %pv = extractvalue %PropDesc %desc, 1")
+        b_ic.push_line("  %is_nf = icmp eq i64 %k, 0")
+        b_ic.push_line("  br i1 %is_nf, label %done_ok, label %chk_acc")
+        b_ic.push_line("chk_acc:")
+        b_ic.push_line("  %is_acc = icmp eq i64 %k, 2")
+        b_ic.push_line("  br i1 %is_acc, label %run_get, label %have_fn_data")
+        b_ic.push_line("run_get:")
+        b_ic.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
+        b_ic.emit_rt_call(.Some("%ea0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b_ic.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea0)")
+        b_ic.push_line("  %gc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %iter_root, i32 %sc1)")
+        b_ic.push_line("  %gk = extractvalue %Comp %gc, 0")
+        b_ic.push_line("  %gv = extractvalue %Comp %gc, 2")
+        b_ic.push_line("  %gth = icmp eq i32 %gk, 2")
+        b_ic.push_line("  br i1 %gth, label %on_get_th, label %have_fn_get")
+        b_ic.push_line("on_get_th:")
+        b_ic.push_line("  br i1 %is_act_th, label %done_ok, label %prop_gth")
+        b_ic.push_line("prop_gth:")
+        emit_helper_ret_comp(mut b_ic, "%gc")
+        b_ic.push_line("have_fn_get:")
+        b_ic.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc2, i64 %gv)")
+        b_ic.push_line("  br label %check_ret_fn")
+        b_ic.push_line("have_fn_data:")
+        b_ic.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc2, i64 %pv)")
+        b_ic.push_line("  br label %check_ret_fn")
+        b_ic.push_line("check_ret_fn:")
+        b_ic.push_line("  %rf = call i64 @vein_root_load(ptr %ctx, i32 %sc2)")
+        b_ic.push_line("  %is_u = icmp eq i64 %rf, $undef_s")
+        b_ic.push_line("  %is_n = icmp eq i64 %rf, $null_s")
+        b_ic.push_line("  %is_nu = or i1 %is_u, %is_n")
+        b_ic.push_line("  br i1 %is_nu, label %done_ok, label %chk_callable")
+        b_ic.push_line("chk_callable:")
+        b_ic.emit_rt_call(.Some("%ic"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %rf)", .None)
+        b_ic.push_line("  %ok_c = icmp ne i32 %ic, 0")
+        b_ic.push_line("  br i1 %ok_c, label %call_ret, label %bad_c")
+        b_ic.push_line("bad_c:")
+        b_ic.push_line("  br i1 %is_act_th, label %done_ok, label %throw_nc")
+        b_ic.push_line("throw_nc:")
+        b_ic.push_line("  %ncp = ptrtoint ptr @vein_err_not_callable to i64")
+        b_ic.emit_rt_call(.None, "call void @vein_rt_aot_throw_error(ptr %ctx, i32 1, i64 %ncp, i64 21)", .None)
+        b_ic.push_line("  %nce = call i64 @${pfx}take_exc(ptr %ctx)")
+        emit_helper_ret(mut b_ic, "2", "0", "%nce")
+        b_ic.push_line("call_ret:")
+        b_ic.emit_rt_call(.Some("%ea1"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b_ic.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea1)")
+        b_ic.push_line("  %rc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc2, i32 %iter_root, i32 %sc1)")
+        b_ic.push_line("  %rk = extractvalue %Comp %rc, 0")
+        b_ic.push_line("  %rv = extractvalue %Comp %rc, 2")
+        b_ic.push_line("  %rth = icmp eq i32 %rk, 2")
+        b_ic.push_line("  br i1 %rth, label %on_rth, label %chk_res_obj")
+        b_ic.push_line("on_rth:")
+        b_ic.push_line("  br i1 %is_act_th, label %done_ok, label %prop_rth")
+        b_ic.push_line("prop_rth:")
+        emit_helper_ret_comp(mut b_ic, "%rc")
+        b_ic.push_line("chk_res_obj:")
+        b_ic.push_line("  br i1 %is_act_th, label %done_ok, label %do_iso")
+        b_ic.push_line("do_iso:")
+        b_ic.push_line("  %iso_b = call i1 @vein_inline_is_object(ptr %ctx, i64 %rv)")
+        b_ic.push_line("  %iso = zext i1 %iso_b to i32")
+        b_ic.push_line("  %ok_o = icmp ne i32 %iso, 0")
+        b_ic.push_line("  br i1 %ok_o, label %done_ok, label %throw_nobj")
+        b_ic.push_line("throw_nobj:")
+        b_ic.push_line("  %irp = ptrtoint ptr @vein_err_iter_res to i64")
+        b_ic.emit_rt_call(.None, "call void @vein_rt_aot_throw_error(ptr %ctx, i32 1, i64 %irp, i64 32)", .None)
+        b_ic.push_line("  %ire = call i64 @${pfx}take_exc(ptr %ctx)")
+        emit_helper_ret(mut b_ic, "2", "0", "%ire")
+        b_ic.push_line("done_ok:")
+        emit_helper_ret(mut b_ic, "1", "0", undef_s)
+        out.push(b_ic.finish("$link %Comp @${pfx}iter_close(ptr %ctx, i32 %iter_root, i32 %active_is_throw) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_json_parse {
+        let b_jp = IrFnBuilder.new("${pfx}json_parse", 8)
+        emit_helper_prologue(mut b_jp, 8)
+        b_jp.push_line("  %sc_val = add i32 %frame_base, 0")
+        b_jp.push_line("  %sc_task = add i32 %frame_base, 1")
+        b_jp.push_line("  %sc_res = add i32 %frame_base, 2")
+        b_jp.push_line("  %sc_fn = add i32 %frame_base, 3")
+        b_jp.push_line("  %sc_this = add i32 %frame_base, 4")
+        b_jp.push_line("  %sc_k = add i32 %frame_base, 5")
+        b_jp.push_line("  %sc_v = add i32 %frame_base, 6")
+        b_jp.push_line("  %sc_args = add i32 %frame_base, 7")
+        b_jp.emit_rt_call(.Some("%pv"), "call i64 @vein_rt_aot_json_parse(ptr %ctx, i32 %text_root)", .None)
+        emit_helper_check_exc_ret(mut b_jp, pfx)
+        b_jp.push_line("  %hr = icmp ne i32 %has_rev, 0")
+        b_jp.push_line("  br i1 %hr, label %chk_rev, label %ret_raw")
+        b_jp.push_line("ret_raw:")
+        emit_helper_ret(mut b_jp, "1", "0", "%pv")
+        b_jp.push_line("chk_rev:")
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_val, i64 %pv)")
+        b_jp.push_line("  %rv = call i64 @vein_root_load(ptr %ctx, i32 %rev_root)")
+        b_jp.emit_rt_call(.Some("%rc"), "call i32 @vein_rt_aot_is_callable(ptr %ctx, i64 %rv)", .None)
+        b_jp.push_line("  %ok_r = icmp ne i32 %rc, 0")
+        b_jp.push_line("  br i1 %ok_r, label %init_rev, label %ret_raw2")
+        b_jp.push_line("ret_raw2:")
+        b_jp.push_line("  %pv2 = call i64 @vein_root_load(ptr %ctx, i32 %sc_val)")
+        emit_helper_ret(mut b_jp, "1", "0", "%pv2")
+        b_jp.push_line("init_rev:")
+        b_jp.emit_rt_call(.Some("%tk"), "call i64 @vein_rt_aot_json_revive_init(ptr %ctx, i32 %sc_val, i32 %rev_root)", .None)
+        emit_helper_check_exc_ret(mut b_jp, pfx)
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_task, i64 %tk)")
+        b_jp.push_line("  br label %rev_pre")
+        b_jp.push_line("rev_pre:")
+        b_jp.push_line("  br label %rev_loop")
+        b_jp.push_line("rev_loop:")
+        b_jp.push_line("  %hres = phi i32 [ 0, %rev_pre ], [ 1, %rev_next ]")
+        b_jp.emit_rt_call(.Some("%st"), "call i32 @vein_rt_aot_json_revive_step(ptr %ctx, i32 %sc_task, i32 %hres, i32 %sc_res, i32 %sc_fn, i32 %sc_this, i32 %sc_k, i32 %sc_v)", .None)
+        emit_helper_check_exc_ret(mut b_jp, pfx)
+        b_jp.push_line("  switch i32 %st, label %rev_done [ i32 1, label %rev_call i32 2, label %rev_get ]")
+        b_jp.push_line("rev_get:")
+        b_jp.push_line("  %gc = call %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %sc_this, i32 %sc_k, i32 %sc_this)")
+        b_jp.push_line("  %gck = extractvalue %Comp %gc, 0")
+        b_jp.push_line("  %gcv = extractvalue %Comp %gc, 2")
+        b_jp.push_line("  %gcth = icmp eq i32 %gck, 2")
+        b_jp.push_line("  br i1 %gcth, label %rev_gth, label %rev_gnext")
+        b_jp.push_line("rev_gth:")
+        emit_helper_ret_comp(mut b_jp, "%gc")
+        b_jp.push_line("rev_gnext:")
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_res, i64 %gcv)")
+        b_jp.push_line("  br label %rev_next")
+        b_jp.push_line("rev_call:")
+        b_jp.emit_rt_call(.Some("%a0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 2)", .None)
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_args, i64 %a0)")
+        b_jp.emit_rt_call(.Some("%a1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc_args, i32 %sc_k)", .None)
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_args, i64 %a1)")
+        b_jp.emit_rt_call(.Some("%a2"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc_args, i32 %sc_v)", .None)
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_args, i64 %a2)")
+        b_jp.push_line("  %cc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc_fn, i32 %sc_this, i32 %sc_args)")
+        b_jp.push_line("  %ck = extractvalue %Comp %cc, 0")
+        b_jp.push_line("  %cv = extractvalue %Comp %cc, 2")
+        b_jp.push_line("  %cth = icmp eq i32 %ck, 2")
+        b_jp.push_line("  br i1 %cth, label %rev_th, label %rev_cnext")
+        b_jp.push_line("rev_th:")
+        emit_helper_ret_comp(mut b_jp, "%cc")
+        b_jp.push_line("rev_cnext:")
+        b_jp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_res, i64 %cv)")
+        b_jp.push_line("  br label %rev_next")
+        b_jp.push_line("rev_next:")
+        b_jp.push_line("  br label %rev_loop")
+        b_jp.push_line("rev_done:")
+        b_jp.push_line("  %fv = call i64 @vein_root_load(ptr %ctx, i32 %sc_v)")
+        emit_helper_ret(mut b_jp, "1", "0", "%fv")
+        out.push(b_jp.finish("$link %Comp @${pfx}json_parse(ptr %ctx, i32 %text_root, i32 %has_rev, i32 %rev_root) noinline"))
+        out.push("\n")
+    }
+
+    if f.uses_json_stringify {
+        let b_js = IrFnBuilder.new("${pfx}json_stringify", 6)
+        emit_helper_prologue(mut b_js, 6)
+        b_js.push_line("  %sc_task = add i32 %frame_base, 0")
+        b_js.push_line("  %sc_res = add i32 %frame_base, 1")
+        b_js.push_line("  %sc_fn = add i32 %frame_base, 2")
+        b_js.push_line("  %sc_this = add i32 %frame_base, 3")
+        b_js.push_line("  %sc_args = add i32 %frame_base, 4")
+        b_js.push_line("  %sc_v = add i32 %frame_base, 5")
+        b_js.emit_rt_call(.Some("%tk"), "call i64 @vein_rt_aot_json_stringify_init(ptr %ctx, i32 %val_root, i32 %has_rep, i32 %rep_root, i32 %has_sp, i32 %sp_root)", .None)
+        emit_helper_check_exc_ret(mut b_js, pfx)
+        b_js.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_task, i64 %tk)")
+        b_js.push_line("  br label %str_pre")
+        b_js.push_line("str_pre:")
+        b_js.push_line("  br label %str_loop")
+        b_js.push_line("str_loop:")
+        b_js.push_line("  %hres = phi i32 [ 0, %str_pre ], [ 1, %str_next ]")
+        b_js.emit_rt_call(.Some("%st"), "call i32 @vein_rt_aot_json_stringify_step(ptr %ctx, i32 %sc_task, i32 %hres, i32 %sc_res, i32 %sc_fn, i32 %sc_this, i32 %sc_args, i32 %sc_v)", .None)
+        emit_helper_check_exc_ret(mut b_js, pfx)
+        b_js.push_line("  %is_call = icmp eq i32 %st, 1")
+        b_js.push_line("  br i1 %is_call, label %str_call, label %str_done")
+        b_js.push_line("str_call:")
+        b_js.push_line("  %cc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc_fn, i32 %sc_this, i32 %sc_args)")
+        b_js.push_line("  %ck = extractvalue %Comp %cc, 0")
+        b_js.push_line("  %cv = extractvalue %Comp %cc, 2")
+        b_js.push_line("  %cth = icmp eq i32 %ck, 2")
+        b_js.push_line("  br i1 %cth, label %str_th, label %str_next")
+        b_js.push_line("str_th:")
+        emit_helper_ret_comp(mut b_js, "%cc")
+        b_js.push_line("str_next:")
+        b_js.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_res, i64 %cv)")
+        b_js.push_line("  br label %str_loop")
+        b_js.push_line("str_done:")
+        b_js.push_line("  %fv = call i64 @vein_root_load(ptr %ctx, i32 %sc_v)")
+        emit_helper_ret(mut b_js, "1", "0", "%fv")
+        out.push(b_js.finish("$link %Comp @${pfx}json_stringify(ptr %ctx, i32 %val_root, i32 %has_rep, i32 %rep_root, i32 %has_sp, i32 %sp_root) noinline"))
+        out.push("\n")
+    }
+
+    out.push(emit_m2_ic_slow_helper(f, pfx, external_linkage))
+    out
+}
+
+priv fn binop_ordinal(op: vein.ir.MirBinOp) -> u32 {
+    match op {
+        .Add => 0
+        .Sub => 1
+        .Mul => 2
+        .Div => 3
+        .Mod => 4
+        .Pow => 5
+        .Shl => 6
+        .Shr => 7
+        .UShr => 8
+        .BitAnd => 9
+        .BitOr => 10
+        .BitXor => 11
+        .Lt => 12
+        .Le => 13
+        .Gt => 14
+        .Ge => 15
+        .StrictEq => 16
+        .StrictNe => 17
+        .LooseEq => 18
+        .LooseNe => 19
+        .In => 20
+        .InstanceOf => 21
+    }
+}
+
+priv fn unaryop_ordinal(op: vein.ir.MirUnaryOp) -> u32 {
+    match op {
+        .Neg => 0
+        .Pos => 1
+        .BitNot => 2
+        .LogNot => 3
+        .TypeOf => 4
+        .Void => 5
+    }
+}
+
+priv fn strop_ordinal(op: vein.ir.MirStrOp) -> u32 {
+    match op {
+        .Utf16Len => 0
+        .CharCodeAt => 1
+        .CodePointAt => 2
+        .Slice => 3
+        .Substring => 4
+        .CharAt => 5
+        .FromCharCode => 6
+        .FromCodePoint => 7
+        .IndexOf => 8
+        .Includes => 9
+        .StartsWith => 10
+        .EndsWith => 11
+        .Trim => 12
+        .Split => 13
+        .Repeat => 14
+        .ToLower => 15
+        .ToUpper => 16
+        .ToStr => 17
+        .IterStep => 18
+        .SymToStr => 19
+    }
+}
+
+priv fn mathop_ordinal(op: vein.ir.MirMathOp) -> u32 {
+    match op {
+        .Abs => 0
+        .Floor => 1
+        .Ceil => 2
+        .Round => 3
+        .Trunc => 4
+        .Sqrt => 5
+        .Sign => 6
+        .Clz32 => 7
+        .Pow => 8
+        .Imul => 9
+        .Min => 10
+        .Max => 11
+        .ParseInt => 12
+        .ParseFloat => 13
+        .IsNaN => 14
+        .IsFinite => 15
+        .NumIsNaN => 16
+        .NumIsFinite => 17
+        .NumIsInteger => 18
+        .NumIsSafeInteger => 19
+        .ToNumber => 20
+        .ToBoolean => 21
+        .Atan2 => 22
+        .Hypot => 23
+        .Sin => 24
+        .Cos => 25
+        .Tan => 26
+        .Asin => 27
+        .Acos => 28
+        .Atan => 29
+        .Exp => 30
+        .Log => 31
+        .Log2 => 32
+        .Log10 => 33
+        .Cbrt => 34
+        .Sinh => 35
+        .Cosh => 36
+        .Tanh => 37
+        .Fround => 38
+    }
+}
+
+priv fn taop_ordinal(op: vein.ir.MirTaOp) -> u32 {
+    match op {
+        .BufferNew => 0
+        .ViewNew => 1
+        .Subarray => 2
+        .Set => 3
+        .Fill => 4
+        .Slice => 5
+        .Transfer => 6
+        .Detached => 7
+        .BufferSlice => 8
+        .IsView => 9
+    }
+}
+
+priv fn realm_proto_ordinal(kind: vein.ir.RealmProtoKind) -> u32 {
+    match kind {
+        .Object => 0
+        .Array => 1
+        .String => 2
+        .Function => 3
+        .Promise => 4
+        .Error => 5
+        .RegExp => 6
+        .TypeError => 7
+        .RangeError => 8
+        .SyntaxError => 9
+        .ReferenceError => 10
+        .TypedView { elem_kind } => 10 + elem_kind
+        .ArrayBuffer => 20
+    }
+}
+
+priv fn ioop_ordinal(op: vein.ir.MirIoOp) -> u32 {
+    match op {
+        .TimerArm => 0
+        .TimerClear => 1
+        .TimerPollDue => 2
+        .SqliteOpen => 3
+        .SqliteClose => 4
+        .SqliteExec => 5
+        .SqliteQuery => 6
+        .ClockNowMs => 7
+        .ClockMonotonicNs => 8
+        .TzUtc => 9
+        .TzFixed => 10
+        .TzLoadZone => 11
+        .TzFormatIso => 12
+        .TzOffsetAt => 13
+        .TzResolveLocal => 14
+        .ZlibGzip => 15
+        .ZlibGunzip => 16
+        .ZlibDeflate => 17
+        .ZlibInflate => 18
+        .ZlibDeflateRaw => 19
+        .ZlibInflateRaw => 20
+        .Utf8Encode => 21
+        .Utf8Decode => 22
+        .HttpFetch => 23
+        .HttpListen => 24
+        .HttpAccept => 25
+        .HttpRespond => 26
+        .HttpClose => 27
+    }
+}
+
+priv fn err_kind_ordinal(kind: vein.ir.MirErrorKind) -> u32 {
+    match kind {
+        .Error => 0
+        .TypeError => 1
+        .RangeError => 2
+        .SyntaxError => 3
+        .ReferenceError => 4
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TrySiteInfo {
+    pub try_id: u32
+    pub catch_block: Option<vein.ir.BlockId>
+    pub catch_reg: vein.ir.RegId
+    pub finally_block: Option<vein.ir.BlockId>
+    pub after_block: vein.ir.BlockId
+}
+
+@derive(Copy, Eq)
+priv struct LabelSiteInfo {
+    pub lbl_id: u32
+    pub label_num: u32
+    pub break_block: vein.ir.BlockId
+    pub continue_block: Option<vein.ir.BlockId>
+}
+
+priv fn emit_fn_throw_from_ctx(
+    mut fb: IrFnBuilder,
+    pfx: str,
+    has_ctrl: bool,
+    sc_unwind_off: u32,
+) {
+    let id = fb.next_id
+    fb.next_id = id + 1
+    fb.push_line("  %ex_p_$id = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
+    fb.push_line("  %ex_f_$id = load i32, ptr %ex_p_$id, align 4")
+    fb.push_line("  %ex_b_$id = icmp ne i32 %ex_f_$id, 0")
+    fb.push_line("  br i1 %ex_b_$id, label %ex_th_$id, label %ex_ok_$id")
+    fb.push_line("ex_th_$id:")
+    fb.push_line("  %ex_v_$id = call i64 @${pfx}take_exc(ptr %ctx)")
+    if has_ctrl {
+        fb.push_line("  store i32 2, ptr %cur_kind, align 4")
+        fb.push_line("  store i32 0, ptr %cur_lbl, align 4")
+        fb.push_line("  %uw_sl_$id = add i32 %frame_base, $sc_unwind_off")
+        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %uw_sl_$id, i64 %ex_v_$id)")
+        fb.push_line("  br label %unwind_loop")
+    } else {
+        fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
+        fb.push_line("  %ex_c_$id = call %Comp @vein_make_comp(i32 2, i32 0, i64 %ex_v_$id)")
+        fb.push_line("  ret %Comp %ex_c_$id")
+    }
+    fb.push_line("ex_ok_$id:")
+}
+
+priv fn emit_fn_check_comp_throw(
+    mut fb: IrFnBuilder,
+    comp_reg: str,
+    has_ctrl: bool,
+    sc_unwind_off: u32,
+) -> str {
+    let id = fb.next_id
+    fb.next_id = id + 1
+    fb.push_line("  %ck_$id = extractvalue %Comp $comp_reg, 0")
+    fb.push_line("  %cv_$id = extractvalue %Comp $comp_reg, 2")
+    fb.push_line("  %cth_$id = icmp eq i32 %ck_$id, 2")
+    fb.push_line("  br i1 %cth_$id, label %cth_b_$id, label %cok_b_$id")
+    fb.push_line("cth_b_$id:")
+    if has_ctrl {
+        fb.push_line("  store i32 2, ptr %cur_kind, align 4")
+        fb.push_line("  store i32 0, ptr %cur_lbl, align 4")
+        fb.push_line("  %cuw_$id = add i32 %frame_base, $sc_unwind_off")
+        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %cuw_$id, i64 %cv_$id)")
+        fb.push_line("  br label %unwind_loop")
+    } else {
+        fb.push_line("  store i32 %frame_base, ptr %rtop_ptr, align 4")
+        fb.push_line("  ret %Comp $comp_reg")
+    }
+    fb.push_line("cok_b_$id:")
+    "%cv_$id"
+}
+
+priv fn emit_build_args_array(
+    mut fb: IrFnBuilder,
+    args: Vec<vein.ir.RegId>,
+    sc_arr_off: u32,
+    pfx: str,
+    has_ctrl: bool,
+    sc_unwind_off: u32,
+) -> str {
+    let id = fb.next_id
+    fb.next_id = id + 1
+    let n = args.len().to_u32()
+    fb.push_line("  %aslot_$id = add i32 %frame_base, $sc_arr_off")
+    fb.push_line("  %arr0_$id = call i64 @vein_new_array(ptr %ctx, i32 $n)")
+    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %aslot_$id, i64 %arr0_$id)")
+    for ai in 0u64..args.len() {
+        fb.push_line("  %arg_r_${id}_$ai = add i32 %frame_base, ${args[ai].raw}")
+        fb.push_line("  %arg_v_${id}_$ai = call i64 @vein_root_load(ptr %ctx, i32 %arg_r_${id}_$ai)")
+        fb.push_line("  call void @vein_fill_elem(ptr %ctx, i64 %arr0_$id, i32 $ai, i64 %arg_v_${id}_$ai)")
+    }
+    "%aslot_$id"
+}
+
+priv fn emit_build_prim_args_array(
+    mut fb: IrFnBuilder,
+    args: Vec<vein.ir.RegId>,
+    sc_arr_off: u32,
+    sc_tmp_off: u32,
+    pfx: str,
+    has_ctrl: bool,
+    sc_unwind_off: u32,
+) -> str {
+    let id = fb.next_id
+    fb.next_id = id + 1
+    let aslot = emit_build_args_array(mut fb, [], sc_arr_off, pfx, has_ctrl, sc_unwind_off)
+    fb.push_line("  %patmp_$id = add i32 %frame_base, $sc_tmp_off")
+    for ai in 0u64..args.len() {
+        fb.push_line("  %par_${id}_$ai = add i32 %frame_base, ${args[ai].raw}")
+        fb.push_line("  %pac_${id}_$ai = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %par_${id}_$ai, i32 1)")
+        let pv = emit_fn_check_comp_throw(mut fb, "%pac_${id}_$ai", has_ctrl, sc_unwind_off)
+        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %patmp_$id, i64 $pv)")
+        fb.emit_rt_call(.Some("%pap_${id}_$ai"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 $aslot, i32 %patmp_$id)", .None)
+        emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+        fb.push_line("  call void @vein_root_store(ptr %ctx, i32 $aslot, i64 %pap_${id}_$ai)")
+    }
+    aslot
+}
+
+priv fn emit_string_globals(prog: vein.ir.MirProgram, pfx: str) -> str {
+    let out: str = ""
+    for si in 0u64..prog.strings.len() {
+        let s = prog.strings[si]
+        let sb: [u8] = s
+        let n = sb.len()
+        if n > 0 {
+            let esc = escape_llvm_bytes(sb)
+            out.push("@${pfx}str_$si = private unnamed_addr constant [$n x i8] c\"$esc\"\n")
+        }
+    }
+    if prog.entry_script_path.len() > 0 {
+        let epb: [u8] = prog.entry_script_path
+        let en = epb.len() + 1
+        let eesc = escape_llvm_bytes(epb)
+        out.push("@${pfx}entry_script_path = private unnamed_addr constant [$en x i8] c\"$eesc\\00\"\n")
+    }
+    if prog.strings.len() > 0 || prog.entry_script_path.len() > 0 {
+        out.push("\n")
+    }
+    out
+}
+
+priv fn emit_realm_table_frees(mut b: IrFnBuilder, f: AotFeatures) {
+    if f.uses_regexp {
+        b.emit_rt_call(.None, "call void @vein_rt_regex_aot_realm_free(ptr %ctx)", .None)
+    }
+    if f.uses_io_timer { b.emit_rt_call(.None, "call void @vein_rt_io_ext_aot_timer_free(ptr %ctx)", .None) }
+    if f.uses_io_sqlite { b.emit_rt_call(.None, "call void @vein_rt_io_ext_aot_sqlite_free(ptr %ctx)", .None) }
+    if f.uses_io_time_basic || f.uses_io_time_zone { b.emit_rt_call(.None, "call void @vein_rt_io_ext_aot_time_free(ptr %ctx)", .None) }
+    if f.uses_io_http { b.emit_rt_call(.None, "call void @vein_rt_io_ext_aot_http_free(ptr %ctx)", .None) }
+    if f.uses_io_ext {
+        b.emit_rt_call(.None, "call void @vein_rt_io_ext_aot_realm_free(ptr %ctx)", .None)
+    }
+}
+
+priv fn emit_realm_boot(
+    mut b: IrFnBuilder,
+    prog: vein.ir.MirProgram,
+    f: AotFeatures,
+    pfx: str,
+    l2_mode: bool,
+    ic_count: u32,
+) {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    let l2_i32 = if l2_mode { 1i32 } else { 0i32 }
+    let n_mods = prog.modules.len().to_u32()
+    let n_classes = prog.classes.len().to_u32()
+    let n_strs = prog.strings.len().to_u32()
+    if ic_count > 0 {
+        let ic_bytes = (ic_count.to_u64()) * 32u64
+        b.push_line("  call void @llvm.memset.p0.i64(ptr align 8 @${pfx}ic_table, i8 0, i64 $ic_bytes, i1 false)")
+    }
+    b.push_line("  %fp_p = call ptr @llvm.frameaddress.p0(i32 0)")
+    b.push_line("  %fp_a = ptrtoint ptr %fp_p to i64")
+    b.push_line("  %has_room = icmp ugt i64 %fp_a, 1048576")
+    b.push_line("  %lim_sub = sub i64 %fp_a, 1048576")
+    b.push_line("  %cand_lim = select i1 %has_room, i64 %lim_sub, i64 0")
+    b.push_line("  %cur_slim_p = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 15")
+    b.push_line("  %cur_slim = load i64, ptr %cur_slim_p, align 8")
+    b.push_line("  %use_cand = icmp ugt i64 %cand_lim, %cur_slim")
+    b.push_line("  %slim = select i1 %use_cand, i64 %cand_lim, i64 %cur_slim")
+    b.emit_rt_call(.None, "call void @vein_rt_set_stack_limit(ptr %ctx, i64 %slim)", .None)
+    if f.uses_realm {
+        b.emit_rt_call(
+            .Some("%ri_ok"),
+            "call i32 @vein_rt_aot_realm_init(ptr %ctx, i32 $n_mods, i32 $n_classes, i32 $n_strs, i32 $l2_i32)",
+            .None,
+        )
+        if f.uses_argv {
+            b.push_line("  %argv_i64 = ptrtoint ptr %argv to i64")
+            if prog.entry_script_path.len() > 0 {
+                b.push_line("  %scr_i64 = ptrtoint ptr @${pfx}entry_script_path to i64")
+                b.emit_rt_call(.Some("%av_ok"), "call i32 @vein_rt_aot_set_argv(ptr %ctx, i32 %argc, i64 %argv_i64, i64 %scr_i64)", .None)
+            } else {
+                b.emit_rt_call(.Some("%av_ok"), "call i32 @vein_rt_aot_set_argv(ptr %ctx, i32 %argc, i64 %argv_i64, i64 0)", .None)
+            }
+        }
+
+        for si in 0u64..prog.strings.len() {
+            let sb: [u8] = prog.strings[si]
+            let n = sb.len()
+            if n > 0 {
+                b.push_line("  %sp_$si = ptrtoint ptr @${pfx}str_$si to i64")
+                b.emit_rt_call(.Some("%sr_$si"), "call i64 @vein_rt_aot_realm_reg_str(ptr %ctx, i32 $si, i64 %sp_$si, i64 $n)", .None)
+            } else {
+                b.emit_rt_call(.Some("%sr_$si"), "call i64 @vein_rt_aot_realm_reg_str(ptr %ctx, i32 $si, i64 0, i64 0)", .None)
+            }
+        }
+        b.emit_rt_call(.Some("%seal_s"), "call i32 @vein_rt_aot_seal_static(ptr %ctx)", .None)
+
+        if f.uses_classes {
+            for ci in 0u64..prog.classes.len() {
+                let cdef = prog.classes[ci]
+                let sl = if cdef.sealed { 1i32 } else { 0i32 }
+                let sc = cdef.slot_names.len().to_u32()
+                b.emit_rt_call(.Some("%cr_$ci"), "call i32 @vein_rt_aot_realm_reg_class(ptr %ctx, i32 $ci, i32 $sl, i32 $sc)", .None)
+                for sni in 0u64..cdef.slot_names.len() {
+                    let nsid = cdef.slot_names[sni].raw
+                    b.emit_rt_call(.Some("%cs_${ci}_$sni"), "call i32 @vein_rt_aot_realm_reg_class_slot(ptr %ctx, i32 $ci, i32 $sni, i32 $nsid)", .None)
+                }
+            }
+        }
+
+        for mi in 0u64..prog.modules.len() {
+            let m = prog.modules[mi]
+            if m.kind == .Esm {
+                let bc = m.esm_bindings.len().to_u32()
+                b.emit_rt_call(.Some("%em_$mi"), "call i32 @vein_rt_aot_realm_init_esm_mod(ptr %ctx, i32 $mi, i32 $bc)", .None)
+            }
+        }
+    }
+
+    b.push_line("  %rtop_p = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 13")
+    b.push_line("  %fb = load i32, ptr %rtop_p, align 4")
+    b.push_line("  %fe = add i32 %fb, 3")
+    b.push_line("  store i32 %fe, ptr %rtop_p, align 4")
+    b.push_line("  %r_u = add i32 %fb, 0")
+    b.push_line("  %r_args = add i32 %fb, 1")
+    b.push_line("  %r_res = add i32 %fb, 2")
+    b.push_line("  call void @vein_root_store(ptr %ctx, i32 %r_u, i64 $undef_s)")
+    b.push_line("  call void @vein_root_store(ptr %ctx, i32 %r_res, i64 $undef_s)")
+    if f.uses_arrays || f.uses_calls {
+        b.emit_rt_call(.Some("%ea0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+        b.push_line("  call void @vein_root_store(ptr %ctx, i32 %r_args, i64 %ea0)")
+    } else {
+        b.push_line("  call void @vein_root_store(ptr %ctx, i32 %r_args, i64 $undef_s)")
+    }
+}
+
+priv fn emit_run_program_fn(
+    prog: vein.ir.MirProgram,
+    f: AotFeatures,
+    pfx: str,
+    l2_mode: bool,
+    external_linkage: bool,
+    ic_count: u32,
+) -> str {
+    let link = if external_linkage { "define" } else { "define internal" }
+    let b = IrFnBuilder.new("${pfx}run_program", 3)
+    b.push_line("entry:")
+    emit_realm_boot(mut b, prog, f, pfx, l2_mode, ic_count)
+
+    let entry_m = prog.entry_module.raw.to_u64()
+    if entry_m < prog.modules.len() {
+        let m = prog.modules[entry_m]
+        b.push_line("  %mc_e = call %Comp @${pfx}fn_${m.init_fn.raw}(ptr %ctx, i32 %r_u, i32 %r_u, i32 %r_args)")
+        b.push_line("  %mk_e = extractvalue %Comp %mc_e, 0")
+        b.push_line("  %mv_e = extractvalue %Comp %mc_e, 2")
+        b.push_line("  call void @vein_root_store(ptr %ctx, i32 %r_res, i64 %mv_e)")
+        b.push_line("  %mth_e = icmp eq i32 %mk_e, 2")
+        b.push_line("  br i1 %mth_e, label %on_throw, label %after_entry")
+        b.push_line("after_entry:")
+    }
+
+    if f.uses_promises {
+        b.push_line("  %dm_c = call %Comp @${pfx}drain_microtasks(ptr %ctx)")
+        b.push_line("  %dm_k = extractvalue %Comp %dm_c, 0")
+        b.push_line("  %dm_v = extractvalue %Comp %dm_c, 2")
+        b.push_line("  %dm_th = icmp eq i32 %dm_k, 2")
+        b.push_line("  br i1 %dm_th, label %on_dm_throw, label %after_dm")
+        b.push_line("on_dm_throw:")
+        b.push_line("  call void @vein_root_store(ptr %ctx, i32 %r_res, i64 %dm_v)")
+        b.push_line("  br label %on_throw")
+        b.push_line("after_dm:")
+    }
+    if l2_mode {
+        b.emit_rt_call(.Some("%obs_ok"), "call i64 @vein_rt_aot_format_l2_obs(ptr %ctx, i32 1, i32 %r_res)", .None)
+        b.push_line("  call void @${pfx}write_str(ptr %ctx, i64 %obs_ok)")
+        emit_realm_table_frees(mut b, f)
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 0")
+    } else {
+        let tdz_s = u64_llvm_i64(vein.abi.VAL_TDZ_UNINIT_BITS)
+        let null_s = u64_llvm_i64(vein.abi.VAL_NULL_BITS)
+        b.push_line("  %ok_v = call i64 @vein_root_load(ptr %ctx, i32 %r_res)")
+        b.push_line("  %is_unsettled = icmp eq i64 %ok_v, $tdz_s")
+        b.push_line("  %ok_rc0 = select i1 %is_unsettled, i32 13, i32 0")
+        if f.uses_promises {
+            b.emit_rt_call(.Some("%uh_s"), "call i64 @vein_rt_aot_check_unhandled_rejections(ptr %ctx)", .None)
+            b.push_line("  %has_uh = icmp ne i64 %uh_s, $null_s")
+            b.push_line("  br i1 %has_uh, label %on_unhandled_rej, label %no_unhandled_rej")
+            b.push_line("on_unhandled_rej:")
+            b.push_line("  call void @${pfx}write_stderr_str(ptr %ctx, i64 %uh_s)")
+            b.push_line("  br label %after_unhandled_rej")
+            b.push_line("no_unhandled_rej:")
+            b.push_line("  br label %after_unhandled_rej")
+            b.push_line("after_unhandled_rej:")
+            b.push_line("  %ok_rc = phi i32 [ 1, %on_unhandled_rej ], [ %ok_rc0, %no_unhandled_rej ]")
+        } else {
+            b.push_line("  %ok_rc = add i32 %ok_rc0, 0")
+        }
+        emit_realm_table_frees(mut b, f)
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 %ok_rc")
+    }
+
+    b.push_line("on_throw:")
+    if l2_mode {
+        b.emit_rt_call(.Some("%obs_err"), "call i64 @vein_rt_aot_format_l2_obs(ptr %ctx, i32 0, i32 %r_res)", .None)
+        b.push_line("  call void @${pfx}write_str(ptr %ctx, i64 %obs_err)")
+        emit_realm_table_frees(mut b, f)
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 0")
+    } else if f.uses_realm {
+        b.emit_rt_call(.Some("%ue_s"), "call i64 @vein_rt_aot_format_uncaught_err(ptr %ctx, i32 %r_res)", .None)
+        b.push_line("  call void @${pfx}write_stderr_str(ptr %ctx, i64 %ue_s)")
+        b.emit_rt_call(.Some("%exit_c"), "call i32 @vein_rt_aot_throw_exit_code(ptr %ctx, i32 %r_res)", .None)
+        emit_realm_table_frees(mut b, f)
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 %exit_c")
+    } else {
+        b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
+        b.push_line("  ret i32 1")
+    }
+
+    let sig = if f.uses_argv {
+        "$link i32 @${pfx}run_program(ptr %ctx, i32 %argc, ptr %argv) noinline"
+    } else {
+        "$link i32 @${pfx}run_program(ptr %ctx) noinline"
+    }
+    b.finish(sig)
+}
+
+priv fn emit_main_wrapper(pfx: str, gc_stress: bool, uses_argv: bool = false) -> str {
+    let b = IrFnBuilder.new("main", 0)
+    b.push_line("entry:")
+    b.push_line("  %ctx = alloca %VmCtx, align 8")
+    if gc_stress {
+        b.emit_rt_call(.Some("%ok"), "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)", .None)
+    } else {
+        b.emit_rt_call(.Some("%ok"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
+    }
+    if uses_argv {
+        b.push_line("  %rc = call i32 @${pfx}run_program(ptr %ctx, i32 %argc, ptr %argv)")
+    } else {
+        b.push_line("  %rc = call i32 @${pfx}run_program(ptr %ctx)")
+    }
+    b.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+    b.push_line("  ret i32 %rc")
+    if uses_argv {
+        b.finish("define i32 @main(i32 %argc, ptr %argv)")
+    } else {
+        b.finish("define i32 @main()")
+    }
+}
+
+/// Options controlling single-program AOT LLVM IR emission.
+@derive(Copy)
+pub struct AotEmitOptions {
+    pub l2_mode: bool
+    pub gc_stress: bool
+}
+
+/// Emits complete reachability-gated LLVM IR for a single `MirProgram` (`F03, R01, T1, R04, R05`).
+pub fn emit_aot_program_ll(
+    source: vein.ir.MirProgram,
+    opts: AotEmitOptions,
+) -> Result<str, EmitError> {
+    let prog = vein.ir.compact_registers(vein.ir.inline_short_calls(source.clone()))
+    let l2_mode = opts.l2_mode
+    let gc_stress = opts.gc_stress
+    let f = default_features(l2_mode, gc_stress)
+    scan_program_features(prog, mut f)
+    let spec = vein.ir.analyze_program_spec(prog)
+    let (ic_total, ic_sites) = compute_program_ic_sites(prog, spec)
+    let pfx = "vein_aot_"
+    let out = emit_aot_preamble(f, gc_stress, true)
+    if f.uses_realm {
+        out.push(emit_string_globals(prog, pfx))
+    }
+    out.push(emit_m2_program_tables(prog, spec, pfx, ic_total, false))
+    out.push(emit_m2_class_guard_fn(spec, pfx, true))
+    out.push(emit_aot_helpers(prog, f, pfx, false))
+    for fi in 0u64..prog.functions.len() {
+        let fn_ir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: false, inline_hot: true }) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        out.push(fn_ir)
+        out.push("\n")
+    }
+    out.push(emit_run_program_fn(prog, f, pfx, l2_mode, false, ic_total))
+    out.push("\n")
+    out.push(emit_main_wrapper(pfx, gc_stress, f.uses_argv))
+    .Ok(out)
+}
+
+/// Emits one isolated-Realm batch LLVM IR module executing each `progs[i]` twice in fresh Realms:
+/// first under normal GC (`vein_rt_init_default`) and then under `GC_STRESS_MOVE_ALL` (`move_all=1`),
+/// printing two canonical L2 JSON lines per case (`normal`, `stress`).
+pub fn emit_aot_batch_dual_ll(
+    progs: Vec<vein.ir.MirProgram>,
+) -> Result<str, EmitError> {
+    let f = default_features(true, true)
+    for p in progs {
+        scan_program_features(p, mut f)
+    }
+    let out = emit_aot_preamble(f, true, true, true)
+    let case_uses_argv: Vec<bool> = []
+    for ci in 0u64..progs.len() {
+        let p = vein.ir.compact_registers(vein.ir.inline_short_calls(progs[ci].clone()))
+        let pfx = "vein_c${ci}_"
+        let cf = default_features(true, true)
+        scan_program_features(p, mut cf)
+        case_uses_argv.push(cf.uses_argv)
+        let spec = vein.ir.analyze_program_spec(p)
+        let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
+        out.push(emit_string_globals(p, pfx))
+        out.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
+        out.push(emit_m2_class_guard_fn(spec, pfx, false))
+        out.push(emit_aot_helpers(p, cf, pfx, false))
+        for fi in 0u64..p.functions.len() {
+            let is_user_fn = fi >= p.prelude_fn_end
+            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts { external_linkage: false, inline_hot: is_user_fn }) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            out.push(fn_ir)
+            out.push("\n")
+        }
+        out.push(emit_run_program_fn(p, cf, pfx, true, false, ic_total))
+        out.push("\n")
+    }
+
+    let bm = IrFnBuilder.new("main", 0)
+    bm.push_line("entry:")
+    bm.push_line("  %ctx = alloca %VmCtx, align 8")
+    for ci in 0u64..progs.len() {
+        let call_args = if case_uses_argv[ci] { "ptr %ctx, i32 0, ptr null" } else { "ptr %ctx" }
+        bm.emit_rt_call(.Some("%ok_n_$ci"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
+        bm.push_line("  %rc_n_$ci = call i32 @vein_c${ci}_run_program($call_args)")
+        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+        bm.emit_rt_call(.Some("%ok_s_$ci"), "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)", .None)
+        bm.push_line("  %rc_s_$ci = call i32 @vein_c${ci}_run_program($call_args)")
+        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+    }
+    bm.push_line("  ret i32 0")
+    out.push(bm.finish("define i32 @main()"))
+    .Ok(out)
+}
+
+/// Emits one isolated-Realm batch LLVM IR module executing `progs[0..N]` sequentially,
+/// creating a fresh `VmCtx` and heap cage per case and printing one canonical L2 JSON line per case.
+pub fn emit_aot_batch_ll(
+    progs: Vec<vein.ir.MirProgram>,
+    gc_stress: bool,
+) -> Result<str, EmitError> {
+    let f = default_features(true, gc_stress)
+    for p in progs {
+        scan_program_features(p, mut f)
+    }
+    let out = emit_aot_preamble(f, gc_stress, true)
+    let case_uses_argv: Vec<bool> = []
+    for ci in 0u64..progs.len() {
+        let p = vein.ir.compact_registers(vein.ir.inline_short_calls(progs[ci].clone()))
+        let pfx = "vein_c${ci}_"
+        let cf = default_features(true, gc_stress)
+        scan_program_features(p, mut cf)
+        case_uses_argv.push(cf.uses_argv)
+        let spec = vein.ir.analyze_program_spec(p)
+        let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
+        out.push(emit_string_globals(p, pfx))
+        out.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
+        out.push(emit_m2_class_guard_fn(spec, pfx, false))
+        out.push(emit_aot_helpers(p, cf, pfx, false))
+        for fi in 0u64..p.functions.len() {
+            let is_user_fn = fi >= p.prelude_fn_end
+            let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts { external_linkage: false, inline_hot: is_user_fn }) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
+            }
+            out.push(fn_ir)
+            out.push("\n")
+        }
+        out.push(emit_run_program_fn(p, cf, pfx, true, false, ic_total))
+        out.push("\n")
+    }
+
+    let bm = IrFnBuilder.new("main", 0)
+    bm.push_line("entry:")
+    bm.push_line("  %ctx = alloca %VmCtx, align 8")
+    for ci in 0u64..progs.len() {
+        let call_args = if case_uses_argv[ci] { "ptr %ctx, i32 0, ptr null" } else { "ptr %ctx" }
+        if gc_stress {
+            bm.emit_rt_call(.Some("%ok_$ci"), "call i32 @vein_rt_init_stress(ptr %ctx, i64 65536, i64 65536, i32 262144, i32 1)", .None)
+        } else {
+            bm.emit_rt_call(.Some("%ok_$ci"), "call i32 @vein_rt_init_default(ptr %ctx)", .None)
+        }
+        bm.push_line("  %rc_$ci = call i32 @vein_c${ci}_run_program($call_args)")
+        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+    }
+    bm.push_line("  ret i32 0")
+    out.push(bm.finish("define i32 @main()"))
+    .Ok(out)
+}
+
+priv fn bytes_to_hex(bytes: [u8]) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out: str = ""
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push(std.text.from_utf8_lossy([hex_chars.byte(hi), hex_chars.byte(lo)]))
+    }
+    out
+}
+
+priv fn blake3_hex_of_strs(parts: Vec<str>) -> str {
+    let h = std.hash.Blake3.new()
+    for p in parts {
+        let pb: [u8] = p
+        h.update(pb)
+        h.update([0u8])
+    }
+    let dig = h.finish()
+    bytes_to_hex(dig)
+}
+
+priv fn blake3_hex_of_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read file for BLAKE3 hash: $path")
+    }
+    let dig = std.hash.blake3(data)
+    .Ok(bytes_to_hex(dig))
+}
+
+priv fn query_clang_fingerprint() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "clang",
+        args: ["-v"],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return "clang-unknown"
+    }
+    let combined = "${res.stderr}\n${res.stdout}"
+    let trimmed = combined.trim()
+    if trimmed.len() > 0 { trimmed } else { "clang-unknown" }
+}
+
+priv fn collect_files_sorted_in_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let names: Vec<str> = []
+    for ent in entries {
+        names.push(ent.name.clone())
+    }
+    names.sort()
+    for nm in names {
+        let full = std.path.join(dir, nm)
+        if nm.ends_with(".blood") {
+            out.push(full)
+        } else {
+            collect_files_sorted_in_dir(full, mut out)
+        }
+    }
+}
+
+/// Computes a deterministic BLAKE3 hex digest over all runtime sources required by `tier`
+/// (`Core`: `abi+rt`; `Regex`: `abi+rt+regex_rt`; `Io`: `abi+rt+regex_rt+io_rt`).
+pub fn rt_sources_blake3_hex_for_tier(workspace_dir: str, tier: RtTier) -> Result<str, str> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_files_sorted_in_dir(std.path.join(workspace_dir, "abi"), mut files)
+    collect_files_sorted_in_dir(std.path.join(workspace_dir, "rt"), mut files)
+    if tier == .Regex || tier == .Io {
+        collect_files_sorted_in_dir(std.path.join(workspace_dir, "regex_rt"), mut files)
+    }
+    if tier == .Io {
+        collect_files_sorted_in_dir(std.path.join(workspace_dir, "io_rt"), mut files)
+    }
+    files.sort()
+    let h = std.hash.Blake3.new()
+    for fpath in files {
+        let fb: [u8] = fpath
+        h.update(fb)
+        h.update([0u8])
+        let data = try {
+            std.sys.Fs.read(fpath)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read runtime source for BLAKE3 hash: $fpath")
+        }
+        h.update(data)
+        h.update([0u8])
+    }
+    let dig = h.finish()
+    .Ok(bytes_to_hex(dig))
+}
+
+/// Computes a deterministic BLAKE3 hex digest over all `.blood` and `package.blood` files under `abi/` and `rt/`.
+pub fn rt_sources_blake3_hex(workspace_dir: str) -> Result<str, str> needs { std.sys.Fs } {
+    rt_sources_blake3_hex_for_tier(workspace_dir, .Core)
+}
+
+priv fn emit_unit_helper_decls(f: AotFeatures, pfx: str) -> str {
+    let out: str = ""
+    if f.uses_ctrl {
+        out.push("declare void @${pfx}ctrl_ensure_cap(ptr, ptr, ptr, i32)\n")
+    }
+    if f.uses_realm {
+        out.push("declare i64 @${pfx}take_exc(ptr)\n")
+        out.push("declare void @${pfx}write_stderr_str(ptr, i64)\n")
+    }
+    if f.uses_log || f.uses_l2_obs {
+        out.push("declare void @${pfx}write_str(ptr, i64)\n")
+    }
+    if f.uses_calls {
+        out.push("declare %Comp @${pfx}call_arr(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_prop_get {
+        out.push("declare %Comp @${pfx}get_prop_raw(ptr, i32, i32, i32)\n")
+        out.push("declare %Comp @${pfx}get_prop(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_to_prim {
+        out.push("declare %Comp @${pfx}to_primitive(ptr, i32, i32)\n")
+    }
+    if f.uses_binop {
+        out.push("declare %Comp @${pfx}binop(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_unaryop {
+        out.push("declare %Comp @${pfx}unaryop(ptr, i32, i32)\n")
+    }
+    if f.uses_prop_set {
+        out.push("declare %Comp @${pfx}set_prop(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_prop_set_recv {
+        out.push("declare %Comp @${pfx}set_prop_recv(ptr, i32, i32, i32, i32)\n")
+    }
+    if f.uses_cjs {
+        out.push("declare %Comp @${pfx}cjs_require(ptr, i32)\n")
+    }
+    if f.uses_promises {
+        out.push("declare %Comp @${pfx}promise_resolve(ptr, i32, i32)\n")
+        out.push("declare %Comp @${pfx}drain_microtasks(ptr)\n")
+    }
+    if f.uses_iter_close {
+        out.push("declare %Comp @${pfx}iter_close(ptr, i32, i32)\n")
+    }
+    if f.uses_json_parse {
+        out.push("declare %Comp @${pfx}json_parse(ptr, i32, i32, i32)\n")
+    }
+    if f.uses_json_stringify {
+        out.push("declare %Comp @${pfx}json_stringify(ptr, i32, i32, i32, i32, i32)\n")
+    }
+    out.push("\n")
+    out
+}
+
+priv fn partition_fn_units(prog: vein.ir.MirProgram) -> Vec<Vec<u64>> {
+    let units: Vec<Vec<u64>> = []
+    let n_fns = prog.functions.len()
+    if n_fns == 0 {
+        return units
+    }
+    let start: u64 = 0
+    if prog.prelude_fn_end > 0 && prog.prelude_fn_end <= n_fns {
+        let pu: Vec<u64> = []
+        for fi in 0u64..prog.prelude_fn_end {
+            pu.push(fi)
+        }
+        units.push(move pu)
+        start = prog.prelude_fn_end
+    }
+    let mod_ends: Vec<u64> = []
+    for m in prog.modules {
+        let end_idx = m.init_fn.raw.to_u64()
+        if end_idx < start { continue }
+        let prev = if mod_ends.len() > 0 { mod_ends[mod_ends.len() - 1] } else { start }
+        if end_idx >= prev && end_idx < n_fns {
+            mod_ends.push(end_idx)
+        }
+    }
+    for end_idx in mod_ends {
+        if start <= end_idx {
+            let u: Vec<u64> = []
+            for fi in start..=end_idx {
+                u.push(fi)
+            }
+            units.push(move u)
+            start = end_idx + 1
+        }
+    }
+    if start < n_fns {
+        if units.len() > 0 && !(prog.prelude_fn_end > 0 && units.len() == 1) {
+            let last_u = units.len() - 1
+            for fi in start..n_fns {
+                units[last_u].push(fi)
+            }
+        } else {
+            let tail: Vec<u64> = []
+            for fi in start..n_fns {
+                tail.push(fi)
+            }
+            units.push(move tail)
+        }
+    }
+    units
+}
+
+priv fn compile_ll_to_obj(ll_path: str, obj_path: str, opt_flag: str) -> Result<(), str> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "clang",
+        args: [opt_flag.clone(), "-c", "-Wno-override-module", ll_path.clone(), "-o", obj_path.clone()],
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn clang -c")
+    }
+    match res.status {
+        .Code { code } if code == 0 => .Ok(()),
+        _ => .Err("clang -c failed: ${res.stderr}"),
+    }
+}
+
+priv struct UnitCache {
+    priv obj_dir: str
+    priv tmp_dir: str
+    priv key_prefix: Vec<str>
+}
+
+priv fn compile_unit_cached(
+    units: UnitCache,
+    source: str,
+    ext: str,
+    opt_flag: str,
+) -> Result<(str, str, bool), str> needs { std.sys.Fs, std.sys.Process } {
+    let key_parts = units.key_prefix.clone()
+    key_parts.push(opt_flag.clone())
+    key_parts.push(source.clone())
+    let key = blake3_hex_of_strs(key_parts)
+    let obj_path = std.path.join(units.obj_dir, "$key.o")
+    let obj_exists = try { std.sys.Fs.exists(obj_path)? } catch { std.sys.IoError { .. } => false }
+    if obj_exists {
+        return .Ok((key, obj_path, true))
+    }
+    let src_tmp = std.path.join(units.tmp_dir, "$key.$ext")
+    let obj_tmp = std.path.join(units.tmp_dir, "$key.o.tmp")
+    try {
+        std.sys.write_text(src_tmp, source)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write temporary unit .$ext")
+    }
+    if compile_ll_to_obj(src_tmp, obj_tmp, opt_flag) is .Err(e) {
+        return .Err(e)
+    }
+    let obj_bytes = try {
+        std.sys.Fs.read(obj_tmp)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read compiled object file")
+    }
+    try {
+        std.sys.Fs.write(obj_path, obj_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write cached object file")
+    }
+    .Ok((key, obj_path, false))
+}
+
+priv fn emit_glue_fn_decls(
+    prog: vein.ir.MirProgram,
+    spec: vein.ir.ProgramSpec,
+    pfx: str,
+    ic_total: u32,
+) -> str {
+    let out: str = ""
+    for fi in 0u64..prog.functions.len() {
+        out.push("declare %Comp @${pfx}fn_$fi(ptr, i32, i32, i32)\n")
+        if spec.fn_specs[fi].has_fast_entry {
+            out.push("declare %Comp @${pfx}fast_$fi(ptr, i64")
+            for _ in 0u32..prog.functions[fi].param_count { out.push(", i64") }
+            out.push(", i64)\n")
+        }
+    }
+    out.push("\n")
+    out.push(emit_m2_program_tables(prog, spec, pfx, ic_total, true))
+    out
+}
+
+priv fn emit_fn_unit_lls(
+    prog: vein.ir.MirProgram,
+    f: AotFeatures,
+    spec: vein.ir.ProgramSpec,
+    ic_sites: std.Map<u64, u32>,
+    ic_total: u32,
+    pfx: str,
+    gc_stress: bool,
+) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    let fn_units = partition_fn_units(prog)
+    let has_prelude_unit = prog.prelude_fn_end > 0 && prog.prelude_fn_end <= prog.functions.len()
+    for ui in 0u64..fn_units.len() {
+        let is_prelude_u = has_prelude_unit && ui == 0
+        let u_ll = emit_aot_preamble(f, gc_stress, false, false, !is_prelude_u)
+        u_ll.push(emit_unit_helper_decls(f, pfx))
+        if prog.embed is .Some(ep) {
+            u_ll.push(emit_embed_thunk_decls(ep))
+        }
+        u_ll.push(emit_m2_unit_decls(prog, spec, f, pfx, ic_total, fn_units[ui]))
+        u_ll.push(emit_m2_class_guard_fn(spec, pfx, true))
+        for fi in fn_units[ui] {
+            match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: true, inline_hot: !is_prelude_u }) {
+                .Ok(fir) => {
+                    u_ll.push(fir)
+                    u_ll.push("\n")
+                }
+                .Err(e) => return .Err("LLVM IR emission error in fn $fi: $e"),
+            }
+        }
+        out.push(move u_ll)
+    }
+    .Ok(out)
+}
+
+/// Builds a native PIE executable from `prog` using a two-level BLAKE3 cache:
+/// L1 per-module object cache (`<cache_dir>/obj/<hex>.o`) and L2 linked binary cache (`<cache_dir>/bin/<hex>`).
+pub fn build_aot_cached(
+    source: vein.ir.MirProgram,
+    cfg: AotBuildConfig,
+) -> Result<AotBuildReport, str> needs { std.sys.Fs, std.sys.Process } {
+    let obj_dir = std.path.join(cfg.cache_dir, "obj")
+    let bin_dir = std.path.join(cfg.cache_dir, "bin")
+    let tmp_dir = std.path.join(cfg.cache_dir, "tmp")
+    try {
+        std.sys.Fs.make_dir_all(obj_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create cache directories under ${cfg.cache_dir}")
+    }
+
+    let clang_fp = query_clang_fingerprint()
+    let target_fp = if std.os.target() is .MacOs { "macos-arm64" } else { "linux" }
+    let cache_ver = "vein-m4-aot-v27"
+    let abi_fp = blake3_hex_of_strs([vein.abi.c_types_header()])
+    let compile_flags_fp = "opt=-O3|l2=${cfg.l2_mode}|stress=${cfg.gc_stress}|strip=${cfg.strip_pie}"
+    let rt_hash = match blake3_hex_of_file(cfg.rt_staticlib_path) {
+        .Ok(h) => h,
+        .Err(e) => return .Err(e),
+    }
+
+    let prog = vein.ir.compact_registers(vein.ir.inline_short_calls(source.clone()))
+    let f = default_features(cfg.l2_mode, cfg.gc_stress)
+    scan_program_features(prog, mut f)
+    let spec = vein.ir.analyze_program_spec(prog)
+    let (ic_total, ic_sites) = compute_program_ic_sites(prog, spec)
+    let pfx = "vein_aot_"
+
+    let full_ll = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: cfg.l2_mode, gc_stress: cfg.gc_stress }) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("LLVM IR emission error: $e"),
+    }
+
+    let unit_lls: Vec<str> = []
+
+    let glue_ll = emit_aot_preamble(f, cfg.gc_stress, true)
+    if f.uses_realm {
+        glue_ll.push(emit_string_globals(prog, pfx))
+    }
+    glue_ll.push(emit_glue_fn_decls(prog, spec, pfx, ic_total))
+    glue_ll.push(emit_aot_helpers(prog, f, pfx, true))
+    glue_ll.push(emit_run_program_fn(prog, f, pfx, cfg.l2_mode, true, ic_total))
+    glue_ll.push("\n")
+    glue_ll.push(emit_main_wrapper(pfx, cfg.gc_stress, f.uses_argv))
+    unit_lls.push(move glue_ll)
+
+    let has_prelude_unit = prog.prelude_fn_end > 0 && prog.prelude_fn_end <= prog.functions.len()
+    match emit_fn_unit_lls(prog, f, spec, ic_sites, ic_total, pfx, cfg.gc_stress) {
+        .Ok(lls) => for ll in move lls { unit_lls.push(move ll) },
+        .Err(e) => return .Err(e),
+    }
+
+    let obj_paths: Vec<str> = []
+    let obj_keys: Vec<str> = []
+    let obj_hits: u32 = 0
+    let obj_misses: u32 = 0
+
+    let units = UnitCache {
+        obj_dir,
+        tmp_dir,
+        key_prefix: [cache_ver.clone(), target_fp.clone(), clang_fp.clone(), abi_fp.clone(), compile_flags_fp.clone()],
+    }
+    for ui in 0u64..unit_lls.len() {
+        let opt_flag = if ui == 0 || (ui == 1 && has_prelude_unit) { "-Oz" } else { "-O3" }
+        let (key, obj_path, hit) = match compile_unit_cached(units, unit_lls[ui], "ll", opt_flag) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        obj_keys.push(key)
+        obj_paths.push(obj_path)
+        if hit { obj_hits += 1 } else { obj_misses += 1 }
+    }
+
+    let link_parts: Vec<str> = [
+        cache_ver.clone(),
+        target_fp.clone(),
+        clang_fp.clone(),
+        abi_fp.clone(),
+        compile_flags_fp.clone(),
+        rt_hash,
+    ]
+    for ok in obj_keys {
+        link_parts.push(ok.clone())
+    }
+    let bin_key = blake3_hex_of_strs(link_parts)
+    let cached_bin = std.path.join(bin_dir, bin_key)
+
+    let link_hit = try { std.sys.Fs.exists(cached_bin)? } catch { std.sys.IoError { .. } => false }
+    let binary_bytes: u64 = if link_hit {
+        let data = try {
+            std.sys.Fs.read(cached_bin)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read cached binary")
+        }
+        try {
+            std.sys.Fs.write(cfg.out_path, data)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to copy cached binary to ${cfg.out_path}")
+        }
+        let chmod_cmd = std.sys.Command {
+            program: "chmod",
+            args: ["+x", cfg.out_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let chmod_res = try {
+            std.sys.Process.run_status(chmod_cmd)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to chmod +x cached binary ${cfg.out_path}")
+        }
+        let _ = chmod_res
+        data.len()
+    } else {
+        let sz = match link_native_pie(obj_paths, cfg.rt_staticlib_path, "", cfg.out_path, cfg.strip_pie) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        let data = try {
+            std.sys.Fs.read(cfg.out_path)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to read linked binary for cache store")
+        }
+        try {
+            std.sys.Fs.write(cached_bin, data)?
+        } catch {
+            std.sys.IoError { .. } => return .Err("failed to store cached binary")
+        }
+        sz
+    }
+
+    .Ok(AotBuildReport {
+        obj_hits,
+        obj_misses,
+        link_hit,
+        binary_bytes,
+        ll_text: full_ll,
+    })
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let out: str = "\""
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 34u8 {
+            out.push("\\\"")
+        } else if c == 92u8 {
+            out.push("\\\\")
+        } else if c == 10u8 {
+            out.push("\\n")
+        } else if c == 13u8 {
+            out.push("\\r")
+        } else if c == 9u8 {
+            out.push("\\t")
+        } else if c < 32u8 {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(std.text.from_utf8_lossy([hex.byte((c >> 4).to_u64()), hex.byte((c & 15u8).to_u64())]))
+        } else {
+            out.push(std.text.from_utf8_lossy([c]))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Formats a linked module graph as canonical JSON for `vein repro` layer 1 (`source_graph.json`),
+/// embedding each module's source content alongside its path, kind, and dependency edges.
+pub fn format_source_graph_json(linked: vein.fe.LinkedProgram) -> str needs { std.sys.Fs } {
+    let out: str = "{\n  \"entry_mod_id\": ${linked.entry_mod_id},\n  \"modules\": [\n"
+    for i in 0u64..linked.modules.len() {
+        let m = linked.modules[i]
+        let kind_s = if m.kind == .Cjs { "cjs" } else { "esm" }
+        let src_text = try {
+            let bs = std.sys.Fs.read(m.path)?
+            std.text.from_utf8_lossy(bs)
+        } catch {
+            std.sys.IoError { .. } => "<unreadable>"
+        }
+        out.push("    {\"id\": ${m.mod_id}, \"path\": ${json_escape_str(m.path)}, \"kind\": \"$kind_s\", \"esm_deps\": [")
+        for di in 0u64..m.esm_deps.len() {
+            if di > 0 { out.push(", ") }
+            out.push("${m.esm_deps[di]}")
+        }
+        out.push("], \"source\": ${json_escape_str(src_text)}}")
+        if i + 1 < linked.modules.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push("  ]\n}\n")
+    out
+}
+
+priv fn repro_node_runner_script() -> str {
+    r#"import { pathToFileURL } from "node:url";
+
+const origLog = console.log;
+const capturedLogs = [];
+let statusOk = true;
+let thrown = undefined;
+
+function errKindOf(v) {
+  if (v instanceof TypeError) return "TypeError";
+  if (v instanceof RangeError) return "RangeError";
+  if (v instanceof SyntaxError) return "SyntaxError";
+  if (v instanceof ReferenceError) return "ReferenceError";
+  if (v instanceof Error) return "Error";
+  return "UserThrow";
+}
+
+function formatVal(root, seen) {
+  if (typeof root === "number") {
+    let repr;
+    if (Object.is(root, -0)) repr = "-0";
+    else if (Number.isNaN(root)) repr = "NaN";
+    else if (root === Infinity) repr = "+Infinity";
+    else if (root === -Infinity) repr = "-Infinity";
+    else repr = String(root);
+    return `{"t":"num","v":${JSON.stringify(repr)}}`;
+  }
+  if (typeof root === "boolean") return root ? '{"t":"bool","v":true}' : '{"t":"bool","v":false}';
+  if (root === null) return '{"t":"null"}';
+  if (root === undefined) return '{"t":"undef"}';
+  if (typeof root === "string") return `{"t":"str","v":${JSON.stringify(root)}}`;
+  if (typeof root === "symbol") return '{"t":"sym","id":0}';
+  if (typeof root === "function") {
+    if (seen.has(root)) return `{"t":"ref","id":${seen.get(root)}}`;
+    const id = seen.size;
+    seen.set(root, id);
+    return `{"t":"fn","id":${id}}`;
+  }
+  if (typeof root === "object") {
+    if (seen.has(root)) return `{"t":"ref","id":${seen.get(root)}}`;
+    const id = seen.size;
+    seen.set(root, id);
+    if (root instanceof Error) {
+      return `{"t":"err","id":${id},"kind":${JSON.stringify(errKindOf(root))},"msg":${JSON.stringify(String(root.message ?? ""))}}`;
+    }
+    if (Array.isArray(root)) {
+      const parts = [];
+      for (let i = 0; i < root.length; i++) {
+        parts.push(Object.prototype.hasOwnProperty.call(root, i) ? formatVal(root[i], seen) : '{"t":"hole"}');
+      }
+      return `{"t":"arr","id":${id},"elems":[${parts.join(",")}]}`;
+    }
+    const props = [];
+    for (const k of Object.keys(root)) {
+      const desc = Object.getOwnPropertyDescriptor(root, k);
+      if (desc && "value" in desc) props.push(`[${JSON.stringify(k)},${formatVal(desc.value, seen)}]`);
+    }
+    return `{"t":"obj","id":${id},"props":[${props.join(",")}]}`;
+  }
+  return '{"t":"undef"}';
+}
+
+process.on("uncaughtException", (e) => {
+  if (statusOk) { statusOk = false; thrown = e; }
+});
+process.on("unhandledRejection", (e) => {
+  if (statusOk) { statusOk = false; thrown = e; }
+});
+console.log = (...args) => {
+  if (!statusOk) return;
+  for (const a of args) capturedLogs.push(a);
+};
+try {
+  await import(pathToFileURL(process.argv[2]).href);
+  for (let t = 0; t < 16; t++) await Promise.resolve();
+} catch (e) {
+  if (statusOk) { statusOk = false; thrown = e; }
+} finally {
+  console.log = origLog;
+}
+const seen = new Map();
+let out = "{";
+if (statusOk) out += '"status":"ok","value":{"t":"undef"}';
+else out += `"status":"throw","error":{"kind":${JSON.stringify(errKindOf(thrown))},"value":${formatVal(thrown, seen)}}`;
+out += ',"logs":[' + capturedLogs.map((a) => formatVal(a, seen)).join(",") + "]}";
+process.stdout.write(out + "\n");
+"#
+}
+
+/// Writes a 4-layer deterministic reproducer bundle (`source_graph.json`, `program.mir.txt`,
+/// `program.ll`, `observations.json`) into `out_dir` for `entry_path`, capturing all 4 engines
+/// (`node`, `mir_vm`, `aot_normal`, `aot_stress`).
+pub fn write_repro_bundle(
+    entry_path: str,
+    out_dir: str,
+    rt_staticlib_path: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create repro directory $out_dir")
+    }
+    let linked = match vein.fe.check_entry_file(entry_path) {
+        .Ok(lp) => lp,
+        .Err(diag) => return .Err(vein.fe.format_diag(diag)),
+    }
+    let graph_json = format_source_graph_json(linked)
+    let prog = match vein.ir.lower_linked_program(move linked) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let mir_txt = vein.ir.format_mir_program(prog)
+    let ll_normal = match emit_aot_program_ll(prog, AotEmitOptions { l2_mode: true, gc_stress: false }) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("emit_aot_program_ll failed: $e"),
+    }
+
+    let vm = vein.ir.MirVm.new(prog)
+    let vm_out = vein.ir.run_mir_program(mut vm, prog)
+    let vm_obs = vein.ir.format_l2_observation(vm, vm_out)
+
+    let ll_dual = match emit_aot_batch_dual_ll([move prog]) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("emit_aot_batch_dual_ll failed: $e"),
+    }
+
+    let ll_d_path = std.path.join(out_dir, "repro_dual.ll")
+    let bin_d_path = std.path.join(out_dir, "repro_dual")
+    let node_runner_path = std.path.join(out_dir, "repro_node_runner.mjs")
+    try {
+        std.sys.write_text(std.path.join(out_dir, "source_graph.json"), graph_json)?
+        std.sys.write_text(std.path.join(out_dir, "program.mir.txt"), mir_txt)?
+        std.sys.write_text(std.path.join(out_dir, "program.ll"), ll_normal)?
+        std.sys.write_text(ll_d_path, ll_dual)?
+        std.sys.write_text(node_runner_path, repro_node_runner_script())?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write repro artifacts")
+    }
+
+    let node_obs = {
+        let ncmd = std.sys.Command {
+            program: "node",
+            args: [node_runner_path.clone(), entry_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        try {
+            let nres = std.sys.Process.run_status(ncmd)?
+            let t = nres.stdout.trim()
+            if t.len() > 0 { t } else { "NODE_ERROR: ${nres.stderr.trim()}" }
+        } catch {
+            std.sys.IoError { .. } => "NODE_UNAVAILABLE"
+        }
+    }
+
+    let (aot_n_obs, aot_s_obs) = match link_native_pie([ll_d_path], rt_staticlib_path, "", bin_d_path, false) {
+        .Ok(_) => match run_native_binary(bin_d_path, []) {
+            .Ok(r) => {
+                let ls: Vec<str> = []
+                for ln in r.stdout.lines() {
+                    let t = ln.trim()
+                    if t.len() > 0 { ls.push(t) }
+                }
+                let n_o = if ls.len() > 0 { ls[0].clone() } else { "EMPTY" }
+                let s_o = if ls.len() > 1 { ls[1].clone() } else { "EMPTY" }
+                (n_o, s_o)
+            }
+            .Err(e) => ("ERROR: $e", "ERROR: $e"),
+        },
+        .Err(e) => ("LINK_ERROR: $e", "LINK_ERROR: $e"),
+    }
+
+    let obs_json = "{\n  \"node\": ${json_escape_str(node_obs)},\n  \"mir_vm\": ${json_escape_str(vm_obs)},\n  \"aot_normal\": ${json_escape_str(aot_n_obs)},\n  \"aot_stress\": ${json_escape_str(aot_s_obs)}\n}\n"
+    try {
+        std.sys.write_text(std.path.join(out_dir, "observations.json"), obs_json)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to write observations.json")
+    }
+    .Ok(obs_json)
+}

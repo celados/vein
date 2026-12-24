@@ -1,0 +1,1227 @@
+namespace vein.verify
+
+priv struct M3DiffCase {
+    pub name: str
+    pub source: str
+    pub ignore_node_err_msg: bool
+}
+
+priv fn m3_node_runner_script() -> str {
+    r#"import { pathToFileURL } from "node:url";
+
+const origLog = console.log;
+let capturedLogs = [];
+
+function errKindOf(v) {
+  if (v instanceof TypeError) return "TypeError";
+  if (v instanceof RangeError) return "RangeError";
+  if (v instanceof SyntaxError) return "SyntaxError";
+  if (v instanceof ReferenceError) return "ReferenceError";
+  if (v instanceof Error) return "Error";
+  return "UserThrow";
+}
+
+function formatVal(root, seen) {
+  if (typeof root === "number") {
+    let repr;
+    if (Object.is(root, -0)) repr = "-0";
+    else if (Number.isNaN(root)) repr = "NaN";
+    else if (root === Infinity) repr = "+Infinity";
+    else if (root === -Infinity) repr = "-Infinity";
+    else repr = String(root);
+    return `{"t":"num","v":${JSON.stringify(repr)}}`;
+  }
+  if (typeof root === "boolean") {
+    return root ? '{"t":"bool","v":true}' : '{"t":"bool","v":false}';
+  }
+  if (root === null) return '{"t":"null"}';
+  if (root === undefined) return '{"t":"undef"}';
+  if (typeof root === "string") return `{"t":"str","v":${JSON.stringify(root)}}`;
+  if (typeof root === "symbol") return '{"t":"sym","id":0}';
+  if (typeof root === "function") {
+    if (seen.has(root)) return `{"t":"ref","id":${seen.get(root)}}`;
+    const id = seen.size;
+    seen.set(root, id);
+    return `{"t":"fn","id":${id}}`;
+  }
+  if (typeof root === "object") {
+    if (seen.has(root)) return `{"t":"ref","id":${seen.get(root)}}`;
+    const id = seen.size;
+    seen.set(root, id);
+    if (root instanceof Error) {
+      const k = errKindOf(root);
+      const m = String(root.message ?? "");
+      return `{"t":"err","id":${id},"kind":${JSON.stringify(k)},"msg":${JSON.stringify(m)}}`;
+    }
+    if (Array.isArray(root)) {
+      const parts = [];
+      for (let i = 0; i < root.length; i++) {
+        if (Object.prototype.hasOwnProperty.call(root, i)) {
+          parts.push(formatVal(root[i], seen));
+        } else {
+          parts.push('{"t":"hole"}');
+        }
+      }
+      return `{"t":"arr","id":${id},"elems":[${parts.join(",")}]}`;
+    }
+    const keys = Object.keys(root);
+    const props = [];
+    for (const k of keys) {
+      const desc = Object.getOwnPropertyDescriptor(root, k);
+      if (desc && "value" in desc) {
+        props.push(`[${JSON.stringify(k)},${formatVal(desc.value, seen)}]`);
+      }
+    }
+    return `{"t":"obj","id":${id},"props":[${props.join(",")}]}`;
+  }
+  return '{"t":"undef"}';
+}
+
+async function runOne(entryPath, waitMs) {
+  capturedLogs = [];
+  let statusOk = true;
+  let thrown = undefined;
+  const onUncaught = (e) => {
+    if (statusOk) {
+      statusOk = false;
+      thrown = e;
+    }
+  };
+  process.on("uncaughtException", onUncaught);
+  process.on("unhandledRejection", onUncaught);
+  console.log = (...args) => {
+    if (!statusOk) return;
+    for (const a of args) capturedLogs.push(a);
+  };
+  try {
+    await import(pathToFileURL(entryPath).href);
+    if (waitMs > 0) {
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+    for (let t = 0; t < 16; t++) {
+      await Promise.resolve();
+    }
+  } catch (e) {
+    if (statusOk) {
+      statusOk = false;
+      thrown = e;
+    }
+  } finally {
+    process.removeListener("uncaughtException", onUncaught);
+    process.removeListener("unhandledRejection", onUncaught);
+    console.log = origLog;
+  }
+  const seen = new Map();
+  let out = "{";
+  if (statusOk) {
+    out += '"status":"ok","value":{"t":"undef"}';
+  } else {
+    const k = errKindOf(thrown);
+    out += `"status":"throw","error":{"kind":${JSON.stringify(k)},"value":${formatVal(thrown, seen)}}`;
+  }
+  out += ',"logs":[';
+  for (let i = 0; i < capturedLogs.length; i++) {
+    if (i > 0) out += ",";
+    out += formatVal(capturedLogs[i], seen);
+  }
+  out += "]}";
+  return out;
+}
+
+const waitMs = Number(process.argv[2] || "0");
+const entries = process.argv.slice(3);
+for (const ep of entries) {
+  const line = await runOne(ep, waitMs);
+  process.stdout.write(line + "\n");
+}
+"#
+}
+
+priv fn run_m3_node_batch(
+    runner_path: str,
+    wait_ms: u32,
+    entry_paths: Vec<str>,
+) -> Result<Vec<str>, str> needs { std.sys.Process } {
+    let args: Vec<str> = [runner_path.clone(), "$wait_ms"]
+    for ep in entry_paths {
+        args.push(ep.clone())
+    }
+    let cmd = std.sys.Command {
+        program: "node",
+        args,
+        cwd: "",
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let res = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to spawn node for m3 diff")
+    }
+    match res.status {
+        .Code { code } if code == 0 => {
+            let out: Vec<str> = []
+            for ln in res.stdout.lines() {
+                let t = ln.trim()
+                if t.len() > 0 { out.push(t) }
+            }
+            .Ok(out)
+        }
+        _ => .Err("node m3 diff failed: ${res.stderr}")
+    }
+}
+
+priv fn run_m3_four_way_batch(
+    batch_name: str,
+    cases: Vec<M3DiffCase>,
+    work_dir: str,
+    rt_lib: str,
+    runner_path: str,
+    node_wait_ms: u32,
+) -> Result<u64, str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll,
+    std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks
+} {
+    let batch_dir = std.path.join(work_dir, batch_name)
+    try { std.sys.Fs.make_dir_all(batch_dir)? } catch { std.sys.IoError { .. } => return .Err("mkdir failed") }
+    let entry_paths: Vec<str> = []
+    let progs: Vec<vein.ir.MirProgram> = []
+    let vm_obs_list: Vec<str> = []
+
+    for ci in 0u64..cases.len() {
+        let c = cases[ci]
+        let ep = std.path.join(batch_dir, "c_${ci}.mjs")
+        try { std.sys.write_text(ep, c.source)? } catch { std.sys.IoError { .. } => return .Err("write failed") }
+        entry_paths.push(ep.clone())
+        let linked = match vein.fe.check_entry_file(ep) {
+            .Ok(lp) => lp,
+            .Err(d) => return .Err("fe error in ${c.name}: ${vein.fe.format_diag(d)}"),
+        }
+        let prog = match vein.ir.lower_linked_program(move linked) {
+            .Ok(p) => p,
+            .Err(e) => return .Err("lower error in ${c.name}: $e"),
+        }
+        let vm = vein.ir.MirVm.new(prog)
+        let vm_out = vein.ir.run_mir_program_host(mut vm, prog)
+        let vm_obs = vein.ir.format_l2_observation(vm, vm_out)
+        vm_obs_list.push(vm_obs)
+        progs.push(move prog)
+    }
+
+    let ll_dual = match vein.emit.emit_aot_batch_dual_ll(progs) {
+        .Ok(s) => s,
+        .Err(e) => return .Err("emit_aot_batch_dual_ll failed in $batch_name: $e"),
+    }
+    let ll_path = std.path.join(batch_dir, "batch_dual.ll")
+    let bin_path = std.path.join(batch_dir, "batch_dual")
+    try { std.sys.write_text(ll_path, ll_dual)? } catch { std.sys.IoError { .. } => return .Err("write ll failed") }
+    if vein.emit.link_native_pie([ll_path], rt_lib, "", bin_path, false) is .Err(e) {
+        return .Err("link dual batch $batch_name failed: $e")
+    }
+    let run_d = match vein.emit.run_native_binary(bin_path, []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err("run dual batch $batch_name failed: $e"),
+    }
+    if run_d.exit_code != 0 || run_d.signaled != 0 {
+        return .Err("dual batch $batch_name exited code=${run_d.exit_code} sig=${run_d.signaled} stderr=${run_d.stderr}")
+    }
+    let aot_n_lines: Vec<str> = []
+    let aot_s_lines: Vec<str> = []
+    let raw_idx: u64 = 0
+    for ln in run_d.stdout.lines() {
+        let t = ln.trim()
+        if t.len() > 0 {
+            if (raw_idx & 1) == 0 { aot_n_lines.push(t) } else { aot_s_lines.push(t) }
+            raw_idx += 1
+        }
+    }
+    if aot_n_lines.len() != cases.len() || aot_s_lines.len() != cases.len() {
+        return .Err("batch $batch_name line count mismatch: cases=${cases.len()} n=${aot_n_lines.len()} s=${aot_s_lines.len()}")
+    }
+    let node_lines = match run_m3_node_batch(runner_path, node_wait_ms, entry_paths) {
+        .Ok(ls) => ls,
+        .Err(e) => return .Err(e),
+    }
+    if node_lines.len() != cases.len() {
+        return .Err("node line count mismatch in $batch_name: expected=${cases.len()} got=${node_lines.len()}")
+    }
+    for ci in 0u64..cases.len() {
+        let c = cases[ci]
+        let vm_o = normalize_obs_for_node(vm_obs_list[ci], c.ignore_node_err_msg)
+        let n_o = normalize_obs_for_node(aot_n_lines[ci], c.ignore_node_err_msg)
+        let s_o = normalize_obs_for_node(aot_s_lines[ci], c.ignore_node_err_msg)
+        let nd_o = normalize_obs_for_node(node_lines[ci], c.ignore_node_err_msg)
+        if vm_o != n_o {
+            return .Err("${c.name}: VM != AOT-Normal\n  VM:  $vm_o\n  AOT: $n_o")
+        }
+        if vm_o != s_o {
+            return .Err("${c.name}: VM != AOT-Stress\n  VM:     $vm_o\n  STRESS: $s_o")
+        }
+        if vm_o != nd_o {
+            return .Err("${c.name}: Vein != Node\n  Vein: $vm_o\n  Node: $nd_o")
+        }
+    }
+    .Ok(cases.len())
+}
+
+test "m3_e2e_regexp_string_timers_four_way_diff" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m3_diff_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        std.sys.Fs.make_dir_all(rt_dir)?
+        let runner_path = std.path.join(dir, "m3_node_runner.mjs")
+        std.sys.write_text(runner_path, m3_node_runner_script())?
+
+        let regex_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Regex) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, "build Tier 1 vein_regex failed: $e"); return }
+        }
+
+        let regex_cases: Vec<M3DiffCase> = [
+            M3DiffCase {
+                name: "r06_line_terminators_dot_and_m",
+                source: r#"
+const ls = "a\nb\rc\u2028d\u2029e";
+console.log(/a.b/u.test(ls), /a.b/su.test(ls));
+console.log(/c.d/u.test(ls), /c.d/su.test(ls));
+console.log(/d.e/u.test(ls), /d.e/su.test(ls));
+console.log(ls.match(/^[a-z]$/gmu));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "r06_digit_word_space_and_iu_fold",
+                source: r#"
+console.log(/^\d+$/u.test("0123456789"), /^\d+$/u.test("\u0660"));
+console.log(/^\w+$/u.test("azAZ09_"), /^\w+$/u.test("\u4e2d"));
+console.log(/\w/iu.test("\u017f"), /\w/iu.test("\u212a"));
+console.log(/^\s+$/u.test(" \t\n\r\u00a0\ufeff\u2028\u2029"));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "backref_unmatched_and_es2025_inline_flags",
+                source: r#"
+const m1 = /(a|(b))\2c/u.exec("ac");
+const m2 = /(a|(b))\2c/u.exec("bbc");
+console.log(m1 ? [m1[0], m1[1], m1[2], m1.index] : null);
+console.log(m2 ? [m2[0], m2[1], m2[2], m2.index] : null);
+const reMod = /(?i:abc)def/u;
+console.log(reMod.test("ABCdef"), reMod.test("ABCDEF"), reMod.test("abcdef"));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "regexp_props_ctor_sticky_and_advance_astral",
+                source: r#"
+const r1 = new RegExp("a/b", "ugmi");
+console.log(r1.source, r1.flags, r1.toString(), r1.global, r1.ignoreCase, r1.multiline, r1.unicode, r1.sticky, r1.dotAll);
+const r2 = new RegExp(r1, "yu");
+r2.lastIndex = 2;
+const s = "xxa/b";
+const ex = r2.exec(s);
+console.log(ex ? [ex[0], ex.index, ex.input] : null, r2.lastIndex);
+console.log("a😀b".match(/(?:)/gu));
+console.log("a😀b".split(/(?:)/u));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "string_search_match_matchall_split",
+                source: r#"
+const s = "k1=10; k2=20; k3=30";
+console.log(s.search(/k2=\d+/u), s.search(/zzz/u));
+const mSingle = s.match(/(k\d)=(\d+)/u);
+console.log(mSingle ? [mSingle[0], mSingle[1], mSingle[2], mSingle.index] : null);
+console.log(s.match(/k\d=\d+/gu));
+const all = [];
+for (const m of s.matchAll(/(k\d)=(\d+)/gu)) {
+  all.push(`${m[1]}:${m[2]}@${m.index}`);
+}
+console.log(all);
+console.log("a,b;c:d".split(/([,;:])/u, 5));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "string_replace_replaceall_templates_and_callbacks",
+                source: r#"
+const s = "foo12 bar34 baz56";
+console.log(s.replace(/([a-z]+)(\d+)/u, "[$1:$2|$&|$$|$`|$']"));
+console.log(s.replaceAll(/([a-z]+)(\d+)/gu, (m, w, n, off, orig) => `${w.toUpperCase()}=${Number(n) * 2}@${off}/${orig.length}`));
+console.log("aa-bb-aa".replaceAll("aa", "X$&Y"));
+console.log("ab".replaceAll("", "-"));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "regexp_error_semantics",
+                source: r#"
+let e1 = "";
+try { "abc".matchAll(/a/u); } catch (e) { e1 = e instanceof TypeError ? "TypeError" : "other"; }
+let e2 = "";
+try { "abc".replaceAll(/a/u, "x"); } catch (e) { e2 = e instanceof TypeError ? "TypeError" : "other"; }
+let e3 = "";
+try { new RegExp("a", "z"); } catch (e) { e3 = e instanceof SyntaxError ? "SyntaxError" : "other"; }
+let e4 = "";
+try { new RegExp("(?<a>x)(?<a>y)", "u"); } catch (e) { e4 = e instanceof SyntaxError ? "SyntaxError" : "other"; }
+console.log(e1, e2, e3, e4);
+"#,
+                ignore_node_err_msg: true,
+            },
+            M3DiffCase {
+                name: "array_named_prop_ic_isolation",
+                source: r#"
+const re = /a/gu;
+for (let i = 0; i < 2; i++) {
+  const m = re.exec("aba");
+  console.log(m ? m.index : -1);
+}
+const mix = [[1], /a/u.exec("xxa"), [2, 3], /b/u.exec("yyb")];
+for (let i = 0; i < mix.length; i++) {
+  console.log(mix[i].index, mix[i].input, mix[i].length);
+}
+const p1 = [10];
+const p2 = [20];
+p2.tag = "custom";
+const pair = [p1, p2, p1, p2];
+for (let i = 0; i < pair.length; i++) {
+  console.log(pair[i].tag);
+}
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "m4_es2018_named_capture_groups",
+                source: r#"
+const m1 = /(?<y>\d{4})-(?<m>\d{2})-(?<d>\d{2})/u.exec("2026-04-15");
+console.log(m1[0], m1.groups.y, m1.groups.m, m1.groups.d);
+const m2 = /(?<a>x)|(?<b>y)/u.exec("y");
+console.log(m2.groups.a, m2.groups.b, Object.keys(m2.groups));
+const md = /(?<word>[a-z]+)/du.exec("123abc");
+console.log(md.indices[0], md.indices[1], md.indices.groups.word);
+console.log("2026-04-15".replace(/(?<y>\d{4})-(?<m>\d{2})-(?<d>\d{2})/u, "$<d>/$<m>/$<y>"));
+console.log("y".replace(/(?<a>x)|(?<b>y)/u, "[$<a>:$<b>]"));
+console.log("a1 b2".replaceAll(/(?<k>[a-z])(?<v>\d)/gu, (_m, _k, _v, off, _s, g) => `${g.k}=${g.v}@${off}`));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "error_subclass_prototypes_and_tostring",
+                source: r#"
+const te = new TypeError("bad");
+const re = new RangeError("oob");
+const se = new SyntaxError("syn");
+const rf = new ReferenceError("ref");
+const ge = new Error("gen");
+console.log(te instanceof TypeError, te instanceof Error, te instanceof SyntaxError);
+console.log(re instanceof RangeError, re instanceof Error, re instanceof TypeError);
+console.log(se instanceof SyntaxError, se instanceof Error, se instanceof ReferenceError);
+console.log(rf instanceof ReferenceError, rf instanceof Error, rf instanceof RangeError);
+console.log(ge instanceof Error, ge instanceof TypeError);
+console.log(String(te), te.toString(), String(ge), String(new Error("")));
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "error_tostring_without_error_ident",
+                source: r#"
+const s = JSON.stringify({ a: 1 });
+let out = "";
+try {
+  const x = null;
+  console.log(x.prop);
+} catch (e) {
+  out = String(e).startsWith("TypeError:") ? "TypeError_OK" : String(e);
+}
+console.log(s, out);
+"#,
+                ignore_node_err_msg: false,
+            },
+        ]
+
+        match run_m3_four_way_batch("regex_suite", regex_cases, dir, regex_lib, runner_path, 0) {
+            .Ok(n) => check_ok(n == 11, "expected 11 regex diff cases"),
+            .Err(e) => check_ok(false, e),
+        }
+
+        let vflag_path = std.path.join(dir, "vflag_t3.mjs")
+        std.sys.write_text(vflag_path, r#"
+let k = "";
+try { new RegExp("a", "v"); } catch (e) { k = e instanceof SyntaxError ? "SyntaxError" : "other"; }
+console.log(k);
+"#)?
+        let v_lp = match vein.fe.check_entry_file(vflag_path) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let v_prog = match vein.ir.lower_linked_program(move v_lp) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let v_vm = vein.ir.MirVm.new(v_prog)
+        let v_out = vein.ir.run_mir_program_host(mut v_vm, v_prog)
+        let v_obs = vein.ir.format_l2_observation(v_vm, v_out)
+        check_ok(v_obs.contains("\"SyntaxError\""), "T3 /v flag must throw SyntaxError: $v_obs")
+
+        let io_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Io) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, "build Tier 2 vein_io failed: $e"); return }
+        }
+
+        let timer_cases: Vec<M3DiffCase> = [
+            M3DiffCase {
+                name: "timers_set_clear_and_promise_microtask_order",
+                source: r#"
+const seq = [];
+const cancelled = setTimeout(() => { seq.push("cancelled"); }, 5);
+clearTimeout(cancelled);
+setTimeout((tag) => {
+  seq.push("t1:" + tag);
+  Promise.resolve().then(() => { seq.push("micro_in_t1"); });
+}, 10, "ok");
+setTimeout(() => { seq.push("t2"); }, 35);
+Promise.resolve().then(() => { seq.push("micro_top"); });
+seq.push("sync");
+setTimeout(() => { console.log(seq.join(",")); }, 55);
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "timers_dual_self_renewing_tickers",
+                source: r#"
+const n = { A: 0, B: 0 };
+function tick(k) {
+  n[k] += 1;
+  if (n[k] < 5) {
+    setTimeout(() => tick(k), 10);
+  }
+}
+setTimeout(() => tick("A"), 10);
+setTimeout(() => tick("B"), 10);
+setTimeout(() => console.log("A", n.A, "B", n.B), 250);
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "timers_three_concurrent_sleep_workers",
+                source: r#"
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+const done = [];
+async function worker(name) {
+  await sleep(5);
+  await sleep(5);
+  done.push(name);
+}
+worker("w1");
+worker("w2");
+worker("w3");
+setTimeout(() => {
+  const hasAll = done.includes("w1") && done.includes("w2") && done.includes("w3");
+  console.log(done.length, hasAll);
+}, 120);
+"#,
+                ignore_node_err_msg: false,
+            },
+            M3DiffCase {
+                name: "timers_four_zero_ms_reschedule_and_same_batch_clear",
+                source: r#"
+let ran = 0;
+for (let i = 0; i < 4; i++) {
+  setTimeout(() => {
+    ran += 1;
+    setTimeout(() => { ran += 1; }, 0);
+  }, 0);
+}
+let clearedFired = false;
+let t2 = 0;
+setTimeout(() => {
+  setTimeout(() => { ran += 100; }, 0);
+  clearTimeout(t2);
+}, 0);
+t2 = setTimeout(() => { clearedFired = true; }, 0);
+setTimeout(() => { console.log(ran, clearedFired); }, 50);
+"#,
+                ignore_node_err_msg: false,
+            },
+        ]
+
+        match run_m3_four_way_batch("timer_suite", timer_cases, dir, io_lib, runner_path, 350) {
+            .Ok(n) => check_ok(n == 4, "expected 4 timer diff cases"),
+            .Err(e) => check_ok(false, e),
+        }
+    }
+}
+
+test "m3_e2e_cli_log_analyzer_size_and_node_parity" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m3_cli_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        let cache_dir = std.path.join(dir, "cache")
+        std.sys.Fs.make_dir_all(rt_dir)?
+
+        let core_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Core) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let hello_ts = std.path.join(dir, "hello.ts")
+        let hello_bin = std.path.join(dir, "hello_bin")
+        std.sys.write_text(hello_ts, "console.log(\"hello\");\n")?
+        let lp_h = match vein.fe.check_entry_file(hello_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog_h = match vein.ir.lower_linked_program(move lp_h) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(vein.emit.rt_tier_of_program(prog_h) == .Core, "hello.ts must select Tier 0 Core")
+        let rep_h = match vein.emit.build_aot_cached(prog_h, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: hello_bin,
+            rt_staticlib_path: core_lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: true,
+        }) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(rep_h.binary_bytes < 81_920, "Tier 0 hello PIE must stay < 81920 bytes, got ${rep_h.binary_bytes}")
+
+        let io_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Io) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let cli_lp = match vein.fe.check_entry_file("examples/cli_log_analyzer.ts") {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let cli_prog = match vein.ir.lower_linked_program(move cli_lp) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(vein.emit.rt_tier_of_program(cli_prog) == .Io, "cli_log_analyzer must select Tier 2 Io")
+        let cli_bin = std.path.join(dir, "cli_log_analyzer")
+        let cli_rep = match vein.emit.build_aot_cached(cli_prog, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: cli_bin.clone(),
+            rt_staticlib_path: io_lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: true,
+        }) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(cli_rep.binary_bytes < 1_572_864, "cli_log_analyzer stripped PIE must be < 1572864 bytes, got ${cli_rep.binary_bytes}")
+
+        let vein_run = match vein.emit.run_native_binary(cli_bin, ["--tz-offset", "28800", "--filter", "INFO|ERROR"]) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(vein_run.exit_code == 0, "cli_log_analyzer failed: ${vein_run.stderr}")
+
+        let node_ref_js = std.path.join(dir, "cli_ref.mjs")
+        std.sys.write_text(node_ref_js, r#"
+import { gzipSync, gunzipSync } from "node:zlib";
+const SAMPLE_LOGS = [
+  "1700000001000|INFO|ip=10.20.30.40 status=200 ms=12 region=us_east tag=ok_ok msg=boot😀ready",
+  "1700000005500|WARN|ip=192.168.1.9 status=429 ms=88 region=eu_west tag=rate_limit msg=slow_peer",
+  "1700000009250|ERROR|ip=172.16.0.5 status=503 ms=240 region=ap_south tag=retry_retry msg=upstream_down",
+  "1700000014750|INFO|ip=10.20.30.41 status=201 ms=19 region=us_east tag=create_item msg=persisted",
+].join("\n");
+function formatFixedIso(offsetSecs, unixMs) {
+  const d = new Date(unixMs + offsetSecs * 1000);
+  const pad = (n, w = 2) => String(n).padStart(w, "0");
+  const sign = offsetSecs >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetSecs);
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(),3)}${sign}${pad(Math.floor(abs/3600))}:${pad(Math.floor((abs%3600)/60))}`;
+}
+const args = process.argv.slice(2);
+let tzOffset = 28800;
+let filterPat = ".";
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--tz-offset") { tzOffset = Number(args[++i]); }
+  else if (args[i] === "--filter") { filterPat = args[++i]; }
+}
+const filterRe = new RegExp(filterPat, "u");
+const statusRe = /status=(\d{3})(?=\s+ms=)/u;
+const msRe = /ms=(\d+)(?=\s+region=)/u;
+const dupTagRe = /\b([a-z]{2,})_\1\b/iu;
+const kvRe = /([a-z]+)=([^\s]+)/gu;
+const ipRe = /\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/gu;
+const lines = SAMPLE_LOGS.split(/\r?\n/u);
+const entries = [];
+let errorCount = 0, dupTagCount = 0, latencySum = 0;
+for (const line of lines) {
+  if (!filterRe.test(line)) continue;
+  const parts = line.split(/\|/u);
+  const tsMs = Number(parts[0]), level = parts[1], body = parts[2];
+  const stM = statusRe.exec(body), status = stM ? Number(stM[1]) : 0;
+  const msM = msRe.exec(body), latencyMs = msM ? Number(msM[1]) : 0;
+  const dupTag = dupTagRe.test(body);
+  const tags = [];
+  for (const m of body.matchAll(kvRe)) {
+    if (m[1] === "region" || m[1] === "tag") tags.push(`${m[1]}:${m[2]}`);
+  }
+  const redactedMsg = body.replace(ipRe, (_f, a, _b, _c, d) => `${a}.x.x.${d}`);
+  if (status >= 500 || level === "ERROR") errorCount += 1;
+  if (dupTag) dupTagCount += 1;
+  latencySum += latencyMs;
+  entries.push({ tsMs, level, status, latencyMs, redactedMsg, dupTag, tags });
+}
+const payloadJson = JSON.stringify(entries);
+const gz = gzipSync(Buffer.from(payloadJson, "utf8"));
+const roundTripOk = gunzipSync(gz).toString("utf8") === payloadJson;
+console.log(JSON.stringify({
+  tzOffsetSecs: tzOffset,
+  totalLines: lines.length,
+  matchedLines: entries.length,
+  errorCount,
+  dupTagCount,
+  avgLatencyMs: Math.round((latencySum / entries.length) * 100) / 100,
+  firstIso: formatFixedIso(tzOffset, entries[0].tsMs),
+  lastIso: formatFixedIso(tzOffset, entries[entries.length - 1].tsMs),
+  roundTripOk,
+  entries,
+}));
+"#)?
+        let node_cmd = std.sys.Command {
+            program: "node",
+            args: [node_ref_js, "--tz-offset", "28800", "--filter", "INFO|ERROR"],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let node_res = std.sys.Process.run_status(node_cmd)?
+        check_ok(node_res.status is .Code { code: 0 }, "node cli_ref failed: ${node_res.stderr}")
+
+        let cmp_js = std.path.join(dir, "cmp.mjs")
+        std.sys.write_text(cmp_js, r#"
+const a = JSON.parse(process.argv[2]);
+const b = JSON.parse(process.argv[3]);
+if (!(a.gzipBytes > 50 && a.gzipBytes < 1000)) { console.error("bad gzipBytes", a.gzipBytes); process.exit(1); }
+delete a.gzipBytes;
+const sa = JSON.stringify(a);
+const sb = JSON.stringify(b);
+if (sa !== sb) { console.error("MISMATCH\nVEIN:", sa, "\nNODE:", sb); process.exit(1); }
+console.log("PARITY_OK");
+"#)?
+        let cmp_cmd = std.sys.Command {
+            program: "node",
+            args: [cmp_js, vein_run.stdout.trim(), node_res.stdout.trim()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let cmp_res = std.sys.Process.run_status(cmp_cmd)?
+        check_ok(cmp_res.status is .Code { code: 0 } && cmp_res.stdout.trim() == "PARITY_OK", "cli_log_analyzer vs Node mismatch: ${cmp_res.stderr}")
+    }
+}
+
+test "m3_e2e_http_sqlite_service_live_tcp_and_wal_persistence" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m3_srv_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        let cache_dir = std.path.join(dir, "cache")
+        std.sys.Fs.make_dir_all(rt_dir)?
+
+        let io_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Io) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let srv_lp = match vein.fe.check_entry_file("examples/http_sqlite_service.ts") {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let srv_prog = match vein.ir.lower_linked_program(move srv_lp) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let srv_bin = std.path.join(dir, "http_sqlite_service")
+        let srv_rep = match vein.emit.build_aot_cached(srv_prog, vein.emit.AotBuildConfig {
+            cache_dir,
+            out_path: srv_bin.clone(),
+            rt_staticlib_path: io_lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: true,
+        }) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(srv_rep.binary_bytes > 0, "http_sqlite_service binary empty")
+
+        let db_path = std.path.join(dir, "service.db")
+        let driver_js = std.path.join(dir, "http_driver.mjs")
+        std.sys.write_text(driver_js, r#"
+import { spawn } from "node:child_process";
+import http from "node:http";
+import net from "node:net";
+import { gunzipSync } from "node:zlib";
+
+const srvBin = process.argv[2];
+const dbPath = process.argv[3];
+
+function rawTcpProbe(port, payload, halfClose) {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+      if (payload !== null) {
+        sock.write(payload);
+      }
+      if (halfClose) {
+        sock.destroy();
+        resolve();
+      } else if (payload === null) {
+        sock.end();
+      }
+    });
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    sock.on("data", () => { sock.end(); });
+    sock.on("end", finish);
+    sock.on("close", finish);
+    sock.on("error", finish);
+    setTimeout(() => { sock.destroy(); finish(); }, 1000);
+  });
+}
+
+function httpReq(port, method, path, bodyObj) {
+  return new Promise((resolve, reject) => {
+    const body = bodyObj !== undefined ? Buffer.from(JSON.stringify(bodyObj), "utf8") : null;
+    const headers = body ? { "Content-Type": "application/json", "Content-Length": String(body.length) } : {};
+    const req = http.request({ host: "127.0.0.1", port, method, path, headers }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, buf: Buffer.concat(chunks) }));
+    });
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+const child = spawn(srvBin, ["--db", dbPath, "--port", "0"], { stdio: ["ignore", "pipe", "pipe"] });
+let stderrBuf = "";
+child.stderr.on("data", (c) => { stderrBuf += c.toString("utf8"); });
+
+const port = await new Promise((resolve, reject) => {
+  let buf = "";
+  const timer = setTimeout(() => reject(new Error("timeout waiting READY")), 8000);
+  child.stdout.on("data", (c) => {
+    buf += c.toString("utf8");
+    const nl = buf.indexOf("\n");
+    if (nl >= 0) {
+      clearTimeout(timer);
+      const line = buf.slice(0, nl).trim();
+      const m = /^READY (\d+)$/.exec(line);
+      if (!m) reject(new Error("unexpected ready line: " + line));
+      else resolve(Number(m[1]));
+    }
+  });
+  child.on("exit", (code) => { clearTimeout(timer); reject(new Error("child exited early: " + code + " " + stderrBuf)); });
+});
+
+await rawTcpProbe(port, null, false);
+await rawTcpProbe(port, "GARBAGE\r\n\r\n", false);
+await rawTcpProbe(port, "GET /it", true);
+
+const r1 = await httpReq(port, "POST", "/items", { name: "alpha-one", tag: "prod", score: 42 });
+if (r1.status !== 201) throw new Error("POST1 status=" + r1.status);
+const p1 = JSON.parse(r1.buf.toString("utf8"));
+if (p1.item.id !== 3 || p1.item.name !== "alpha-one" || p1.item.score !== 42) throw new Error("POST1 payload=" + JSON.stringify(p1));
+
+const r2 = await httpReq(port, "POST", "/items", { name: "gamma-two", tag: "alpha_tag", score: 8 });
+if (r2.status !== 201) throw new Error("POST2 status=" + r2.status);
+
+const rBad = await httpReq(port, "POST", "/items", { name: "x", tag: "bad", score: 1 });
+if (rBad.status !== 400) throw new Error("bad name should be 400, got " + rBad.status);
+
+const rBadJson = await new Promise((resolve, reject) => {
+  const raw = Buffer.from("{bad", "utf8");
+  const req = http.request({ host: "127.0.0.1", port, method: "POST", path: "/items", headers: { "Content-Type": "application/json", "Content-Length": String(raw.length) } }, (res) => {
+    const chunks = [];
+    res.on("data", (c) => chunks.push(c));
+    res.on("end", () => resolve({ status: res.statusCode, buf: Buffer.concat(chunks) }));
+  });
+  req.on("error", reject);
+  req.write(raw);
+  req.end();
+});
+if (rBadJson.status !== 400) throw new Error("bad json should be 400, got " + rBadJson.status);
+const pBadJson = JSON.parse(rBadJson.buf.toString("utf8"));
+if (!String(pBadJson.error).startsWith("SyntaxError:")) throw new Error("bad json error must be SyntaxError, got " + JSON.stringify(pBadJson));
+
+const rQ = await httpReq(port, "GET", "/items?q=%5Ealpha");
+if (rQ.status !== 200) throw new Error("GET q status=" + rQ.status);
+const pQ = JSON.parse(rQ.buf.toString("utf8"));
+if (pQ.items.length !== 3) throw new Error("expected 3 ^alpha matches, got " + JSON.stringify(pQ));
+
+const rGz = await httpReq(port, "GET", "/report.gz");
+if (rGz.status !== 200) throw new Error("GET report.gz status=" + rGz.status);
+const report = JSON.parse(gunzipSync(rGz.buf).toString("utf8"));
+if (report.count !== 4 || report.totalScore !== 200 || report.items.length !== 4) {
+  throw new Error("report mismatch: " + JSON.stringify(report));
+}
+
+const rBye = await httpReq(port, "POST", "/shutdown");
+if (rBye.status !== 200) throw new Error("shutdown status=" + rBye.status);
+
+const exitCode = await new Promise((resolve) => child.on("exit", (code) => resolve(code)));
+if (exitCode !== 0) throw new Error("child exitCode=" + exitCode + " stderr=" + stderrBuf);
+console.log("HTTP_SQLITE_E2E_OK");
+"#)?
+        let drv_cmd = std.sys.Command {
+            program: "node",
+            args: [driver_js, srv_bin, db_path.clone()],
+            cwd: "",
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let drv_res = std.sys.Process.run_status(drv_cmd)?
+        check_ok(drv_res.status is .Code { code: 0 } && drv_res.stdout.trim() == "HTTP_SQLITE_E2E_OK", "http_sqlite_service E2E failed: ${drv_res.stderr}")
+
+        let reg = vein.rt.sqlite_registry_new()
+        defer vein.rt.sqlite_registry_free(reg)
+        let dbh = match vein.rt.vm_sqlite_open(reg, db_path, true) {
+            .Ok(h) => h,
+            .Err(e) => { check_ok(false, "reopen persisted WAL sqlite failed: $e"); return }
+        }
+        let rows = match vein.rt.vm_sqlite_query(dbh, "SELECT COUNT(*), SUM(score) FROM items", []) {
+            .Ok(rs) => rs,
+            .Err(e) => { check_ok(false, "query persisted WAL sqlite failed: $e"); return }
+        }
+        check_ok(rows.rows.len() == 1, "expected 1 aggregate row")
+        let cnt_ok = rows.rows[0][0] is .Int(4)
+        let sum_ok = rows.rows[0][1] is .Int(200)
+        check_ok(cnt_ok && sum_ok, "persisted WAL SQLite count/sum mismatch")
+    }
+}
+
+test "m3_e2e_io_errors_typed_views_timers_argv_unhandled" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_m3_io_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let rt_dir = std.path.join(dir, "rt")
+        let cache_dir = std.path.join(dir, "cache")
+        std.sys.Fs.make_dir_all(rt_dir)?
+
+        let io_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Io) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let core_lib = match vein.emit.build_runtime_staticlib_for_tier(".", rt_dir, .Core) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+
+        let b2_m6_m7_ts = std.path.join(dir, "b2_m6_m7.ts")
+        std.sys.write_text(b2_m6_m7_ts, r#"
+import { open } from "vein:sqlite";
+import { gzipSync, gunzipSync, utf8Encode } from "vein:zlib";
+import { utc, formatIso } from "vein:time";
+
+const db = open(":memory:");
+let eSql = "";
+try {
+  db.exec("SELEKT 1");
+} catch (e) {
+  eSql = `${typeof e}|${e instanceof Error}|${String(e.message).length > 0}`;
+}
+
+let eZlib = "";
+try {
+  gunzipSync(utf8Encode("not-gzip"));
+} catch (e) {
+  eZlib = `${typeof e}|${e instanceof Error}|${String(e.message).length > 0}`;
+}
+
+let eTime = "";
+try {
+  formatIso(utc(), 9e18);
+} catch (e) {
+  eTime = `${typeof e}|${e instanceof Error}|${e instanceof RangeError}|${String(e.message).length > 0}`;
+}
+
+db.exec("CREATE TABLE blobs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, data BLOB NOT NULL);");
+const gz = gzipSync("vein-blob-payload");
+const ins = db.query("INSERT INTO blobs (name, data) VALUES (?, ?) RETURNING id, name, data", ["k1", gz]);
+const b = ins[0].data;
+const before0 = b[0];
+const before1 = b[1];
+const lenOk = b.length === gz.length && b.byteLength === gz.length && b.byteOffset === 0;
+const oob = b[9999];
+b[0] = 77;
+const after0 = b[0];
+db.close();
+console.log(JSON.stringify({ eSql, eZlib, eTime, id: ins[0].id, name: ins[0].name, before0, before1, lenOk, oob: oob === undefined, after0 }));
+"#)?
+        let lp1 = match vein.fe.check_entry_file(b2_m6_m7_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog1 = match vein.ir.lower_linked_program(move lp1) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let vm1 = vein.ir.MirVm.new(prog1)
+        let vm1_out = vein.ir.run_mir_program_host(mut vm1, prog1)
+        check_ok(vm1_out is .Ok(_), "b2_m6_m7 VM failed: ${vein.ir.format_l2_observation(vm1, vm1_out)}")
+        let vm1_lines = vm1.console_lines()
+        check_ok(vm1_lines.len() == 1, "expected 1 VM output line")
+
+        let bin1 = std.path.join(dir, "b2_m6_m7_bin")
+        if vein.emit.build_aot_cached(prog1, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: bin1.clone(),
+            rt_staticlib_path: io_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build b2_m6_m7 failed: $e")
+            return
+        }
+        let run1 = match vein.emit.run_native_binary(bin1, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(run1.exit_code == 0, "b2_m6_m7 AOT exit=${run1.exit_code} stderr=${run1.stderr}")
+        let aot1_out = run1.stdout.trim()
+        check_ok(aot1_out == vm1_lines[0], "b2_m6_m7 VM != AOT\n  VM:  ${vm1_lines[0]}\n  AOT: $aot1_out")
+        check_ok(aot1_out.contains("\"eSql\":\"object|true|true\""), "B2 SQLite Error mismatch: $aot1_out")
+        check_ok(aot1_out.contains("\"eZlib\":\"object|true|true\""), "B2 Zlib Error mismatch: $aot1_out")
+        check_ok(aot1_out.contains("\"eTime\":\"object|true|true|true\""), "B2 Time RangeError mismatch: $aot1_out")
+        check_ok(aot1_out.contains("\"before0\":31,\"before1\":139,\"lenOk\":true,\"oob\":true,\"after0\":77"), "M6/M7 BLOB Uint8Array mismatch: $aot1_out")
+
+        let m5_ts = std.path.join(dir, "m5_timers.ts")
+        std.sys.write_text(m5_ts, r#"
+let fired = 0;
+for (let i = 0; i < 4000; i++) {
+  const id = setTimeout(() => { fired += 1; }, 0);
+  if ((i & 1) === 1) {
+    clearTimeout(id);
+  }
+}
+let clamped = 0;
+setTimeout(() => { clamped += 1; }, -5);
+setTimeout(() => { clamped += 10; }, NaN);
+setTimeout(() => { clamped += 100; }, 2147483648);
+setTimeout(() => {
+  console.log(`${fired}|${clamped}`);
+}, 20);
+"#)?
+        let lp2 = match vein.fe.check_entry_file(m5_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog2 = match vein.ir.lower_linked_program(move lp2) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let bin2 = std.path.join(dir, "m5_timers_bin")
+        if vein.emit.build_aot_cached(prog2, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: bin2.clone(),
+            rt_staticlib_path: io_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build m5_timers failed: $e")
+            return
+        }
+        let t0 = vein.rt.clock_monotonic_ns()
+        let run2 = match vein.emit.run_native_binary(bin2, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let elapsed_ms = (vein.rt.clock_monotonic_ns() - t0) / 1_000_000u64
+        check_ok(run2.exit_code == 0 && run2.stdout.trim() == "2000|111", "M5 timer test failed: rc=${run2.exit_code} out=${run2.stdout.trim()} err=${run2.stderr}")
+        check_ok(elapsed_ms < 5000, "M5 4000 timers too slow: ${elapsed_ms} ms")
+
+        let m3_ts = std.path.join(dir, "m3_argv.ts")
+        std.sys.write_text(m3_ts, r#"
+console.log(JSON.stringify({
+  len: process.argv.length,
+  hasScript: process.argv[1].endsWith("m3_argv.ts"),
+  user: process.argv.slice(2),
+}));
+"#)?
+        let lp3 = match vein.fe.check_entry_file(m3_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog3 = match vein.ir.lower_linked_program(move lp3) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let bin3 = std.path.join(dir, "m3_argv_bin")
+        if vein.emit.build_aot_cached(prog3, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: bin3.clone(),
+            rt_staticlib_path: core_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build m3_argv failed: $e")
+            return
+        }
+        let run3 = match vein.emit.run_native_binary(bin3, ["", "a b", "--flag"]) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(
+            run3.exit_code == 0 && run3.stdout.trim() == "{\"len\":5,\"hasScript\":true,\"user\":[\"\",\"a b\",\"--flag\"]}",
+            "M3 process.argv mismatch: rc=${run3.exit_code} out=${run3.stdout.trim()}",
+        )
+
+        let uh1_ts = std.path.join(dir, "unhandled_async.ts")
+        std.sys.write_text(uh1_ts, "async function main() { throw new Error(\"boom-top\"); }\nmain();\n")?
+        let lp_u1 = match vein.fe.check_entry_file(uh1_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog_u1 = match vein.ir.lower_linked_program(move lp_u1) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let vm_u1 = vein.ir.MirVm.new(prog_u1)
+        let _ = vein.ir.run_mir_program_host(mut vm_u1, prog_u1)
+        check_ok(vm_u1.first_unhandled_rejection() is .Some(_), "VM must detect top-level unhandled rejection")
+        let bin_u1 = std.path.join(dir, "unhandled_async_bin")
+        if vein.emit.build_aot_cached(prog_u1, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: bin_u1.clone(),
+            rt_staticlib_path: core_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build unhandled_async failed: $e")
+            return
+        }
+        let run_u1 = match vein.emit.run_native_binary(bin_u1, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(run_u1.exit_code == 1 && run_u1.stderr.contains("UnhandledPromiseRejection") && run_u1.stderr.contains("boom-top"), "AOT unhandled async exit=${run_u1.exit_code} stderr=${run_u1.stderr}")
+
+        let uh2_ts = std.path.join(dir, "unhandled_timer_async.ts")
+        std.sys.write_text(uh2_ts, "setTimeout(async () => { throw new Error(\"boom-timer\"); }, 1);\n")?
+        let lp_u2 = match vein.fe.check_entry_file(uh2_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog_u2 = match vein.ir.lower_linked_program(move lp_u2) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let bin_u2 = std.path.join(dir, "unhandled_timer_bin")
+        if vein.emit.build_aot_cached(prog_u2, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: bin_u2.clone(),
+            rt_staticlib_path: io_lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build unhandled_timer failed: $e")
+            return
+        }
+        let run_u2 = match vein.emit.run_native_binary(bin_u2, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(run_u2.exit_code == 1 && run_u2.stderr.contains("UnhandledPromiseRejection") && run_u2.stderr.contains("boom-timer"), "AOT timer unhandled async exit=${run_u2.exit_code} stderr=${run_u2.stderr}")
+
+        let h_ts = std.path.join(dir, "handled_rej.ts")
+        std.sys.write_text(h_ts, "const p = Promise.reject(new Error(\"caught\")); p.catch((e) => { console.log(String(e)); });\n")?
+        let lp_h = match vein.fe.check_entry_file(h_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog_h = match vein.ir.lower_linked_program(move lp_h) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let bin_h = std.path.join(dir, "handled_rej_bin")
+        if vein.emit.build_aot_cached(prog_h, vein.emit.AotBuildConfig {
+            cache_dir: cache_dir.clone(),
+            out_path: bin_h.clone(),
+            rt_staticlib_path: core_lib.clone(),
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build handled_rej failed: $e")
+            return
+        }
+        let run_h = match vein.emit.run_native_binary(bin_h, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        check_ok(run_h.exit_code == 0 && run_h.stdout.trim() == "Error: caught", "handled rejection failed: rc=${run_h.exit_code} out=${run_h.stdout.trim()} err=${run_h.stderr}")
+
+        let rej400k_ts = std.path.join(dir, "handled_400k_rej.ts")
+        std.sys.write_text(rej400k_ts, r#"
+let c = 0;
+async function a() { throw new Error("transient"); }
+async function main() {
+  for (let i = 0; i < 400000; i++) {
+    try { await a(); } catch (_e) { c += 1; }
+  }
+  console.log(c);
+}
+main();
+"#)?
+        let lp_400k = match vein.fe.check_entry_file(rej400k_ts) {
+            .Ok(x) => x,
+            .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+        }
+        let prog_400k = match vein.ir.lower_linked_program(move lp_400k) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let bin_400k = std.path.join(dir, "handled_400k_rej_bin")
+        if vein.emit.build_aot_cached(prog_400k, vein.emit.AotBuildConfig {
+            cache_dir,
+            out_path: bin_400k.clone(),
+            rt_staticlib_path: core_lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: false,
+        }) is .Err(e) {
+            check_ok(false, "build handled_400k_rej failed: $e")
+            return
+        }
+        let t_400k = vein.rt.clock_monotonic_ns()
+        let run_400k = match vein.emit.run_native_binary(bin_400k, []) {
+            .Ok(r) => r,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let ms_400k = (vein.rt.clock_monotonic_ns() - t_400k) / 1_000_000u64
+        check_ok(run_400k.exit_code == 0 && run_400k.stdout.trim() == "400000", "400k handled rejections failed: rc=${run_400k.exit_code} out=${run_400k.stdout.trim()} err=${run_400k.stderr}")
+        check_ok(ms_400k < 15000, "400k handled rejections too slow: ${ms_400k} ms")
+    }
+}

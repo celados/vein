@@ -1,0 +1,202 @@
+namespace vein.emit
+
+priv const LEAF_MAX_INSTS: u64 = 700
+priv const LEAF_MAX_PATHS: u32 = 8
+
+priv struct LeafPath {
+    priv bi: u64
+    priv label: str
+    priv seen: std.Set<u64>
+    priv st: RegionState
+}
+
+priv struct LeafMath {
+    priv calls: std.Map<u64, vein.ir.MirMathOp>
+    priv skipped: std.Set<u64>
+}
+
+priv fn leaf_math(prog: vein.ir.MirProgram, spec: vein.ir.ProgramSpec, blk: vein.ir.MirBlock) -> LeafMath {
+    let out = LeafMath { calls: std.Map.new<u64, vein.ir.MirMathOp>(), skipped: std.Set.new<u64>() }
+    let .Some((mm, ms)) = spec.prelude_math_slot else { return out }
+    let n = blk.insts.len()
+    for i in 0u64..n {
+        let .EsmGetBinding { dst: r_m, mod_id, slot } = blk.insts[i] else { continue }
+        if mod_id.raw != mm || slot != ms || i + 2 >= n { continue }
+        let .ConstStr { dst: r_k, str_id } = blk.insts[i + 1] else { continue }
+        let .GetProp { dst: r_f, obj, key } = blk.insts[i + 2] else { continue }
+        if obj != r_m || key != r_k { continue }
+        for j in (i + 3)..n {
+            let inst = blk.insts[j]
+            if inst is .Call { callee, this_arg, args, .. } && callee == r_f && this_arg == r_m {
+                if math_method_to_op(prog.strings[str_id.raw.to_u64()], args.len()) is .Some(op) {
+                    out.calls.insert(j, op)
+                    for x in i..(i + 3) { let _ = out.skipped.insert(x) }
+                }
+                break
+            }
+            let used = vein.ir.reg_mask_or(vein.ir.mir_inst_use_mask(inst), inst_def_mask_emit(inst))
+            if vein.ir.reg_mask_has(used, r_m.raw) || vein.ir.reg_mask_has(used, r_k.raw) || vein.ir.reg_mask_has(used, r_f.raw) { break }
+        }
+    }
+    out
+}
+
+priv fn leaf_tdz(blk: vein.ir.MirBlock, entry: vein.ir.RegMask) -> Vec<vein.ir.RegMask> {
+    let out: Vec<vein.ir.RegMask> = Vec.with_capacity<vein.ir.RegMask>(blk.insts.len())
+    let cur = entry
+    for inst in blk.insts {
+        out.push(cur)
+        let from: Option<vein.ir.RegId> = match inst {
+            .ConstTdzUninit { dst } => .Some(dst),
+            .Copy { dst, src } => if vein.ir.reg_mask_has(cur, src.raw) { .Some(dst) } else { .None },
+            _ => .None,
+        }
+        cur = if from is .Some(d) { vein.ir.reg_mask_or(cur, vein.ir.reg_mask_bit(d)) } else { vein.ir.reg_mask_and_not(cur, inst_def_mask_emit(inst)) }
+    }
+    out
+}
+
+priv fn leaf_stores_reference(blk: vein.ir.MirBlock, k: u64, val: vein.ir.RegId) -> bool {
+    let want = val
+    let i = k
+    while i > 0 {
+        i -= 1
+        let inst = blk.insts[i]
+        if inst_def_reg_emit(inst) is .Some(d) && d == want {
+            match inst {
+                .Copy { src, .. } => { want = src }
+                .LoadThis { .. } | .ConstStr { .. } => return true,
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Builds the frameless entry of a method that never needs the collector: every path runs on SSA values
+/// and keeps its stores until all guards have passed. A failed guard restarts in `body_sym`, which sees
+/// an untouched heap. Returns `None` when the function has a loop, calls out, or gains nothing.
+pub fn emit_leaf_entry(
+    prog: vein.ir.MirProgram,
+    spec: vein.ir.ProgramSpec,
+    fn_idx: u64,
+    tdz_in: Vec<vein.ir.RegMask>,
+    pfx: str,
+    has_views: bool,
+    entry_sig: str,
+    body_sym: str,
+) -> Option<str> {
+    let func = prog.functions[fn_idx]
+    let fspec = spec.fn_specs[fn_idx]
+    if func.reg_count > 256 || fspec.is_class_ctor || tdz_in.len() != func.blocks.len() { return .None }
+    let rctx = M2RegCtx { use_shadow: false, slot_map: [] }
+    let slots: Vec<u32> = Vec.with_capacity<u32>(func.reg_count.to_u64())
+    for r in 0u32..func.reg_count { slots.push(r) }
+    let fb = IrFnBuilder.new(body_sym, 0)
+    fb.push_line("lf_body:")
+    let work: Vec<LeafPath> = [LeafPath { bi: func.entry_block.raw.to_u64(), label: "", seen: std.Set.new<u64>(), st: region_state(0) }]
+    let emitted: u64 = 0
+    let paths: u32 = 1
+    let touches: u32 = 0
+    while work.len() > 0 {
+        let cur = work[work.len() - 1].clone()
+        work.truncate(work.len() - 1)
+        if cur.label.len() > 0 { fb.push_line("${cur.label}:") }
+        let st = cur.st
+        let seen = cur.seen
+        let bi = cur.bi
+        let settled = std.Set.new<u32>()
+        let open = true
+        while open {
+            if !seen.insert(bi) { return .None }
+            let blk = func.blocks[bi]
+            let n = blk.insts.len()
+            emitted += n
+            if emitted > LEAF_MAX_INSTS { return .None }
+            let key_sids = block_key_sids(blk)
+            let math = leaf_math(prog, spec, blk)
+            for i in 0u64..n {
+                if math.skipped.contains(i) { continue }
+                let inst = blk.insts[i]
+                let special = match inst {
+                    .LoadCalleeEnv { .. } => true,
+                    .IsClassDirect { .. } => true,
+                    _ => false,
+                }
+                if !special && !region_supports(prog, spec, inst, key_sids[i], math.calls.contains(i), true) { return .None }
+                if inst is .SetProp { val, .. } && leaf_stores_reference(blk, i, val) { return .None }
+                if inst is .GetProp { .. } || inst is .SetProp { .. } { touches += 1 }
+            }
+            let env = RegionEnv {
+                pfx: pfx.clone(),
+                rid: 0,
+                start: 0,
+                end: n,
+                param_base: 0,
+                param_count: func.param_count,
+                this_off: 0,
+                has_views,
+                key_sids,
+                base_hints: vein.ir.block_base_hints(prog, spec.hints, fn_idx, fspec.block_hints, bi),
+                live_after: [],
+                maybe_tdz: leaf_tdz(blk, tdz_in[bi]),
+                leaf: true,
+            }
+            for k in 0u64..n {
+                emit_region_inst(mut fb, rctx, prog, spec, blk, env, math.skipped, math.calls, slots, mut st, k)
+                if blk.insts[k] is .IsClassDirect { dst, .. } { let _ = settled.insert(dst.raw) }
+            }
+            rg_commit(mut fb, env, mut st)
+            if st.clash { return .None }
+            match blk.term {
+                .Jump { target } => { bi = target.raw.to_u64() }
+                .Branch { cond, then_block, else_block } => {
+                    if settled.contains(cond.raw) {
+                        bi = then_block.raw.to_u64()
+                    } else {
+                        paths += 1
+                        if paths > LEAF_MAX_PATHS { return .None }
+                        let id = rg_id(mut fb)
+                        if st.dbls.lookup(cond.raw) is .Some(d) {
+                            fb.push_line("  %lfc_$id = fcmp one double $d, 0.0")
+                        } else {
+                            let v = rg_val(mut fb, rctx, env, mut st, cond)
+                            fb.push_line("  %lfc_$id = call i1 @vein_to_bool_inline(ptr %ctx, i64 $v)")
+                        }
+                        if st.clash { return .None }
+                        fb.push_line("  br i1 %lfc_$id, label %lft_$id, label %lfe_$id")
+                        work.push(LeafPath { bi: else_block.raw.to_u64(), label: "lfe_$id", seen: seen.clone(), st: st.clone() })
+                        fb.push_line("lft_$id:")
+                        bi = then_block.raw.to_u64()
+                    }
+                }
+                .Complete { comp } => {
+                    let kind: u32 = match comp.kind {
+                        .Return => 1,
+                        .Normal => 0,
+                        _ => return .None,
+                    }
+                    let v = rg_val(mut fb, rctx, env, mut st, comp.val_reg)
+                    if st.clash { return .None }
+                    for w in st.deferred { rg_put(mut fb, w) }
+                    let id = rg_id(mut fb)
+                    fb.push_line("  %lfr_$id = call %Comp @vein_make_comp(i32 $kind, i32 0, i64 $v)")
+                    fb.push_line("  ret %Comp %lfr_$id")
+                    open = false
+                }
+                _ => return .None,
+            }
+        }
+    }
+    if touches == 0 { return .None }
+    let args: str = "ptr %ctx, i64 %this_arg_v"
+    for pi in 0u32..func.param_count { args.push(", i64 %p_$pi") }
+    args.push(", i64 %callee_v")
+    let misses = for l in fb.lines { if l.contains("label %lf_miss") { break true } } else { false }
+    if misses {
+        fb.push_line("lf_miss:")
+        fb.push_line("  %lfm = tail call %Comp @$body_sym($args)")
+        fb.push_line("  ret %Comp %lfm")
+    }
+    .Some(fb.finish(entry_sig))
+}

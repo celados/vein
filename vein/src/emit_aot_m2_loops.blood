@@ -1,0 +1,1782 @@
+namespace vein.emit
+
+/// Metadata describing a single-header speculative unboxed fast loop (`T6, R04`).
+pub struct SpecLoopPlan {
+    pub loop_id: u32
+    pub header_bi: u64
+    pub blocks: Vec<u64>
+    pub body: vein.ir.MirFn
+    pub slot_of: Vec<u32>
+    pub block_set: std.Set<u64>
+    pub inv_arrs: Vec<u32>
+    pub inv_cls: Vec<(u32, u32, u32, bool)>
+    /// Expected shape of each loop-invariant array; the preheader guards it, so the body relies on it.
+    pub arr_hints: std.Map<u32, u8>
+    /// Invariant arrays and class instances read from a module binding inside the loop.
+    pub esm_refs: std.Map<u32, (u32, u32)>
+    pub esm_nums: std.Map<u64, (u32, u32)>
+    pub fused_len: std.Set<u64>
+    /// Packed arrays loaded from a sealed-class field inside the loop body.
+    pub local_arrs: std.Set<u32>
+    pub local_cls_defs: std.Map<u64, (u32, u32, u32, u32, bool)>
+    pub local_cls_regs: std.Map<u32, (u32, u32, bool)>
+    pub num_regs: Vec<u32>
+    pub num_slots: Vec<u32>
+    pub num_reg_set: std.Set<u32>
+    pub bool_regs: std.Set<u32>
+    pub def_in_loop: vein.ir.RegMask
+    pub skip_insts: std.Set<u64>
+    pub fused_math: std.Map<u64, vein.ir.MirMathOp>
+    pub fused_field_get: std.Map<u64, (u32, vein.ir.FieldSpec)>
+    pub fused_field_set: std.Map<u64, (u32, vein.ir.FieldSpec)>
+    pub alloc_bytes_est: u32
+}
+
+priv fn view_slots(view: vein.ir.WebView, slot_map: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(view.origin.len())
+    for r in view.origin { out.push(slot_map[r.to_u64()]) }
+    out
+}
+
+priv fn block_succs_u64(blk: vein.ir.MirBlock, nb: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match blk.term {
+        .Jump { target } => if target.raw.to_u64() < nb { out.push(target.raw.to_u64()) },
+        .Branch { then_block, else_block, .. } => {
+            if then_block.raw.to_u64() < nb { out.push(then_block.raw.to_u64()) }
+            if else_block.raw.to_u64() < nb { out.push(else_block.raw.to_u64()) }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn pack_bi_ii(bi: u64, ii: u64) -> u64 {
+    (bi << 24) | ii
+}
+
+priv fn reg_mask_overlaps(a: vein.ir.RegMask, b: vein.ir.RegMask) -> bool {
+    ((a.w0 & b.w0) | (a.w1 & b.w1) | (a.w2 & b.w2) | (a.w3 & b.w3)) != 0
+}
+
+priv fn spec_loop_is_num_binop(op: vein.ir.MirBinOp) -> bool {
+    match op {
+        .Add | .Sub | .Mul | .Div | .Mod
+        | .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe
+        | .BitAnd | .BitOr | .BitXor | .Shl | .Shr | .UShr => true,
+        _ => false,
+    }
+}
+
+priv fn spec_loop_is_cmp_binop(op: vein.ir.MirBinOp) -> bool {
+    match op {
+        .Lt | .Le | .Gt | .Ge | .StrictEq | .StrictNe => true,
+        _ => false,
+    }
+}
+
+priv fn spec_loop_is_num_unary(op: vein.ir.MirUnaryOp) -> bool {
+    match op {
+        .Neg | .Pos | .BitNot | .LogNot => true,
+        _ => false,
+    }
+}
+
+priv fn inst_def_reg_loop(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
+    match inst {
+        .ConstF64 { dst, .. } => .Some(dst),
+        .ConstBool { dst, .. } => .Some(dst),
+        .ConstNull { dst } => .Some(dst),
+        .ConstUndefined { dst } => .Some(dst),
+        .ConstStr { dst, .. } => .Some(dst),
+        .ConstArrayHole { dst } => .Some(dst),
+        .ConstTdzUninit { dst } => .Some(dst),
+        .ConstSymbol { dst, .. } => .Some(dst),
+        .Copy { dst, .. } => .Some(dst),
+        .LoadParam { dst, .. } => .Some(dst),
+        .LoadThis { dst } => .Some(dst),
+        .LoadCalleeEnv { dst } => .Some(dst),
+        .BinOp { dst, .. } => .Some(dst),
+        .UnaryOp { dst, .. } => .Some(dst),
+        .GetProp { dst, .. } => .Some(dst),
+        .ArrayGet { dst, .. } => .Some(dst),
+        .Call { dst, .. } => .Some(dst),
+        .EsmGetBinding { dst, .. } => .Some(dst),
+        .MathOp { dst, .. } => .Some(dst),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+priv struct LoopStores {
+    priv arrays: bool
+    priv views: bool
+    priv any: bool
+}
+
+@derive(Copy, Eq)
+priv enum LoopMem {
+    Arrays
+    Views
+    Any
+}
+
+priv fn loop_mem(r: u32, roots: std.Map<u32, u32>, hints: std.Map<u32, u8>, local_arrs: std.Set<u32>) -> LoopMem {
+    if local_arrs.contains(r) { return .Arrays }
+    let h = hints.lookup(roots.lookup(r) ?? r) ?? vein.ir.HINT_ANY
+    if vein.ir.hint_view_kind(h) is .Some(_) { return .Views }
+    if h == vein.ir.HINT_ANY { .Any } else { .Arrays }
+}
+
+priv fn loop_note_store(mut s: LoopStores, m: LoopMem) {
+    match m {
+        .Arrays => s.arrays = true,
+        .Views => s.views = true,
+        .Any => s.any = true,
+    }
+}
+
+priv fn loop_load_may_alias(s: LoopStores, m: LoopMem) -> bool {
+    match m {
+        .Arrays => s.arrays || s.any,
+        .Views => s.views || s.any,
+        .Any => s.arrays || s.views || s.any,
+    }
+}
+
+/// Discovers disjoint single-header innermost `NoGC` numeric/array/sealed-class loops eligible
+/// for speculative unboxed LLVM versioning with deopt back to general blocks (`T6, R04`).
+pub fn analyze_spec_loops(
+    prog: vein.ir.MirProgram,
+    spec: vein.ir.ProgramSpec,
+    source: vein.ir.MirFn,
+    fspec: vein.ir.FnSpec,
+    block_tdz_in: Vec<vein.ir.RegMask>,
+    ta: bool,
+    avail_alloca_bytes: u32,
+) -> Vec<SpecLoopPlan> {
+    let plans: Vec<SpecLoopPlan> = []
+    let nb = source.blocks.len()
+    if nb < 2 || nb > 128 || source.reg_count > 256 || !fspec.use_local_shadow {
+        return plans
+    }
+
+    let preds: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(nb)
+    for _ in 0u64..nb { preds.push([]) }
+    for bi in 0u64..nb {
+        for s in block_succs_u64(source.blocks[bi], nb) {
+            preds[s].push(bi)
+        }
+    }
+
+    let doms: Vec<std.Set<u64>> = Vec.with_capacity<std.Set<u64>>(nb)
+    for bi in 0u64..nb {
+        let s = std.Set.new<u64>()
+        if bi == source.entry_block.raw.to_u64() {
+            let _ = s.insert(bi)
+        } else {
+            for k in 0u64..nb { let _ = s.insert(k) }
+        }
+        doms.push(move s)
+    }
+    let changed = true
+    let diter: u32 = 0
+    while changed && diter < 32 {
+        changed = false
+        diter += 1
+        for bi in 0u64..nb {
+            if bi == source.entry_block.raw.to_u64() { continue }
+            if preds[bi].len() == 0 { continue }
+            let next = std.Set.new<u64>()
+            let first_p = preds[bi][0]
+            for k in 0u64..nb {
+                if !doms[first_p].contains(k) { continue }
+                let all_have = for pi in 1u64..preds[bi].len() {
+                    if !doms[preds[bi][pi]].contains(k) { break false }
+                } else {
+                    true
+                }
+                if all_have { let _ = next.insert(k) }
+            }
+            let _ = next.insert(bi)
+            if next.len() != doms[bi].len() {
+                doms[bi] = move next
+                changed = true
+            }
+        }
+    }
+
+    let cand_loops: Vec<(u64, Vec<u64>)> = []
+    for bi in 0u64..nb {
+        for s in block_succs_u64(source.blocks[bi], nb) {
+            if doms[bi].contains(s) {
+                let lset = std.Set.new<u64>()
+                let _ = lset.insert(s)
+                let work: Vec<u64> = []
+                if lset.insert(bi) { work.push(bi) }
+                let widx: u64 = 0
+                while widx < work.len() {
+                    let cur = work[widx]
+                    widx += 1
+                    for p in preds[cur] {
+                        if lset.insert(p) { work.push(p) }
+                    }
+                }
+                if lset.len() <= 16 {
+                    let single_entry = true
+                    for k in 0u64..nb {
+                        if !lset.contains(k) { continue }
+                        if k != s {
+                            for p in preds[k] {
+                                if !lset.contains(p) { single_entry = false }
+                            }
+                        }
+                    }
+                    if single_entry {
+                        let dup = for cl in cand_loops {
+                            if cl.0 == s { break true }
+                        } else {
+                            false
+                        }
+                        if !dup {
+                            let blks: Vec<u64> = [s]
+                            for k in 0u64..nb {
+                                if lset.contains(k) && k != s { blks.push(k) }
+                            }
+                            cand_loops.push((s, move blks))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for ci in 0u64..cand_loops.len() {
+        let best = ci
+        for cj in (ci + 1)..cand_loops.len() {
+            if cand_loops[cj].1.len() > cand_loops[best].1.len() {
+                best = cj
+            }
+        }
+        if best != ci {
+            let tmp_h = cand_loops[ci].0
+            let tmp_b = cand_loops[ci].1.clone()
+            cand_loops[ci] = (cand_loops[best].0, cand_loops[best].1.clone())
+            cand_loops[best] = (tmp_h, tmp_b)
+        }
+    }
+
+    let used_blocks = std.Set.new<u64>()
+    let rem_alloca = avail_alloca_bytes
+    let nc = spec.classes.len()
+
+    for cand in cand_loops {
+        let header_bi = cand.0
+        let blks = cand.1.clone()
+        let overlap = for b in blks {
+            if used_blocks.contains(b) { break true }
+        } else {
+            false
+        }
+        if overlap { continue }
+
+        let .Some(view) = vein.ir.split_local_webs(source, blks, fspec.block_live_in) else { continue }
+        let func = view.func
+        let slot_of = view_slots(view, fspec.shadow_slot_map)
+
+        let bset = std.Set.new<u64>()
+        for b in blks { let _ = bset.insert(b) }
+
+        let skip_insts = std.Set.new<u64>()
+        let fused_math = std.Map.new<u64, vein.ir.MirMathOp>()
+        let fused_fget = std.Map.new<u64, (u32, vein.ir.FieldSpec)>()
+        let fused_fset = std.Map.new<u64, (u32, vein.ir.FieldSpec)>()
+        let fused_len = std.Set.new<u64>()
+        let def_in_loop = vein.ir.reg_mask_zero()
+        let valid = true
+
+        for bi in blks {
+            let blk = func.blocks[bi]
+            match blk.term {
+                .Jump { .. } | .Branch { .. } => {}
+                _ => { valid = false; break }
+            }
+            let n = blk.insts.len()
+            let cur_tdz = if bi < block_tdz_in.len() { block_tdz_in[bi] } else { vein.ir.reg_mask_zero() }
+            let tdz_at: Vec<vein.ir.RegMask> = Vec.with_capacity<vein.ir.RegMask>(n)
+            for ii in 0u64..n {
+                tdz_at.push(cur_tdz)
+                match blk.insts[ii] {
+                    .ConstTdzUninit { dst } => cur_tdz = vein.ir.reg_mask_or(cur_tdz, vein.ir.reg_mask_bit(dst)),
+                    .Copy { dst, src } => {
+                        if vein.ir.reg_mask_has(cur_tdz, src.raw) {
+                            cur_tdz = vein.ir.reg_mask_or(cur_tdz, vein.ir.reg_mask_bit(dst))
+                        } else {
+                            cur_tdz = vein.ir.reg_mask_and_not(cur_tdz, vein.ir.reg_mask_bit(dst))
+                        }
+                    }
+                    _ => {
+                        if inst_def_reg_loop(blk.insts[ii]) is .Some(dr) {
+                            cur_tdz = vein.ir.reg_mask_and_not(cur_tdz, vein.ir.reg_mask_bit(dr))
+                        }
+                    }
+                }
+            }
+            for ii in 0u64..n {
+                if blk.insts[ii] is .CheckTdz { val } {
+                    if vein.ir.reg_mask_has(tdz_at[ii], val.raw) { valid = false; break }
+                }
+            }
+            if !valid { break }
+
+            let scan_i: u64 = 0
+            while scan_i < n {
+                let k0 = pack_bi_ii(bi, scan_i)
+                if skip_insts.contains(k0) { scan_i += 1; continue }
+                let si = blk.insts[scan_i]
+                if scan_i + 2 < n {
+                    if si is .EsmGetBinding { dst: r_m, mod_id, slot } {
+                        if spec.prelude_math_slot is .Some((pm, ps)) && pm == mod_id.raw && ps == slot {
+                            if blk.insts[scan_i + 1] is .ConstStr { dst: r_k, str_id: msid } {
+                                if blk.insts[scan_i + 2] is .GetProp { dst: r_f, obj: gp_o, key: gp_k } && gp_o == r_m && gp_k == r_k {
+                                    let mname = if (msid.raw.to_u64()) < prog.strings.len() { prog.strings[msid.raw.to_u64()] } else { "" }
+                                    let j = scan_i + 3
+                                    while j < n {
+                                        let sj = blk.insts[j]
+                                        if sj is .Call { callee, this_arg, args, .. } && callee == r_f && this_arg == r_m {
+                                            if math_method_to_op(mname, args.len()) is .Some(mop) {
+                                                let _ = skip_insts.insert(pack_bi_ii(bi, scan_i))
+                                                let _ = skip_insts.insert(pack_bi_ii(bi, scan_i + 1))
+                                                let _ = skip_insts.insert(pack_bi_ii(bi, scan_i + 2))
+                                                fused_math.insert(pack_bi_ii(bi, j), mop)
+                                            }
+                                            break
+                                        }
+                                        j += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !skip_insts.contains(k0) && si is .ConstStr { dst: r_k, str_id: ksid } && prog.strings[ksid.raw.to_u64()] == "length" {
+                    for j in (scan_i + 1)..n {
+                        if blk.insts[j] is .GetProp { key: gp_k, .. } && gp_k == r_k {
+                            let _ = skip_insts.insert(k0)
+                            let _ = fused_len.insert(pack_bi_ii(bi, j))
+                            break
+                        }
+                    }
+                } else if !skip_insts.contains(k0) && nc > 0 {
+                    if si is .ConstStr { dst: r_k, str_id: ksid } {
+                        if spec.field_specs.lookup(ksid.raw) is .Some(fs) && fs.root_class_id != vein.ir.FIELD_ANY_ROOT {
+                            let j = scan_i + 1
+                            while j < n {
+                                let sj = blk.insts[j]
+                                if sj is .SetProp { key: sp_k, .. } && sp_k == r_k {
+                                    let _ = skip_insts.insert(k0)
+                                    fused_fset.insert(pack_bi_ii(bi, j), (ksid.raw, fs))
+                                    break
+                                }
+                                if sj is .GetProp { key: gp_k, .. } && gp_k == r_k {
+                                    let _ = skip_insts.insert(k0)
+                                    fused_fget.insert(pack_bi_ii(bi, j), (ksid.raw, fs))
+                                    break
+                                }
+                                j += 1
+                            }
+                        }
+                    }
+                }
+                scan_i += 1
+            }
+
+            for ii in 0u64..n {
+                let kk = pack_bi_ii(bi, ii)
+                if skip_insts.contains(kk) { continue }
+                if inst_def_reg_loop(blk.insts[ii]) is .Some(dr) {
+                    def_in_loop = vein.ir.reg_mask_or(def_in_loop, vein.ir.reg_mask_bit(dr))
+                }
+            }
+        }
+        if !valid { continue }
+
+        let arr_set = std.Set.new<u32>()
+        let cls_map = std.Map.new<u32, (u32, u32, bool)>()
+        let cls_reg_uses = std.Set.new<u32>()
+        let local_cls_defs = std.Map.new<u64, (u32, u32, u32, u32, bool)>()
+        let local_cls_regs = std.Map.new<u32, (u32, u32, bool)>()
+        let copy_src_map = std.Map.new<u32, u32>()
+
+        for bi in blks {
+            let blk = func.blocks[bi]
+            for ii in 0u64..blk.insts.len() {
+                let kk = pack_bi_ii(bi, ii)
+                if skip_insts.contains(kk) { continue }
+                match blk.insts[ii] {
+                    .Copy { dst, src } => { copy_src_map.insert(dst.raw, src.raw) }
+                    .GetProp { obj, .. } => {
+                        if fused_fget.lookup(kk) is .Some((_, fs)) {
+                            let _ = cls_reg_uses.insert(obj.raw)
+                            if cls_map.lookup(obj.raw) is .Some((prev_c, _, _)) {
+                                if prev_c != fs.root_class_id { valid = false; break }
+                            } else {
+                                cls_map.insert(obj.raw, (fs.root_class_id, fs.root_depth, fs.exact_only))
+                            }
+                        } else {
+                            let _ = arr_set.insert(obj.raw)
+                        }
+                    }
+                    .SetProp { obj, .. } => {
+                        if fused_fset.lookup(kk) is .Some((_, fs)) {
+                            let _ = cls_reg_uses.insert(obj.raw)
+                            if cls_map.lookup(obj.raw) is .Some((prev_c, _, _)) {
+                                if prev_c != fs.root_class_id { valid = false; break }
+                            } else {
+                                cls_map.insert(obj.raw, (fs.root_class_id, fs.root_depth, fs.exact_only))
+                            }
+                        } else {
+                            let _ = arr_set.insert(obj.raw)
+                        }
+                    }
+                    .ArrayGet { arr, .. } => { let _ = arr_set.insert(arr.raw) }
+                    .ArraySet { arr, .. } => { let _ = arr_set.insert(arr.raw) }
+                    _ => {}
+                }
+            }
+            if !valid { break }
+        }
+        if !valid { continue }
+
+        let expand_changed = true
+        while expand_changed {
+            expand_changed = false
+            for bi in blks {
+                let blk = func.blocks[bi]
+                for ii in 0u64..blk.insts.len() {
+                    let kk = pack_bi_ii(bi, ii)
+                    if skip_insts.contains(kk) { continue }
+                    if blk.insts[ii] is .Copy { dst, src } {
+                        if cls_map.lookup(dst.raw) is .Some(ci) && !cls_map.contains(src.raw) {
+                            cls_map.insert(src.raw, ci)
+                            let _ = cls_reg_uses.insert(src.raw)
+                            expand_changed = true
+                        }
+                        if arr_set.contains(dst.raw) && !arr_set.contains(src.raw) {
+                            let _ = arr_set.insert(src.raw)
+                            expand_changed = true
+                        }
+                    }
+                }
+            }
+        }
+
+        let stored_fields = std.Set.new<u32>()
+        for k in fused_fset.keys_view() {
+            if fused_fset.lookup(k) is .Some((sid, _)) { let _ = stored_fields.insert(sid) }
+        }
+        let esm_refs = std.Map.new<u32, (u32, u32)>()
+        let esm_nums = std.Map.new<u64, (u32, u32)>()
+        let local_arrs = std.Set.new<u32>()
+        for bi in blks {
+            let blk = func.blocks[bi]
+            for ii in 0u64..blk.insts.len() {
+                let kk = pack_bi_ii(bi, ii)
+                if skip_insts.contains(kk) { continue }
+                match blk.insts[ii] {
+                    .EsmGetBinding { dst, mod_id, slot } => {
+                        if arr_set.contains(dst.raw) || cls_map.contains(dst.raw) {
+                            esm_refs.insert(dst.raw, (mod_id.raw, slot))
+                        } else {
+                            esm_nums.insert(kk, (mod_id.raw, slot))
+                        }
+                    }
+                    .GetProp { dst, .. } => {
+                        if fused_fget.lookup(kk) is .Some((sid, _)) && arr_set.contains(dst.raw)
+                            && !stored_fields.contains(sid) && vein.ir.field_hint(spec.hints, sid) == vein.ir.HINT_PACKED
+                        {
+                            let _ = local_arrs.insert(dst.raw)
+                        }
+                    }
+                    .Copy { dst, src } => {
+                        if local_arrs.contains(src.raw) { let _ = local_arrs.insert(dst.raw) }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let arr_hints = std.Map.new<u32, u8>()
+        let inv_arrs: Vec<u32> = []
+        let inv_arr_set = std.Set.new<u32>()
+        let inv_cls: Vec<(u32, u32, u32, bool)> = []
+        let inv_cls_set = std.Set.new<u32>()
+
+        for r in 0u32..func.reg_count {
+            if arr_set.contains(r) {
+                if local_arrs.contains(r) { continue }
+                if vein.ir.reg_mask_has(def_in_loop, r) && !esm_refs.contains(r) {
+                    let sr = r
+                    for _ in 0u32..8 {
+                        if vein.ir.reg_mask_has(def_in_loop, sr) && !esm_refs.contains(sr) { sr = copy_src_map.lookup(sr) ?? sr }
+                    }
+                    if vein.ir.reg_mask_has(def_in_loop, sr) && !esm_refs.contains(sr) {
+                        valid = false
+                        break
+                    }
+                    if inv_arr_set.insert(sr) { inv_arrs.push(sr) }
+                } else {
+                    if inv_arr_set.insert(r) { inv_arrs.push(r) }
+                }
+            }
+            if cls_map.lookup(r) is .Some((rcid, rdep, ex)) {
+                if arr_set.contains(r) { valid = false; break }
+                if !vein.ir.reg_mask_has(def_in_loop, r) || esm_refs.contains(r) {
+                    if inv_cls_set.insert(r) { inv_cls.push((r, rcid, rdep, ex)) }
+                } else {
+                    local_cls_regs.insert(r, (rcid, rdep, ex))
+                }
+            }
+        }
+        if !valid || (inv_arrs.len() == 0 && inv_cls.len() == 0) { continue }
+        let entry_hints: Vec<u8> = if header_bi < fspec.block_hints.len() { fspec.block_hints[header_bi].clone() } else { [] }
+        for a in inv_arrs {
+            let h = if esm_refs.lookup(a) is .Some((m, s)) {
+                vein.ir.binding_hint(spec.hints, m, s)
+            } else if a.to_u64() < entry_hints.len() {
+                vein.ir.access_hint(entry_hints[a.to_u64()])
+            } else {
+                vein.ir.HINT_ANY
+            }
+            arr_hints.insert(a, if !ta && vein.ir.hint_view_kind(h) is .Some(_) { vein.ir.HINT_ANY } else { h })
+        }
+        let arr_root = std.Map.new<u32, u32>()
+        for r in 0u32..func.reg_count {
+            if !arr_set.contains(r) { continue }
+            let sr = r
+            for _ in 0u32..8 {
+                if !inv_arr_set.contains(sr) { sr = copy_src_map.lookup(sr) ?? sr }
+            }
+            arr_root.insert(r, sr)
+        }
+
+        let num_reg_set = std.Set.new<u32>()
+        let bool_regs = std.Set.new<u32>()
+        let has_arr_or_cls_op = false
+
+        for bi in blks {
+            let blk = func.blocks[bi]
+            let blk_lin = fspec.block_live_in[bi]
+            let stored = LoopStores { arrays: false, views: false, any: false }
+            let modified_live_in = false
+            let cur_undef = vein.ir.reg_mask_zero()
+            for ii in 0u64..blk.insts.len() {
+                let kk = pack_bi_ii(bi, ii)
+                if skip_insts.contains(kk) { continue }
+                let inst = blk.insts[ii]
+                if fused_math.lookup(kk) is .Some(_) && inst is .Call { args, .. } {
+                    for a in args {
+                        if vein.ir.reg_mask_has(cur_undef, a.raw) { valid = false; break }
+                    }
+                    if !valid { break }
+                } else {
+                    let um = vein.ir.mir_inst_use_mask(inst)
+                    if reg_mask_overlaps(cur_undef, um) {
+                        valid = false
+                        break
+                    }
+                }
+                match inst {
+                    .ConstF64 { dst, .. } => {
+                        if arr_set.contains(dst.raw) || cls_map.contains(dst.raw) { valid = false; break }
+                        let _ = num_reg_set.insert(dst.raw)
+                    }
+                    .ConstBool { dst, .. } => {
+                        if arr_set.contains(dst.raw) || cls_map.contains(dst.raw) { valid = false; break }
+                        let _ = num_reg_set.insert(dst.raw)
+                        let _ = bool_regs.insert(dst.raw)
+                    }
+                    .ConstUndefined { dst } => {
+                        cur_undef = vein.ir.reg_mask_or(cur_undef, vein.ir.reg_mask_bit(dst))
+                    }
+                    .CheckTdz { .. } | .ConstTdzUninit { .. } | .PushLabel { .. } | .PopLabel { .. } => {}
+                    .Copy { dst, src } => {
+                        if arr_set.contains(dst.raw) {
+                            if !arr_set.contains(src.raw) { valid = false; break }
+                        } else if cls_map.contains(dst.raw) {
+                            if !cls_map.contains(src.raw) { valid = false; break }
+                        } else {
+                            if arr_set.contains(src.raw) || cls_map.contains(src.raw) { valid = false; break }
+                            let _ = num_reg_set.insert(src.raw)
+                            let _ = num_reg_set.insert(dst.raw)
+                            if bool_regs.contains(src.raw) { let _ = bool_regs.insert(dst.raw) }
+                        }
+                    }
+                    .BinOp { dst, op, lhs, rhs } => {
+                        if !spec_loop_is_num_binop(op)
+                            || arr_set.contains(lhs.raw) || arr_set.contains(rhs.raw) || arr_set.contains(dst.raw)
+                            || cls_map.contains(lhs.raw) || cls_map.contains(rhs.raw) || cls_map.contains(dst.raw)
+                            || bool_regs.contains(lhs.raw) || bool_regs.contains(rhs.raw)
+                        {
+                            valid = false
+                            break
+                        }
+                        let _ = num_reg_set.insert(lhs.raw)
+                        let _ = num_reg_set.insert(rhs.raw)
+                        let _ = num_reg_set.insert(dst.raw)
+                        if spec_loop_is_cmp_binop(op) {
+                            let _ = bool_regs.insert(dst.raw)
+                        }
+                    }
+                    .UnaryOp { dst, op, src } => {
+                        if !spec_loop_is_num_unary(op)
+                            || arr_set.contains(src.raw) || arr_set.contains(dst.raw)
+                            || cls_map.contains(src.raw) || cls_map.contains(dst.raw)
+                        {
+                            valid = false
+                            break
+                        }
+                        if op != .LogNot && bool_regs.contains(src.raw) { valid = false; break }
+                        let _ = num_reg_set.insert(src.raw)
+                        let _ = num_reg_set.insert(dst.raw)
+                        if op == .LogNot { let _ = bool_regs.insert(dst.raw) }
+                    }
+                    .GetProp { dst, obj, key } => {
+                        has_arr_or_cls_op = true
+                        if fused_len.contains(kk) {
+                            if !arr_set.contains(obj.raw) || arr_set.contains(dst.raw) || cls_map.contains(dst.raw) { valid = false; break }
+                            let _ = num_reg_set.insert(dst.raw)
+                        } else if modified_live_in {
+                            valid = false
+                            break
+                        } else if fused_fget.lookup(kk) is .Some((sid, _)) {
+                            if local_cls_regs.contains(dst.raw) {
+                                if stored_fields.contains(sid) { valid = false; break }
+                            } else if !local_arrs.contains(dst.raw) {
+                                if arr_set.contains(dst.raw) || cls_map.contains(dst.raw) { valid = false; break }
+                                let _ = num_reg_set.insert(dst.raw)
+                            }
+                        } else {
+                            if loop_load_may_alias(stored, loop_mem(obj.raw, arr_root, arr_hints, local_arrs))
+                                || !arr_set.contains(obj.raw) || arr_set.contains(key.raw) || cls_map.contains(key.raw) || bool_regs.contains(key.raw)
+                            {
+                                valid = false
+                                break
+                            }
+                            let _ = num_reg_set.insert(key.raw)
+                            if local_cls_regs.lookup(dst.raw) is .Some((rcid, rdep, ex)) {
+                                local_cls_defs.insert(kk, (dst.raw, obj.raw, rcid, rdep, ex))
+                            } else if arr_set.contains(dst.raw) || inv_cls_set.contains(dst.raw) {
+                                valid = false
+                                break
+                            } else {
+                                let _ = num_reg_set.insert(dst.raw)
+                            }
+                        }
+                    }
+                    .SetProp { obj, key, val } => {
+                        has_arr_or_cls_op = true
+                        if fused_fset.lookup(kk) is .Some(_) {
+                            if arr_set.contains(val.raw) || cls_map.contains(val.raw) || bool_regs.contains(val.raw) {
+                                valid = false
+                                break
+                            }
+                            let _ = num_reg_set.insert(val.raw)
+                        } else {
+                            if modified_live_in { valid = false; break }
+                            if !arr_set.contains(obj.raw)
+                                || arr_set.contains(key.raw) || cls_map.contains(key.raw) || bool_regs.contains(key.raw)
+                                || arr_set.contains(val.raw) || cls_map.contains(val.raw) || bool_regs.contains(val.raw)
+                            {
+                                valid = false
+                                break
+                            }
+                            let _ = num_reg_set.insert(key.raw)
+                            let _ = num_reg_set.insert(val.raw)
+                            loop_note_store(mut stored, loop_mem(obj.raw, arr_root, arr_hints, local_arrs))
+                        }
+                    }
+                    .ArrayGet { dst, arr, idx } => {
+                        has_arr_or_cls_op = true
+                        if loop_load_may_alias(stored, loop_mem(arr.raw, arr_root, arr_hints, local_arrs)) || modified_live_in || !arr_set.contains(arr.raw) || arr_set.contains(idx.raw) || cls_map.contains(idx.raw) || bool_regs.contains(idx.raw) {
+                            valid = false
+                            break
+                        }
+                        let _ = num_reg_set.insert(idx.raw)
+                        if local_cls_regs.lookup(dst.raw) is .Some((rcid, rdep, ex)) {
+                            local_cls_defs.insert(kk, (dst.raw, arr.raw, rcid, rdep, ex))
+                        } else if arr_set.contains(dst.raw) || inv_cls_set.contains(dst.raw) {
+                            valid = false
+                            break
+                        } else {
+                            let _ = num_reg_set.insert(dst.raw)
+                        }
+                    }
+                    .ArraySet { arr, idx, val } => {
+                        has_arr_or_cls_op = true
+                        if modified_live_in || !arr_set.contains(arr.raw)
+                            || arr_set.contains(idx.raw) || cls_map.contains(idx.raw) || bool_regs.contains(idx.raw)
+                            || arr_set.contains(val.raw) || cls_map.contains(val.raw) || bool_regs.contains(val.raw)
+                        {
+                            valid = false
+                            break
+                        }
+                        let _ = num_reg_set.insert(idx.raw)
+                        let _ = num_reg_set.insert(val.raw)
+                        loop_note_store(mut stored, loop_mem(arr.raw, arr_root, arr_hints, local_arrs))
+                    }
+                    .EsmGetBinding { dst, .. } => {
+                        if !esm_refs.contains(dst.raw) { let _ = num_reg_set.insert(dst.raw) }
+                    }
+                    .MathOp { dst, op, args } => {
+                        let ok_op = if math_inline_argc(op) is .Some(want) {
+                            args.len() == want
+                        } else {
+                            op == .ToNumber && args.len() == 1
+                        }
+                        if !ok_op || arr_set.contains(dst.raw) || cls_map.contains(dst.raw) {
+                            valid = false
+                            break
+                        }
+                        for a in args {
+                            if arr_set.contains(a.raw) || cls_map.contains(a.raw) || bool_regs.contains(a.raw) {
+                                valid = false
+                                break
+                            }
+                            let _ = num_reg_set.insert(a.raw)
+                        }
+                        if !valid { break }
+                        let _ = num_reg_set.insert(dst.raw)
+                    }
+                    .Call { dst, args, .. } => {
+                        if fused_math.lookup(kk) is .Some(_) {
+                            if arr_set.contains(dst.raw) || cls_map.contains(dst.raw) { valid = false; break }
+                            for a in args {
+                                if arr_set.contains(a.raw) || cls_map.contains(a.raw) || bool_regs.contains(a.raw) { valid = false; break }
+                                let _ = num_reg_set.insert(a.raw)
+                            }
+                            if !valid { break }
+                            let _ = num_reg_set.insert(dst.raw)
+                        } else {
+                            valid = false
+                            break
+                        }
+                    }
+                    _ => { valid = false; break }
+                }
+                if !(inst is .ConstUndefined { .. }) {
+                    if inst_def_reg_loop(inst) is .Some(dr) {
+                        cur_undef = vein.ir.reg_mask_and_not(cur_undef, vein.ir.reg_mask_bit(dr))
+                    }
+                }
+                if !(inst is .ConstTdzUninit { .. }) && !(inst is .ConstUndefined { .. }) {
+                    if inst_def_reg_loop(inst) is .Some(dr) && vein.ir.reg_mask_has(blk_lin, dr.raw) {
+                        modified_live_in = true
+                    }
+                }
+            }
+            if !valid { break }
+            if blk.term is .Branch { cond, .. } {
+                if arr_set.contains(cond.raw) || cls_map.contains(cond.raw) || vein.ir.reg_mask_has(cur_undef, cond.raw) {
+                    valid = false
+                    break
+                }
+                let _ = num_reg_set.insert(cond.raw)
+            }
+            for s in block_succs_u64(blk, nb) {
+                if reg_mask_overlaps(cur_undef, fspec.block_live_in[s]) {
+                    valid = false
+                    break
+                }
+            }
+            if !valid { break }
+        }
+        if !valid || !has_arr_or_cls_op { continue }
+
+        for bi in blks {
+            let lin = fspec.block_live_in[bi]
+            for r in 0u32..func.reg_count {
+                if vein.ir.reg_mask_has(lin, r) && (bool_regs.contains(r) || (vein.ir.reg_mask_has(def_in_loop, r) && (arr_set.contains(r) || cls_map.contains(r)))) {
+                    valid = false
+                    break
+                }
+            }
+            for s in block_succs_u64(func.blocks[bi], nb) {
+                if !bset.contains(s) {
+                    let s_in = fspec.block_live_in[s]
+                    for r in 0u32..func.reg_count {
+                        if vein.ir.reg_mask_has(s_in, r) && (bool_regs.contains(r) || (vein.ir.reg_mask_has(def_in_loop, r) && (arr_set.contains(r) || cls_map.contains(r)))) {
+                            valid = false
+                            break
+                        }
+                    }
+                }
+            }
+            if !valid { break }
+        }
+        if !valid { continue }
+
+        let num_regs: Vec<u32> = []
+        let num_slots: Vec<u32> = []
+        let seen_slots = std.Set.new<u32>()
+        for r in 0u32..func.reg_count {
+            if num_reg_set.contains(r) {
+                num_regs.push(r)
+                let sl = slot_of[r.to_u64()]
+                if seen_slots.insert(sl) {
+                    num_slots.push(sl)
+                }
+            }
+        }
+        let est_bytes: u32 = (inv_arrs.len().to_u32() * 16u32)
+            + (inv_cls.len().to_u32() * 8u32)
+            + (num_slots.len().to_u32() * 8u32)
+        if est_bytes > rem_alloca {
+            continue
+        }
+        rem_alloca -= est_bytes
+
+        let lid = plans.len().to_u32()
+        for b in blks { let _ = used_blocks.insert(b) }
+        plans.push(SpecLoopPlan {
+            loop_id: lid,
+            header_bi,
+            blocks: blks,
+            body: func.clone(),
+            slot_of,
+            block_set: bset,
+            inv_arrs,
+            inv_cls,
+            arr_hints,
+            esm_refs,
+            esm_nums,
+            fused_len,
+            local_arrs,
+            local_cls_defs,
+            local_cls_regs,
+            num_regs,
+            num_slots,
+            num_reg_set,
+            bool_regs,
+            def_in_loop,
+            skip_insts,
+            fused_math,
+            fused_field_get: fused_fget,
+            fused_field_set: fused_fset,
+            alloc_bytes_est: est_bytes,
+        })
+    }
+
+    plans
+}
+
+/// Emits entry allocas for all planned speculative fast loops (`alloca <= 1024 B`).
+pub fn emit_spec_loop_allocas(
+    mut fb: IrFnBuilder,
+    plans: Vec<SpecLoopPlan>,
+) -> Result<(), EmitError> {
+    for p in plans {
+        let lid = p.loop_id
+        for a in p.inv_arrs {
+            match fb.emit_checked_alloca("%sl_bp_${lid}_$a", "ptr", 8, 8) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            match fb.emit_checked_alloca("%sl_ln_${lid}_$a", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+            match fb.emit_checked_alloca("%sl_ak_${lid}_$a", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        }
+        for c in p.inv_cls {
+            let cr = c.0
+            match fb.emit_checked_alloca("%sl_cp_${lid}_$cr", "ptr", 8, 8) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        }
+        for sl in p.num_slots {
+            match fb.emit_checked_alloca("%sl_d_${lid}_$sl", "double", 8, 8) { .Ok(_) => {}, .Err(e) => return .Err(e) }
+        }
+    }
+    .Ok(())
+}
+
+priv const AFFINE_CONST: u32 = 0xffff_ffff
+
+priv struct AffineSlots {
+    priv sums: std.Map<u32, (u32, u32)>
+    priv consts: std.Map<u32, u32>
+    priv roots: u32
+}
+
+priv fn affine_new() -> AffineSlots {
+    AffineSlots { sums: std.Map.new<u32, (u32, u32)>(), consts: std.Map.new<u32, u32>(), roots: 0 }
+}
+
+priv fn affine_forget(mut a: AffineSlots, slot: u32) {
+    let _ = a.sums.remove(slot)
+    let _ = a.consts.remove(slot)
+}
+
+priv fn affine_of(mut a: AffineSlots, slot: u32) -> (u32, u32) {
+    if a.consts.lookup(slot) is .Some(c) { return (AFFINE_CONST, c) }
+    if a.sums.lookup(slot) is .Some((r, c)) { return (r, c) }
+    let r = a.roots
+    a.roots += 1
+    a.sums.insert(slot, (r, 0))
+    (r, 0)
+}
+
+priv fn affine_step(mut a: AffineSlots, slot_of: Vec<u32>, inst: vein.ir.MirInst) -> Option<(u32, bool)> {
+    let .Some(d) = inst_def_reg_emit(inst) else { return .None }
+    let ds = slot_of[d.raw.to_u64()]
+    match inst {
+        .ConstF64 { .. } => {
+            affine_forget(mut a, ds)
+            if const_index_of(inst) is .Some(c) { a.consts.insert(ds, c) }
+        }
+        .Copy { src, .. } => {
+            let (root, c) = affine_of(mut a, slot_of[src.raw.to_u64()])
+            affine_forget(mut a, ds)
+            if root == AFFINE_CONST { a.consts.insert(ds, c) } else { a.sums.insert(ds, (root, c)) }
+        }
+        .BinOp { op, lhs, rhs, .. } => {
+            let ls = slot_of[lhs.raw.to_u64()]
+            let rs = slot_of[rhs.raw.to_u64()]
+            let left = a.consts.lookup(rs) is .Some(_)
+            let step = a.consts.lookup(if left { rs } else { ls })
+            if op == .Add && step is .Some(c) && !(left && a.consts.contains(ls)) {
+                let (root, c0) = affine_of(mut a, if left { ls } else { rs })
+                affine_forget(mut a, ds)
+                if c0 + c < 65536 { a.sums.insert(ds, (root, c0 + c)) }
+                if c0 == 0 { return .Some((root, left)) }
+            } else {
+                affine_forget(mut a, ds)
+            }
+        }
+        _ => affine_forget(mut a, ds),
+    }
+    .None
+}
+
+priv fn loop_index_operand(p: SpecLoopPlan, kk: u64, inst: vein.ir.MirInst) -> Option<(u32, u32)> {
+    if p.fused_len.contains(kk) { return .None }
+    match inst {
+        .GetProp { obj, key, .. } => if p.fused_field_get.contains(kk) { .None } else { .Some((obj.raw, key.raw)) },
+        .SetProp { obj, key, .. } => if p.fused_field_set.contains(kk) { .None } else { .Some((obj.raw, key.raw)) },
+        .ArrayGet { arr, idx, .. } => .Some((arr.raw, idx.raw)),
+        .ArraySet { arr, idx, .. } => .Some((arr.raw, idx.raw)),
+        _ => .None,
+    }
+}
+
+priv fn loop_max_offsets(p: SpecLoopPlan, arr_root: std.Map<u32, u32>, bi: u64) -> std.Map<u64, u32> {
+    let out = std.Map.new<u64, u32>()
+    let a = affine_new()
+    let blk = p.body.blocks[bi]
+    for ii in 0u64..blk.insts.len() {
+        let kk = pack_bi_ii(bi, ii)
+        if p.skip_insts.contains(kk) { continue }
+        if loop_index_operand(p, kk, blk.insts[ii]) is .Some((arr, key)) {
+            let (root, c) = affine_of(mut a, p.slot_of[key.to_u64()])
+            let k = range_key(arr_root.lookup(arr) ?? arr, root)
+            let prev = out.lookup(k) ?? 0
+            out.insert(k, if c > prev { c } else { prev })
+        }
+        let _ = affine_step(mut a, p.slot_of, blk.insts[ii])
+    }
+    out
+}
+
+priv fn range_key(arr: u32, root: u32) -> u64 {
+    (arr.to_u64() << 32) | root.to_u64()
+}
+
+priv struct LoopArr {
+    priv root: u32
+    priv base: str
+    priv len: str
+    priv tag: str
+    priv hint: u8
+}
+
+priv struct LoopBlock {
+    priv lid: u32
+    priv deopt: str
+    priv ta: bool
+    priv affine: AffineSlots
+    priv max_offs: std.Map<u64, u32>
+    priv root_ssa: std.Map<u32, str>
+    priv root_int: std.Map<u32, str>
+    priv ranges: std.Set<u64>
+    priv local_arrs: std.Map<u32, LoopArr>
+}
+
+priv fn loop_arr(mut fb: IrFnBuilder, p: SpecLoopPlan, b: LoopBlock, root: u32, iid: u32) -> LoopArr {
+    if b.local_arrs.lookup(root) is .Some(l) { return l.clone() }
+    fb.push_line("  %sl_bp_$iid = load ptr, ptr %sl_bp_${b.lid}_$root, align 8")
+    fb.push_line("  %sl_ln_$iid = load i32, ptr %sl_ln_${b.lid}_$root, align 4")
+    fb.push_line("  %sl_ak_$iid = load i32, ptr %sl_ak_${b.lid}_$root, align 4")
+    LoopArr { root, base: "%sl_bp_$iid", len: "%sl_ln_$iid", tag: "%sl_ak_$iid", hint: p.arr_hints.lookup(root) ?? vein.ir.HINT_ANY }
+}
+
+priv fn loop_index(mut fb: IrFnBuilder, mut b: LoopBlock, arr: LoopArr, key_slot: u32, iid: u32) -> str {
+    let (root, c) = affine_of(mut b.affine, key_slot)
+    if c == 0 && !b.root_ssa.contains(root) {
+        fb.push_line("  %sl_id_$iid = load double, ptr %sl_d_${b.lid}_$key_slot, align 8")
+        b.root_ssa.insert(root, "%sl_id_$iid")
+    }
+    let rk = range_key(arr.root, root)
+    let need = b.max_offs.lookup(rk) ?? c
+    if root == AFFINE_CONST {
+        if b.ranges.insert(rk) {
+            fb.push_line("  %sl_inb_$iid = icmp ugt i32 ${arr.len}, $need")
+            fb.push_line("  br i1 %sl_inb_$iid, label %sl_ri_$iid, label ${b.deopt}, !prof !0")
+            fb.push_line("sl_ri_$iid:")
+        }
+        return "$c"
+    }
+    let known = b.root_int.lookup(root)
+    let ri: str = if known is .Some(r) { r.clone() } else {
+        let d = b.root_ssa.lookup(root) ?? "0.0"
+        fb.push_line("  %sl_rx_$iid = call i32 @llvm.fptoui.sat.i32.f64(double $d)")
+        fb.push_line("  %sl_ibk_$iid = uitofp i32 %sl_rx_$iid to double")
+        fb.push_line("  %sl_iin_$iid = fcmp oeq double $d, %sl_ibk_$iid")
+        "%sl_rx_$iid"
+    }
+    if b.ranges.insert(rk) {
+        fb.push_line("  %sl_rw_$iid = zext i32 $ri to i64")
+        fb.push_line("  %sl_rm_$iid = add nuw nsw i64 %sl_rw_$iid, $need")
+        fb.push_line("  %sl_lw_$iid = zext i32 ${arr.len} to i64")
+        fb.push_line("  %sl_inb_$iid = icmp ult i64 %sl_rm_$iid, %sl_lw_$iid")
+        let ok = if known is .None {
+            fb.push_line("  %sl_iok_$iid = and i1 %sl_iin_$iid, %sl_inb_$iid")
+            "%sl_iok_$iid"
+        } else {
+            "%sl_inb_$iid"
+        }
+        fb.push_line("  br i1 $ok, label %sl_ri_$iid, label ${b.deopt}, !prof !0")
+        fb.push_line("sl_ri_$iid:")
+        b.root_int.insert(root, ri.clone())
+    }
+    if c == 0 { return ri }
+    fb.push_line("  %sl_ix_$iid = add nuw i32 $ri, $c")
+    "%sl_ix_$iid"
+}
+
+priv fn loop_elem_ptr(mut fb: IrFnBuilder, tmp: str, base: str, ix: str) -> str {
+    fb.push_line("  %${tmp}_x = zext i32 $ix to i64")
+    fb.push_line("  %${tmp}_p = getelementptr inbounds i64, ptr $base, i64 %${tmp}_x")
+    "%${tmp}_p"
+}
+
+priv fn loop_load_num(mut fb: IrFnBuilder, b: LoopBlock, arr: LoopArr, ix: str, iid: u32) -> str {
+    let d = "%sl_ed_$iid"
+    if vein.ir.hint_view_kind(arr.hint) is .Some(elem) { return emit_ta_elem_load(mut fb, d, arr.base, ix, elem) }
+    if arr.hint == vein.ir.HINT_PACKED {
+        let ep = loop_elem_ptr(mut fb, "sl_e_$iid", arr.base, ix)
+        fb.push_line("  $d = load double, ptr $ep, align 8, !tbaa !9")
+        return d
+    }
+    let split = b.ta && arr.hint == vein.ir.HINT_ANY
+    if split {
+        fb.push_line("  %sl_isa_$iid = icmp sle i32 ${arr.tag}, 0")
+        fb.push_line("  br i1 %sl_isa_$iid, label %sl_arr_$iid, label %sl_tar_$iid")
+        fb.push_line("sl_tar_$iid:")
+        fb.push_line("  %sl_tdv_$iid = call double @vein_ta_load(ptr ${arr.base}, i32 $ix, i32 ${arr.tag}) alwaysinline")
+        fb.push_line("  br label %sl_aok_$iid")
+        fb.push_line("sl_arr_$iid:")
+    }
+    let ep = loop_elem_ptr(mut fb, "sl_e_$iid", arr.base, ix)
+    fb.push_line("  %sl_ev_$iid = load i64, ptr $ep, align 8, !tbaa !9")
+    fb.push_line("  %sl_edb_$iid = bitcast i64 %sl_ev_$iid to double")
+    fb.push_line("  %sl_en_$iid = icmp ult i64 %sl_ev_$iid, -2251799813685248")
+    fb.push_line("  %sl_ek_$iid = icmp eq i32 ${arr.tag}, $REGION_PACKED")
+    fb.push_line("  %sl_ef_$iid = or i1 %sl_ek_$iid, %sl_en_$iid")
+    let from = if split { "sl_arr_$iid" } else { "sl_arp_$iid" }
+    if !split {
+        fb.push_line("  br label %sl_arp_$iid")
+        fb.push_line("sl_arp_$iid:")
+    }
+    fb.push_line("  br i1 %sl_ef_$iid, label %sl_aok_$iid, label ${b.deopt}, !prof !0")
+    fb.push_line("sl_aok_$iid:")
+    let ta_in = if split { ", [ %sl_tdv_$iid, %sl_tar_$iid ]" } else { "" }
+    fb.push_line("  $d = phi double [ %sl_edb_$iid, %$from ]$ta_in")
+    d
+}
+
+priv struct SpecArrStore {
+    priv arr: LoopArr
+    priv idx: str
+    priv val: str
+}
+
+priv fn emit_spec_arr_store(mut fb: IrFnBuilder, st: SpecArrStore, ta: bool) {
+    let sid = fb.next_id
+    fb.next_id = sid + 1
+    if vein.ir.hint_view_kind(st.arr.hint) is .Some(elem) {
+        emit_ta_elem_store(mut fb, "%sl_st_$sid", st.arr.base, st.idx, elem, st.val)
+        return
+    }
+    let split = ta && st.arr.hint == vein.ir.HINT_ANY
+    if split {
+        fb.push_line("  %sl_sa_$sid = icmp sle i32 ${st.arr.tag}, 0")
+        fb.push_line("  br i1 %sl_sa_$sid, label %sl_sj_$sid, label %sl_sv_$sid")
+        fb.push_line("sl_sv_$sid:")
+        fb.push_line("  call void @vein_ta_store(ptr ${st.arr.base}, i32 ${st.idx}, i32 ${st.arr.tag}, double ${st.val}) alwaysinline")
+        fb.push_line("  br label %sl_sd_$sid")
+        fb.push_line("sl_sj_$sid:")
+    }
+    fb.push_line("  %sl_svb_$sid = call double @vein_canon_f64(double ${st.val})")
+    let ep = loop_elem_ptr(mut fb, "sl_se_$sid", st.arr.base, st.idx)
+    fb.push_line("  store double %sl_svb_$sid, ptr $ep, align 8, !tbaa !9")
+    if split {
+        fb.push_line("  br label %sl_sd_$sid")
+        fb.push_line("sl_sd_$sid:")
+    }
+}
+
+priv fn emit_loop_ref(mut fb: IrFnBuilder, p: SpecLoopPlan, dst: str, r: u32) {
+    if p.esm_refs.lookup(r) is .Some((m, s)) {
+        fb.push_line("  $dst = call i64 @vein_inline_esm_get(ptr %ctx, i64 $m, i64 $s)")
+    } else {
+        fb.push_line("  $dst = load i64, ptr %sreg_${p.slot_of[r.to_u64()]}, align 8")
+    }
+}
+
+priv fn loop_cls_ptr(locals: std.Map<u32, str>, roots: std.Map<u32, u32>, inv: std.Map<u32, str>, r: u32) -> str {
+    if locals.lookup(r) is .Some(lp) { return lp.clone() }
+    if inv.lookup(roots.lookup(r) ?? r) is .Some(ip) { ip.clone() } else { "null" }
+}
+
+priv fn emit_loop_cls_guard(
+    mut fb: IrFnBuilder,
+    p: SpecLoopPlan,
+    pfx: str,
+    v: str,
+    want: (u32, u32, bool),
+    inv_ptrs: std.Map<u32, str>,
+    prev_ptrs: Vec<str>,
+    deopt: str,
+    iid: u32,
+) -> str {
+    let (rcid, rdep, ex) = want
+    let ex_b = if ex { "true" } else { "false" }
+    fb.push_line("  %sl_lcc_$iid = call i32 @${pfx}check_sealed_cls(ptr %ctx, i64 $v, i32 $rcid, i32 $rdep, i1 $ex_b, i1 false)")
+    fb.push_line("  %sl_lcok_$iid = icmp sge i32 %sl_lcc_$iid, 0")
+    fb.push_line("  br i1 %sl_lcok_$iid, label %sl_lc2_$iid, label $deopt, !prof !0")
+    fb.push_line("sl_lc2_$iid:")
+    fb.push_line("  %sl_lcid_$iid = trunc i64 $v to i32")
+    fb.push_line("  %sl_lcp_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %sl_lcid_$iid)")
+    if p.fused_field_set.len() > 0 {
+        let others = prev_ptrs.clone()
+        for ic in p.inv_cls {
+            if inv_ptrs.lookup(ic.0) is .Some(ip) { others.push(ip.clone()) }
+        }
+        for oi in 0u64..others.len() {
+            fb.push_line("  %sl_na_${iid}_$oi = icmp ne ptr %sl_lcp_$iid, ${others[oi]}")
+            fb.push_line("  br i1 %sl_na_${iid}_$oi, label %sl_lca_${iid}_$oi, label $deopt, !prof !0")
+            fb.push_line("sl_lca_${iid}_$oi:")
+        }
+    }
+    "%sl_lcp_$iid"
+}
+
+priv fn emit_loop_cls_load(
+    mut fb: IrFnBuilder,
+    p: SpecLoopPlan,
+    pfx: str,
+    arr: LoopArr,
+    ix: str,
+    want: (u32, u32, bool),
+    inv_ptrs: std.Map<u32, str>,
+    prev_ptrs: Vec<str>,
+    deopt: str,
+    iid: u32,
+    ta: bool,
+) -> str {
+    if ta && (arr.hint == vein.ir.HINT_ANY || vein.ir.hint_view_kind(arr.hint) is .Some(_)) {
+        fb.push_line("  %sl_isa_$iid = icmp sle i32 ${arr.tag}, 0")
+        fb.push_line("  br i1 %sl_isa_$iid, label %sl_arr_$iid, label $deopt, !prof !0")
+        fb.push_line("sl_arr_$iid:")
+    }
+    let ep = loop_elem_ptr(mut fb, "sl_e_$iid", arr.base, ix)
+    fb.push_line("  %sl_ev_$iid = load i64, ptr $ep, align 8, !tbaa !9")
+    emit_loop_cls_guard(mut fb, p, pfx, "%sl_ev_$iid", want, inv_ptrs, prev_ptrs, deopt, iid)
+}
+
+/// Emits preheader guards, unboxed fast loop blocks, deopt bridges, and exit bridges
+/// for every speculative fast loop in `plans` (`T6, R04`).
+pub fn emit_spec_loops_body(
+    mut fb: IrFnBuilder,
+    fspec: vein.ir.FnSpec,
+    plans: Vec<SpecLoopPlan>,
+    pfx: str,
+    ta: bool,
+) {
+    let tag_obj_s = u64_llvm_i64(vein.abi.TAG_OBJ)
+
+    for p in plans {
+        let func = p.body
+        let slot_of = p.slot_of
+        let nb = func.blocks.len()
+        let lid = p.loop_id
+        let h_bi = p.header_bi
+        let h_in = fspec.block_live_in[h_bi]
+
+        let copy_arr_root = std.Map.new<u32, u32>()
+        let copy_cls_root = std.Map.new<u32, u32>()
+        for a in p.inv_arrs { copy_arr_root.insert(a, a) }
+        for bi in p.blocks {
+            for ii in 0u64..func.blocks[bi].insts.len() {
+                if func.blocks[bi].insts[ii] is .GetProp { dst, .. } && p.local_arrs.contains(dst.raw) { copy_arr_root.insert(dst.raw, dst.raw) }
+            }
+        }
+        for c in p.inv_cls { copy_cls_root.insert(c.0, c.0) }
+        let prop_ch = true
+        while prop_ch {
+            prop_ch = false
+            for bi in p.blocks {
+                for ii in 0u64..func.blocks[bi].insts.len() {
+                    if p.skip_insts.contains(pack_bi_ii(bi, ii)) { continue }
+                    if func.blocks[bi].insts[ii] is .Copy { dst, src } {
+                        if copy_arr_root.lookup(src.raw) is .Some(rt) && !copy_arr_root.contains(dst.raw) {
+                            copy_arr_root.insert(dst.raw, rt)
+                            prop_ch = true
+                        }
+                        if copy_cls_root.lookup(src.raw) is .Some(rt) && !copy_cls_root.contains(dst.raw) {
+                            copy_cls_root.insert(dst.raw, rt)
+                            prop_ch = true
+                        }
+                    }
+                }
+            }
+        }
+
+        fb.push_line("sl_pre_$lid:")
+        let step: u32 = 0
+        if p.inv_arrs.len() > 0 {
+            fb.push_line("  %slp_epp_$lid = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 19")
+            fb.push_line("  %slp_epv_$lid = load i64, ptr %slp_epp_$lid, align 8, !tbaa !6")
+            fb.push_line("  %slp_ep0_$lid = icmp sge i64 %slp_epv_$lid, 0")
+            fb.push_line("  br i1 %slp_ep0_$lid, label %slp_epok_$lid, label %bb_$h_bi, !prof !0")
+            fb.push_line("slp_epok_$lid:")
+        }
+        for a in p.inv_arrs {
+            emit_loop_ref(mut fb, p, "%slp_av_${lid}_$step", a)
+            fb.push_line("  %slp_at_${lid}_$step = lshr i64 %slp_av_${lid}_$step, 48")
+            fb.push_line("  %slp_ao_${lid}_$step = icmp eq i64 %slp_at_${lid}_$step, $tag_obj_s")
+            fb.push_line("  br i1 %slp_ao_${lid}_$step, label %slp_a1_${lid}_$step, label %bb_$h_bi, !prof !0")
+            fb.push_line("slp_a1_${lid}_$step:")
+            fb.push_line("  %slp_aid_${lid}_$step = trunc i64 %slp_av_${lid}_$step to i32")
+            fb.push_line("  %slp_anz_${lid}_$step = icmp ne i32 %slp_aid_${lid}_$step, 0")
+            fb.push_line("  br i1 %slp_anz_${lid}_$step, label %slp_a2_${lid}_$step, label %bb_$h_bi, !prof !0")
+            fb.push_line("slp_a2_${lid}_$step:")
+            fb.push_line("  %slp_aop_${lid}_$step = call ptr @vein_obj_ptr(ptr %ctx, i32 %slp_aid_${lid}_$step)")
+            fb.push_line("  %slp_atw_${lid}_$step = load i64, ptr %slp_aop_${lid}_$step, align 8, !tbaa !7")
+            fb.push_line("  %slp_akl_${lid}_$step = and i64 %slp_atw_${lid}_$step, 1023")
+            fb.push_line("  %slp_ais_${lid}_$step = icmp eq i64 %slp_akl_${lid}_$step, 260")
+            fb.push_line("  %slp_amp_${lid}_$step = getelementptr inbounds i8, ptr %slp_aop_${lid}_$step, i64 8")
+            fb.push_line("  %slp_amw_${lid}_$step = load i64, ptr %slp_amp_${lid}_$step, align 8, !tbaa !7")
+            fb.push_line("  %slp_aext_${lid}_$step = and i64 %slp_amw_${lid}_$step, 4294967295")
+            fb.push_line("  %slp_anex_${lid}_$step = icmp eq i64 %slp_aext_${lid}_$step, 0")
+            fb.push_line("  %slp_aok_${lid}_$step = and i1 %slp_ais_${lid}_$step, %slp_anex_${lid}_$step")
+            let not_arr_lbl = if ta { "slp_ta_${lid}_$step" } else { "bb_$h_bi" }
+            fb.push_line("  br i1 %slp_aok_${lid}_$step, label %slp_a3_${lid}_$step, label %$not_arr_lbl, !prof !0")
+            if ta {
+                fb.push_line("slp_ta_${lid}_$step:")
+                fb.push_line("  %slp_tv_${lid}_$step = call %TaView @vein_ta_view(ptr %ctx, ptr %slp_aop_${lid}_$step, i64 %slp_atw_${lid}_$step)")
+                fb.push_line("  %slp_tb_${lid}_$step = extractvalue %TaView %slp_tv_${lid}_$step, 0")
+                fb.push_line("  %slp_tk_${lid}_$step = extractvalue %TaView %slp_tv_${lid}_$step, 2")
+                fb.push_line("  %slp_tl_${lid}_$step = icmp ne ptr %slp_tb_${lid}_$step, null")
+                fb.push_line("  br i1 %slp_tl_${lid}_$step, label %slp_th_${lid}_$step, label %bb_$h_bi, !prof !0")
+                fb.push_line("slp_th_${lid}_$step:")
+                fb.push_line("  %slp_tn_${lid}_$step = extractvalue %TaView %slp_tv_${lid}_$step, 1")
+                fb.push_line("  %slp_tn64_${lid}_$step = zext i32 %slp_tn_${lid}_$step to i64")
+                fb.push_line("  %slp_tnh_${lid}_$step = shl i64 %slp_tn64_${lid}_$step, 32")
+                fb.push_line("  br label %slp_view_${lid}_$step")
+            }
+            fb.push_line("slp_a3_${lid}_$step:")
+            fb.push_line("  %slp_ash64_${lid}_$step = lshr i64 %slp_atw_${lid}_$step, 16")
+            fb.push_line("  %slp_ash_${lid}_$step = and i64 %slp_ash64_${lid}_$step, 65535")
+            fb.push_line("  %slp_aind_${lid}_$step = icmp eq i64 %slp_ash_${lid}_$step, 1")
+            fb.push_line("  br i1 %slp_aind_${lid}_$step, label %slp_ai_${lid}_$step, label %slp_ad0_${lid}_$step, !prof !0")
+            fb.push_line("slp_ad0_${lid}_$step:")
+            fb.push_line("  %slp_adir_${lid}_$step = icmp ule i64 %slp_ash_${lid}_$step, ${vein.abi.ARRAY_SHAPE_PACKED_F64}")
+            fb.push_line("  br i1 %slp_adir_${lid}_$step, label %slp_ad_${lid}_$step, label %bb_$h_bi, !prof !0")
+            fb.push_line("slp_ai_${lid}_$step:")
+            fb.push_line("  %slp_bps_${lid}_$step = getelementptr inbounds i8, ptr %slp_aop_${lid}_$step, i64 16")
+            fb.push_line("  %slp_bv_${lid}_$step = load i64, ptr %slp_bps_${lid}_$step, align 8, !tbaa !8")
+            fb.push_line("  %slp_bid_${lid}_$step = trunc i64 %slp_bv_${lid}_$step to i32")
+            fb.push_line("  %slp_bp_${lid}_$step = call ptr @vein_obj_ptr(ptr %ctx, i32 %slp_bid_${lid}_$step)")
+            fb.push_line("  %slp_btw_${lid}_$step = load i64, ptr %slp_bp_${lid}_$step, align 8, !tbaa !7")
+            fb.push_line("  br label %slp_adone_${lid}_$step")
+            fb.push_line("slp_ad_${lid}_$step:")
+            fb.push_line("  br label %slp_adone_${lid}_$step")
+            fb.push_line("slp_adone_${lid}_$step:")
+            fb.push_line("  %slp_op_${lid}_$step = phi ptr [ %slp_aop_${lid}_$step, %slp_ad_${lid}_$step ], [ %slp_bp_${lid}_$step, %slp_ai_${lid}_$step ]")
+            fb.push_line("  %slp_otw_${lid}_$step = phi i64 [ %slp_atw_${lid}_$step, %slp_ad_${lid}_$step ], [ %slp_btw_${lid}_$step, %slp_ai_${lid}_$step ]")
+            fb.push_line("  %slp_oe_${lid}_$step = getelementptr inbounds i8, ptr %slp_op_${lid}_$step, i64 16")
+            fb.push_line("  %slp_osh_${lid}_$step = and i64 %slp_otw_${lid}_$step, 4294901760")
+            fb.push_line("  %slp_opk_${lid}_$step = icmp eq i64 %slp_osh_${lid}_$step, ${vein.abi.ARRAY_SHAPE_PACKED_F64.to_u64() << 16}")
+            fb.push_line("  %slp_ok_${lid}_$step = select i1 %slp_opk_${lid}_$step, i32 $REGION_PACKED, i32 0")
+            fb.push_line("  br label %slp_view_${lid}_$step")
+            fb.push_line("slp_view_${lid}_$step:")
+            let ta_tp_in = if ta { ", [ %slp_tb_${lid}_$step, %slp_th_${lid}_$step ]" } else { "" }
+            let ta_tw_in = if ta { ", [ %slp_tnh_${lid}_$step, %slp_th_${lid}_$step ]" } else { "" }
+            let ta_tk_in = if ta { ", [ %slp_tk_${lid}_$step, %slp_th_${lid}_$step ]" } else { "" }
+            fb.push_line("  %slp_tp_${lid}_$step = phi ptr [ %slp_oe_${lid}_$step, %slp_adone_${lid}_$step ]$ta_tp_in")
+            fb.push_line("  %slp_ttw_${lid}_$step = phi i64 [ %slp_otw_${lid}_$step, %slp_adone_${lid}_$step ]$ta_tw_in")
+            fb.push_line("  %slp_ak_${lid}_$step = phi i32 [ %slp_ok_${lid}_$step, %slp_adone_${lid}_$step ]$ta_tk_in")
+            fb.push_line("  store i32 %slp_ak_${lid}_$step, ptr %sl_ak_${lid}_$a, align 4")
+            let hint = p.arr_hints.lookup(a) ?? vein.ir.HINT_ANY
+            let shape_ok: Option<str> = if vein.ir.hint_view_kind(hint) is .Some(elem) { .Some("eq i32 %slp_ak_${lid}_$step, $elem") }
+            else if hint == vein.ir.HINT_PACKED { .Some("eq i32 %slp_ak_${lid}_$step, $REGION_PACKED") }
+            else if hint == vein.ir.HINT_ARRAY { .Some("sle i32 %slp_ak_${lid}_$step, 0") }
+            else { .None }
+            if shape_ok is .Some(cond) {
+                fb.push_line("  %slp_hk_${lid}_$step = icmp $cond")
+                fb.push_line("  br i1 %slp_hk_${lid}_$step, label %slp_hok_${lid}_$step, label %bb_$h_bi, !prof !0")
+                fb.push_line("slp_hok_${lid}_$step:")
+            }
+            fb.push_line("  %slp_ln64_${lid}_$step = lshr i64 %slp_ttw_${lid}_$step, 32")
+            fb.push_line("  %slp_ln_${lid}_$step = trunc i64 %slp_ln64_${lid}_$step to i32")
+            fb.push_line("  store ptr %slp_tp_${lid}_$step, ptr %sl_bp_${lid}_$a, align 8")
+            fb.push_line("  store i32 %slp_ln_${lid}_$step, ptr %sl_ln_${lid}_$a, align 4")
+            step += 1
+        }
+
+        let pre_inv_cls_ptrs: Vec<str> = []
+        for c in p.inv_cls {
+            let (cr, rcid, rdep, ex) = c
+            let ex_b = if ex { "true" } else { "false" }
+            emit_loop_ref(mut fb, p, "%slp_cv_${lid}_$step", cr)
+            fb.push_line("  %slp_cc_${lid}_$step = call i32 @${pfx}check_sealed_cls(ptr %ctx, i64 %slp_cv_${lid}_$step, i32 $rcid, i32 $rdep, i1 $ex_b, i1 false)")
+            fb.push_line("  %slp_cok_${lid}_$step = icmp sge i32 %slp_cc_${lid}_$step, 0")
+            fb.push_line("  br i1 %slp_cok_${lid}_$step, label %slp_c1_${lid}_$step, label %bb_$h_bi, !prof !0")
+            fb.push_line("slp_c1_${lid}_$step:")
+            fb.push_line("  %slp_cid_${lid}_$step = trunc i64 %slp_cv_${lid}_$step to i32")
+            fb.push_line("  %slp_cp_${lid}_$step = call ptr @vein_obj_ptr(ptr %ctx, i32 %slp_cid_${lid}_$step)")
+            fb.push_line("  store ptr %slp_cp_${lid}_$step, ptr %sl_cp_${lid}_$cr, align 8")
+            pre_inv_cls_ptrs.push("%slp_cp_${lid}_$step")
+            step += 1
+        }
+        for ci in 0u64..pre_inv_cls_ptrs.len() {
+            for cj in (ci + 1)..pre_inv_cls_ptrs.len() {
+                fb.push_line("  %slp_na_${lid}_${ci}_$cj = icmp ne ptr ${pre_inv_cls_ptrs[ci]}, ${pre_inv_cls_ptrs[cj]}")
+                fb.push_line("  br i1 %slp_na_${lid}_${ci}_$cj, label %slp_naok_${lid}_${ci}_$cj, label %bb_$h_bi, !prof !0")
+                fb.push_line("slp_naok_${lid}_${ci}_$cj:")
+            }
+        }
+
+        for k in p.esm_nums.keys_view() {
+            if p.esm_nums.lookup(k) is .Some((m, s)) {
+                fb.push_line("  %slp_ev_${lid}_$k = call i64 @vein_inline_esm_get(ptr %ctx, i64 $m, i64 $s)")
+                fb.push_line("  %slp_ef_${lid}_$k = icmp ult i64 %slp_ev_${lid}_$k, -2251799813685248")
+                fb.push_line("  br i1 %slp_ef_${lid}_$k, label %slp_eok_${lid}_$k, label %bb_$h_bi, !prof !0")
+                fb.push_line("slp_eok_${lid}_$k:")
+                fb.push_line("  %slp_ed_${lid}_$k = bitcast i64 %slp_ev_${lid}_$k to double")
+            }
+        }
+        for r in p.num_regs {
+            if vein.ir.reg_mask_has(h_in, r) {
+                let s_idx = slot_of[r.to_u64()]
+                fb.push_line("  %slp_nv_${lid}_$step = load i64, ptr %sreg_$s_idx, align 8")
+                fb.push_line("  %slp_nf_${lid}_$step = icmp ult i64 %slp_nv_${lid}_$step, -2251799813685248")
+                fb.push_line("  br i1 %slp_nf_${lid}_$step, label %slp_n1_${lid}_$step, label %bb_$h_bi, !prof !0")
+                fb.push_line("slp_n1_${lid}_$step:")
+                fb.push_line("  %slp_nd_${lid}_$step = bitcast i64 %slp_nv_${lid}_$step to double")
+                fb.push_line("  store double %slp_nd_${lid}_$step, ptr %sl_d_${lid}_$s_idx, align 8")
+                step += 1
+            }
+        }
+        fb.push_line("  br label %sl_bb_${lid}_$h_bi")
+
+        let exit_edges: Vec<(u64, u64)> = []
+        let exit_edge_set = std.Set.new<u64>()
+        let deopt_blocks: Vec<u64> = []
+        let deopt_block_set = std.Set.new<u64>()
+
+        for bi in p.blocks {
+            let blk = func.blocks[bi]
+            fb.push_line("sl_bb_${lid}_$bi:")
+            let deopt_lbl = "%sl_deopt_${lid}_$bi"
+            let blk_local_cls_ptr = std.Map.new<u32, str>()
+            let prev_local_cls_ptrs: Vec<str> = []
+            let blk_cls_slot_ssa = std.Map.new<str, str>()
+            let pending_arr_stores: Vec<SpecArrStore> = []
+            let lb = LoopBlock {
+                lid,
+                deopt: deopt_lbl.clone(),
+                ta,
+                affine: affine_new(),
+                max_offs: loop_max_offsets(p, copy_arr_root, bi),
+                root_ssa: std.Map.new<u32, str>(),
+                root_int: std.Map.new<u32, str>(),
+                ranges: std.Set.new<u64>(),
+                local_arrs: std.Map.new<u32, LoopArr>(),
+            }
+            let pending_cls_stores: Vec<(str, u32, str)> = []
+            let blk_inv_cls_ptrs = std.Map.new<u32, str>()
+            for c in p.inv_cls {
+                let cr = c.0
+                let pn = "%slb_cp_${lid}_${bi}_$cr"
+                fb.push_line("  $pn = load ptr, ptr %sl_cp_${lid}_$cr, align 8")
+                blk_inv_cls_ptrs.insert(cr, pn)
+            }
+
+            for ii in 0u64..blk.insts.len() {
+                let kk = pack_bi_ii(bi, ii)
+                if p.skip_insts.contains(kk) { continue }
+                let iid = fb.next_id
+                fb.next_id = iid + 1
+                match blk.insts[ii] {
+                    .ConstF64 { dst, bits } => {
+                        let b_s = u64_llvm_i64(vein.abi.box_f64_bits(bits).bits)
+                        let ds = slot_of[dst.raw.to_u64()]
+                        fb.push_line("  %sl_cf_$iid = bitcast i64 $b_s to double")
+                        fb.push_line("  store double %sl_cf_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                    }
+                    .ConstBool { dst, val } => {
+                        let fv = if val { "1.0" } else { "0.0" }
+                        let ds = slot_of[dst.raw.to_u64()]
+                        fb.push_line("  store double $fv, ptr %sl_d_${lid}_$ds, align 8")
+                    }
+                    .CheckTdz { .. } | .ConstTdzUninit { .. } | .ConstUndefined { .. } | .PushLabel { .. } | .PopLabel { .. } => {}
+                    .Copy { dst, src } => {
+                        if copy_arr_root.contains(dst.raw) || copy_cls_root.contains(dst.raw) {
+                            if blk_local_cls_ptr.lookup(src.raw) is .Some(lp) {
+                                blk_local_cls_ptr.insert(dst.raw, lp.clone())
+                            }
+                        } else if blk_local_cls_ptr.lookup(src.raw) is .Some(lp) {
+                            blk_local_cls_ptr.insert(dst.raw, lp.clone())
+                        } else {
+                            let ss = slot_of[src.raw.to_u64()]
+                            let ds = slot_of[dst.raw.to_u64()]
+                            fb.push_line("  %sl_cp_$iid = load double, ptr %sl_d_${lid}_$ss, align 8")
+                            fb.push_line("  store double %sl_cp_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                        }
+                    }
+                    .BinOp { dst, op, lhs, rhs } => {
+                        let ls = slot_of[lhs.raw.to_u64()]
+                        let rs = slot_of[rhs.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
+                        fb.push_line("  %sl_l_$iid = load double, ptr %sl_d_${lid}_$ls, align 8")
+                        fb.push_line("  %sl_r_$iid = load double, ptr %sl_d_${lid}_$rs, align 8")
+                        emit_spec_loop_binop(mut fb, iid, op, "%sl_l_$iid", "%sl_r_$iid", "%sl_res_$iid")
+                        fb.push_line("  store double %sl_res_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                        if affine_step(mut lb.affine, slot_of, blk.insts[ii]) is .Some((root, left)) {
+                            lb.root_ssa.insert(root, if left { "%sl_l_$iid" } else { "%sl_r_$iid" })
+                        }
+                        continue
+                    }
+                    .UnaryOp { dst, op, src } => {
+                        let ss = slot_of[src.raw.to_u64()]
+                        let ds = slot_of[dst.raw.to_u64()]
+                        fb.push_line("  %sl_s_$iid = load double, ptr %sl_d_${lid}_$ss, align 8")
+                        match op {
+                            .Neg => fb.push_line("  %sl_res_$iid = fneg double %sl_s_$iid"),
+                            .Pos => fb.push_line("  %sl_res_$iid = fadd double %sl_s_$iid, -0.0"),
+                            .BitNot => {
+                                fb.push_line("  %sl_bi_$iid = call i32 @vein_to_int32(double %sl_s_$iid)")
+                                fb.push_line("  %sl_bn_$iid = xor i32 %sl_bi_$iid, -1")
+                                fb.push_line("  %sl_res_$iid = sitofp i32 %sl_bn_$iid to double")
+                            }
+                            .LogNot => {
+                                fb.push_line("  %sl_nz_$iid = fcmp one double %sl_s_$iid, 0.0")
+                                fb.push_line("  %sl_res_$iid = select i1 %sl_nz_$iid, double 0.0, double 1.0")
+                            }
+                            _ => fb.push_line("  %sl_res_$iid = fadd double %sl_s_$iid, -0.0"),
+                        }
+                        fb.push_line("  store double %sl_res_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                    }
+                    .MathOp { dst, op, args } => {
+                        let ds = slot_of[dst.raw.to_u64()]
+                        let sl_vals: Vec<str> = []
+                        for ai in 0u64..args.len() {
+                            let as_ = slot_of[args[ai].raw.to_u64()]
+                            fb.push_line("  %sl_ma${ai}_$iid = load double, ptr %sl_d_${lid}_$as_, align 8")
+                            sl_vals.push("%sl_ma${ai}_$iid")
+                        }
+                        emit_math_double(mut fb, "sl_$iid", op, sl_vals, "%sl_mr_$iid")
+                        fb.push_line("  store double %sl_mr_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                    }
+                    .Call { dst, args, .. } => {
+                        if p.fused_math.lookup(kk) is .Some(mop) {
+                            let ds = slot_of[dst.raw.to_u64()]
+                            let sl_vals: Vec<str> = []
+                            for ai in 0u64..args.len() {
+                                let as_ = slot_of[args[ai].raw.to_u64()]
+                                fb.push_line("  %sl_ma${ai}_$iid = load double, ptr %sl_d_${lid}_$as_, align 8")
+                                sl_vals.push("%sl_ma${ai}_$iid")
+                            }
+                            emit_math_double(mut fb, "sl_$iid", mop, sl_vals, "%sl_mr_$iid")
+                            fb.push_line("  store double %sl_mr_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                        }
+                    }
+                    .EsmGetBinding { dst, .. } => {
+                        if p.esm_nums.contains(kk) {
+                            fb.push_line("  store double %slp_ed_${lid}_$kk, ptr %sl_d_${lid}_${slot_of[dst.raw.to_u64()]}, align 8")
+                        }
+                    }
+                    .GetProp { dst, obj, key } => {
+                        if p.fused_len.contains(kk) {
+                            let la = loop_arr(mut fb, p, lb, copy_arr_root.lookup(obj.raw) ?? obj.raw, iid)
+                            fb.push_line("  %sl_nl_$iid = uitofp i32 ${la.len} to double")
+                            fb.push_line("  store double %sl_nl_$iid, ptr %sl_d_${lid}_${slot_of[dst.raw.to_u64()]}, align 8")
+                        } else if p.fused_field_get.lookup(kk) is .Some((_, fs)) {
+                            if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
+                            let ds = slot_of[dst.raw.to_u64()]
+                            let obj_ptr = loop_cls_ptr(blk_local_cls_ptr, copy_cls_root, blk_inv_cls_ptrs, obj.raw)
+                            let w_off = 2u32 + fs.slot_idx
+                            let skey = "${obj_ptr}#${fs.slot_idx}"
+                            if p.local_arrs.contains(dst.raw) {
+                                fb.push_line("  %sl_fp_$iid = getelementptr inbounds i64, ptr $obj_ptr, i64 $w_off")
+                                fb.push_line("  %sl_fv_$iid = load i64, ptr %sl_fp_$iid, align 8, !tbaa !9")
+                                fb.push_line("  %sl_lv_$iid = call %RgView @vein_region_view(ptr %ctx, i64 %sl_fv_$iid)")
+                                fb.push_line("  %sl_lb_$iid = extractvalue %RgView %sl_lv_$iid, 0")
+                                fb.push_line("  %sl_ll_$iid = extractvalue %RgView %sl_lv_$iid, 1")
+                                fb.push_line("  %sl_lk_$iid = extractvalue %RgView %sl_lv_$iid, 2")
+                                fb.push_line("  %sl_lp_$iid = icmp eq i32 %sl_lk_$iid, $REGION_PACKED")
+                                fb.push_line("  br i1 %sl_lp_$iid, label %sl_lok_$iid, label $deopt_lbl, !prof !0")
+                                fb.push_line("sl_lok_$iid:")
+                                lb.local_arrs.insert(dst.raw, LoopArr {
+                                    root: dst.raw, base: "%sl_lb_$iid", len: "%sl_ll_$iid", tag: "%sl_lk_$iid", hint: vein.ir.HINT_PACKED,
+                                })
+                            } else if p.local_cls_regs.lookup(dst.raw) is .Some(want) {
+                                fb.push_line("  %sl_fp_$iid = getelementptr inbounds i64, ptr $obj_ptr, i64 $w_off")
+                                fb.push_line("  %sl_fv_$iid = load i64, ptr %sl_fp_$iid, align 8, !tbaa !9")
+                                let lp = emit_loop_cls_guard(mut fb, p, pfx, "%sl_fv_$iid", want, blk_inv_cls_ptrs, prev_local_cls_ptrs, deopt_lbl, iid)
+                                prev_local_cls_ptrs.push(lp.clone())
+                                blk_local_cls_ptr.insert(dst.raw, lp)
+                            } else if blk_cls_slot_ssa.lookup(skey) is .Some(cached_d) {
+                                fb.push_line("  store double $cached_d, ptr %sl_d_${lid}_$ds, align 8")
+                            } else {
+                                fb.push_line("  %sl_fp_$iid = getelementptr inbounds i64, ptr $obj_ptr, i64 $w_off")
+                                fb.push_line("  %sl_fv_$iid = load i64, ptr %sl_fp_$iid, align 8, !tbaa !9")
+                                fb.push_line("  %sl_ff_$iid = icmp ult i64 %sl_fv_$iid, -2251799813685248")
+                                fb.push_line("  br i1 %sl_ff_$iid, label %sl_fok_$iid, label $deopt_lbl, !prof !0")
+                                fb.push_line("sl_fok_$iid:")
+                                fb.push_line("  %sl_fd_$iid = bitcast i64 %sl_fv_$iid to double")
+                                fb.push_line("  store double %sl_fd_$iid, ptr %sl_d_${lid}_$ds, align 8")
+                                blk_cls_slot_ssa.insert(skey, "%sl_fd_$iid")
+                            }
+                        } else {
+                            if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
+                            let la = loop_arr(mut fb, p, lb, copy_arr_root.lookup(obj.raw) ?? obj.raw, iid)
+                            let ix = loop_index(mut fb, mut lb, la, slot_of[key.raw.to_u64()], iid)
+                            if p.local_cls_regs.lookup(dst.raw) is .Some(want) {
+                                let lp = emit_loop_cls_load(mut fb, p, pfx, la, ix, want, blk_inv_cls_ptrs, prev_local_cls_ptrs, deopt_lbl, iid, ta)
+                                prev_local_cls_ptrs.push(lp.clone())
+                                blk_local_cls_ptr.insert(dst.raw, lp)
+                            } else {
+                                let ed = loop_load_num(mut fb, lb, la, ix, iid)
+                                fb.push_line("  store double $ed, ptr %sl_d_${lid}_${slot_of[dst.raw.to_u64()]}, align 8")
+                            }
+                        }
+                    }
+                    .ArrayGet { dst, arr, idx } => {
+                        if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
+                        let la = loop_arr(mut fb, p, lb, copy_arr_root.lookup(arr.raw) ?? arr.raw, iid)
+                        let ix = loop_index(mut fb, mut lb, la, slot_of[idx.raw.to_u64()], iid)
+                        if p.local_cls_regs.lookup(dst.raw) is .Some(want) {
+                            let lp = emit_loop_cls_load(mut fb, p, pfx, la, ix, want, blk_inv_cls_ptrs, prev_local_cls_ptrs, deopt_lbl, iid, ta)
+                            prev_local_cls_ptrs.push(lp.clone())
+                            blk_local_cls_ptr.insert(dst.raw, lp)
+                        } else {
+                            let ed = loop_load_num(mut fb, lb, la, ix, iid)
+                            fb.push_line("  store double $ed, ptr %sl_d_${lid}_${slot_of[dst.raw.to_u64()]}, align 8")
+                        }
+                    }
+                    .SetProp { obj, key, val } => {
+                        let vs = slot_of[val.raw.to_u64()]
+                        if p.fused_field_set.lookup(kk) is .Some((_, fs)) {
+                            let obj_ptr = loop_cls_ptr(blk_local_cls_ptr, copy_cls_root, blk_inv_cls_ptrs, obj.raw)
+                            let vd = "%sl_sv_$iid"
+                            fb.push_line("  $vd = load double, ptr %sl_d_${lid}_$vs, align 8")
+                            let skey = "${obj_ptr}#${fs.slot_idx}"
+                            blk_cls_slot_ssa.insert(skey, vd.clone())
+                            pending_cls_stores.push((obj_ptr, fs.slot_idx, vd))
+                        } else {
+                            if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
+                            let la = loop_arr(mut fb, p, lb, copy_arr_root.lookup(obj.raw) ?? obj.raw, iid)
+                            let ix = loop_index(mut fb, mut lb, la, slot_of[key.raw.to_u64()], iid)
+                            fb.push_line("  %sl_vd_$iid = load double, ptr %sl_d_${lid}_$vs, align 8")
+                            pending_arr_stores.push(SpecArrStore { arr: la, idx: ix, val: "%sl_vd_$iid" })
+                        }
+                    }
+                    .ArraySet { arr, idx, val } => {
+                        if deopt_block_set.insert(bi) { deopt_blocks.push(bi) }
+                        let vs = slot_of[val.raw.to_u64()]
+                        let la = loop_arr(mut fb, p, lb, copy_arr_root.lookup(arr.raw) ?? arr.raw, iid)
+                        let ix = loop_index(mut fb, mut lb, la, slot_of[idx.raw.to_u64()], iid)
+                        fb.push_line("  %sl_vd_$iid = load double, ptr %sl_d_${lid}_$vs, align 8")
+                        pending_arr_stores.push(SpecArrStore { arr: la, idx: ix, val: "%sl_vd_$iid" })
+                    }
+                    _ => {}
+                }
+                let _ = affine_step(mut lb.affine, slot_of, blk.insts[ii])
+            }
+
+            for pas in 0u64..pending_arr_stores.len() {
+                emit_spec_arr_store(mut fb, pending_arr_stores[pas], ta)
+            }
+
+            for psi in 0u64..pending_cls_stores.len() {
+                let (optr, sl_idx, vd_s) = pending_cls_stores[psi]
+                let sid = fb.next_id
+                fb.next_id = sid + 1
+                let w_off = 2u32 + sl_idx
+                fb.push_line("  %sl_csb_$sid = call double @vein_canon_f64(double $vd_s)")
+                fb.push_line("  %sl_csp_$sid = getelementptr inbounds i64, ptr $optr, i64 $w_off")
+                fb.push_line("  store double %sl_csb_$sid, ptr %sl_csp_$sid, align 8, !tbaa !9")
+            }
+
+            let tid = fb.next_id
+            fb.next_id = tid + 1
+            match blk.term {
+                .Jump { target } => {
+                    let t_bi = target.raw.to_u64()
+                    if p.block_set.contains(t_bi) {
+                        fb.push_line("  br label %sl_bb_${lid}_$t_bi")
+                    } else {
+                        let ek = (bi << 24) | t_bi
+                        if exit_edge_set.insert(ek) { exit_edges.push((bi, t_bi)) }
+                        fb.push_line("  br label %sl_exit_${lid}_${bi}_$t_bi")
+                    }
+                }
+                .Branch { cond, then_block, else_block } => {
+                    let tb = then_block.raw.to_u64()
+                    let eb = else_block.raw.to_u64()
+                    let t_lbl = if p.block_set.contains(tb) {
+                        "%sl_bb_${lid}_$tb"
+                    } else {
+                        let ek = (bi << 24) | tb
+                        if exit_edge_set.insert(ek) { exit_edges.push((bi, tb)) }
+                        "%sl_exit_${lid}_${bi}_$tb"
+                    }
+                    let e_lbl = if p.block_set.contains(eb) {
+                        "%sl_bb_${lid}_$eb"
+                    } else {
+                        let ek = (bi << 24) | eb
+                        if exit_edge_set.insert(ek) { exit_edges.push((bi, eb)) }
+                        "%sl_exit_${lid}_${bi}_$eb"
+                    }
+                    let cs = slot_of[cond.raw.to_u64()]
+                    fb.push_line("  %sl_cv_$tid = load double, ptr %sl_d_${lid}_$cs, align 8")
+                    fb.push_line("  %sl_cb_$tid = fcmp one double %sl_cv_$tid, 0.0")
+                    fb.push_line("  br i1 %sl_cb_$tid, label $t_lbl, label $e_lbl")
+                }
+                _ => {}
+            }
+        }
+
+        for dbi in deopt_blocks {
+            fb.push_line("sl_deopt_${lid}_$dbi:")
+            let lin = fspec.block_live_in[dbi]
+            for r in p.num_regs {
+                if vein.ir.reg_mask_has(lin, r) && vein.ir.reg_mask_has(p.def_in_loop, r) {
+                    let s_idx = slot_of[r.to_u64()]
+                    let did = fb.next_id
+                    fb.next_id = did + 1
+                    fb.push_line("  %sl_dd_$did = load double, ptr %sl_d_${lid}_$s_idx, align 8")
+                    fb.push_line("  %sl_db_$did = call i64 @vein_box_f64(double %sl_dd_$did)")
+                    fb.push_line("  store i64 %sl_db_$did, ptr %sreg_$s_idx, align 8")
+                }
+            }
+            fb.push_line("  br label %bb_$dbi")
+        }
+
+        for ee in exit_edges {
+            let (fbi, tbi) = ee
+            fb.push_line("sl_exit_${lid}_${fbi}_$tbi:")
+            if tbi < nb {
+                let lin = fspec.block_live_in[tbi]
+                for r in p.num_regs {
+                    if vein.ir.reg_mask_has(lin, r) && vein.ir.reg_mask_has(p.def_in_loop, r) {
+                        let s_idx = slot_of[r.to_u64()]
+                        let eid = fb.next_id
+                        fb.next_id = eid + 1
+                        fb.push_line("  %sl_ed_$eid = load double, ptr %sl_d_${lid}_$s_idx, align 8")
+                        fb.push_line("  %sl_eb_$eid = call i64 @vein_box_f64(double %sl_ed_$eid)")
+                        fb.push_line("  store i64 %sl_eb_$eid, ptr %sreg_$s_idx, align 8")
+                    }
+                }
+            }
+            fb.push_line("  br label %bb_$tbi")
+        }
+    }
+}
+
+priv fn emit_spec_loop_binop(
+    mut fb: IrFnBuilder,
+    iid: u32,
+    op: vein.ir.MirBinOp,
+    lhs: str,
+    rhs: str,
+    out_reg: str,
+) {
+    match op {
+        .Add => fb.push_line("  $out_reg = fadd double $lhs, $rhs"),
+        .Sub => fb.push_line("  $out_reg = fsub double $lhs, $rhs"),
+        .Mul => fb.push_line("  $out_reg = fmul double $lhs, $rhs"),
+        .Div => fb.push_line("  $out_reg = fdiv double $lhs, $rhs"),
+        .Mod => fb.push_line("  $out_reg = call double @vein_fmod_fast(double $lhs, double $rhs)"),
+        .Lt => {
+            fb.push_line("  %sl_c_$iid = fcmp olt double $lhs, $rhs")
+            fb.push_line("  $out_reg = select i1 %sl_c_$iid, double 1.0, double 0.0")
+        }
+        .Le => {
+            fb.push_line("  %sl_c_$iid = fcmp ole double $lhs, $rhs")
+            fb.push_line("  $out_reg = select i1 %sl_c_$iid, double 1.0, double 0.0")
+        }
+        .Gt => {
+            fb.push_line("  %sl_c_$iid = fcmp ogt double $lhs, $rhs")
+            fb.push_line("  $out_reg = select i1 %sl_c_$iid, double 1.0, double 0.0")
+        }
+        .Ge => {
+            fb.push_line("  %sl_c_$iid = fcmp oge double $lhs, $rhs")
+            fb.push_line("  $out_reg = select i1 %sl_c_$iid, double 1.0, double 0.0")
+        }
+        .StrictEq => {
+            fb.push_line("  %sl_c_$iid = fcmp oeq double $lhs, $rhs")
+            fb.push_line("  $out_reg = select i1 %sl_c_$iid, double 1.0, double 0.0")
+        }
+        .StrictNe => {
+            fb.push_line("  %sl_c_$iid = fcmp une double $lhs, $rhs")
+            fb.push_line("  $out_reg = select i1 %sl_c_$iid, double 1.0, double 0.0")
+        }
+        .BitAnd => {
+            fb.push_line("  %sl_li_$iid = call i32 @vein_to_int32(double $lhs)")
+            fb.push_line("  %sl_ri_$iid = call i32 @vein_to_int32(double $rhs)")
+            fb.push_line("  %sl_bi_$iid = and i32 %sl_li_$iid, %sl_ri_$iid")
+            fb.push_line("  $out_reg = sitofp i32 %sl_bi_$iid to double")
+        }
+        .BitOr => {
+            fb.push_line("  %sl_li_$iid = call i32 @vein_to_int32(double $lhs)")
+            fb.push_line("  %sl_ri_$iid = call i32 @vein_to_int32(double $rhs)")
+            fb.push_line("  %sl_bi_$iid = or i32 %sl_li_$iid, %sl_ri_$iid")
+            fb.push_line("  $out_reg = sitofp i32 %sl_bi_$iid to double")
+        }
+        .BitXor => {
+            fb.push_line("  %sl_li_$iid = call i32 @vein_to_int32(double $lhs)")
+            fb.push_line("  %sl_ri_$iid = call i32 @vein_to_int32(double $rhs)")
+            fb.push_line("  %sl_bi_$iid = xor i32 %sl_li_$iid, %sl_ri_$iid")
+            fb.push_line("  $out_reg = sitofp i32 %sl_bi_$iid to double")
+        }
+        .Shl => {
+            fb.push_line("  %sl_li_$iid = call i32 @vein_to_int32(double $lhs)")
+            fb.push_line("  %sl_ri_$iid = call i32 @vein_to_int32(double $rhs)")
+            fb.push_line("  %sl_sh_$iid = and i32 %sl_ri_$iid, 31")
+            fb.push_line("  %sl_bi_$iid = shl i32 %sl_li_$iid, %sl_sh_$iid")
+            fb.push_line("  $out_reg = sitofp i32 %sl_bi_$iid to double")
+        }
+        .Shr => {
+            fb.push_line("  %sl_li_$iid = call i32 @vein_to_int32(double $lhs)")
+            fb.push_line("  %sl_ri_$iid = call i32 @vein_to_int32(double $rhs)")
+            fb.push_line("  %sl_sh_$iid = and i32 %sl_ri_$iid, 31")
+            fb.push_line("  %sl_bi_$iid = ashr i32 %sl_li_$iid, %sl_sh_$iid")
+            fb.push_line("  $out_reg = sitofp i32 %sl_bi_$iid to double")
+        }
+        .UShr => {
+            fb.push_line("  %sl_li_$iid = call i32 @vein_to_int32(double $lhs)")
+            fb.push_line("  %sl_ri_$iid = call i32 @vein_to_int32(double $rhs)")
+            fb.push_line("  %sl_sh_$iid = and i32 %sl_ri_$iid, 31")
+            fb.push_line("  %sl_bi_$iid = lshr i32 %sl_li_$iid, %sl_sh_$iid")
+            fb.push_line("  $out_reg = uitofp i32 %sl_bi_$iid to double")
+        }
+        _ => fb.push_line("  $out_reg = fadd double $lhs, $rhs"),
+    }
+}
