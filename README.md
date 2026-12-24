@@ -39,13 +39,13 @@ blood build vein -o target/vein
 
 ## 宿主嵌入实测
 
-同一份 ThreeRT Circuit 场景脚本，60 帧输出与 JavaScriptCore 数值完全一致（Apple M1 Pro，1080p 离屏）：
+同一份 ThreeRT Circuit 场景脚本，60 帧输出与 JavaScriptCore 数值完全一致（Apple M6，1080p 离屏）：
 
 | 引擎 | 初始化 | 每帧更新 | 渲染 | 更新时峰值 RSS |
 |---|---:|---:|---:|---:|
-| JSC（JIT） | 7.0 ms | 30.3 µs | 1,405 FPS | 28.4 MiB |
-| **Vein** | **1.6 ms** | **61.8 µs** | **1,318 FPS** | **11.0 MiB** |
-| tsn | 1.0 ms | 110.8 µs | 1,258 FPS | 10.2 MiB |
-| JSC（无 JIT 权限） | 5.3 ms | 591.2 µs | 777 FPS | 12.2 MiB |
+| JSC（JIT） | 4.6 ms | 14.7 µs | 2,116 FPS | 28.1 MiB |
+| **Vein** | **0.9 ms** | **16.0 µs** | **2,074 FPS** | **8.8 MiB** |
+| tsn | 0.6 ms | 59.9 µs | 1,956 FPS | 10.2 MiB |
+| JSC（无 JIT 权限） | 2.6 ms | 351.5 µs | 1,260 FPS | 12.3 MiB |
 
 完整数据和已知短板见[评估报告第 7 节](docs/report-blood-vein-evaluation.md#7-threert-circuit-嵌入对拍)。
