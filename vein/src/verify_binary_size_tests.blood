@@ -1,0 +1,68 @@
+namespace vein.verify
+
+test "small_programs_stripped_size_and_four_way_parity" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_size_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let lib = match vein.emit.build_runtime_staticlib_for_tier(".", dir, .Core) {
+            .Ok((p, _)) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let cases: Vec<(str, str, u64)> = [
+            ("id", "function id(n) { return n } console.log(id(3))", 262_144),
+        ]
+        let diff: Vec<M3DiffCase> = []
+        for (name, source, limit) in cases {
+            diff.push(M3DiffCase { name: name.clone(), source: source.clone(), ignore_node_err_msg: false })
+            let entry = std.path.join(dir, "$name.ts")
+            std.sys.write_text(entry, source)?
+            let linked = match vein.fe.check_entry_file(entry) {
+                .Ok(lp) => lp,
+                .Err(d) => { check_ok(false, vein.fe.format_diag(d)); return }
+            }
+            let prog = match vein.ir.lower_linked_program(move linked) {
+                .Ok(p) => p,
+                .Err(e) => { check_ok(false, e); return }
+            }
+            let report = match vein.emit.build_aot_cached(prog, vein.emit.AotBuildConfig {
+                cache_dir: std.path.join(dir, "cache"),
+                out_path: std.path.join(dir, name),
+                rt_staticlib_path: lib.clone(),
+                l2_mode: false,
+                gc_stress: false,
+                strip_pie: true,
+            }) {
+                .Ok(r) => r,
+                .Err(e) => { check_ok(false, e); return }
+            }
+            if name == "id" {
+                check_ok(report.ll_text.contains("call i64 @vein_arg_at("), "the probe must exercise argument loads")
+                check_ok(!report.ll_text.contains("call i64 @vein_rt_aot_array_get("), "fixed argument indices must bypass ToNumber")
+            }
+            if std.os.target() is .MacOs {
+                check_ok(report.binary_bytes < limit, "$name: stripped PIE is ${report.binary_bytes} bytes, limit $limit")
+            }
+        }
+        diff.push(M3DiffCase {
+            name: "argument_backing_and_defaults",
+            source: r#"
+function pick(a, b = "missing", c = 7) { console.log(a, b, c) }
+pick(3)
+pick(null, false, -0)
+const values = [1, 2]
+values.push(3)
+pick(...values)
+pick(...[true, , "last"])
+Promise.resolve("done").then(pick)
+"#,
+            ignore_node_err_msg: false,
+        })
+        let runner = std.path.join(dir, "runner.mjs")
+        std.sys.write_text(runner, m3_node_runner_script())?
+        match run_m3_four_way_batch("sizes", diff, dir, lib, runner, 0) {
+            .Ok(n) => check_ok(n == diff.len(), "every probe must run"),
+            .Err(e) => check_ok(false, e),
+        }
+    }
+}
