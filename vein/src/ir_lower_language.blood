@@ -66,11 +66,17 @@ priv fn class_member_key(mut pl: ProgramLowerer, mut st: FnLowerState, member: v
     mb_const_str(mut pl.prog, mut st.b, member.name)
 }
 
+priv fn private_atom(mut pl: ProgramLowerer, mut st: FnLowerState, name: str) -> RegId {
+    let str_id = pl.prog.intern_str(name, true)
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ConstStr { dst, str_id })
+    dst
+}
+
 priv fn private_key(mut pl: ProgramLowerer, mut st: FnLowerState, name: str) -> RegId {
     if name.starts_with("*private:") {
         if fn_lookup_var(pl, st, name).is_some() { return fn_read_var(mut pl, mut st, name, false) }
-        let sid = pl.prog.intern_str(name)
-        return mb_const_sym(mut pl.prog, mut st.b, 0x8100_0000 | sid.raw)
+        return private_atom(mut pl, mut st, name)
     }
     mb_const_str(mut pl.prog, mut st.b, name)
 }
@@ -90,25 +96,58 @@ priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.Cl
 
 priv fn checked_key(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, prop: str) -> RegId {
     let name = mangle_member_in_state(pl, prop)
-    let key = if prop.starts_with("#") { private_key(mut pl, mut st, name) } else { mb_const_str(mut pl.prog, mut st.b, prop) }
-    if prop.starts_with("#") { let _ = check_private(mut pl, mut st, obj, key, false) }
-    key
+    if !prop.starts_with("#") { return mb_const_str(mut pl.prog, mut st.b, prop) }
+    if fn_lookup_var(pl, st, name).is_some() {
+        let key = private_key(mut pl, mut st, name)
+        let _ = check_private(mut pl, mut st, obj, key, false, name)
+        return key
+    }
+    // Static atoms are checked by the slot guard and by the own-only slow
+    // path. A factory also checks the prototype captured at evaluation.
+    if pl.factory_brands.lookup_str(name) is .Some(brand) {
+        let ok = brand_matches(mut pl, mut st, obj, brand)
+        require_private(mut pl, mut st, ok)
+    }
+    private_atom(mut pl, mut st, name)
 }
 
-priv fn check_private(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, key: RegId, brand_test: bool) -> RegId {
+priv fn brand_matches(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, brand: str) -> RegId {
+    let key = private_atom(mut pl, mut st, brand)
+    let lhs = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: lhs, obj, key })
+    let rhs = fn_read_var(mut pl, mut st, brand, false)
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst, op: .StrictEq, lhs, rhs })
+    dst
+}
+
+priv fn require_private(mut pl: ProgramLowerer, mut st: FnLowerState, cond: RegId) {
     let ok = mb_new_block(mut pl.prog, st.b)
     let fail_block = mb_new_block(mut pl.prog, st.b)
-    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
-    if brand_test {
-        mb_emit(mut pl.prog, st.b, .IsObject { dst: cond, val: obj })
-    } else {
-        mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj, key })
-    }
     mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: ok, else_block: fail_block })
     mb_switch_block(mut st.b, fail_block)
     mb_throw_err(mut pl.prog, mut st.b, .TypeError, "Invalid private member receiver")
     mb_switch_block(mut st.b, ok)
-    if brand_test { mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj, key }) }
+}
+
+priv fn check_private(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, key: RegId, brand_test: bool, name: str) -> RegId {
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    if brand_test {
+        mb_emit(mut pl.prog, st.b, .IsObject { dst: cond, val: obj })
+        require_private(mut pl, mut st, cond)
+    }
+    mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj, key })
+    if !brand_test { require_private(mut pl, mut st, cond) }
+    if pl.factory_brands.lookup_str(name) is .Some(brand) {
+        let exists = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: exists, else_block: done })
+        mb_switch_block(mut st.b, exists)
+        let matched = brand_matches(mut pl, mut st, obj, brand)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: cond, src: matched })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
     cond
 }
 

@@ -22,6 +22,10 @@ priv fn vm_level(vm: MirVm, id: vein.abi.ObjId) -> u32 {
 
 // The VM's key codec is injective. Reserve separate tags for symbols and
 // private slots. A literal NUL always gets escaped on entry to the key domain.
+priv fn private_atom_id(prog: MirProgram, sid: StrId) -> u32 {
+    if prog.private_methods.contains(sid.raw) { 0x8300_0000 | sid.raw } else { 0x8100_0000 | sid.raw }
+}
+
 priv fn vm_symbol_key(id: u32) -> str { "\u{0}s$id" }
 
 priv fn vm_symbol_id(k: str) -> Option<u32> {
@@ -86,12 +90,6 @@ priv fn vm_slot(vm: MirVm, oi: u64, key: str) -> Option<u64> {
     .None
 }
 
-priv fn vm_length_writable(vm: MirVm, id: vein.abi.ObjId) -> bool {
-    if vm_level(vm, id) == 3 { return false }
-    if vm_entry(vm, id, "length") is .Some(i) { return vm.properties[vm_index(id)].entries[i].property.writable }
-    true
-}
-
 priv fn vm_own(vm: MirVm, id: vein.abi.ObjId, key: str) -> Option<vein.abi.Property> {
     let .Some(h) = get_heap_ref(vm, id) else { return .None }
     let level = vm_level(vm, id)
@@ -99,12 +97,6 @@ priv fn vm_own(vm: MirVm, id: vein.abi.ObjId, key: str) -> Option<vein.abi.Prope
     let p = if vm_entry(vm, id, key) is .Some(i) {
         let d = vm.properties[vm_index(id)].entries[i].property
         if !d.accessor && d.value.bits == vein.abi.VAL_TDZ_UNINIT_BITS { return .None }
-        if h is .Arr(ai) {
-            if key == "length" { d.value = vein.abi.box_f64(vm.arrs[ai].elems.len().to_f64()) }
-            if !d.accessor && parse_array_index(key) is .Some(ix) && ix < vm.arrs[ai].elems.len() {
-                d.value = vm.arrs[ai].elems[ix]
-            }
-        }
         d
     } else {
         match h {
@@ -112,7 +104,8 @@ priv fn vm_own(vm: MirVm, id: vein.abi.ObjId, key: str) -> Option<vein.abi.Prope
                 let .Some(si) = vm_slot(vm, oi, key) else { return .None }
                 let v = vm.objs[oi].class_slots[si]
                 if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { return .None }
-                vein.abi.data_property(v, vein.abi.ORDINARY)
+                let method = ((vm_symbol_id(key) ?? 0) & 0xff00_0000) == 0x8300_0000
+                vein.abi.data_property(v, if method { vein.abi.CONSTANT } else { vein.abi.ORDINARY })
             }
             .Arr(ai) => {
                 let n = vm.arrs[ai].elems.len()
@@ -195,6 +188,7 @@ priv fn vm_entries(vm: MirVm, id: vein.abi.ObjId, op: u32) -> (Vec<str>, Vec<vei
             for si in 0u64..vm.objs[oi].class_slot_names.len() {
                 let v = vm.objs[oi].class_slots[si]
                 if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { continue }
+                if vm_private_key(vm.objs[oi].class_slot_names[si]) { continue }
                 keys.push(vm.objs[oi].class_slot_names[si].clone())
                 ords.push(vm.objs[oi].class_slot_orders[si])
                 vals.push(v)
@@ -270,36 +264,35 @@ priv fn vm_apply(mut vm: MirVm, id: vein.abi.ObjId, key: str, p: vein.abi.Proper
         .Arr(ai) => {
             let n = vm.arrs[ai].elems.len()
             if key == "length" {
+                if !p.writable && vm_level(vm, id) != 3 { return .Err("Use Object.freeze for a read-only array") }
+                if is_object_val(vm, p.value) { return .Err("Array length must be a primitive number") }
                 if p.value.as_symbol() is .Some(_) { return .Err("Cannot convert a Symbol value to a number") }
                 let num = val_to_number(vm, p.value)
                 let len = to_uint32_js(num).to_u64()
                 if num != len.to_f64() || len > 0x3fff_ffff { return .Err("Invalid array length") }
                 let j = n
-                while j > len {
+                while vm_level(vm, id) >= 2 && j > len {
                     j -= 1
                     let blocked = if vm_own(vm, id, "$j") is .Some(d) { !d.configurable } else { false }
                     if blocked {
                         vm.arrs[ai].elems.truncate(j + 1)
-                        if !p.writable { vm_put_entry(mut vm, id, key, p, false) }
                         return .Err("Cannot delete array element")
                     }
-                    vm_drop_entry(mut vm, id, "$j")
                 }
                 if n > len { vm.arrs[ai].elems.truncate(len) }
                 while vm.arrs[ai].elems.len() < len { vm.arrs[ai].elems.push(vein.abi.Val.array_hole()) }
-                if p.writable { return .Ok(()) }
+                return .Ok(())
             }
             if parse_array_index(key) is .Some(i) {
-                if i >= n && !vm_length_writable(vm, id) { return .Err("Cannot extend array") }
+                let level = vm_level(vm, id)
+                if p.accessor || !p.enumerable || p.configurable != (level < 2) || p.writable != (level < 3) { return .Err("Use Object.freeze or a class for restricted elements") }
                 if i >= 0x3fff_ffff { return .Err("Invalid array length") }
                 while vm.arrs[ai].elems.len() <= i { vm.arrs[ai].elems.push(vein.abi.Val.array_hole()) }
-                vm.arrs[ai].elems[i] = if p.accessor { vein.abi.Val.array_hole() } else { p.value }
-                if !p.accessor && p.writable && p.enumerable && p.configurable {
-                    vm_drop_entry(mut vm, id, key)
-                    return .Ok(())
-                }
+                vm.arrs[ai].elems[i] = p.value
+                return .Ok(())
             }
         }
+        .Buffer(_) => return .Err("Use a separate object for ArrayBuffer properties"),
         .View(vi) => {
             if vm_is_canonical_numeric(key) {
                 if !assignment && (p.accessor || !p.configurable || !p.writable || !p.enumerable || old.is_none()) { return .Err("Invalid typed array descriptor") }
@@ -372,25 +365,11 @@ priv fn vm_property_op(mut vm: MirVm, op: u32, obj: vein.abi.Val, k: vein.abi.Va
     if op == vein.abi.OWN_PRIVATE && obj.as_symbol() is .Some(sym) {
         return .Ok(vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: 0xc000_0000 | sym.raw }))
     }
-    if op == vein.abi.OWN_BOX {
-        if is_object_val(vm, obj) { return .Ok(obj) }
-        let proto = if id.raw != 0 && vm.realm_protos[2].is_some() { vm.realm_protos[2] } else { vm.realm_protos[0] }
-        let box = alloc_plain_obj(mut vm, proto, false)
-        if obj.bits != vein.abi.VAL_NULL_BITS && obj.bits != vein.abi.VAL_UNDEFINED_BITS {
-            vm_put_entry(mut vm, box, vm_symbol_key(vein.abi.BOX_VALUE), vein.abi.data_property(obj, vein.abi.CONSTANT), false)
+    if op == vein.abi.OWN_SHRINK || op == vein.abi.OWN_GROW || op == vein.abi.OWN_REVERSE {
+        if get_heap_ref(vm, id) is .Some(.Arr(ai)) && !vein.abi.array_mutation_allowed(op, vm_level(vm, id), vm.arrs[ai].elems.len().to_u32()) {
+            return .Err("Cannot modify restricted array")
         }
-        if get_heap_ref(vm, id) is .Some(.Str(si)) {
-            let n = str_utf16_len(vm.strs[si]).to_u64()
-            for i in 0u64..n {
-                let ch = alloc_str_val(mut vm, str_slice_utf16_vm(vm.strs[si], i.to_i64(), (i + 1).to_i64()))
-                vm_put_entry(mut vm, box, "$i", vein.abi.data_property(ch, vein.abi.Attributes { writable: false, enumerable: true, configurable: false }), false)
-            }
-            vm_put_entry(mut vm, box, "length", vein.abi.data_property(vein.abi.box_f64(n.to_f64()), vein.abi.CONSTANT), false)
-        }
-        return .Ok(vein.abi.Val.from_obj(box))
-    }
-    if op == vein.abi.OWN_UNBOX {
-        return .Ok(if vm_own(vm, id, vm_symbol_key(vein.abi.BOX_VALUE)) is .Some(d) { d.value } else { obj })
+        return .Ok(undef)
     }
     if op == vein.abi.OWN_CLASS { return .Ok(vein.abi.Val.bool_val(obj_has_own(vm, id, vm_symbol_key(vein.abi.CLASS_TAG)))) }
     if op >= vein.abi.OWN_PREVENT && op <= vein.abi.OWN_FROZEN {
@@ -446,10 +425,6 @@ priv fn vm_property_op(mut vm: MirVm, op: u32, obj: vein.abi.Val, k: vein.abi.Va
             } else { values.push(alloc_str_val(mut vm, vm_key_text(key))) }
         }
         return .Ok(vein.abi.Val.from_obj(alloc_arr(mut vm, .None, move values)))
-    }
-    if op == vein.abi.OWN_SET_PROTO {
-        if !is_object_val(vm, k) && k.bits != vein.abi.VAL_NULL_BITS { return .Err("Invalid prototype") }
-        return .Ok(vein.abi.Val.bool_val(set_object_proto(mut vm, id, k.as_obj()).is_ok()))
     }
     let key = prop_key_from_val(vm, k)
     if op == vein.abi.OWN_IS_EXPORT {
