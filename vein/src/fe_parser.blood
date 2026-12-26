@@ -85,6 +85,7 @@ priv struct Parser {
     scope_nodes: Vec<ScopeNode>
     cur_scope: u32
     fn_scope_stack: Vec<u32>
+    static_block_depth: u64
     class_depth: u32
     private_refs: Vec<Token>
     controls: Vec<ParseControl>
@@ -325,7 +326,7 @@ priv fn peek_col(p: Parser) -> u32 {
 }
 
 priv fn is_contextual(p: Parser, word: str) -> bool {
-    peek_kind(p) == .Ident && peek_text(p) == word
+    peek_kind(p) == .Ident && peek_text(p) == word && (word != "async" || p.tokens[p.pos.to_u64()].extra.is_empty())
 }
 
 priv fn advance(mut p: Parser) -> Token {
@@ -457,7 +458,7 @@ priv fn is_strict_forbidden_binding(name: str) -> bool {
 }
 
 priv fn check_strict_binding(p: Parser, name: str, line: u32, col: u32) -> Result<(), FeDiagnostic> {
-    if strict_reserved(name) {
+    if strict_reserved(name) || (name == "await" && p.static_block_depth == p.fn_scope_stack.len()) {
         return .Err(make_diag(.ParseError, p.file, line, col, "reserved identifier `$name` in strict mode", "choose another binding name"))
     }
     if is_strict_forbidden_binding(name) {
@@ -1775,6 +1776,9 @@ priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             continue
         }
         if is_contextual(p, "await") {
+            if p.static_block_depth == p.fn_scope_stack.len() {
+                return .Err(parse_err(p, "await is invalid in a class static block", "move asynchronous work to an async method"))
+            }
             let next_k = peek_kind_at(p, 1)
             if next_k != .Semicolon && next_k != .RParen && next_k != .RBracket && next_k != .RBrace && next_k != .Comma && next_k != .Dot && next_k != .Eq {
                 let _ = advance(mut p)
@@ -2071,7 +2075,7 @@ priv fn parse_new_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
         if !is_word_or_keyword(peek_kind(p)) {
             return .Err(parse_err(p, "expected meta property after `new.`", "write `new.target`"))
         }
-        if peek_text(p) != "target" || p.fn_scope_stack.len() <= 1 {
+        if peek_text(p) != "target" || !p.tokens[p.pos.to_u64()].extra.is_empty() || p.fn_scope_stack.len() <= 1 {
             return .Err(parse_err(p, "new.target requires a function or class", "use new.target inside a constructor"))
         }
         let _ = advance(mut p)
@@ -2284,6 +2288,9 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
     } else if (is_contextual(p, "get") || is_contextual(p, "set")) {
         let nk = peek_kind_at(p, 1)
         if nk != .Colon && nk != .Comma && nk != .RBrace && nk != .LParen {
+            if p.tokens[p.pos.to_u64()].extra == "escaped" {
+                return .Err(parse_err(p, "escaped accessor modifier", "write get or set without Unicode escapes"))
+            }
             kind = if peek_text(p) == "get" { PropKind.Getter } else { PropKind.Setter }
             let _ = advance(mut p)
         }
@@ -2453,6 +2460,9 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
         return .Ok(push_expr(mut p, .ThisExpr))
     }
     if k == .KwSuper {
+        if p.static_block_depth == p.fn_scope_stack.len() && peek_kind_at(p, 1) == .LParen {
+            return .Err(parse_err(p, "super() is invalid in a class static block", "use super() in a derived constructor"))
+        }
         let _ = advance(mut p)
         return .Ok(push_expr(mut p, .SuperExpr))
     }
@@ -2528,6 +2538,9 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
             if note_private_use(mut p) is .Err(e) { return .Err(e) }
         }
         let t = advance(mut p)
+        if t.text == "arguments" && p.static_block_depth == p.fn_scope_stack.len() {
+            return .Err(parse_err(p, "arguments is invalid in a class static block", "use an explicit binding"))
+        }
         if t.text == "undefined" {
             return .Ok(push_expr(mut p, .UndefinedLit))
         }
@@ -3108,6 +3121,10 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
         loop {
             let nk = peek_kind_at(p, 1)
             let is_prop_start = nk != .LParen && nk != .Colon && nk != .Eq && nk != .Semicolon && nk != .Question && nk != .Bang && nk != .RBrace
+            if is_prop_start && p.tokens[p.pos.to_u64()].extra == "escaped" && !p.tokens[(p.pos + 1).to_u64()].line_before
+                && (is_contextual(p, "get") || is_contextual(p, "set") || is_contextual(p, "async") || is_contextual(p, "static")) {
+                return .Err(parse_err(p, "escaped class member modifier", "write the modifier without Unicode escapes"))
+            }
             if is_contextual(p, "static") && is_prop_start {
                 is_static = true
                 let _ = advance(mut p)
@@ -3142,7 +3159,10 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
 
         if is_static && peek_kind(p) == .LBrace {
             push_fn_scope(mut p)
+            let enclosing = p.static_block_depth
+            p.static_block_depth = p.fn_scope_stack.len()
             let result = parse_block_stmts(mut p)
+            p.static_block_depth = enclosing
             pop_fn_scope(mut p)
             let body = match result {
                 .Ok(stmts) => stmts,
@@ -4520,6 +4540,11 @@ priv fn parse_stmt(mut p: Parser, allow_module_items: bool) -> Result<Option<Stm
 
 priv fn parse_stmt_inner(mut p: Parser, allow_module_items: bool) -> Result<Option<StmtId>, FeDiagnostic> {
     let k = peek_kind(p)
+    if is_contextual(p, "debugger") && p.tokens[p.pos.to_u64()].extra.is_empty() {
+        let _ = advance(mut p)
+        if expect_stmt_end(mut p) is .Err(e) { return .Err(e) }
+        return .Ok(.Some(push_stmt(mut p, .Empty)))
+    }
     if (is_contextual(p, "using") && peek_kind_at(p, 1) == .Ident)
         || (is_contextual(p, "await") && peek_kind_at(p, 1) == .Ident && peek_kind_at(p, 2) == .Ident && p.tokens[p.pos.to_u64() + 1].text == "using") {
         return .Err(parse_err(p, "using and await using declarations are not supported yet", "use try/finally for explicit cleanup"))
@@ -4730,6 +4755,9 @@ priv fn parse_stmt_inner(mut p: Parser, allow_module_items: bool) -> Result<Opti
         return .Ok(.Some(s))
     }
     if k == .KwReturn {
+        if p.static_block_depth == p.fn_scope_stack.len() {
+            return .Err(parse_err(p, "return is invalid in a class static block", "return from a method instead"))
+        }
         let _ = advance(mut p)
         let val: Option<ExprId> = if can_asi(p) {
             .None
@@ -4914,6 +4942,7 @@ pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic
         scope_nodes: [ScopeNode { parent: .None, bindings: std.Set.new<str>() }],
         cur_scope: 0u32,
         fn_scope_stack: [0u32],
+        static_block_depth: 0,
         class_depth: 0,
         private_refs: [],
         controls: [],
