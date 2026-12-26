@@ -2959,6 +2959,7 @@ priv enum VarStorage {
 }
 
 priv struct ScopeFrame {
+    pub classes: Vec<(VarStorage, ClassId)>
     pub env_id: Option<u32>
     pub env_reg: Option<RegId>
     pub vars: std.Map<str, VarStorage>
@@ -3000,6 +3001,7 @@ priv struct ClassCtx {
     pub slot_count: u32
     pub inst_fields: Vec<vein.fe.HirClassMember>
     pub this_slot_reg: RegId
+    pub exit: Option<ConstructorExit>
     pub is_outer_reg: Option<RegId>
 }
 
@@ -3016,6 +3018,7 @@ priv fn clone_class_ctx(cc: ClassCtx) -> ClassCtx {
         slot_count: cc.slot_count,
         inst_fields: cc.inst_fields.clone(),
         this_slot_reg: cc.this_slot_reg,
+        exit: cc.exit,
         is_outer_reg: cc.is_outer_reg,
     }
 }
@@ -3054,11 +3057,11 @@ priv struct ProgramLowerer {
     pub prelude: PreludeTable
     pub mod_metas: Vec<ModMeta>
     pub next_label_id: u32
-    pub class_field_counts: std.Map<str, Vec<str>>
+    pub module_classes: std.Map<u64, ClassId>
+    pub reassigned: std.Set<u64>
     pub uses_new_target: bool
     pub function_metadata: bool
     pub private_scopes: Vec<std.Map<str, ClassId>>
-    pub class_ids: std.Map<str, ClassId>
     pub host_slots: Vec<HostSlot>
 }
 
@@ -3560,7 +3563,11 @@ priv fn fn_body_has_await(pm: vein.fe.ParsedModule, stmts: Vec<vein.fe.StmtId>) 
                 .AwaitExpr { .. } => return true,
                 .ArrowFn { .. } => {}
                 .FnExpr { .. } => {}
-                .ClassExpr { .. } => {}
+                .ClassExpr { decl } => {
+                    if pm.decls[decl.idx.to_u64()] is .Class { decl: cd } {
+                        for m in cd.members { if m.computed is .Some(key) { ework.push(key) } }
+                    }
+                }
                 .TemplateLit { exprs, .. } => { for e in exprs { ework.push(e) } }
                 .ArrayLit { elems, .. } => { for eo in elems { if eo is .Some(e) { ework.push(e) } } }
                 .ObjectLit { props } => {
@@ -3587,6 +3594,11 @@ priv fn fn_body_has_await(pm: vein.fe.ParsedModule, stmts: Vec<vein.fe.StmtId>) 
             match pm.stmts[sid.idx.to_u64()] {
                 .Block { stmts: bs } => { for s in bs { swork.push(s) } }
                 .DeclList { decls } => { for s in decls { swork.push(s) } }
+                .DeclStmt { decl } => {
+                    if pm.decls[decl.idx.to_u64()] is .Class { decl: cd } {
+                        for m in cd.members { if m.computed is .Some(key) { ework.push(key) } }
+                    }
+                }
                 .ExprStmt { expr } => ework.push(expr),
                 .VarDecl { init, pattern, .. } => { pattern_exprs(pm, pattern, mut ework); if init is .Some(ie) { ework.push(ie) } }
                 .IfStmt { cond, then_branch, else_branch } => {
@@ -3768,6 +3780,7 @@ priv fn fn_write_var(
         mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "Cannot assign to undeclared variable $name")
         return
     }
+    if !is_init { invalidate_binding(mut pl, st, name, vs) }
     match vs {
         .LocalReg { reg, is_const, is_tdz } => {
             if !is_init {
@@ -3846,6 +3859,11 @@ priv fn fn_bind_local_in_top_scope(
         let eid = actx.state_env_id
         st.async_ctx = .Some(move actx)
         st.scopes[top_i].vars.insert(name.clone(), .EnvSlot { env_id: eid, slot, is_const, is_tdz })
+        if is_tdz {
+            let tdz = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .ConstTdzUninit { dst: tdz })
+            fn_write_var(mut pl, mut st, name, tdz, true)
+        }
         return next_env_slot
     }
     let reg = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -3881,7 +3899,7 @@ priv fn fn_snapshot_outer_scopes(st: FnLowerState, callee_env_reg: RegId) -> Vec
             } else {
                 .None
             }
-            rev.push(ScopeFrame { env_id: .Some(eid), env_reg: er_opt, vars: nvars })
+            rev.push(ScopeFrame { classes: sc.classes.clone(), env_id: .Some(eid), env_reg: er_opt, vars: nvars })
         }
     }
     while rev.len() > 0 {
@@ -3939,75 +3957,13 @@ priv fn lower_pattern_bind(
             }
         }
         .Array { elems, rest } => {
-            let cur = emit_iter_open(mut pl, mut st, val_reg)
-            let r_done = mb_const_bool(mut pl.prog, mut st.b, false)
-            let r_err = mb_alloc_reg(mut pl.prog, mut st.b)
-            let b_try = mb_new_block(mut pl.prog, st.b)
-            let b_catch = mb_new_block(mut pl.prog, st.b)
-            let b_after = mb_new_block(mut pl.prog, st.b)
-            emit_iter_unless_fast(mut pl, mut st, cur, b_try)
-            mb_emit(mut pl.prog, st.b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_after })
-            mb_term(mut pl.prog, mut st.b, .Jump { target: b_try })
-            mb_switch_block(mut st.b, b_try)
-            for el_opt in elems {
-                let r_el = mb_const_undef(mut pl.prog, mut st.b)
-                let b_step = mb_new_block(mut pl.prog, st.b)
-                let b_end = mb_new_block(mut pl.prog, st.b)
-                let b_bind = mb_new_block(mut pl.prog, st.b)
-                mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_bind, else_block: b_step })
-                mb_switch_block(mut st.b, b_step)
-                let r_v = emit_iter_step(mut pl, mut st, cur, b_end)
-                mb_emit(mut pl.prog, st.b, .Copy { dst: r_el, src: r_v })
-                mb_term(mut pl.prog, mut st.b, .Jump { target: b_bind })
-                mb_switch_block(mut st.b, b_end)
-                let r_exhausted = mb_const_bool(mut pl.prog, mut st.b, true)
-                mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_exhausted })
-                mb_term(mut pl.prog, mut st.b, .Jump { target: b_bind })
-                mb_switch_block(mut st.b, b_bind)
-                if el_opt is .Some(ep) {
-                    lower_pattern_bind(mut pl, mut st, ep, r_el, is_init)
-                }
+            let targets: Vec<ArrayTarget> = []
+            for elem in elems {
+                if elem is .Some(item) { targets.push(.Bind { pid: item, is_init }) }
+                else { targets.push(.Elision) }
             }
-            if rest is .Some(rp) {
-                let r_arr = mb_alloc_reg(mut pl.prog, mut st.b)
-                mb_emit(mut pl.prog, st.b, .NewArray { dst: r_arr, elems: [] })
-                let b_rc = mb_new_block(mut pl.prog, st.b)
-                let b_rs = mb_new_block(mut pl.prog, st.b)
-                let b_rd = mb_new_block(mut pl.prog, st.b)
-                mb_term(mut pl.prog, mut st.b, .Jump { target: b_rc })
-                mb_switch_block(mut st.b, b_rc)
-                mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rd, else_block: b_rs })
-                mb_switch_block(mut st.b, b_rs)
-                let r_rv = emit_iter_step(mut pl, mut st, cur, b_rd)
-                mb_emit(mut pl.prog, st.b, .ArrayPush { arr: r_arr, val: r_rv })
-                mb_term(mut pl.prog, mut st.b, .Jump { target: b_rc })
-                mb_switch_block(mut st.b, b_rd)
-                let r_exhausted = mb_const_bool(mut pl.prog, mut st.b, true)
-                mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_exhausted })
-                lower_pattern_bind(mut pl, mut st, rp, r_arr, is_init)
-            }
-            emit_iter_unless_fast(mut pl, mut st, cur, b_after)
-            let b_close_norm = mb_new_block(mut pl.prog, st.b)
-            let b_leave_ok = mb_new_block(mut pl.prog, st.b)
-            mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_leave_ok, else_block: b_close_norm })
-            mb_switch_block(mut st.b, b_close_norm)
-            let ru = mb_const_undef(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .IteratorClose { iter: cur.it, active_comp: CompletionVal { kind: .Normal, val_reg: ru } })
-            mb_term(mut pl.prog, mut st.b, .Jump { target: b_leave_ok })
-            mb_switch_block(mut st.b, b_leave_ok)
-            mb_term(mut pl.prog, mut st.b, .LeaveTry)
-
-            mb_switch_block(mut st.b, b_catch)
-            let b_close_err = mb_new_block(mut pl.prog, st.b)
-            let b_rethrow = mb_new_block(mut pl.prog, st.b)
-            mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rethrow, else_block: b_close_err })
-            mb_switch_block(mut st.b, b_close_err)
-            mb_emit(mut pl.prog, st.b, .IteratorClose { iter: cur.it, active_comp: CompletionVal { kind: .Throw, val_reg: r_err } })
-            mb_term(mut pl.prog, mut st.b, .Jump { target: b_rethrow })
-            mb_switch_block(mut st.b, b_rethrow)
-            mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Throw, val_reg: r_err } })
-
-            mb_switch_block(mut st.b, b_after)
+            let tail: Option<ArrayTarget> = if rest is .Some(item) { .Some(.Bind { pid: item, is_init }) } else { .None }
+            destructure_array(mut pl, mut st, val_reg, targets, tail)
         }
     }
 }
@@ -4020,7 +3976,7 @@ priv struct IterCursor {
     priv fast: Option<RegId>
     priv idx: RegId
     priv it: RegId
-    priv k_next: RegId
+    priv next_fn: RegId
     priv k_done: RegId
     priv k_val: RegId
 }
@@ -4048,17 +4004,20 @@ priv fn emit_iter_open(mut pl: ProgramLowerer, mut st: FnLowerState, iterable: R
     let r_it_fn = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_it_fn, obj: src, key: r_sym })
     mb_emit(mut pl.prog, st.b, .Call { dst: r_it, callee: r_it_fn, this_arg: src, args: [] })
+    check_iteration_object(mut pl.prog, mut st.b, r_it)
     let k_next = mb_const_str(mut pl.prog, mut st.b, "next")
+    let next_fn = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: next_fn, obj: r_it, key: k_next })
     let k_done = mb_const_str(mut pl.prog, mut st.b, "done")
     let k_val = mb_const_str(mut pl.prog, mut st.b, "value")
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_ready })
     mb_switch_block(mut st.b, b_ready)
-    IterCursor { src, fast, idx: r_idx, it: r_it, k_next, k_done, k_val }
+    IterCursor { src, fast, idx: r_idx, it: r_it, next_fn, k_done, k_val }
 }
 
 /// Advances `cur`: continues in a fresh block with the next value in the returned register, or jumps
 /// to `b_done` when the iteration is exhausted.
-priv fn emit_iter_step(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor, b_done: BlockId) -> RegId {
+priv fn emit_iter_step(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor, b_done: BlockId, read_value: bool) -> RegId {
     let r_val = mb_alloc_reg(mut pl.prog, mut st.b)
     let b_got = mb_new_block(mut pl.prog, st.b)
     if cur.fast is .Some(r_fast) {
@@ -4080,16 +4039,16 @@ priv fn emit_iter_step(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCu
         mb_term(mut pl.prog, mut st.b, .Jump { target: b_got })
         mb_switch_block(mut st.b, b_next)
     }
-    let r_nfn = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_nfn, obj: cur.it, key: cur.k_next })
+    let r_nfn = cur.next_fn
     let r_step = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .Call { dst: r_step, callee: r_nfn, this_arg: cur.it, args: [] })
     let r_done = mb_alloc_reg(mut pl.prog, mut st.b)
+    check_iteration_object(mut pl.prog, mut st.b, r_step)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_done, obj: r_step, key: cur.k_done })
     let b_value = mb_new_block(mut pl.prog, st.b)
     mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_done, else_block: b_value })
     mb_switch_block(mut st.b, b_value)
-    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_val, obj: r_step, key: cur.k_val })
+    if read_value { mb_emit(mut pl.prog, st.b, .GetProp { dst: r_val, obj: r_step, key: cur.k_val }) }
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_got })
     mb_switch_block(mut st.b, b_got)
     r_val
@@ -4115,7 +4074,7 @@ priv fn lower_spread_into_arr(
     let b_done = mb_new_block(mut pl.prog, st.b)
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_cond })
     mb_switch_block(mut st.b, b_cond)
-    let r_v = emit_iter_step(mut pl, mut st, cur, b_done)
+    let r_v = emit_iter_step(mut pl, mut st, cur, b_done, true)
     mb_emit(mut pl.prog, st.b, .ArrayPush { arr: dst_arr, val: r_v })
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_cond })
     mb_switch_block(mut st.b, b_done)
@@ -4223,11 +4182,16 @@ priv fn emit_class_inst_fields_init(
     class_id: ClassId,
     fields: Vec<vein.fe.HirClassMember>,
 ) {
+    let depth = st.scopes.len()
+    if pl.uses_new_target && !fields.is_empty() {
+        let undef = mb_const_undef(mut pl.prog, mut st.b)
+        push_capture(mut pl, mut st, "*new.target*", undef)
+    }
     for f in fields {
         let rk = class_member_key(mut pl, mut st, f, class_id)
         if f.func_decl is .Some(did) {
             let method = fn_read_var(mut pl, mut st, "*method${did.idx}", false)
-            install_method(mut pl.prog, mut st.b, f.kind, this_reg, rk, method)
+            install_method(mut pl.prog, mut st.b, f, fields, this_reg, rk, method)
             continue
         }
         let r_val = if f.init_expr is .Some(ie) {
@@ -4243,6 +4207,7 @@ priv fn emit_class_inst_fields_init(
             setup: .Field,
         })
     }
+    st.scopes.truncate(depth)
 }
 
 priv fn lower_destructure_assign_expr(
@@ -4254,95 +4219,24 @@ priv fn lower_destructure_assign_expr(
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     match pm.exprs[target_eid.idx.to_u64()] {
         .Ident { name } => fn_write_var(mut pl, mut st, name, val_reg, false),
-        .Member { object, prop, .. } => {
-            let ro = lower_expr(mut pl, mut st, object)
-            let rk = checked_key(mut pl, mut st, ro, prop)
-            mb_emit(mut pl.prog, st.b, .SetProp { obj: ro, key: rk, val: val_reg })
-        }
-        .Index { object, index, .. } => {
-            let ro = lower_expr(mut pl, mut st, object)
-            let rk = lower_expr(mut pl, mut st, index)
-            mb_emit(mut pl.prog, st.b, .SetProp { obj: ro, key: rk, val: val_reg })
+        .Member { .. } | .Index { .. } => {
+            if assignment_reference(mut pl, mut st, target_eid) is .Some(dest) {
+                store_reference(mut pl, mut st, dest, val_reg)
+            }
         }
         .ArrayLit { elems, spreads } => {
-            let r_sym = mb_const_sym(mut pl.prog, mut st.b, 1)
-            let r_it_fn = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .GetProp { dst: r_it_fn, obj: val_reg, key: r_sym })
-            let r_it = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .Call { dst: r_it, callee: r_it_fn, this_arg: val_reg, args: [] })
-            let r_knext = mb_const_str(mut pl.prog, mut st.b, "next")
-            let r_kdone = mb_const_str(mut pl.prog, mut st.b, "done")
-            let r_kval = mb_const_str(mut pl.prog, mut st.b, "value")
-            let r_done = mb_const_bool(mut pl.prog, mut st.b, false)
+            let targets: Vec<ArrayTarget> = []
+            let tail: Option<ArrayTarget> = .None
             for i in 0u64..elems.len() {
-                let is_sp = i < spreads.len() && spreads[i]
-                if is_sp {
-                    if elems[i] is .Some(el_eid) {
-                        let r_rest = mb_alloc_reg(mut pl.prog, mut st.b)
-                        mb_emit(mut pl.prog, st.b, .NewArray { dst: r_rest, elems: [] })
-                        let b_rc = mb_new_block(mut pl.prog, st.b)
-                        let b_rs = mb_new_block(mut pl.prog, st.b)
-                        let b_rp = mb_new_block(mut pl.prog, st.b)
-                        let b_rd = mb_new_block(mut pl.prog, st.b)
-                        mb_term(mut pl.prog, mut st.b, .Jump { target: b_rc })
-                        mb_switch_block(mut st.b, b_rc)
-                        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rd, else_block: b_rs })
-                        mb_switch_block(mut st.b, b_rs)
-                        let r_nfn = mb_alloc_reg(mut pl.prog, mut st.b)
-                        mb_emit(mut pl.prog, st.b, .GetProp { dst: r_nfn, obj: r_it, key: r_knext })
-                        let r_sr = mb_alloc_reg(mut pl.prog, mut st.b)
-                        mb_emit(mut pl.prog, st.b, .Call { dst: r_sr, callee: r_nfn, this_arg: r_it, args: [] })
-                        let r_d = mb_alloc_reg(mut pl.prog, mut st.b)
-                        mb_emit(mut pl.prog, st.b, .GetProp { dst: r_d, obj: r_sr, key: r_kdone })
-                        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_d })
-                        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rd, else_block: b_rp })
-                        mb_switch_block(mut st.b, b_rp)
-                        let r_rv = mb_alloc_reg(mut pl.prog, mut st.b)
-                        mb_emit(mut pl.prog, st.b, .GetProp { dst: r_rv, obj: r_sr, key: r_kval })
-                        mb_emit(mut pl.prog, st.b, .ArrayPush { arr: r_rest, val: r_rv })
-                        mb_term(mut pl.prog, mut st.b, .Jump { target: b_rc })
-                        mb_switch_block(mut st.b, b_rd)
-                        lower_destructure_assign_expr(mut pl, mut st, el_eid, r_rest)
+                if elems[i] is .Some(eid) {
+                    let elem = match pm.exprs[eid.idx.to_u64()] {
+                        .Assign { op: .Assign, target, value } => ArrayTarget.Store { target, fallback: .Some(value) },
+                        _ => ArrayTarget.Store { target: eid, fallback: .None },
                     }
-                } else {
-                    let r_el = mb_const_undef(mut pl.prog, mut st.b)
-                    let b_step = mb_new_block(mut pl.prog, st.b)
-                    let b_got = mb_new_block(mut pl.prog, st.b)
-                    let b_bind = mb_new_block(mut pl.prog, st.b)
-                    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_bind, else_block: b_step })
-                    mb_switch_block(mut st.b, b_step)
-                    let r_nfn = mb_alloc_reg(mut pl.prog, mut st.b)
-                    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_nfn, obj: r_it, key: r_knext })
-                    let r_sr = mb_alloc_reg(mut pl.prog, mut st.b)
-                    mb_emit(mut pl.prog, st.b, .Call { dst: r_sr, callee: r_nfn, this_arg: r_it, args: [] })
-                    let r_d = mb_alloc_reg(mut pl.prog, mut st.b)
-                    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_d, obj: r_sr, key: r_kdone })
-                    mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_d })
-                    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_bind, else_block: b_got })
-                    mb_switch_block(mut st.b, b_got)
-                    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_el, obj: r_sr, key: r_kval })
-                    mb_term(mut pl.prog, mut st.b, .Jump { target: b_bind })
-                    mb_switch_block(mut st.b, b_bind)
-                    if elems[i] is .Some(el_eid) {
-                        if pm.exprs[el_eid.idx.to_u64()] is .Assign { op: .Assign, target: inner_t, value: def_e } {
-                            let ru = mb_const_undef(mut pl.prog, mut st.b)
-                            let r_isu = mb_alloc_reg(mut pl.prog, mut st.b)
-                            mb_emit(mut pl.prog, st.b, .BinOp { dst: r_isu, op: .StrictEq, lhs: r_el, rhs: ru })
-                            let b_def = mb_new_block(mut pl.prog, st.b)
-                            let b_go = mb_new_block(mut pl.prog, st.b)
-                            mb_term(mut pl.prog, mut st.b, .Branch { cond: r_isu, then_block: b_def, else_block: b_go })
-                            mb_switch_block(mut st.b, b_def)
-                            let r_dv = lower_expr(mut pl, mut st, def_e)
-                            mb_emit(mut pl.prog, st.b, .Copy { dst: r_el, src: r_dv })
-                            mb_term(mut pl.prog, mut st.b, .Jump { target: b_go })
-                            mb_switch_block(mut st.b, b_go)
-                            lower_destructure_assign_expr(mut pl, mut st, inner_t, r_el)
-                        } else {
-                            lower_destructure_assign_expr(mut pl, mut st, el_eid, r_el)
-                        }
-                    }
-                }
+                    if i < spreads.len() && spreads[i] { tail = .Some(elem) } else { targets.push(elem) }
+                } else { targets.push(.Elision) }
             }
+            destructure_array(mut pl, mut st, val_reg, targets, tail)
         }
         .ObjectLit { props } => {
             require_object_coercible(mut pl.prog, mut st.b, val_reg)
@@ -4368,22 +4262,7 @@ priv fn lower_destructure_assign_expr(
                     mb_emit(mut pl.prog, st.b, .GetProp { dst: v, obj: val_reg, key: k })
                     v
                 } else { object_rest(mut pl, mut st, val_reg, excluded) }
-                if fallback is .Some(expr) {
-                    let undef = mb_const_undef(mut pl.prog, mut st.b)
-                    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
-                    mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .StrictEq, lhs: val, rhs: undef })
-                    let init = mb_new_block(mut pl.prog, st.b)
-                    let done = mb_new_block(mut pl.prog, st.b)
-                    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: init, else_block: done })
-                    mb_switch_block(mut st.b, init)
-                    let src = lower_expr(mut pl, mut st, expr)
-                    mb_emit(mut pl.prog, st.b, .Copy { dst: val, src })
-                    mb_term(mut pl.prog, mut st.b, .Jump { target: done })
-                    mb_switch_block(mut st.b, done)
-                }
-                if dest is .Some((obj, k)) {
-                    mb_emit(mut pl.prog, st.b, .SetProp { obj, key: k, val })
-                } else { lower_destructure_assign_expr(mut pl, mut st, target, val) }
+                store_element(mut pl, mut st, target, fallback, dest, val)
             }
         }
         _ => {}
@@ -4681,6 +4560,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     mb_switch_block(mut st.b, b_sup_dup)
                     mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "Super constructor may only be called once")
                     mb_switch_block(mut st.b, b_sup_ok)
+                    if cc.is_outer_reg is .Some(owned) { retain_ownership(mut pl.prog, mut st.b, owned, r_inst, r_ret) }
                     mb_emit(mut pl.prog, st.b, .Copy { dst: cc.this_slot_reg, src: r_ret })
                     if cc.captures_this {
                         fn_write_var(mut pl, mut st, "*this*", r_ret, true)
@@ -4779,10 +4659,13 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 let r_arr = lower_args_spread_arr(mut pl, mut st, args)
                 mb_term(mut pl.prog, mut st.b, .Branch { cond: r_is_cls, then_block: b_cls, else_block: b_fn })
                 mb_switch_block(mut st.b, b_cls)
+                let ctor = mb_alloc_reg(mut pl.prog, mut st.b)
+                let key = mb_const_str(mut pl.prog, mut st.b, CLASS_MARKER_KEY)
+                mb_emit(mut pl.prog, st.b, .GetProp { dst: ctor, obj: r_ctor, key })
                 let ru = mb_const_undef(mut pl.prog, mut st.b)
                 mb_emit(mut pl.prog, st.b, .ConstructWithThisSpread {
                     dst: r_dst,
-                    ctor: r_ctor,
+                    ctor,
                     this_obj: ru,
                     args_arr: r_arr,
                 })
@@ -4808,10 +4691,13 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 for r in aregs { aregs2.push(r) }
                 mb_term(mut pl.prog, mut st.b, .Branch { cond: r_is_cls, then_block: b_cls, else_block: b_fn })
                 mb_switch_block(mut st.b, b_cls)
+                let ctor = mb_alloc_reg(mut pl.prog, mut st.b)
+                let key = mb_const_str(mut pl.prog, mut st.b, CLASS_MARKER_KEY)
+                mb_emit(mut pl.prog, st.b, .GetProp { dst: ctor, obj: r_ctor, key })
                 let ru = mb_const_undef(mut pl.prog, mut st.b)
                 mb_emit(mut pl.prog, st.b, .ConstructWithThis {
                     dst: r_dst,
-                    ctor: r_ctor,
+                    ctor,
                     this_obj: ru,
                     args: move aregs,
                 })
@@ -5234,7 +5120,10 @@ priv fn lower_assign_expr(
                 return assign_super(mut pl, mut st, key, op, value)
             }
             let ro = lower_expr(mut pl, mut st, object)
-            let rk = checked_key(mut pl, mut st, ro, prop)
+            let rk = if op == .Assign {
+                let name = mangle_member_in_state(pl, prop)
+                private_key(mut pl, mut st, name)
+            } else { checked_key(mut pl, mut st, ro, prop) }
             let proto_patch_kind = detect_top_level_builtin_proto_patch(pl, st, object)
             if op == .Assign {
                 let sl_o = async_spill_reg(mut pl, mut st, ro)
@@ -5242,6 +5131,7 @@ priv fn lower_assign_expr(
                 let rv = lower_expr(mut pl, mut st, value)
                 let ro2 = async_reload_reg(mut pl, mut st, sl_o, ro)
                 let rk2 = async_reload_reg(mut pl, mut st, sl_k, rk)
+                if prop.starts_with("#") { let _ = check_private(mut pl, mut st, ro2, rk2, false) }
                 if proto_patch_kind is .Some(rpk) {
                     mb_emit(mut pl.prog, st.b, .PatchRealmProto { kind: rpk, obj: ro2, key: rk2, val: rv })
                 } else {
@@ -5444,6 +5334,7 @@ priv fn lower_fn_decl_to_closure(
         let construct = mb_alloc_reg(mut pl.prog, mut st.b)
         mb_emit(mut pl.prog, st.b, .MakeClosure { dst: construct, fn_id, env: .Some(env) })
         mb_def_const_prop(mut pl.prog, mut st.b, r_cls, CONSTRUCT_ENTRY, construct, false)
+        emit_super_entry(mut pl.prog, mut st.b, fn_id, parent, r_cls)
     }
     if pl.function_metadata {
         function_properties(mut pl.prog, mut st.b, r_cls, fd.name, expected_arguments(fd))
@@ -5500,6 +5391,7 @@ priv fn lower_async_state_machine_fn(
     let init_scopes = fn_snapshot_outer_scopes(outer_st, r_state_env)
     let state_env_id = outer_st.next_env_id + 1
     init_scopes.push(ScopeFrame {
+        classes: [],
         env_id: .Some(state_env_id),
         env_reg: .Some(r_state_env),
         vars: std.Map.new<str, VarStorage>(),
@@ -5697,16 +5589,16 @@ priv fn lower_class_decl(
     let computed = for m in cd.members { if m.computed is .Some(_) { break true } } else { false }
     let sealed = !cd.is_dynamic
     let parent_cid: Option<ClassId> = if cd.super_name is .Some(sn) {
-        pl.class_ids.lookup_str(sn)
+        bound_class(pl, st, sn)
     } else {
         .None
     }
     let has_unknown_super = cd.super_name is .Some(_) && parent_cid is .None
     let next_class_id = ClassId { raw: pl.prog.classes.len().to_u32() }
     let field_names: Vec<str> = []
-    if cd.super_name is .Some(sn) {
-        if pl.class_field_counts.lookup_str(sn) is .Some(pfields) {
-            for pf in pfields { field_names.push(pf.clone()) }
+    if parent_cid is .Some(parent) {
+        for key in pl.prog.classes[parent.raw.to_u64()].slot_names {
+            field_names.push(pl.prog.strings[key.raw.to_u64()].clone())
         }
     }
     let factory = !st.scopes.is_empty()
@@ -5732,19 +5624,10 @@ priv fn lower_class_decl(
             inst_fields.push(m.clone())
         }
     }
-    if cd.name.len() > 0 {
-        let fc_copy: Vec<str> = []
-        for fnm in field_names { fc_copy.push(fnm.clone()) }
-        pl.class_field_counts.insert(cd.name.clone(), move fc_copy)
-    }
     let slot_count = field_names.len().to_u32()
     let class_id = pl.prog.add_class(cname, parent_cid, sealed, field_names)
     pl.prog.classes[class_id.raw.to_u64()].is_factory = st.scopes.len() > 0
     pl.prog.classes[class_id.raw.to_u64()].has_dynamic_layout = has_unknown_super || computed
-    if cd.name.len() > 0 && st.scopes.len() == 0 {
-        pl.class_ids.insert(cd.name.clone(), class_id)
-    }
-
     let super_ctor_opt: Option<RegId> = if cd.super_name is .Some(sn) {
         if sn == "null" { .Some(mb_const_null(mut pl.prog, mut st.b)) }
         else { .Some(fn_read_var(mut pl, mut st, sn, false)) }
@@ -5778,7 +5661,8 @@ priv fn lower_class_decl(
     mb_emit(mut pl.prog, st.b, .MakeEnv { dst: r_cenv, parent: cur_parent, slot_count: env_slots })
     mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot: 0, val: r_proto })
     if super_ctor_opt is .Some(sc) {
-        mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot: 1, val: sc })
+        let val = if null_base { sc } else { super_entry(mut pl, mut st, sc) }
+        mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot: 1, val })
     }
     let c_vars = std.Map.new<str, VarStorage>()
     c_vars.insert("*home*", .EnvSlot { env_id: class_env_id, slot: 0, is_const: true, is_tdz: false })
@@ -5788,7 +5672,7 @@ priv fn lower_class_decl(
         c_vars.insert(cd.name.clone(), .EnvSlot { env_id: class_env_id, slot: 2, is_const: true, is_tdz: true })
     }
     c_vars.insert("*ctor*", .EnvSlot { env_id: class_env_id, slot: 2, is_const: true, is_tdz: false })
-    st.scopes.push(ScopeFrame { env_id: .Some(class_env_id), env_reg: .Some(r_cenv), vars: c_vars })
+    st.scopes.push(ScopeFrame { classes: [], env_id: .Some(class_env_id), env_reg: .Some(r_cenv), vars: c_vars })
 
     if computed {
         let tdz = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -5836,6 +5720,7 @@ priv fn lower_class_decl(
         let b_ctor = mb_new(mut pl.prog, cname, cfd.params.len().to_u32())
         let r_ce = mb_alloc_reg(mut pl.prog, mut b_ctor)
         mb_emit(mut pl.prog, b_ctor, .LoadCalleeEnv { dst: r_ce })
+        require_construct(mut pl.prog, mut b_ctor, r_ce)
         let r_hp = mb_alloc_reg(mut pl.prog, mut b_ctor)
         let r_sc = mb_alloc_reg(mut pl.prog, mut b_ctor)
         mb_emit(mut pl.prog, b_ctor, .EnvLoad { dst: r_hp, env: r_ce, depth: 0, slot: 0 })
@@ -5852,6 +5737,7 @@ priv fn lower_class_decl(
             slot_count,
             inst_fields: inst_fields.clone(),
             this_slot_reg: RegId { raw: 0 },
+            exit: .None,
             is_outer_reg: .None,
         }
         lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move b_ctor, r_ce, cfd, .Some(cc))
@@ -5859,6 +5745,7 @@ priv fn lower_class_decl(
         let b_def = mb_new(mut pl.prog, cname, 0)
         let r_ce = mb_alloc_reg(mut pl.prog, mut b_def)
         mb_emit(mut pl.prog, b_def, .LoadCalleeEnv { dst: r_ce })
+        require_construct(mut pl.prog, mut b_def, r_ce)
         let r_hp = mb_alloc_reg(mut pl.prog, mut b_def)
         mb_emit(mut pl.prog, b_def, .EnvLoad { dst: r_hp, env: r_ce, depth: 0, slot: 0 })
         let r_raw = mb_alloc_reg(mut pl.prog, mut b_def)
@@ -5900,6 +5787,7 @@ priv fn lower_class_decl(
                 this_reg: .Some(r_ret),
                 in_class_ctor_base: false,
             }
+            retain_ownership(mut pl.prog, mut tmp_st.b, r_is_outer, r_inst, r_ret)
             bind_field_this(mut pl, mut tmp_st, inst_fields)
             emit_class_inst_fields_init(mut pl, mut tmp_st, r_ret, class_id, inst_fields)
             let b_mk = mb_new_block(mut pl.prog, tmp_st.b)
@@ -5942,7 +5830,9 @@ priv fn lower_class_decl(
 
     pl.prog.classes[class_id.raw.to_u64()].ctor_fn = .Some(ctor_fn_id)
     let r_ctor = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_ctor, fn_id: ctor_fn_id, env: .Some(r_cenv) })
+    mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_ctor, fn_id: ctor_fn_id, env: .None })
+    let entry = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .MakeClosure { dst: entry, fn_id: ctor_fn_id, env: .Some(r_cenv) })
     if pl.function_metadata {
         let count: u32 = if ctor_decl_opt is .Some(d) && pm.decls[d.idx.to_u64()] is .Func { decl: fd } {
             expected_arguments(fd)
@@ -5950,8 +5840,8 @@ priv fn lower_class_decl(
         let display = if cd.name.is_empty() { cd.inferred_name.clone() } else { cd.name.clone() }
         function_properties(mut pl.prog, mut st.b, r_ctor, display, count)
     }
-    let r_true_cls = mb_const_bool(mut pl.prog, mut st.b, true)
-    mb_def_const_prop(mut pl.prog, mut st.b, r_ctor, CLASS_MARKER_KEY, r_true_cls, false)
+    mb_def_const_prop(mut pl.prog, mut st.b, r_ctor, CLASS_MARKER_KEY, entry, false)
+    if pl.uses_new_target { mb_def_const_prop(mut pl.prog, mut st.b, r_proto, ORIGINAL_TARGET, r_ctor, false) }
     mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot: 2, val: r_ctor })
     mb_def_hidden_prop(mut pl.prog, mut st.b, r_ctor, "prototype", r_proto, false)
     mb_def_hidden_prop(mut pl.prog, mut st.b, r_proto, "constructor", r_ctor, true)
@@ -5987,6 +5877,7 @@ priv fn lower_class_decl(
                     slot_count,
                     inst_fields: [],
                     this_slot_reg: RegId { raw: 0 },
+                    exit: .None,
                     is_outer_reg: .None,
                 }
                 lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move bm, r_me, mfd, .Some(cc))
@@ -6011,7 +5902,7 @@ priv fn lower_class_decl(
             if !m.is_static && m.name.starts_with("#") {
                 fn_write_var(mut pl, mut st, "*method${fdid.idx}", r_mcls, true)
             } else {
-                install_method(mut pl.prog, mut st.b, m.kind, target_obj, mkey, r_mcls)
+                install_method(mut pl.prog, mut st.b, m, cd.members, target_obj, mkey, r_mcls)
             }
         }
     }
@@ -6023,6 +5914,10 @@ priv fn lower_class_decl(
     let class_scope = st.scopes.len() - 1
     st.scopes[class_scope].vars.insert("*home*", .EnvSlot { env_id: class_env_id, slot: 2, is_const: true, is_tdz: false })
     st.scopes[class_scope].vars.insert("*this*", .EnvSlot { env_id: class_env_id, slot: 2, is_const: true, is_tdz: false })
+    if pl.uses_new_target {
+        let undef = mb_const_undef(mut pl.prog, mut st.b)
+        push_capture(mut pl, mut st, "*new.target*", undef)
+    }
     for m in cd.members {
         if !m.is_static { continue }
         if m.kind == .StaticBlock && m.func_decl is .Some(did) {
@@ -6035,6 +5930,7 @@ priv fn lower_class_decl(
             mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_ctor, key, val, writable: true, setup: .Field })
         }
     }
+    st.scopes.truncate(class_scope + 1)
     st.this_reg = saved_this
     st.is_arrow = saved_arrow
     st.class_ctx = move saved_class
@@ -6099,6 +5995,7 @@ priv fn lower_hir_fn_with_builder(
     }
 
     init_scopes.push(ScopeFrame {
+        classes: [],
         env_id: fn_env_id_opt,
         env_reg: fn_env_reg_opt,
         vars: std.Map.new<str, VarStorage>(),
@@ -6247,6 +6144,19 @@ priv fn lower_hir_fn_with_builder(
         }
     }
 
+    if (is_base_ctor || is_derived_ctor) && (for stmt in pm.stmts { if stmt is .TryStmt { .. } { break true } } else { false }) {
+        let label = pl.next_label_id
+        pl.next_label_id += 1
+        let result = mb_const_undef(mut pl.prog, mut f_st.b)
+        let done = mb_new_block(mut pl.prog, f_st.b)
+        mb_emit(mut pl.prog, f_st.b, .PushLabel { label, break_block: done, continue_block: .None })
+        if f_st.class_ctx is .Some(cc) {
+            let owned = clone_class_ctx(cc)
+            owned.exit = .Some(ConstructorExit { label, result, done })
+            f_st.class_ctx = .Some(move owned)
+        }
+    }
+
     for sid in fd.body {
         if pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } {
             if pm.decls[decl.idx.to_u64()] is .Func { .. } { continue }
@@ -6254,22 +6164,21 @@ priv fn lower_hir_fn_with_builder(
         lower_stmt(mut pl, mut f_st, sid, fd.is_async)
     }
 
-    if !f_st.b.terminated {
+    if f_st.class_ctx is .Some(ctx) && ctx.exit is .Some(exit) {
+        let cc = clone_class_ctx(ctx)
+        if !f_st.b.terminated {
+            mb_emit(mut pl.prog, f_st.b, .ConstUndefined { dst: exit.result })
+            mb_term(mut pl.prog, mut f_st.b, .Jump { target: exit.done })
+        }
+        mb_switch_block(mut f_st.b, exit.done)
+        mb_emit(mut pl.prog, f_st.b, .PopLabel { label: exit.label })
+        finish_constructor(mut pl, mut f_st, cc, exit.result)
+    } else if !f_st.b.terminated {
         if is_base_ctor || is_derived_ctor {
-            if f_st.class_ctx is .Some(cc) {
-                if is_derived_ctor { mb_emit(mut pl.prog, f_st.b, .CheckTdz { val: cc.this_slot_reg }) }
-                if cc.is_outer_reg is .Some(r_out) {
-                    let b_mk = mb_new_block(mut pl.prog, f_st.b)
-                    let b_ret = mb_new_block(mut pl.prog, f_st.b)
-                    mb_term(mut pl.prog, mut f_st.b, .Branch { cond: r_out, then_block: b_mk, else_block: b_ret })
-                    mb_switch_block(mut f_st.b, b_mk)
-                    mb_emit(mut pl.prog, f_st.b, .MarkInitDone { obj: cc.this_slot_reg })
-                    mb_term(mut pl.prog, mut f_st.b, .Jump { target: b_ret })
-                    mb_switch_block(mut f_st.b, b_ret)
-                } else {
-                    mb_emit(mut pl.prog, f_st.b, .MarkInitDone { obj: cc.this_slot_reg })
-                }
-                mb_term(mut pl.prog, mut f_st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: cc.this_slot_reg } })
+            if f_st.class_ctx is .Some(ctx) {
+                let cc = clone_class_ctx(ctx)
+                let undef = mb_const_undef(mut pl.prog, mut f_st.b)
+                finish_constructor(mut pl, mut f_st, cc, undef)
             }
         } else {
             let ru = mb_const_undef(mut pl.prog, mut f_st.b)
@@ -6356,15 +6265,20 @@ priv fn find_label_target(st: FnLowerState, name: Option<str>, need_continue: bo
     .None
 }
 
-priv fn lower_block_stmts(
-    mut pl: ProgramLowerer,
-    mut st: FnLowerState,
-    stmts: Vec<vein.fe.StmtId>,
-    in_async: bool,
+priv fn enter_block_scope(
+    mut pl: ProgramLowerer, mut st: FnLowerState, stmts: Vec<vein.fe.StmtId>, selectors: Vec<vein.fe.ExprId>,
 ) {
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     let lexs = collect_block_lexicals(pm, stmts)
     let captured = collect_captured_by_nested(pm, stmts)
+    for key in selectors { collect_idents_in_expr_tree(pm, key, mut captured) }
+    let functions: Vec<vein.fe.DeclId> = []
+    for sid in stmts {
+        if pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } && pm.decls[decl.idx.to_u64()] is .Func { decl: fd } {
+            lexs.push((fd.name.clone(), false))
+            functions.push(decl)
+        }
+    }
     let cap_count: u32 = 0
     for (ln, _) in lexs { if captured.contains_str(ln) { cap_count += 1 } }
     let env_id_opt: Option<u32> = .None
@@ -6377,7 +6291,7 @@ priv fn lower_block_stmts(
         env_id_opt = .Some(eid)
         env_reg_opt = .Some(r_e)
     }
-    st.scopes.push(ScopeFrame { env_id: env_id_opt, env_reg: env_reg_opt, vars: std.Map.new<str, VarStorage>() })
+    st.scopes.push(ScopeFrame { classes: [], env_id: env_id_opt, env_reg: env_reg_opt, vars: std.Map.new<str, VarStorage>() })
     let next_sl: u32 = 0
     for (ln, is_c) in lexs {
         let ti = st.scopes.len() - 1
@@ -6385,9 +6299,28 @@ priv fn lower_block_stmts(
             next_sl = fn_bind_local_in_top_scope(mut pl, mut st, ln, is_c, true, captured.contains_str(ln), next_sl)
         }
     }
-    for s in stmts {
-        lower_stmt(mut pl, mut st, s, in_async)
+    for decl in functions {
+        if pm.decls[decl.idx.to_u64()] is .Func { decl: fd } {
+            let value = lower_fn_decl_to_closure(mut pl, mut st, decl, .None)
+            fn_write_var(mut pl, mut st, fd.name, value, true)
+        }
     }
+}
+
+priv fn lower_block_item(mut pl: ProgramLowerer, mut st: FnLowerState, sid: vein.fe.StmtId, in_async: bool) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    if pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } && pm.decls[decl.idx.to_u64()] is .Func { .. } { return }
+    lower_stmt(mut pl, mut st, sid, in_async)
+}
+
+priv fn lower_block_stmts(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    stmts: Vec<vein.fe.StmtId>,
+    in_async: bool,
+) {
+    enter_block_scope(mut pl, mut st, stmts, [])
+    for s in stmts { lower_block_item(mut pl, mut st, s, in_async) }
     st.scopes.truncate(st.scopes.len() - 1)
 }
 
@@ -6520,7 +6453,7 @@ priv fn lower_async_try_catch_part(
             c_eid_opt = .Some(eid)
             c_ereg_opt = .Some(re)
         }
-        st.scopes.push(ScopeFrame { env_id: c_eid_opt, env_reg: c_ereg_opt, vars: std.Map.new<str, VarStorage>() })
+        st.scopes.push(ScopeFrame { classes: [], env_id: c_eid_opt, env_reg: c_ereg_opt, vars: std.Map.new<str, VarStorage>() })
         let csl: u32 = 0
         for cn in cnames {
             csl = fn_bind_local_in_top_scope(mut pl, mut st, cn, false, false, need_cenv, csl)
@@ -6737,6 +6670,13 @@ priv fn lower_stmt(
         }
         .SwitchStmt { disc, cases } => {
             let r_disc = lower_expr(mut pl, mut st, disc)
+            let items: Vec<vein.fe.StmtId> = []
+            let selectors: Vec<vein.fe.ExprId> = []
+            for clause in cases {
+                if clause.case_expr is .Some(key) { selectors.push(key) }
+                for item in clause.body { items.push(item) }
+            }
+            enter_block_scope(mut pl, mut st, items, selectors)
             let lid = pl.next_label_id
             pl.next_label_id += 1
             let b_after = mb_new_block(mut pl.prog, st.b)
@@ -6768,7 +6708,7 @@ priv fn lower_stmt(
             for ci in 0u64..cases.len() {
                 mb_switch_block(mut st.b, case_blocks[ci])
                 for cs in cases[ci].body {
-                    lower_stmt(mut pl, mut st, cs, in_async)
+                    lower_block_item(mut pl, mut st, cs, in_async)
                 }
                 if !st.b.terminated {
                     let fall = if ci + 1 < cases.len() { case_blocks[ci + 1] } else { b_after }
@@ -6779,43 +6719,18 @@ priv fn lower_stmt(
             st.active_ctrl.truncate(st.active_ctrl.len() - 1)
             mb_switch_block(mut st.b, b_after)
             mb_emit(mut pl.prog, st.b, .PopLabel { label: lid })
+            st.scopes.truncate(st.scopes.len() - 1)
         }
         .ReturnStmt { value } => {
             let rv = if value is .Some(ve) { lower_expr(mut pl, mut st, ve) } else { mb_const_undef(mut pl.prog, mut st.b) }
-            if st.class_ctx is .Some(cc) && cc.is_constructor {
-                let r_iso = mb_alloc_reg(mut pl.prog, mut st.b)
-                mb_emit(mut pl.prog, st.b, .IsObject { dst: r_iso, val: rv })
-                let b_ov = mb_new_block(mut pl.prog, st.b)
-                let b_th = mb_new_block(mut pl.prog, st.b)
-                mb_term(mut pl.prog, mut st.b, .Branch { cond: r_iso, then_block: b_ov, else_block: b_th })
-                mb_switch_block(mut st.b, b_ov)
-                mb_emit(mut pl.prog, st.b, .MarkInitDone { obj: rv })
-                mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: rv } })
-                mb_switch_block(mut st.b, b_th)
-                if cc.is_derived {
-                    let undef = mb_const_undef(mut pl.prog, mut st.b)
-                    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
-                    mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .StrictEq, lhs: rv, rhs: undef })
-                    let implicit = mb_new_block(mut pl.prog, st.b)
-                    let bad = mb_new_block(mut pl.prog, st.b)
-                    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: implicit, else_block: bad })
-                    mb_switch_block(mut st.b, bad)
-                    mb_throw_err(mut pl.prog, mut st.b, .TypeError, "Derived constructor must return an object or undefined")
-                    mb_switch_block(mut st.b, implicit)
-                    mb_emit(mut pl.prog, st.b, .CheckTdz { val: cc.this_slot_reg })
-                }
-                if cc.is_outer_reg is .Some(r_out) {
-                    let b_mk = mb_new_block(mut pl.prog, st.b)
-                    let b_ret = mb_new_block(mut pl.prog, st.b)
-                    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_out, then_block: b_mk, else_block: b_ret })
-                    mb_switch_block(mut st.b, b_mk)
-                    mb_emit(mut pl.prog, st.b, .MarkInitDone { obj: cc.this_slot_reg })
-                    mb_term(mut pl.prog, mut st.b, .Jump { target: b_ret })
-                    mb_switch_block(mut st.b, b_ret)
+            if st.class_ctx is .Some(context) && context.is_constructor {
+                let cc = clone_class_ctx(context)
+                if cc.exit is .Some(exit) {
+                    mb_emit(mut pl.prog, st.b, .Copy { dst: exit.result, src: rv })
+                    mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Break { label: exit.label }, val_reg: rv } })
                 } else {
-                    mb_emit(mut pl.prog, st.b, .MarkInitDone { obj: cc.this_slot_reg })
+                    finish_constructor(mut pl, mut st, cc, rv)
                 }
-                mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: cc.this_slot_reg } })
                 return
             }
             let _ = in_async
@@ -6922,7 +6837,7 @@ priv fn lower_stmt(
                     c_eid_opt = .Some(eid)
                     c_ereg_opt = .Some(re)
                 }
-                st.scopes.push(ScopeFrame { env_id: c_eid_opt, env_reg: c_ereg_opt, vars: std.Map.new<str, VarStorage>() })
+                st.scopes.push(ScopeFrame { classes: [], env_id: c_eid_opt, env_reg: c_ereg_opt, vars: std.Map.new<str, VarStorage>() })
                 let csl: u32 = 0
                 for cn in cnames {
                     csl = fn_bind_local_in_top_scope(mut pl, mut st, cn, false, false, need_cenv, csl)
@@ -6964,7 +6879,9 @@ priv fn lower_stmt(
                     }
                 }
                 .Class { decl: cd } => {
+                    let cid = ClassId { raw: pl.prog.classes.len().to_u32() }
                     let r_cls = lower_class_decl(mut pl, mut st, decl)
+                    register_class(mut pl, mut st, if cd.name.is_empty() { "*default*" } else { cd.name.clone() }, cid)
                     if cd.name.len() > 0 {
                         fn_write_var(mut pl, mut st, cd.name, r_cls, true)
                     } else {
@@ -7046,7 +6963,7 @@ priv fn lower_for_stmt(
             loop_env_id_opt = .Some(eid)
             loop_env_reg_opt = .Some(r_e)
         }
-        st.scopes.push(ScopeFrame { env_id: loop_env_id_opt, env_reg: loop_env_reg_opt, vars: std.Map.new<str, VarStorage>() })
+        st.scopes.push(ScopeFrame { classes: [], env_id: loop_env_id_opt, env_reg: loop_env_reg_opt, vars: std.Map.new<str, VarStorage>() })
         let nsl: u32 = 0
         for (ln, is_c) in init_lex {
             nsl = fn_bind_local_in_top_scope(mut pl, mut st, ln, is_c, true, per_iter_capture, nsl)
@@ -7129,7 +7046,7 @@ priv fn lower_for_of_stmt(
     let cur = if enumerate && !in_async {
         let fast = mb_const_bool(mut pl.prog, mut st.b, true)
         let idx = mb_const_f64(mut pl.prog, mut st.b, 0.0)
-        IterCursor { src: source, fast: .Some(fast), idx, it: source, k_next: idx, k_done: idx, k_val: idx }
+        IterCursor { src: source, fast: .Some(fast), idx, it: source, next_fn: idx, k_done: idx, k_val: idx }
     } else { emit_iter_open(mut pl, mut st, source) }
 
     let bnames: Vec<str> = []
@@ -7157,7 +7074,7 @@ priv fn lower_for_of_stmt(
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_head })
 
     mb_switch_block(mut st.b, b_head)
-    let r_val = emit_iter_step(mut pl, mut st, cur, b_after)
+    let r_val = emit_iter_step(mut pl, mut st, cur, b_after, true)
     if enumerate {
         let check = mb_new_block(mut pl.prog, st.b)
         let live = mb_new_block(mut pl.prog, st.b)
@@ -7206,7 +7123,7 @@ priv fn lower_for_of_stmt(
             e_id_opt = .Some(eid)
             e_reg_opt = .Some(re)
         }
-        st.scopes.push(ScopeFrame { env_id: e_id_opt, env_reg: e_reg_opt, vars: std.Map.new<str, VarStorage>() })
+        st.scopes.push(ScopeFrame { classes: [], env_id: e_id_opt, env_reg: e_reg_opt, vars: std.Map.new<str, VarStorage>() })
         let nsl: u32 = 0
         for bn in bnames {
             nsl = fn_bind_local_in_top_scope(mut pl, mut st, bn, kind == .Const, true, cap_iter, nsl)
@@ -7526,16 +7443,34 @@ priv fn lower_program(
         prelude,
         mod_metas,
         next_label_id: 1,
-        class_field_counts: std.Map.new<str, Vec<str>>(),
+        module_classes: std.Map.new<u64, ClassId>(),
+        reassigned: std.Set.new<u64>(),
         private_scopes: [],
-        class_ids: std.Map.new<str, ClassId>(),
         host_slots,
     }
 
     let hoist_fns: Vec<Option<FnId>> = []
     let body_fns: Vec<FnId> = []
     let is_tla_mods: Vec<bool> = []
+    // Use dependency order for compile-time binding facts. Runtime module ids
+    // and evaluation order remain those chosen by the linker.
+    let order = pl.linked.esm_eval_order.clone()
+    let visited = std.Set.new<u32>()
+    for mid in order { let _ = visited.insert(mid) }
     for mi in 0u64..pl.linked.modules.len() {
+        hoist_fns.push(.None)
+        body_fns.push(FnId { raw: 0 })
+        is_tla_mods.push(false)
+        if visited.contains(mi.to_u32()) { continue }
+        for mid in vein.fe.compute_esm_postorder(pl.linked.modules, mi.to_u32()) {
+            if !visited.contains(mid) {
+                let _ = visited.insert(mid)
+                order.push(mid)
+            }
+        }
+    }
+    for mid in order {
+        let mi = mid.to_u64()
         let lm = pl.linked.modules[mi]
         let pm = lm.module
         let is_cjs = pl.mod_metas[mi].is_cjs
@@ -7566,12 +7501,7 @@ priv fn lower_program(
                 }
             }
             let bfid = emit_builtin_vein_module_body(mut pl.prog, lm.path, mir_mid, pl.mod_metas[mi].esm_slots, emit_all, used_exps)
-            let bnames_copy: Vec<str> = []
-            for bn in pl.mod_metas[mi].esm_slot_names { bnames_copy.push(bn.clone()) }
-            let _ = pl.prog.add_module(lm.path.clone(), .Esm, bfid, bnames_copy)
-            hoist_fns.push(.None)
-            body_fns.push(bfid)
-            is_tla_mods.push(false)
+            body_fns[mi] = bfid
         } else if is_cjs {
             let b_cjs = mb_new(mut pl.prog, "cjs:${lm.path}", 2)
             let captured = collect_captured_by_nested(pm, pm.top_stmts)
@@ -7593,7 +7523,7 @@ priv fn lower_program(
             let st = FnLowerState {
                 mod_idx: mi.to_u32(),
                 b: b_cjs,
-                scopes: [ScopeFrame { env_id: eid_opt, env_reg: ereg_opt, vars: std.Map.new<str, VarStorage>() }],
+                scopes: [ScopeFrame { classes: [], env_id: eid_opt, env_reg: ereg_opt, vars: std.Map.new<str, VarStorage>() }],
                 env_ids: [],
                 next_env_id: 2,
                 labels: [],
@@ -7646,10 +7576,7 @@ priv fn lower_program(
                 let ru = mb_const_undef(mut pl.prog, mut st.b)
                 mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: ru } })
             }
-            let _ = pl.prog.add_module(lm.path.clone(), .Cjs, st.b.fn_id, [])
-            hoist_fns.push(.None)
-            body_fns.push(st.b.fn_id)
-            is_tla_mods.push(false)
+            body_fns[mi] = st.b.fn_id
         } else {
             let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
             let b_hoist = mb_new(mut pl.prog, "esm:hoist:${lm.path}", 0)
@@ -7753,6 +7680,7 @@ priv fn lower_program(
                     mod_idx: mi.to_u32(),
                     b: b_res,
                     scopes: [ScopeFrame {
+                        classes: [],
                         env_id: .Some(1u32),
                         env_reg: .Some(r_state_env),
                         vars: std.Map.new<str, VarStorage>(),
@@ -7861,15 +7789,18 @@ priv fn lower_program(
                 }
                 b_st.b.fn_id
             }
-            let bnames_copy: Vec<str> = []
-            for bn in pl.mod_metas[mi].esm_slot_names { bnames_copy.push(bn.clone()) }
-            let _ = pl.prog.add_module(lm.path.clone(), .Esm, body_fn_id, bnames_copy)
-            hoist_fns.push(.Some(h_st.b.fn_id))
-            body_fns.push(body_fn_id)
-            is_tla_mods.push(has_tla)
+            hoist_fns[mi] = .Some(h_st.b.fn_id)
+            body_fns[mi] = body_fn_id
+            is_tla_mods[mi] = has_tla
         }
     }
 
+    for mi in 0u64..pl.linked.modules.len() {
+        let meta = pl.mod_metas[mi]
+        let kind = if meta.is_cjs { MirModuleKind.Cjs } else { MirModuleKind.Esm }
+        let names: Vec<str> = if meta.is_cjs { [] } else { meta.esm_slot_names.clone() }
+        let _ = pl.prog.add_module(pl.linked.modules[mi].path.clone(), kind, body_fns[mi], names)
+    }
     pl.prog.uses_regexp = usage.needs_regexp
     pl.prog.uses_io_ext = usage.needs_timers || has_builtin_io_mod
 

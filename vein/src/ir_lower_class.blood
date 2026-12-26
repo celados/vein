@@ -1,0 +1,168 @@
+namespace vein.ir
+
+/// A class fact is attached to the binding selected by normal lexical lookup.
+/// Imported aliases share the exporting slot. A parameter or another local
+/// shadowing it can never fall through to a module-level class.
+priv fn bound_class(pl: ProgramLowerer, st: FnLowerState, name: str) -> Option<ClassId> {
+    let .Some(binding) = fn_lookup_var(pl, st, name) else { return .None }
+    if binding is .EsmSlot { mod_id, slot, .. } {
+        return pl.module_classes.lookup(binding_key(mod_id, slot))
+    }
+    let i = st.scopes.len()
+    while i > 0 {
+        i -= 1
+        let scope = st.scopes[i]
+        if scope.vars.contains_str(name) {
+            for (storage, id) in scope.classes { if storage == binding { return .Some(id) } }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn register_class(mut pl: ProgramLowerer, mut st: FnLowerState, name: str, id: ClassId) {
+    let .Some(binding) = fn_lookup_var(pl, st, name) else { return }
+    if binding is .EsmSlot { mod_id, slot, .. } {
+        let key = binding_key(mod_id, slot)
+        if !pl.reassigned.contains(key) { pl.module_classes.insert(key, id) }
+        return
+    }
+    let i = st.scopes.len()
+    while i > 0 {
+        i -= 1
+        if st.scopes[i].vars.contains_str(name) {
+            st.scopes[i].classes.push((binding, id))
+            return
+        }
+    }
+}
+
+/// Writes can occur in a closure lowered before or after its owner's declaration.
+priv fn invalidate_binding(mut pl: ProgramLowerer, st: FnLowerState, name: str, storage: VarStorage) {
+    if storage is .EsmSlot { mod_id, slot, .. } {
+        let _ = pl.reassigned.insert(binding_key(mod_id, slot))
+    }
+    if bound_class(pl, st, name) is .Some(id) {
+        pl.prog.classes[id.raw.to_u64()].has_dynamic_layout = true
+    }
+}
+
+/// Only the internal [[Construct]] closure carries the class environment.
+/// A normal call enters with no capability, regardless of its receiver.
+priv fn require_construct(mut prog: MirProgram, mut b: MirBuilder, env: RegId) {
+    let entry = mb_new_block(mut prog, b)
+    let invalid = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: env, then_block: entry, else_block: invalid })
+    mb_switch_block(mut b, invalid)
+    mb_throw_err(mut prog, mut b, .TypeError, "Class constructor cannot be invoked without new")
+    mb_switch_block(mut b, entry)
+}
+
+priv const ORIGINAL_TARGET: str = "\u{2}#newTarget"
+priv const SUPER_ENTRY: str = "\u{2}#superEntry"
+
+/// The super-call entry of an ordinary function builds a fresh lexical
+/// new.target binding for that invocation, shared by any escaping arrows.
+priv fn emit_super_entry(mut prog: MirProgram, mut b: MirBuilder, fn_id: FnId, parent: Option<RegId>, ctor: RegId) {
+    let cb = mb_new(mut prog, "function:super", 0)
+    let outer = mb_alloc_reg(mut prog, mut cb)
+    let this_arg = mb_alloc_reg(mut prog, mut cb)
+    let proto = mb_alloc_reg(mut prog, mut cb)
+    let target = mb_alloc_reg(mut prog, mut cb)
+    let env = mb_alloc_reg(mut prog, mut cb)
+    let callee = mb_alloc_reg(mut prog, mut cb)
+    let args_arr = mb_alloc_reg(mut prog, mut cb)
+    let dst = mb_alloc_reg(mut prog, mut cb)
+    mb_emit(mut prog, cb, .LoadCalleeEnv { dst: outer })
+    mb_emit(mut prog, cb, .LoadThis { dst: this_arg })
+    mb_emit(mut prog, cb, .GetPrototypeOf { dst: proto, obj: this_arg })
+    let key = mb_const_str(mut prog, mut cb, ORIGINAL_TARGET)
+    mb_emit(mut prog, cb, .GetProp { dst: target, obj: proto, key })
+    mb_emit(mut prog, cb, .MakeEnv { dst: env, parent: .Some(outer), slot_count: 1 })
+    mb_emit(mut prog, cb, .EnvStore { env, depth: 0, slot: 0, val: target })
+    mb_emit(mut prog, cb, .MakeClosure { dst: callee, fn_id, env: .Some(env) })
+    mb_emit(mut prog, cb, .LoadRestParams { dst: args_arr, start_idx: 0 })
+    mb_emit(mut prog, cb, .CallSpread { dst, callee, this_arg, args_arr })
+    mb_term(mut prog, mut cb, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
+    let entry = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst: entry, fn_id: cb.fn_id, env: parent })
+    mb_def_const_prop(mut prog, mut b, ctor, SUPER_ENTRY, entry, false)
+}
+
+priv fn super_entry(mut pl: ProgramLowerer, mut st: FnLowerState, ctor: RegId) -> RegId {
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .Copy { dst, src: ctor })
+    for name in [CLASS_MARKER_KEY, SUPER_ENTRY] {
+        if name == SUPER_ENTRY && !pl.uses_new_target { continue }
+        let key = mb_const_str(mut pl.prog, mut st.b, name)
+        let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj: ctor, key })
+        let load = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: load, else_block: done })
+        mb_switch_block(mut st.b, load)
+        mb_emit(mut pl.prog, st.b, .GetProp { dst, obj: ctor, key })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
+    dst
+}
+
+/// A replacement returned by a superclass might still be under construction
+/// elsewhere. Only the allocating invocation can finish its own receiver.
+priv fn retain_ownership(mut prog: MirProgram, mut b: MirBuilder, owned: RegId, allocated: RegId, actual: RegId) {
+    let check = mb_new_block(mut prog, b)
+    let done = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: owned, then_block: check, else_block: done })
+    mb_switch_block(mut b, check)
+    mb_emit(mut prog, b, .BinOp { dst: owned, op: .StrictEq, lhs: allocated, rhs: actual })
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, done)
+}
+
+@derive(Copy)
+priv struct ConstructorExit {
+    pub label: u32
+    pub result: RegId
+    pub done: BlockId
+}
+
+/// Returns cross finally blocks as completions. Only their surviving value
+/// participates in [[Construct]] result validation and receiver publication.
+priv fn finish_constructor(mut pl: ProgramLowerer, mut st: FnLowerState, cc: ClassCtx, rv: RegId) {
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    let object = mb_new_block(mut pl.prog, st.b)
+    let primitive = mb_new_block(mut pl.prog, st.b)
+    let receiver = mb_new_block(mut pl.prog, st.b)
+    let replacement = mb_new_block(mut pl.prog, st.b)
+    mb_emit(mut pl.prog, st.b, .IsObject { dst: cond, val: rv })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: cond, then_block: object, else_block: primitive })
+    mb_switch_block(mut st.b, object)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .StrictEq, lhs: rv, rhs: cc.this_slot_reg })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: cond, then_block: receiver, else_block: replacement })
+    mb_switch_block(mut st.b, replacement)
+    mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: rv } })
+    mb_switch_block(mut st.b, primitive)
+    if cc.is_derived {
+        let undef = mb_const_undef(mut pl.prog, mut st.b)
+        let bad = mb_new_block(mut pl.prog, st.b)
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .StrictEq, lhs: rv, rhs: undef })
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: cond, then_block: receiver, else_block: bad })
+        mb_switch_block(mut st.b, bad)
+        mb_throw_err(mut pl.prog, mut st.b, .TypeError, "Derived constructor must return an object or undefined")
+    } else {
+        mb_term(mut pl.prog, mut st.b, .Jump { target: receiver })
+    }
+    mb_switch_block(mut st.b, receiver)
+    if cc.is_derived { mb_emit(mut pl.prog, st.b, .CheckTdz { val: cc.this_slot_reg }) }
+    if cc.is_outer_reg is .Some(owned) {
+        let mark = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: owned, then_block: mark, else_block: done })
+        mb_switch_block(mut st.b, mark)
+        mb_emit(mut pl.prog, st.b, .MarkInitDone { obj: cc.this_slot_reg })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
+    mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: cc.this_slot_reg } })
+}
