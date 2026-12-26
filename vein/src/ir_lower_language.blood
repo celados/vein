@@ -19,17 +19,17 @@ priv fn bind_arguments(mut pl: ProgramLowerer, mut st: FnLowerState, args: RegId
     mb_emit(mut pl.prog, st.b, .NewObject { dst: obj, proto: .Some(proto), sealed_builtin: false })
     let len = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .ArrayLen { dst: len, arr: args })
-    mb_def_const_prop(mut pl.prog, mut st.b, obj, "length", len, true)
+    mb_def_hidden_prop(mut pl.prog, mut st.b, obj, "length", len, true)
     let key = mb_const_sym(mut pl.prog, mut st.b, 1)
     let iter = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: iter, obj: args, key })
-    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key, val: iter, writable: true, allow_sealed_setup: true })
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key, val: iter, writable: true, setup: .Hidden })
     let thrower = mb_new(mut pl.prog, "ThrowTypeError", 0)
     mb_throw_err(mut pl.prog, mut thrower, .TypeError, "Restricted arguments property")
     let poison = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .MakeClosure { dst: poison, fn_id: thrower.fn_id, env: .None })
     let callee = mb_const_str(mut pl.prog, mut st.b, "callee")
-    mb_emit(mut pl.prog, st.b, .DefineAccessor { obj, key: callee, getter: .Some(poison), setter: .Some(poison), allow_sealed_setup: true })
+    mb_emit(mut pl.prog, st.b, .DefineAccessor { obj, key: callee, getter: .Some(poison), setter: .Some(poison), setup: .Hidden })
     copy_args(mut pl, mut st, obj, args, len, 0, false)
     fn_write_var(mut pl, mut st, "arguments", obj, true)
     next
@@ -78,10 +78,10 @@ priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.Cl
             obj, key,
             getter: if kind == .Getter { .Some(method) } else { .None },
             setter: if kind == .Setter { .Some(method) } else { .None },
-            allow_sealed_setup: true,
+            setup: .Hidden,
         })
     } else {
-        mb_emit(mut prog, b, .DefineDataProp { obj, key, val: method, writable: kind != .PrivateMethod, allow_sealed_setup: true })
+        mb_emit(mut prog, b, .DefineDataProp { obj, key, val: method, writable: kind != .PrivateMethod, setup: .Hidden })
     }
 }
 
@@ -261,15 +261,45 @@ priv fn expected_arguments(fd: vein.fe.HirFnDecl) -> u32 {
 priv fn function_properties(mut prog: MirProgram, mut b: MirBuilder, closure: RegId, name: str, length: u32) {
     let n = mb_const_str(mut prog, mut b, name)
     let len = mb_const_f64(mut prog, mut b, length.to_f64())
-    mb_def_const_prop(mut prog, mut b, closure, "name", n, false)
-    mb_def_const_prop(mut prog, mut b, closure, "length", len, false)
+    mb_def_hidden_prop(mut prog, mut b, closure, "name", n, false)
+    mb_def_hidden_prop(mut prog, mut b, closure, "length", len, false)
 }
 
 priv fn computed_function_name(mut prog: MirProgram, mut b: MirBuilder, closure: RegId, key: RegId, prefix: str) {
+    let ty = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .UnaryOp { dst: ty, op: .TypeOf, src: key })
+    let cond = mb_alloc_reg(mut prog, mut b)
+    let done = mb_new_block(mut prog, b)
+    let symbol = mb_new_block(mut prog, b)
+    let plain = mb_new_block(mut prog, b)
+    let sym_type = mb_const_str(mut prog, mut b, "symbol")
+    mb_emit(mut prog, b, .BinOp { dst: cond, op: .StrictEq, lhs: ty, rhs: sym_type })
+    mb_term(mut prog, mut b, .Branch { cond, then_block: symbol, else_block: plain })
+    mb_switch_block(mut b, symbol)
+    for (id, desc) in [(1u32, "Symbol.iterator"), (2u32, "Symbol.toPrimitive")] {
+        let sym = mb_const_sym(mut prog, mut b, id)
+        mb_emit(mut prog, b, .BinOp { dst: cond, op: .StrictEq, lhs: key, rhs: sym })
+        let known = mb_new_block(mut prog, b)
+        let next = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond, then_block: known, else_block: next })
+        mb_switch_block(mut b, known)
+        let name = mb_const_str(mut prog, mut b, "${prefix}[$desc]")
+        mb_def_hidden_prop(mut prog, mut b, closure, "name", name, false)
+        mb_term(mut prog, mut b, .Jump { target: done })
+        mb_switch_block(mut b, next)
+    }
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, plain)
+    let stringify = mb_new_block(mut prog, b)
+    mb_emit(mut prog, b, .IsObject { dst: cond, val: key })
+    mb_term(mut prog, mut b, .Branch { cond, then_block: done, else_block: stringify })
+    mb_switch_block(mut b, stringify)
     let pre = mb_const_str(mut prog, mut b, prefix)
     let name = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .BinOp { dst: name, op: .Add, lhs: pre, rhs: key })
-    mb_def_const_prop(mut prog, mut b, closure, "name", name, false)
+    mb_def_hidden_prop(mut prog, mut b, closure, "name", name, false)
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, done)
 }
 
 priv const FROZEN_TEMPLATE: str = "\u{2}#frozen"
@@ -280,7 +310,7 @@ priv fn emit_template_array(mut prog: MirProgram, mut b: MirBuilder, parts: Vec<
     for part in parts { elems.push(mb_const_str(mut prog, mut b, part)) }
     mb_emit(mut prog, b, .NewArray { dst, elems })
     let yes = mb_const_bool(mut prog, mut b, true)
-    mb_def_const_prop(mut prog, mut b, dst, FROZEN_TEMPLATE, yes, false)
+    mb_def_hidden_prop(mut prog, mut b, dst, FROZEN_TEMPLATE, yes, false)
     dst
 }
 
@@ -288,7 +318,7 @@ priv fn emit_template_array(mut prog: MirProgram, mut b: MirBuilder, parts: Vec<
 priv fn emit_template_object(mut prog: MirProgram, mut b: MirBuilder, cooked: Vec<str>, raw: Vec<str>) -> RegId {
     let strings = emit_template_array(mut prog, mut b, cooked)
     let original = emit_template_array(mut prog, mut b, raw)
-    mb_def_const_prop(mut prog, mut b, strings, "raw", original, false)
+    mb_def_hidden_prop(mut prog, mut b, strings, "raw", original, false)
     mb_emit(mut prog, b, .SealObject { obj: original, sealed_builtin: true, sealed_class: false })
     mb_emit(mut prog, b, .SealObject { obj: strings, sealed_builtin: true, sealed_class: false })
     strings
@@ -391,7 +421,7 @@ priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId
     }
     let r_v = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_v, obj: val_reg, key: r_k })
-    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_rest, key: r_k, val: r_v, writable: true, allow_sealed_setup: false })
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_rest, key: r_k, val: r_v, writable: true, setup: .Ordinary })
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_next })
     mb_switch_block(mut st.b, b_next)
     mb_emit(mut pl.prog, st.b, .BinOp { dst: r_i, op: .Add, lhs: r_i, rhs: r_one })
@@ -434,7 +464,7 @@ priv fn copy_args(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, args
     if rest {
         mb_emit(mut pl.prog, st.b, .ArrayPush { arr: obj, val })
     } else {
-        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, allow_sealed_setup: true })
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, setup: .Field })
     }
     mb_emit(mut pl.prog, st.b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
     mb_term(mut pl.prog, mut st.b, .Jump { target: head })

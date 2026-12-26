@@ -23,6 +23,7 @@ priv enum VmProp {
 }
 
 priv struct VmPropEntry {
+    pub enumerable: bool
     pub key: str
     pub prop: VmProp
     pub sealed: bool
@@ -273,8 +274,8 @@ priv enum ToPrimAction {
     ViewSet { ok_dst: Option<RegId>, view: vein.abi.Val, key: vein.abi.Val }
     PropDelete { dst: RegId, target: vein.abi.Val }
     PropHasOwn { dst: RegId, target: vein.abi.Val }
-    PropDefineData { target: vein.abi.Val, val: vein.abi.Val, writable: bool, allow_sealed_setup: bool }
-    PropDefineAccessor { target: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, allow_sealed_setup: bool }
+    PropDefineData { target: vein.abi.Val, val: vein.abi.Val, writable: bool, setup: PropSetup }
+    PropDefineAccessor { target: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, setup: PropSetup }
     PropDefineDesc { target: vein.abi.Val, val: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, is_accessor: bool, writable: i32, configurable: i32 }
 }
 
@@ -1577,7 +1578,7 @@ priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.V
         }
     }
     for pi in 0u64..vm.objs[oi].props.len() {
-        if is_hidden_prop_key(vm.objs[oi].props[pi].key) {
+        if !vm.objs[oi].props[pi].enumerable || is_hidden_prop_key(vm.objs[oi].props[pi].key) {
             continue
         }
         match vm.objs[oi].props[pi].prop {
@@ -1655,7 +1656,7 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
             let raw_ords: Vec<u64> = []
             let raw_vals: Vec<vein.abi.Val> = []
             for pi in 0u64..vm.closures[ci].props.len() {
-                if !is_hidden_prop_key(vm.closures[ci].props[pi].key) {
+                if vm.closures[ci].props[pi].enumerable && !is_hidden_prop_key(vm.closures[ci].props[pi].key) {
                     raw_keys.push(vm.closures[ci].props[pi].key.clone())
                     raw_ords.push(vm.closures[ci].props[pi].order)
                     raw_vals.push(vein.abi.Val.undefined())
@@ -1683,10 +1684,11 @@ priv fn define_own_prop_desc_inner(
     target_id: vein.abi.ObjId,
     key: str,
     prop: VmProp,
-    allow_sealed_setup: bool,
+    setup: PropSetup,
     writable_code: i32,
     configurable_code: i32,
 ) -> Result<(), str> {
+    let allow_sealed_setup = setup != .Ordinary
     let .Some(href) = get_heap_ref(vm, target_id) else {
         return .Err("Cannot define property on null")
     }
@@ -1791,6 +1793,7 @@ priv fn define_own_prop_desc_inner(
                 .Accessor { getter, setter } => VmProp.Accessor { getter, setter },
             }
             vm.objs[oi].props.push(VmPropEntry {
+                enumerable: setup != .Hidden,
                 key: key.clone(),
                 prop: init_prop,
                 sealed: mark_sealed,
@@ -1802,13 +1805,14 @@ priv fn define_own_prop_desc_inner(
         .Closure(ci) => {
             for pi in 0u64..vm.closures[ci].props.len() {
                 if vm.closures[ci].props[pi].key == key {
+                    vm.closures[ci].props[pi].enumerable = setup != .Hidden
                     vm.closures[ci].props[pi].prop = merge_accessor(vm.closures[ci].props[pi].prop, prop)
                     return .Ok(())
                 }
             }
             let ord = vm.closures[ci].next_prop_order
             vm.closures[ci].next_prop_order = ord + 1
-            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
+            vm.closures[ci].props.push(VmPropEntry { enumerable: setup != .Hidden, key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
             .Ok(())
         }
         .Arr(ai) => {
@@ -1832,7 +1836,7 @@ priv fn define_own_prop_desc_inner(
                 }
             }
             let ord = vm.arrs[ai].extra_props.len() + 1
-            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
+            vm.arrs[ai].extra_props.push(VmPropEntry { enumerable: setup != .Hidden, key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
             .Ok(())
         }
         _ => .Err("Target is not an object"),
@@ -1844,13 +1848,13 @@ priv fn define_own_prop_inner(
     target_id: vein.abi.ObjId,
     key: str,
     prop: VmProp,
-    allow_sealed_setup: bool,
+    setup: PropSetup,
 ) -> Result<(), str> {
     let wcode = match prop {
         .Data { writable, .. } => if writable { 1 } else { 0 },
         .Accessor { .. } => -1,
     }
-    define_own_prop_desc_inner(mut vm, target_id, key, prop, allow_sealed_setup, wcode, 1)
+    define_own_prop_desc_inner(mut vm, target_id, key, prop, setup, wcode, 1)
 }
 
 priv fn set_own_data_prop(
@@ -1900,6 +1904,7 @@ priv fn set_own_data_prop(
             let ord = vm.objs[oi].next_prop_order
             vm.objs[oi].next_prop_order = ord + 1
             vm.objs[oi].props.push(VmPropEntry {
+                enumerable: true,
                 key: key.clone(),
                 prop: .Data { val, writable: true },
                 sealed: false,
@@ -1935,7 +1940,7 @@ priv fn set_own_data_prop(
                 }
             }
             let ord = vm.arrs[ai].extra_props.len() + 1
-            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
+            vm.arrs[ai].extra_props.push(VmPropEntry { enumerable: true, key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
             .Ok(())
         }
         .View(vi) => vm_view_set_by_key(mut vm, vi, key, val),
@@ -1949,6 +1954,7 @@ priv fn set_own_data_prop(
             let ord = vm.closures[ci].next_prop_order
             vm.closures[ci].next_prop_order = ord + 1
             vm.closures[ci].props.push(VmPropEntry {
+                enumerable: true,
                 key: key.clone(),
                 prop: .Data { val, writable: true },
                 sealed: false,
@@ -2002,6 +2008,7 @@ priv fn delete_own_prop(
                 for i in 0u64..n {
                     if i != fi {
                         next_props.push(VmPropEntry {
+                            enumerable: vm.objs[oi].props[i].enumerable,
                             key: vm.objs[oi].props[i].key.clone(),
                             prop: vm.objs[oi].props[i].prop,
                             sealed: vm.objs[oi].props[i].sealed,
@@ -3002,7 +3009,7 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
                         vm.arrs[ai].elems[arr_idx] = new_val
                     }
                 } else {
-                    let _ = define_own_prop_desc_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, false, 1, 2)
+                    let _ = define_own_prop_desc_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, .Ordinary, 1, 2)
                 }
             }
         }
@@ -3132,22 +3139,22 @@ priv fn finish_to_prim_action(
             frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(res))
             .None
         }
-        .PropDefineData { target, val, writable, allow_sealed_setup } => {
+        .PropDefineData { target, val, writable, setup } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
-            match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Data { val, writable }, allow_sealed_setup) {
+            match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Data { val, writable }, setup) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
-        .PropDefineAccessor { target, getter, setter, allow_sealed_setup } => {
+        .PropDefineAccessor { target, getter, setter, setup } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
-            match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Accessor { getter, setter }, allow_sealed_setup) {
+            match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Accessor { getter, setter }, setup) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -3162,7 +3169,7 @@ priv fn finish_to_prim_action(
             } else {
                 VmProp.Data { val, writable: writable == 1 }
             }
-            match define_own_prop_desc_inner(mut vm, oid, prop_key_from_val(vm, prim), prop_v, false, writable, configurable) {
+            match define_own_prop_desc_inner(mut vm, oid, prop_key_from_val(vm, prim), prop_v, .Ordinary, writable, configurable) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -3545,7 +3552,7 @@ priv fn parse_json_deep_into_vm(
             }
         } else {
             let pkey = frames[fi].pending_key.clone()
-            let _ = define_own_prop_inner(mut vm, cid, pkey, .Data { val: cur_val, writable: true }, false)
+            let _ = define_own_prop_inner(mut vm, cid, pkey, .Data { val: cur_val, writable: true }, .Ordinary)
             let owner = node_stack[node_stack.len() - 1]
             let it_idx = field_iters.len() - 1
             let it = field_iters[it_idx]
@@ -5268,37 +5275,37 @@ priv fn exec_inst(
             }
             exec_prop_set_recv_with_key(mut vm, prog, dst, tval, prop_key_from_val(vm, kval), v, recv)
         }
-        .DefineDataProp { obj, key, val, writable, allow_sealed_setup } => {
+        .DefineDataProp { obj, key, val, writable, setup } => {
             let target = frame_read_reg(vm, obj)
             let kval = frame_read_reg(vm, key)
             let v = frame_read_reg(vm, val)
             if is_object_val(vm, kval) {
-                push_to_prim_task(mut vm, kval, 2u8, .PropDefineData { target, val: v, writable, allow_sealed_setup })
+                push_to_prim_task(mut vm, kval, 2u8, .PropDefineData { target, val: v, writable, setup })
                 return .None
             }
             let kstr = prop_key_from_val(vm, kval)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
-            match define_own_prop_inner(mut vm, oid, kstr, .Data { val: v, writable }, allow_sealed_setup) {
+            match define_own_prop_inner(mut vm, oid, kstr, .Data { val: v, writable }, setup) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
-        .DefineAccessor { obj, key, getter, setter, allow_sealed_setup } => {
+        .DefineAccessor { obj, key, getter, setter, setup } => {
             let target = frame_read_reg(vm, obj)
             let kval = frame_read_reg(vm, key)
             let gv: Option<vein.abi.Val> = if getter is .Some(gr) { .Some(frame_read_reg(vm, gr)) } else { .None }
             let sv: Option<vein.abi.Val> = if setter is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
             if is_object_val(vm, kval) {
-                push_to_prim_task(mut vm, kval, 2u8, .PropDefineAccessor { target, getter: gv, setter: sv, allow_sealed_setup })
+                push_to_prim_task(mut vm, kval, 2u8, .PropDefineAccessor { target, getter: gv, setter: sv, setup })
                 return .None
             }
             let kstr = prop_key_from_val(vm, kval)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
-            match define_own_prop_inner(mut vm, oid, kstr, .Accessor { getter: gv, setter: sv }, allow_sealed_setup) {
+            match define_own_prop_inner(mut vm, oid, kstr, .Accessor { getter: gv, setter: sv }, setup) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -5322,7 +5329,7 @@ priv fn exec_inst(
             } else {
                 VmProp.Data { val: v, writable: writable == 1 }
             }
-            match define_own_prop_desc_inner(mut vm, oid, kstr, prop_v, false, writable, configurable) {
+            match define_own_prop_desc_inner(mut vm, oid, kstr, prop_v, .Ordinary, writable, configurable) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -5456,7 +5463,7 @@ priv fn exec_inst(
             let v = frame_read_reg(vm, val)
             let kstr = prop_key_from_val(vm, kval)
             if target.as_obj() is .Some(oid) && vm.realm_protos[realm_proto_idx(kind)] is .Some(expected) && oid == expected {
-                match define_own_prop_inner(mut vm, oid, kstr, .Data { val: v, writable: true }, true) {
+                match define_own_prop_inner(mut vm, oid, kstr, .Data { val: v, writable: true }, .Field) {
                     .Ok(()) => .None,
                     .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
                 }
@@ -5751,7 +5758,7 @@ priv fn exec_inst(
                         module_obj,
                         "exports",
                         .Data { val: exports_val, writable: true },
-                        false,
+                        .Ordinary,
                     )
                     vm.cjs_states[mi] = .InProgress { module_obj }
                     let init_fn = prog.modules[mi].init_fn
@@ -5938,7 +5945,7 @@ priv fn exec_inst(
                                 root_holder,
                                 "",
                                 .Data { val: parsed, writable: true },
-                                false,
+                                .Ordinary,
                             )
                             let ri = vm.revive_tasks.len()
                             let target_depth = vm.frames.len()
@@ -6001,7 +6008,7 @@ priv fn exec_inst(
             let space_val: Option<vein.abi.Val> = if space is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
             let gap = compute_json_space_gap(vm, space_val)
             let wrapper = alloc_plain_obj(mut vm, .None, false)
-            let _ = define_own_prop_inner(mut vm, wrapper, "", .Data { val: v, writable: true }, false)
+            let _ = define_own_prop_inner(mut vm, wrapper, "", .Data { val: v, writable: true }, .Ordinary)
             let si = vm.stringify_tasks.len()
             let target_depth = vm.frames.len()
             vm.stringify_tasks.push(StringifyTask {
