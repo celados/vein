@@ -14,6 +14,8 @@ declare function $defineField(target: any, key: any, value: any): void;
 // Conversions: spec abstract operations, including the calls into user code.
 declare function $toString(value: any): string;
 declare function $toNumber(value: any): number;
+/** Text of any value for an error message. Runs no user code. */
+declare function $describe(value: any): string;
 
 // Errors: create, never throw.
 declare function $error(message: string): Error;

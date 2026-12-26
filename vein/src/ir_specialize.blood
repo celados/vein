@@ -822,58 +822,67 @@ priv fn is_pure_num_cmp_binop(op: MirBinOp) -> bool {
     }
 }
 
-/// Computes per-block entry masks of registers that may still hold `VAL_TDZ_UNINIT`.
-pub fn compute_block_may_be_tdz(func: MirFn) -> Vec<RegMask> {
-    let nb = func.blocks.len()
-    let tdz_in: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
-    let tdz_out: Vec<RegMask> = Vec.with_capacity<RegMask>(nb)
-    for _ in 0u64..nb {
-        tdz_in.push(reg_mask_zero())
-        tdz_out.push(reg_mask_zero())
+/// A kind of value `compute_block_may_be` tracks through copies and control flow.
+@derive(Copy, Eq)
+priv enum MayBe {
+    Tdz
+    /// `undefined`, or anything else that is neither a number nor a boolean in a numeric function.
+    Undef
+    Bool
+}
+
+priv fn inst_produces(inst: MirInst, what: MayBe) -> bool {
+    match inst {
+        .ConstTdzUninit { .. } => what != .Bool,
+        .EnvLoad { .. } => what == .Tdz,
+        .ConstUndefined { .. } | .LoadCalleeEnv { .. } => what == .Undef,
+        .ConstBool { .. } => what == .Bool,
+        .BinOp { op, .. } => what == .Bool && is_pure_num_cmp_binop(op),
+        .UnaryOp { op, .. } => what == .Bool && op == .LogNot,
+        _ => false,
     }
+}
+
+/// Computes per-block entry masks of registers that may still hold `VAL_TDZ_UNINIT`.
+pub fn compute_block_may_be_tdz(func: MirFn) -> Vec<RegMask> { compute_block_may_be(func, .Tdz) }
+
+/// Computes per-block entry masks of registers that may hold a value of kind `what` on some path.
+priv fn compute_block_may_be(func: MirFn, what: MayBe) -> Vec<RegMask> {
+    let nb = func.blocks.len()
+    let in_masks: Vec<RegMask> = Vec.filled<RegMask>(nb, reg_mask_zero())
+    let out_masks: Vec<RegMask> = Vec.filled<RegMask>(nb, reg_mask_zero())
     let succs = mir_block_succs(func)
     let changed = true
-    let iter: u32 = 0
-    while changed && iter < 64 {
+    while changed {
         changed = false
-        iter += 1
         for bi in 0u64..nb {
-            let cur = tdz_in[bi]
-            let blk = func.blocks[bi]
-            for inst in blk.insts {
-                match inst {
-                    .ConstTdzUninit { dst } | .EnvLoad { dst, .. } => {
-                        cur = reg_mask_or(cur, reg_mask_bit(dst))
-                    }
-                    .Copy { dst, src } => {
-                        if reg_mask_has(cur, src.raw) {
-                            cur = reg_mask_or(cur, reg_mask_bit(dst))
-                        } else {
-                            cur = reg_mask_and_not(cur, reg_mask_bit(dst))
-                        }
-                    }
-                    _ => {
-                        let dm = inst_def_mask(inst)
-                        if !reg_mask_is_zero(dm) {
-                            cur = reg_mask_and_not(cur, dm)
-                        }
-                    }
-                }
+            let cur = in_masks[bi]
+            for inst in func.blocks[bi].insts {
+                let dm = inst_def_mask(inst)
+                if reg_mask_is_zero(dm) { continue }
+                let keeps = if inst is .Copy { src, .. } { reg_mask_has(cur, src.raw) } else { inst_produces(inst, what) }
+                cur = if keeps { reg_mask_or(cur, dm) } else { reg_mask_and_not(cur, dm) }
             }
-            if cur != tdz_out[bi] {
-                tdz_out[bi] = cur
+            if cur != out_masks[bi] {
+                out_masks[bi] = cur
                 changed = true
             }
             for ti in succs[bi] {
-                let ni = reg_mask_or(tdz_in[ti], cur)
-                if ni != tdz_in[ti] {
-                    tdz_in[ti] = ni
+                let ni = reg_mask_or(in_masks[ti], cur)
+                if ni != in_masks[ti] {
+                    in_masks[ti] = ni
                     changed = true
                 }
             }
         }
     }
-    tdz_in
+    in_masks
+}
+
+priv fn reg_mask_to_set(mask: RegMask, reg_count: u32) -> std.Set<u32> {
+    let out = std.Set.new<u32>()
+    for r in 0u32..reg_count { if reg_mask_has(mask, r) { let _ = out.insert(r) } }
+    out
 }
 
 priv fn compute_pure_num_fns(
@@ -900,12 +909,14 @@ priv fn compute_pure_num_fns(
             }
             let func = prog.functions[fi]
             let tdz_in = compute_block_may_be_tdz(func)
+            let undef_in = compute_block_may_be(func, .Undef)
+            let bool_in = compute_block_may_be(func, .Bool)
             let ok = true
-            let reg_is_bool = std.Set.new<u32>()
             for bi in 0u64..func.blocks.len() {
                 let blk = func.blocks[bi]
                 let reg_esm_fn = std.Map.new<u32, u32>()
-                let reg_is_undef = std.Set.new<u32>()
+                let reg_is_undef = reg_mask_to_set(undef_in[bi], func.reg_count)
+                let reg_is_bool = reg_mask_to_set(bool_in[bi], func.reg_count)
                 let cur_tdz = tdz_in[bi]
                 for inst in blk.insts {
                     match inst {
