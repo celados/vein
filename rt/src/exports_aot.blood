@@ -4617,28 +4617,42 @@ priv fn aot_escape_json_str(s: str) -> str {
     out
 }
 
-priv fn aot_str_append_to_task(
-    mut ctx: vein.abi.VmCtx,
-    task_root: vein.abi.RootIdx,
-    chunk: str,
-) -> bool needs { SysMem, std.Unsafe } {
-    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return false }
-    defer frame_leave(mut ctx, base)
-    let r_a = vein.abi.RootIdx { raw: base }
-    let r_b = vein.abi.RootIdx { raw: base + 1 }
-    let .Some(tid) = root_get(ctx, task_root).as_obj() else { return false }
-    root_set(ctx, r_a, record_get_slot(ctx, tid, 5))
-    let cb: [u8] = chunk
-    let .Some(cs) = alloc_usv_string(mut ctx, cb) else { return false }
-    root_set(ctx, r_b, vein.abi.Val.from_obj(cs))
-    let .Some(joined) = js_str_concat_rooted(mut ctx, r_a, r_b) else { return false }
-    if root_get(ctx, task_root).as_obj() is .Some(lt) {
-        let _ = record_set_slot(mut ctx, lt, 5, vein.abi.Val.from_obj(joined))
+/// Each stringify activation owns its output root across callback suspensions.
+/// The slab is non-moving. Only its wrapper moves, so growth takes a root.
+@derive(Copy)
+priv struct JsonWriter {
+    pub buffer: vein.abi.RootIdx
+    pub ptr: u64
+    pub capacity: u64
+    pub len: u64
+    pub units: u64
+}
+
+priv fn JsonWriter.append(mut w: JsonWriter, mut ctx: vein.abi.VmCtx, chunk: str) needs { SysMem, std.Unsafe } {
+    if ctx.exc_has != 0 { return }
+    let end = w.len + chunk.len()
+    if end > MAX_STRING_BYTES {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return
     }
-    true
+    if end > w.capacity {
+        let cap = std.num.min(MAX_STRING_BYTES, std.num.max(end, w.capacity * 2))
+        let .Some(next) = array_buffer_transfer(mut ctx, w.buffer, cap) else { return }
+        root_set(ctx, w.buffer, vein.abi.Val.from_obj(next))
+        w.ptr = raw_read_u64(vein.abi.cage_addr(ctx.heap_base, next), 2)
+        w.capacity = cap
+    }
+    let bytes: [u8] = chunk
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        raw_write_u8(w.ptr, w.len + i, b)
+        if b < 0x80 || b >= 0xc0 { w.units += if b >= 0xf0 { 2u64 } else { 1u64 } }
+    }
+    w.len = end
 }
 
 priv fn aot_push_json_indent_task(
+    mut writer: JsonWriter,
     mut ctx: vein.abi.VmCtx,
     task_root: vein.abi.RootIdx,
     level: u32,
@@ -4652,10 +4666,11 @@ priv fn aot_push_json_indent_task(
     for _ in 0u32..level {
         out.push(gap)
     }
-    let _ = aot_str_append_to_task(mut ctx, task_root, out)
+    writer.append(mut ctx, out)
 }
 
 priv fn aot_mark_parent_obj_emitted_task(
+    mut writer: JsonWriter,
     mut ctx: vein.abi.VmCtx,
     task_root: vein.abi.RootIdx,
     key_str: str,
@@ -4670,7 +4685,7 @@ priv fn aot_mark_parent_obj_emitted_task(
     let emitted = record_get_slot(ctx, top_id, 4).bits == vein.abi.VAL_TRUE_BITS
     let _ = record_set_slot(mut ctx, top_id, 4, vein.abi.Val.bool_val(true))
     if emitted {
-        let _ = aot_str_append_to_task(mut ctx, task_root, ",")
+        writer.append(mut ctx, ",")
     }
     let has_gap = if root_get(ctx, task_root).as_obj() is .Some(lt) {
         aot_val_to_str(ctx, record_get_slot(ctx, lt, 2)).len() > 0
@@ -4683,14 +4698,14 @@ priv fn aot_mark_parent_obj_emitted_task(
         } else {
             0
         }
-        aot_push_json_indent_task(mut ctx, task_root, depth)
+        aot_push_json_indent_task(mut writer, mut ctx, task_root, depth)
     }
     let piece = aot_escape_json_str(key_str)
     piece.push(if has_gap { ": " } else { ":" })
-    let _ = aot_str_append_to_task(mut ctx, task_root, piece)
+    writer.append(mut ctx, piece)
 }
 
-/// Initializes a GC-traced non-reentrant `JSON.stringify` state machine (`MayGC`, `T1`).
+/// Initializes a GC-traced, independently resumable `JSON.stringify` state machine (`MayGC`, `T1`).
 @export("vein_rt_aot_json_stringify_init")
 pub fn rt_aot_json_stringify_init(
     mut ctx: vein.abi.VmCtx,
@@ -4722,7 +4737,6 @@ pub fn core_aot_json_stringify_init(
         let r_gap = vein.abi.RootIdx { raw: base + 2 }
         let r_anc = vein.abi.RootIdx { raw: base + 3 }
         let r_stack = vein.abi.RootIdx { raw: base + 4 }
-        let r_out = vein.abi.RootIdx { raw: base + 5 }
         let r_wrap = vein.abi.RootIdx { raw: base + 6 }
         let r_empty = vein.abi.RootIdx { raw: base + 7 }
         let r_task = vein.abi.RootIdx { raw: base + 8 }
@@ -4802,7 +4816,6 @@ pub fn core_aot_json_stringify_init(
         let .Some(st) = js_alloc_array_cap(mut ctx, 8) else { return vein.abi.VAL_UNDEFINED_BITS }
         root_set(ctx, r_stack, vein.abi.Val.from_obj(st))
         let .Some(es) = alloc_string(mut ctx, b"", 0) else { return vein.abi.VAL_UNDEFINED_BITS }
-        root_set(ctx, r_out, vein.abi.Val.from_obj(es))
         root_set(ctx, r_empty, vein.abi.Val.from_obj(es))
         let .Some(wid) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else { return vein.abi.VAL_UNDEFINED_BITS }
         root_set(ctx, r_wrap, vein.abi.Val.from_obj(wid))
@@ -4815,8 +4828,8 @@ pub fn core_aot_json_stringify_init(
         let _ = record_set_slot(mut ctx, tid, 2, root_get(ctx, r_gap))
         let _ = record_set_slot(mut ctx, tid, 3, root_get(ctx, r_anc))
         let _ = record_set_slot(mut ctx, tid, 4, root_get(ctx, r_stack))
-        let _ = record_set_slot(mut ctx, tid, 5, root_get(ctx, r_out))
-        let _ = record_set_slot(mut ctx, tid, 6, vein.abi.Val.bool_val(false))
+        let _ = record_set_slot(mut ctx, tid, 5, vein.abi.box_f64(0.0))
+        let _ = record_set_slot(mut ctx, tid, 6, vein.abi.box_f64(0.0))
         root_set(ctx, r_task, vein.abi.Val.from_obj(tid))
         root_set(ctx, r_tmp, vein.abi.Val.bool_val(false))
         let .Some((b2, _)) = frame_enter(mut ctx, 2) else { return vein.abi.VAL_UNDEFINED_BITS }
@@ -4859,6 +4872,7 @@ priv fn aot_stringify_prim_or_omit(ctx: vein.abi.VmCtx, val: vein.abi.Val, in_ar
 
 /// Steps the `JSON.stringify` state machine (`MayGC`, `T1`).
 /// Returns `0` (done, result in `out_v`), `1` (call `out_fn(out_this, out_args_arr)`), or `-1` (error).
+/// On suspension the caller preserves `out_v` as the buffer root and detaches it on callback throw.
 @export("vein_rt_aot_json_stringify_step")
 pub fn rt_aot_json_stringify_step(
     mut ctx: vein.abi.VmCtx,
@@ -4887,11 +4901,50 @@ pub fn core_aot_json_stringify_step(
     out_v_raw: u32,
 ) -> i32 needs { std.Unsafe, SysMem } {
         let r_task = vein.abi.RootIdx { raw: task_root_raw }
+        let output = vein.abi.RootIdx { raw: out_v_raw }
+        let .Some(task) = root_get(ctx, r_task).as_obj() else { return -1 }
+        let len = (record_get_slot(ctx, task, 5).as_f64() ?? 0.0).to_u64()
+        let units = (record_get_slot(ctx, task, 6).as_f64() ?? 0.0).to_u64()
+        if has_res == 0 {
+            let .Some(buf) = alloc_array_buffer(mut ctx, 256) else { return -1 }
+            root_set(ctx, output, vein.abi.Val.from_obj(buf))
+        }
+        let .Some(buf) = root_get(ctx, output).as_obj() else { return -1 }
+        let .Some((_, slab)) = resolve_buffer_slab(ctx, buf) else { return -1 }
+        let writer = JsonWriter { buffer: output, ptr: slab.raw_ptr, capacity: slab.byte_len, len, units }
+        let status = stringify_until_callback(mut ctx, mut writer, r_task, has_res, res_root_raw, out_fn_raw, out_this_raw, out_args_raw)
+        if status == 1 && ctx.exc_has == 0 {
+            let .Some(live) = root_get(ctx, r_task).as_obj() else { return -1 }
+            let _ = record_set_slot(mut ctx, live, 5, vein.abi.box_f64(writer.len.to_f64()))
+            let _ = record_set_slot(mut ctx, live, 6, vein.abi.box_f64(writer.units.to_f64()))
+            return 1
+        }
+        let result = vein.abi.Val.undefined()
+        if status == 0 && ctx.exc_has == 0 && writer.len != 0 {
+            if alloc_flat_string(mut ctx, writer.len, writer.units.to_u32()) is .Some(id) {
+                let _ = SysMem.c_memcpy(vein.abi.cage_addr(ctx.heap_base, id) + 16, writer.ptr, std.ffi.CSize.from_u64(writer.len))
+                result = vein.abi.Val.from_obj(id)
+            }
+        }
+        let _ = array_buffer_detach(mut ctx, output)
+        root_set(ctx, output, result)
+        if ctx.exc_has != 0 { -1 } else { status }
+}
+
+priv fn stringify_until_callback(
+    mut ctx: vein.abi.VmCtx,
+    mut writer: JsonWriter,
+    r_task: vein.abi.RootIdx,
+    has_res: i32,
+    res_root_raw: u32,
+    out_fn_raw: u32,
+    out_this_raw: u32,
+    out_args_raw: u32,
+) -> i32 needs { std.Unsafe, SysMem } {
         let r_res = vein.abi.RootIdx { raw: res_root_raw }
         let r_ofn = vein.abi.RootIdx { raw: out_fn_raw }
         let r_othis = vein.abi.RootIdx { raw: out_this_raw }
         let r_oargs = vein.abi.RootIdx { raw: out_args_raw }
-        let r_ov = vein.abi.RootIdx { raw: out_v_raw }
         let pending_res = has_res != 0
         let .Some((base, _)) = frame_enter(mut ctx, 10) else { return -1 }
         defer frame_leave(mut ctx, base)
@@ -4906,12 +4959,8 @@ pub fn core_aot_json_stringify_step(
         let r_tmp2 = vein.abi.RootIdx { raw: base + 8 }
         let r_tmp3 = vein.abi.RootIdx { raw: base + 9 }
         loop {
-            let .Some(fid) = aot_pop_task_frame(ctx, r_task, 4) else {
-                let .Some(tid) = root_get(ctx, r_task).as_obj() else { return -1 }
-                let has_v = record_get_slot(ctx, tid, 6).bits == vein.abi.VAL_TRUE_BITS
-                root_set(ctx, r_ov, if has_v { record_get_slot(ctx, tid, 5) } else { vein.abi.Val.undefined() })
-                return 0
-            }
+            if ctx.exc_has != 0 { return -1 }
+            let .Some(fid) = aot_pop_task_frame(ctx, r_task, 4) else { return 0 }
             let tag = (record_get_slot(ctx, fid, 0).as_f64() ?? 0.0).to_u32()
             root_set(ctx, r0, record_get_slot(ctx, fid, 1))
             root_set(ctx, r1, record_get_slot(ctx, fid, 2))
@@ -5009,12 +5058,9 @@ pub fn core_aot_json_stringify_step(
                 if !is_cont {
                     if aot_stringify_prim_or_omit(ctx, cur_v, in_arr) is .Some(txt) {
                         if !is_root && !in_arr {
-                            aot_mark_parent_obj_emitted_task(mut ctx, r_task, kstr)
+                            aot_mark_parent_obj_emitted_task(mut writer, mut ctx, r_task, kstr)
                         }
-                        let _ = aot_str_append_to_task(mut ctx, r_task, txt)
-                        if root_get(ctx, r_task).as_obj() is .Some(lt) {
-                            let _ = record_set_slot(mut ctx, lt, 6, vein.abi.Val.bool_val(true))
-                        }
+                        writer.append(mut ctx, txt)
                     }
                     continue
                 }
@@ -5031,14 +5077,13 @@ pub fn core_aot_json_stringify_step(
                     }
                 }
                 if !is_root && !in_arr {
-                    aot_mark_parent_obj_emitted_task(mut ctx, r_task, kstr)
+                    aot_mark_parent_obj_emitted_task(mut writer, mut ctx, r_task, kstr)
                 }
                 if root_get(ctx, r_task).as_obj() is .Some(lt) {
                     root_set(ctx, r_tmp1, record_get_slot(ctx, lt, 3))
                     if js_array_push_rooted(mut ctx, r_tmp1, r_tmp0) is .Some(nanc) {
                         if root_get(ctx, r_task).as_obj() is .Some(lt2) {
                             let _ = record_set_slot(mut ctx, lt2, 3, vein.abi.Val.from_obj(nanc))
-                            let _ = record_set_slot(mut ctx, lt2, 6, vein.abi.Val.bool_val(true))
                         }
                     }
                 }
@@ -5046,7 +5091,7 @@ pub fn core_aot_json_stringify_step(
                 let chdr = raw_read_header(ctx.heap_base, live_cid)
                 if chdr.kind() == vein.abi.KIND_ARRAY {
                     let alen = array_len(ctx, live_cid)
-                    let _ = aot_str_append_to_task(mut ctx, r_task, "[")
+                    writer.append(mut ctx, "[")
                     root_set(ctx, r_tmp1, vein.abi.box_f64(0.0))
                     root_set(ctx, r_tmp2, vein.abi.box_f64(alen.to_f64()))
                     root_set(ctx, r_tmp3, vein.abi.Val.undefined())
@@ -5072,7 +5117,7 @@ pub fn core_aot_json_stringify_step(
                             }
                         }
                     }
-                    let _ = aot_str_append_to_task(mut ctx, r_task, "{")
+                    writer.append(mut ctx, "{")
                     root_set(ctx, r_tmp2, vein.abi.box_f64(0.0))
                     root_set(ctx, r_tmp3, vein.abi.Val.bool_val(false))
                     let _ = aot_push_task_frame(mut ctx, r_task, 4, 4, r_tmp0, r_tmp1, r_tmp2, r_tmp3, r_tmp3, r_tmp3)
@@ -5098,9 +5143,9 @@ pub fn core_aot_json_stringify_step(
                         0
                     }
                     if emitted {
-                        aot_push_json_indent_task(mut ctx, r_task, parent_depth)
+                        aot_push_json_indent_task(mut writer, mut ctx, r_task, parent_depth)
                     }
-                    let _ = aot_str_append_to_task(mut ctx, r_task, "}")
+                    writer.append(mut ctx, "}")
                     continue
                 }
                 let pkey_val = if root_get(ctx, r1).as_obj() is .Some(ka) { array_get(ctx, ka, idx) } else { vein.abi.Val.undefined() }
@@ -5161,9 +5206,9 @@ pub fn core_aot_json_stringify_step(
                         0
                     }
                     if alen > 0 {
-                        aot_push_json_indent_task(mut ctx, r_task, parent_depth)
+                        aot_push_json_indent_task(mut writer, mut ctx, r_task, parent_depth)
                     }
-                    let _ = aot_str_append_to_task(mut ctx, r_task, "]")
+                    writer.append(mut ctx, "]")
                     continue
                 }
                 let el = if root_get(ctx, r0).as_obj() is .Some(aid) {
@@ -5178,14 +5223,14 @@ pub fn core_aot_json_stringify_step(
                 }
                 root_set(ctx, r_tmp2, el)
                 if idx > 0 {
-                    let _ = aot_str_append_to_task(mut ctx, r_task, ",")
+                    writer.append(mut ctx, ",")
                 }
                 let depth: u32 = if root_get(ctx, r_task).as_obj() is .Some(lt) {
                     if record_get_slot(ctx, lt, 3).as_obj() is .Some(anc) { array_len(ctx, anc) } else { 0 }
                 } else {
                     0
                 }
-                aot_push_json_indent_task(mut ctx, r_task, depth)
+                aot_push_json_indent_task(mut writer, mut ctx, r_task, depth)
                 root_set(ctx, r_tmp0, vein.abi.box_f64((idx + 1).to_f64()))
                 let _ = aot_push_task_frame(mut ctx, r_task, 4, 6, r0, r_tmp0, r2, r3, r4, r5)
                 let ks = "$idx"

@@ -113,7 +113,9 @@ Measured across 7 interleaved rounds on Apple M1 Pro:
 |---|---:|---:|---:|---:|---|
 | **`sqlite_query`** (2,000 WAL inserts + 200 parameterized aggregate queries) | **19.10 ms** | 31.70 ms | 52.93 ms | **6.16 MB** | **1.66× faster than Bun, 2.77× faster than Node** at 1/8th Node's memory; statically linked pure Blood `pkg/bsqlite` with zero VM cold-start tax. |
 | **`regexp_extract`** (4,000 lines × dual `/u` regexes including `\1` backreference) | 2,374.08 ms | 22.15 ms | 63.27 ms | **11.61 MB** | **Known bottleneck**: backreference `\1` routes to the interpreted pure Blood `PcreMatcher` (no JIT regex compiler like V8 Irregexp / JSC YARR), and each `exec` currently copies input UTF-8 across the C ABI and allocates a fresh JS match array + named-prop metadata. |
-| **`json_roundtrip`** (2,000 objects × 5 `stringify` + `parse` rounds) | 2,910.37 ms | 21.60 ms | 64.27 ms | 30.39 MB | **Known bottleneck**: `JSON.parse` uses native `std.json.Cursor`, but `JSON.stringify` currently runs through `vein:prelude` generic property reflection (`T1` `toJSON`/proxy safety) with small-string concatenations rather than a fast-path `Vec<u8>` writer for plain data objects. |
+| [`json_roundtrip`](../bench/json-roundtrip.ts) (2,000 six-field objects × 5 stringify + parse rounds) | **135.81 ms** | 21.76 ms | 66.37 ms | **17.74 MB** | Repeated concatenation used to copy the entire prefix at each token. The task now grows a private byte buffer and publishes one string. The callback protocol and property lookups are unchanged. |
+
+Build with `target/vein build bench/json-roundtrip.ts -o target/round`. Compare `target/round`, `bun bench/json-roundtrip.ts` and `node bench/json-roundtrip.ts` including startup. All print `1076130`. For stringify alone change the last line to `run(n, false)` for each size and rebuild. Five calls at 500, 1,000 and 2,000 rows took 30.79, 58.13 and 112.12 ms (seven-run medians). The last case writes 213,226 bytes per call. The previous 2,910 ms row had no checked-in fixture, so use the linked workload for comparisons going forward.
 
 ---
 
