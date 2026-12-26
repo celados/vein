@@ -1,0 +1,88 @@
+namespace vein.ir
+
+priv fn mb_unary(mut prog: MirProgram, mut b: MirBuilder, op: MirUnaryOp, src: RegId) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .UnaryOp { dst, op, src })
+    dst
+}
+
+priv fn emit_big_ctor(mut prog: MirProgram, name: str, op: MirUnaryOp) -> FnId {
+    let b = mb_new(mut prog, name, 1)
+    if op == .NumberCtor {
+        let count = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadParamCount { dst: count })
+        let zero = mb_const_f64(mut prog, mut b, 0.0)
+        let missing = mb_new_block(mut prog, b)
+        let convert = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: count, then_block: convert, else_block: missing })
+        mb_switch_block(mut b, missing)
+        mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: zero } })
+        mb_switch_block(mut b, convert)
+    }
+    let arg = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: arg, index: 0 })
+    let val_reg = mb_unary(mut prog, mut b, op, arg)
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg } })
+    b.fn_id
+}
+
+priv fn emit_big_binary(mut prog: MirProgram, name: str, op: MirBinOp, method: bool) -> FnId {
+    let b = mb_new(mut prog, name, if method { 1 } else { 2 })
+    let lhs = mb_alloc_reg(mut prog, mut b)
+    let rhs = mb_alloc_reg(mut prog, mut b)
+    if method {
+        mb_emit(mut prog, b, .LoadThis { dst: lhs })
+        if name == "BigInt.prototype.toString" {
+            let arg = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .LoadParam { dst: arg, index: 0 })
+            let undef = mb_const_undef(mut prog, mut b)
+            let missing = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .BinOp { dst: missing, op: .StrictEq, lhs: arg, rhs: undef })
+            mb_emit(mut prog, b, .ConstF64 { dst: rhs, bits: 10.0f64.to_bits() })
+            let convert = mb_new_block(mut prog, b)
+            let done = mb_new_block(mut prog, b)
+            mb_term(mut prog, mut b, .Branch { cond: missing, then_block: done, else_block: convert })
+            mb_switch_block(mut b, convert)
+            mb_emit(mut prog, b, .UnaryOp { dst: rhs, op: .Pos, src: arg })
+            mb_term(mut prog, mut b, .Jump { target: done })
+            mb_switch_block(mut b, done)
+        } else {
+            mb_emit(mut prog, b, .ConstF64 { dst: rhs, bits: 10.0f64.to_bits() })
+        }
+    } else {
+        mb_emit(mut prog, b, .LoadParam { dst: lhs, index: 0 })
+        mb_emit(mut prog, b, .LoadParam { dst: rhs, index: 1 })
+        if op == .AsIntN || op == .AsUintN {
+            lhs = mb_unary(mut prog, mut b, .BigIndex, lhs)
+            rhs = mb_unary(mut prog, mut b, .RequireBig, rhs)
+        }
+    }
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst, op, lhs, rhs })
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
+    b.fn_id
+}
+
+priv fn emit_big_prelude(mut prog: MirProgram, mut b: MirBuilder, object_proto: Option<RegId>) -> RegId {
+    let proto = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewObject { dst: proto, proto: object_proto, sealed_builtin: false })
+    let ctor = mb_alloc_reg(mut prog, mut b)
+    let fn_id = emit_big_ctor(mut prog, "BigInt", .BigInt)
+    mb_emit(mut prog, b, .MakeClosure { dst: ctor, fn_id, env: .None })
+    let reject = mb_new(mut prog, "BigInt.[[Construct]]", 0)
+    mb_throw_err(mut prog, mut reject, .TypeError, "BigInt is not a constructor")
+    let construct = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst: construct, fn_id: reject.fn_id, env: .None })
+    mb_def_const_prop(mut prog, mut b, ctor, CONSTRUCT_ENTRY, construct, false)
+    mb_def_const_prop(mut prog, mut b, ctor, "prototype", proto, false)
+    mb_def_const_prop(mut prog, mut b, proto, "constructor", ctor, true)
+    mb_def_method(mut prog, mut b, ctor, "asIntN", emit_big_binary(mut prog, "BigInt.asIntN", .AsIntN, false))
+    mb_def_method(mut prog, mut b, ctor, "asUintN", emit_big_binary(mut prog, "BigInt.asUintN", .AsUintN, false))
+    mb_def_method(mut prog, mut b, proto, "toString", emit_big_binary(mut prog, "BigInt.prototype.toString", .BigString, true))
+    mb_def_method(mut prog, mut b, proto, "valueOf", emit_big_binary(mut prog, "BigInt.prototype.valueOf", .BigValue, true))
+    mb_def_method(mut prog, mut b, proto, "toLocaleString", emit_big_binary(mut prog, "BigInt.prototype.toLocaleString", .BigString, true))
+    mb_emit(mut prog, b, .SealObject { obj: proto, sealed_builtin: true, sealed_class: false })
+    mb_emit(mut prog, b, .SetRealmProto { kind: .BigInt, proto })
+    mb_emit(mut prog, b, .SealObject { obj: ctor, sealed_builtin: true, sealed_class: false })
+    ctor
+}

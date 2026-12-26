@@ -6,6 +6,8 @@ priv struct PreludeUsage {
     pub needs_object: bool
     pub needs_array: bool
     pub needs_string: bool
+    pub needs_bigint: bool
+    pub needs_same_value: bool
     pub needs_number: bool
     pub needs_boolean: bool
     pub needs_math: bool
@@ -36,6 +38,8 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_object: false,
         needs_array: false,
         needs_string: false,
+        needs_bigint: false,
+        needs_same_value: false,
         needs_number: false,
         needs_boolean: false,
         needs_math: false,
@@ -66,6 +70,8 @@ priv fn enable_all_prelude(mut u: PreludeUsage) {
     u.needs_object = true
     u.needs_array = true
     u.needs_string = true
+    u.needs_bigint = true
+    u.needs_same_value = true
     u.needs_number = true
     u.needs_boolean = true
     u.needs_math = true
@@ -147,6 +153,7 @@ priv fn is_promise_method_name(name: str) -> bool {
 
 priv fn scan_ident_usage(mut u: PreludeUsage, name: str) {
     if name == "Object" { u.needs_object = true; u.needs_object_proto = true }
+    else if name == "BigInt" { u.needs_bigint = true }
     else if name == "Array" { u.needs_array = true; u.needs_array_proto = true; u.needs_symbol = true }
     else if name == "String" { u.needs_string = true; u.needs_string_proto = true; u.needs_symbol = true }
     else if name == "Number" || name == "parseInt" || name == "parseFloat" || name == "isNaN" || name == "isFinite" || name == "NaN" || name == "Infinity" {
@@ -190,6 +197,7 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
         let pm = lm.module
         for e in pm.exprs {
             match e {
+                .BigIntLit { .. } => u.needs_bigint = true,
                 .RegexLit { .. } => {
                     u.needs_regexp = true
                     u.needs_object_proto = true
@@ -226,11 +234,13 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
                         u.needs_string_proto = true
                         u.needs_object_proto = true
                     }
+                    if prop == "is" { u.needs_same_value = true }
                     if is_object_proto_method_name(prop) { u.needs_object_proto = true }
                     if is_promise_method_name(prop) { u.needs_promise_proto = true }
                     if prop == "constructor" { u.needs_eval_fn = true; u.needs_object_proto = true }
                 }
                 .Index { object, .. } => {
+                    if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "Object" { u.needs_same_value = true }
                     if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "JSON" {
                         u.needs_json_parse = true
                         u.needs_json_stringify = true
@@ -302,7 +312,7 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
     if u.needs_promise { u.needs_promise_proto = true }
     if u.needs_array { u.needs_array_proto = true }
     if u.needs_string { u.needs_string_proto = true }
-    if u.needs_object { u.needs_object_proto = true }
+    if u.needs_object || u.needs_bigint { u.needs_object_proto = true }
     if u.needs_object_proto || u.needs_json || u.needs_json_parse || u.needs_json_stringify || u.needs_regexp {
         u.needs_error_proto = true
     }
@@ -2562,6 +2572,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_method(mut prog, mut b, ro, "setPrototypeOf", emit_obj_set_proto_fn(mut prog))
         mb_def_method(mut prog, mut b, ro, "getPrototypeOf", emit_obj_get_proto_fn(mut prog))
         mb_def_method(mut prog, mut b, ro, "defineProperty", emit_obj_define_prop_fn(mut prog))
+        if u.needs_same_value { mb_def_method(mut prog, mut b, ro, "is", emit_big_binary(mut prog, "Object.is", .SameValue, false)) }
         mb_emit(mut prog, b, .SealObject { obj: ro, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Object")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: ro })
@@ -2599,8 +2610,15 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         global_regs.push(("String", rs))
     }
 
+    if u.needs_bigint {
+        let rb = emit_big_prelude(mut prog, mut b, r_obj_proto)
+        let sl = add_prelude_slot(mut names, mut slot_map, "BigInt")
+        mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rb })
+        global_regs.push(("BigInt", rb))
+    }
+
     if u.needs_number {
-        let f_nc = emit_math_unary_fn(mut prog, "Number", .ToNumber)
+        let f_nc = if u.needs_bigint { emit_big_ctor(mut prog, "Number", .NumberCtor) } else { emit_math_unary_fn(mut prog, "Number", .ToNumber) }
         let f_pi = emit_math_binary_fn(mut prog, "parseInt", .ParseInt)
         let f_pf = emit_math_unary_fn(mut prog, "parseFloat", .ParseFloat)
         let f_in = emit_math_unary_fn(mut prog, "isNaN", .IsNaN)
@@ -3053,6 +3071,7 @@ priv struct ProgramLowerer {
     pub prog: MirProgram
     pub prelude: PreludeTable
     pub mod_metas: Vec<ModMeta>
+    pub direct_bigint: bool
     pub next_label_id: u32
     pub class_field_counts: std.Map<str, Vec<str>>
     pub uses_new_target: bool
@@ -4393,6 +4412,10 @@ priv fn lower_destructure_assign_expr(
 priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.ExprId) -> RegId {
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     match pm.exprs[eid.idx.to_u64()] {
+        .BigIntLit { digits } => {
+            let src = mb_const_str(mut pl.prog, mut st.b, digits)
+            mb_unary(mut pl.prog, mut st.b, .BigInt, src)
+        }
         .NumberLit { bits } => {
             let r = mb_alloc_reg(mut pl.prog, mut st.b)
             mb_emit(mut pl.prog, st.b, .ConstF64 { dst: r, bits })
@@ -5079,9 +5102,17 @@ priv fn lower_update_expr(
         .Ident { name } => {
             let r_old = fn_read_var(mut pl, mut st, name, false)
             let r_num = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .MathOp { dst: r_num, op: .ToNumber, args: [r_old] })
+            if pl.prog.uses_bigint {
+                mb_emit(mut pl.prog, st.b, .UnaryOp { dst: r_num, op: .ToNumeric, src: r_old })
+            } else {
+                mb_emit(mut pl.prog, st.b, .MathOp { dst: r_num, op: .ToNumber, args: [r_old] })
+            }
             let r_new = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .BinOp { dst: r_new, op: mop, lhs: r_num, rhs: r_one })
+            if pl.prog.uses_bigint {
+                mb_emit(mut pl.prog, st.b, .UnaryOp { dst: r_new, op: if is_inc { .Increment } else { .Decrement }, src: r_num })
+            } else {
+                mb_emit(mut pl.prog, st.b, .BinOp { dst: r_new, op: mop, lhs: r_num, rhs: r_one })
+            }
             fn_write_var(mut pl, mut st, name, r_new, false)
             if is_prefix { r_new } else { r_num }
         }
@@ -5099,9 +5130,17 @@ priv fn lower_update_expr(
                 mb_emit(mut pl.prog, st.b, .GetPropReceiver { dst: old, target: base, key, receiver: obj })
             } else { mb_emit(mut pl.prog, st.b, .GetProp { dst: old, obj, key }) }
             let num = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .MathOp { dst: num, op: .ToNumber, args: [old] })
+            if pl.prog.uses_bigint {
+                mb_emit(mut pl.prog, st.b, .UnaryOp { dst: num, op: .ToNumeric, src: old })
+            } else {
+                mb_emit(mut pl.prog, st.b, .MathOp { dst: num, op: .ToNumber, args: [old] })
+            }
             let val = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .BinOp { dst: val, op: mop, lhs: num, rhs: r_one })
+            if pl.prog.uses_bigint {
+                mb_emit(mut pl.prog, st.b, .UnaryOp { dst: val, op: if is_inc { .Increment } else { .Decrement }, src: num })
+            } else {
+                mb_emit(mut pl.prog, st.b, .BinOp { dst: val, op: mop, lhs: num, rhs: r_one })
+            }
             if is_super {
                 let dst = mb_alloc_reg(mut pl.prog, mut st.b)
                 mb_emit(mut pl.prog, st.b, .SetPropReceiver { dst, target: base, key, receiver: obj, val })
@@ -5159,6 +5198,8 @@ priv fn detect_top_level_builtin_proto_patch(
         .Some(.Array)
     } else if name == "String" {
         .Some(.String)
+    } else if name == "BigInt" {
+        .Some(.BigInt)
     } else {
         .None
     }
@@ -7056,6 +7097,7 @@ priv fn lower_for_stmt(
         lower_stmt(mut pl, mut st, ins, in_async)
     }
 
+    let word_loop: Option<WordLoop> = if pl.direct_bigint && !in_async { plan_word_loop(mut pl, mut st, body, cond, update) } else { .None }
     let lid = pl.next_label_id
     pl.next_label_id += 1
     let b_cond = mb_new_block(mut pl.prog, st.b)
@@ -7076,7 +7118,8 @@ priv fn lower_for_stmt(
     }
 
     mb_switch_block(mut st.b, b_body)
-    lower_stmt(mut pl, mut st, body, in_async)
+    if word_loop is .Some(loop_plan) { lower_word_step(mut pl, mut st, loop_plan) }
+    else { lower_stmt(mut pl, mut st, body, in_async) }
     if !st.b.terminated { mb_term(mut pl.prog, mut st.b, .Jump { target: b_upd }) }
 
     mb_switch_block(mut st.b, b_upd)
@@ -7104,6 +7147,7 @@ priv fn lower_for_stmt(
     }
     mb_switch_block(mut st.b, b_after)
     mb_emit(mut pl.prog, st.b, .PopLabel { label: lid })
+    if word_loop is .Some(plan) { finish_word_loop(mut pl.prog, mut st.b, plan) }
 }
 
 priv fn lower_for_of_stmt(
@@ -7385,6 +7429,7 @@ priv fn lower_program(
         prog.entry_script_path = linked.modules[em_idx].path.clone()
     }
     let usage = scan_prelude_usage(linked)
+    prog.uses_bigint = usage.needs_bigint
     if boundary is .Some(bd) {
         enable_typed_arrays(mut usage, embed_view_kinds(bd))
     }
@@ -7518,7 +7563,9 @@ priv fn lower_program(
         } else { false }
         if used { break true }
     } else { false }
+    let direct_bigint = usage.needs_bigint && !usage.needs_globalthis && big_binding_stable(linked)
     let pl = ProgramLowerer {
+        direct_bigint,
         uses_new_target,
         function_metadata,
         linked,

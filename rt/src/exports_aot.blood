@@ -49,7 +49,7 @@ pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
 
 priv const REALM_PROTO_VIEW_BASE: u32 = 10
 priv const REALM_PROTO_ARRAY_BUFFER: u32 = 20
-priv const REALM_PROTO_COUNT: u32 = 21
+priv const REALM_PROTO_COUNT: u32 = 22
 priv const AOT_ERR_ERROR: u32 = 0
 priv const AOT_ERR_TYPE: u32 = 1
 priv const AOT_ERR_RANGE: u32 = 2
@@ -869,7 +869,7 @@ priv fn aot_is_object(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> bool needs { std.
         return false
     }
     let hdr = raw_read_header(ctx.heap_base, id)
-    hdr.kind() != vein.abi.KIND_STRING
+    hdr.kind() != vein.abi.KIND_STRING && hdr.kind() != vein.abi.KIND_BIGINT
 }
 
 priv fn aot_is_callable(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> bool needs { std.Unsafe } {
@@ -925,6 +925,7 @@ priv fn aot_val_to_str(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> str needs { std.
             }
             let hdr = raw_read_header(ctx.heap_base, id)
             let kind = hdr.kind()
+            if kind == vein.abi.KIND_BIGINT { return big_text(ctx, id) }
             if kind == vein.abi.KIND_STRING {
                 let bytes = string_copy_utf8(ctx, id)
                 return std.text.from_utf8_lossy(bytes.view_of())
@@ -1042,6 +1043,10 @@ priv fn aot_to_number_checked(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> Optio
         aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot convert a Symbol value to a number")
         return .None
     }
+    if is_bigint(ctx, v) {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot convert a BigInt value to a number")
+        return .None
+    }
     .Some(aot_to_number_f64(mut ctx, v))
 }
 
@@ -1108,6 +1113,7 @@ priv fn aot_get_proto_of(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<vein
     }
     let hdr = raw_read_header(ctx.heap_base, id)
     let kind = hdr.kind()
+    if kind == vein.abi.KIND_BIGINT { return aot_realm_proto(ctx, 21) }
     if kind == vein.abi.KIND_STRING {
         return if aot_realm_proto(ctx, 2) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
     }
@@ -1832,6 +1838,7 @@ pub fn core_aot_typeof(mut ctx: vein.abi.VmCtx, val_root_raw: u32) -> u64 needs 
             if tag == TYPEOF_UNDEFINED { b"undefined" }
             else if tag == TYPEOF_BOOLEAN { b"boolean" }
             else if tag == TYPEOF_NUMBER { b"number" }
+            else if tag == TYPEOF_BIGINT { b"bigint" }
             else if tag == TYPEOF_STRING { b"string" }
             else if tag == TYPEOF_SYMBOL { b"symbol" }
             else if tag == TYPEOF_FUNCTION { b"function" }
@@ -3228,27 +3235,8 @@ priv fn aot_pow(base: f64, exp: f64) -> f64 {
     base.pow(exp)
 }
 
-priv fn aot_strict_eq(ctx: vein.abi.VmCtx, a: vein.abi.Val, b: vein.abi.Val) -> bool needs { std.Unsafe } {
-    if a.is_f64() && b.is_f64() {
-        let fa = a.as_f64() ?? std.f64.NAN
-        let fb = b.as_f64() ?? std.f64.NAN
-        return fa == fb
-    }
-    if a.bits == b.bits {
-        return true
-    }
-    if a.as_obj() is .Some(ia) && b.as_obj() is .Some(ib) && ia.raw != 0 && ib.raw != 0 {
-        let ha = raw_read_header(ctx.heap_base, ia)
-        let hb = raw_read_header(ctx.heap_base, ib)
-        if ha.kind() == vein.abi.KIND_STRING && hb.kind() == vein.abi.KIND_STRING {
-            return string_equals(ctx, ia, ib)
-        }
-    }
-    false
-}
-
 priv fn aot_loose_eq(mut ctx: vein.abi.VmCtx, a: vein.abi.Val, b: vein.abi.Val) -> bool needs { std.Unsafe } {
-    if aot_strict_eq(ctx, a, b) {
+    if js_strict_eq(ctx, a, b) {
         return true
     }
     let a_nu = a.bits == vein.abi.VAL_NULL_BITS || a.bits == vein.abi.VAL_UNDEFINED_BITS
@@ -3357,6 +3345,7 @@ pub fn core_aot_binop(
         let r_r = vein.abi.RootIdx { raw: rhs_root_raw }
         let lv = root_get(ctx, r_l)
         let rv = root_get(ctx, r_r)
+        if op == 26 { return vein.abi.Val.bool_val(same_value(ctx, lv, rv)).bits }
         if op == 0 {
             let l_is_str = if lv.as_obj() is .Some(il) && il.raw != 0 {
                 raw_read_header(ctx.heap_base, il).kind() == vein.abi.KIND_STRING
@@ -3496,10 +3485,10 @@ pub fn core_aot_binop(
             return vein.abi.Val.bool_val(b).bits
         }
         if op == 16 {
-            return vein.abi.Val.bool_val(aot_strict_eq(ctx, lv, rv)).bits
+            return vein.abi.Val.bool_val(js_strict_eq(ctx, lv, rv)).bits
         }
         if op == 17 {
-            return vein.abi.Val.bool_val(!aot_strict_eq(ctx, lv, rv)).bits
+            return vein.abi.Val.bool_val(!js_strict_eq(ctx, lv, rv)).bits
         }
         if op == 18 {
             return vein.abi.Val.bool_val(aot_loose_eq(mut ctx, lv, rv)).bits
@@ -5071,7 +5060,7 @@ priv fn stringify_until_callback(
 
             if tag == 0 {
                 let cur_v = root_get(ctx, r2)
-                if aot_is_object(ctx, cur_v) {
+                if aot_is_object(ctx, cur_v) || is_bigint(ctx, cur_v) {
                     let .Some(tjs) = alloc_string(mut ctx, b"toJSON", 6) else { return -1 }
                     root_set(ctx, r_tmp0, vein.abi.Val.from_obj(tjs))
                     let desc = aot_lookup_chain_rooted(mut ctx, r2, r_tmp0, false)
@@ -5154,6 +5143,10 @@ priv fn stringify_until_callback(
                 let in_arr = root_get(ctx, r3).bits == vein.abi.VAL_TRUE_BITS
                 let is_root = root_get(ctx, r4).bits == vein.abi.VAL_TRUE_BITS
                 let kstr = aot_val_to_str(ctx, root_get(ctx, r1))
+                if is_bigint(ctx, cur_v) {
+                    aot_throw_err(mut ctx, AOT_ERR_TYPE, "Do not know how to serialize a BigInt")
+                    return -1
+                }
                 let is_cont = aot_is_object(ctx, cur_v) && !aot_is_callable(ctx, cur_v)
                 if !is_cont {
                     if aot_stringify_prim_or_omit(ctx, cur_v, in_arr) is .Some(txt) {
@@ -5997,6 +5990,7 @@ pub fn core_aot_log(mut ctx: vein.abi.VmCtx, val_root_raw: u32) -> u64 needs { s
         }
         let value = root_get(ctx, r_val)
         let out = if value.bits == 0x8000_0000_0000_0000 { "-0" } else { aot_val_to_str(ctx, value) }
+        if is_bigint(ctx, value) { out.push("n") }
         out.push("\n")
         let ob: [u8] = out
         if alloc_usv_string(mut ctx, ob) is .Some(sid) {
@@ -6042,6 +6036,7 @@ pub fn core_aot_log_args(mut ctx: vein.abi.VmCtx, args_root_raw: u32) -> u64 nee
                 let raw = aot_raw_array_elem(ctx, aid, i)
                 let v = if raw.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { raw }
                 out.push(if v.bits == 0x8000_0000_0000_0000 { "-0" } else { aot_val_to_str(ctx, v) })
+                if is_bigint(ctx, v) { out.push("n") }
             }
         }
         out.push("\n")
@@ -6171,6 +6166,10 @@ priv fn aot_format_l2_val_into(
                         }
                         let hdr = raw_read_header(ctx.heap_base, id)
                         let kind = hdr.kind()
+                        if kind == vein.abi.KIND_BIGINT {
+                            out.push("{\"t\":\"bigint\",\"v\":\"${big_text(ctx, id)}\"}")
+                            continue
+                        }
                         if kind == vein.abi.KIND_STRING {
                             let sb = string_copy_utf8(ctx, id)
                             out.push("{\"t\":\"str\",\"v\":")

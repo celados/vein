@@ -101,6 +101,7 @@ priv struct VmPromise {
 @derive(Copy, Eq)
 priv enum HeapRef {
     Str(u64)
+    Big(u64)
     Obj(u64)
     Arr(u64)
     Env(u64)
@@ -302,6 +303,7 @@ priv enum TaskRef {
 /// Pure Blood zero-`Unsafe` register VM executing `MirProgram` with managed typed heap tables.
 pub struct MirVm {
     priv heap_refs: Vec<HeapRef>
+    priv bigs: Vec<std.bigint.BigInt>
     priv strs: Vec<str>
     priv objs: Vec<VmObject>
     priv arrs: Vec<VmArray>
@@ -359,11 +361,12 @@ pub fn MirVm.with_max_steps(prog: MirProgram, max_steps: u64) -> MirVm {
         cjs.push(.Unloaded)
     }
     let protos: Vec<Option<vein.abi.ObjId>> = []
-    while protos.len() <= realm_proto_idx(.ArrayBuffer) {
+    while protos.len() <= realm_proto_idx(.BigInt) {
         protos.push(.None)
     }
     MirVm {
         heap_refs: [],
+        bigs: [],
         strs: [],
         objs: [],
         arrs: [],
@@ -582,7 +585,7 @@ priv fn is_object_val(vm: MirVm, v: vein.abi.Val) -> bool {
     let .Some(href) = get_heap_ref(vm, id) else {
         return false
     }
-    !(href is .Str(_))
+    !(href is .Str(_) || href is .Big(_))
 }
 
 priv fn is_callable_val(vm: MirVm, v: vein.abi.Val) -> bool {
@@ -639,6 +642,7 @@ priv fn val_to_str(vm: MirVm, v: vein.abi.Val) -> str {
                 return "null"
             }
             match href {
+                .Big(i) => vm.bigs[i].to_str(),
                 .Str(si) => vm.strs[si].clone(),
                 .Err(ei) => {
                     let kname = error_kind_name(vm.errs[ei].kind)
@@ -691,6 +695,7 @@ priv fn val_to_boolean(vm: MirVm, v: vein.abi.Val) -> bool {
                 return false
             }
             match href {
+                .Big(i) => !vm.bigs[i].is_zero(),
                 .Str(si) => vm.strs[si].len() > 0,
                 _ => true,
             }
@@ -890,6 +895,7 @@ priv fn js_strict_eq(vm: MirVm, a: vein.abi.Val, b: vein.abi.Val) -> bool {
         if ia == ib {
             return true
         }
+        if get_heap_ref(vm, ia) is .Some(.Big(x)) && get_heap_ref(vm, ib) is .Some(.Big(y)) { return vm.bigs[x] == vm.bigs[y] }
         if get_str_value(vm, a) is .Some(sa) && get_str_value(vm, b) is .Some(sb) {
             return sa == sb
         }
@@ -940,6 +946,7 @@ priv fn js_typeof(vm: MirVm, v: vein.abi.Val) -> str {
                 return "object"
             }
             match href {
+                .Big(_) => "bigint",
                 .Str(_) => "string",
                 .Closure(_) => "function",
                 .BuiltinFn(_) => "function",
@@ -994,6 +1001,7 @@ priv fn realm_proto_idx(kind: RealmProtoKind) -> u64 {
         .ReferenceError => 10,
         .TypedView { elem_kind } => 10 + elem_kind.to_u64(),
         .ArrayBuffer => 20,
+        .BigInt => 21,
     }
 }
 
@@ -1269,6 +1277,7 @@ priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
         .Obj(oi) => vm.objs[oi].proto,
         .Arr(ai) => if vm.arrs[ai].proto is .Some(p) { .Some(p) } else if vm.realm_protos[1] is .Some(p1) { .Some(p1) } else { vm.realm_protos[0] },
         .Closure(ci) => if vm.closures[ci].proto_set { vm.closures[ci].proto } else if vm.realm_protos[3] is .Some(p3) { .Some(p3) } else { vm.realm_protos[0] },
+        .Big(_) => vm.realm_protos[21],
         .Str(_) => if vm.realm_protos[2] is .Some(p2) { .Some(p2) } else { vm.realm_protos[0] },
         .Promise(_) => if vm.realm_protos[4] is .Some(p4) { .Some(p4) } else { vm.realm_protos[0] },
         .Err(ei) => vm_error_proto_of(vm, vm.errs[ei].kind),
@@ -1374,6 +1383,7 @@ priv fn lookup_prop_chain(
                 }
                 next_proto = if vm.closures[ci].proto_set { vm.closures[ci].proto } else if vm.realm_protos[3] is .Some(p3) { .Some(p3) } else { vm.realm_protos[0] }
             }
+            .Big(_) => next_proto = vm.realm_protos[21],
             .Str(si) => {
                 if key == "length" {
                     return .FoundData {
@@ -2587,7 +2597,7 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
 
         match step {
             .SerializeVal { holder, key, val, in_array, is_root } => {
-                if is_object_val(vm, val) {
+                if is_object_val(vm, val) || vm_is_big(vm, val) {
                     if val.as_obj() is .Some(vid) {
                         match lookup_prop_chain(mut vm, vid, "toJSON") {
                             .FoundData { val: tj_fn, .. } => {
@@ -2669,6 +2679,10 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
             }
             .AfterReplacerCall { key, in_array, is_root } => {
                 let cur_val = last_res ?? vein.abi.Val.undefined()
+                if vm_is_big(vm, cur_val) {
+                    vm.tasks.truncate(vm.tasks.len() - 1)
+                    return .Some(alloc_error_val(mut vm, .TypeError, "Do not know how to serialize a BigInt"))
+                }
                 let is_container = is_object_val(vm, cur_val) && !is_callable_val(vm, cur_val)
                 if !is_container {
                     if stringify_primitive_or_omit(vm, cur_val, in_array) is .Some(txt) {
@@ -4387,6 +4401,15 @@ priv fn exec_math_op(
     let a0 = if args.len() > 0 { frame_read_reg(vm, args[0]) } else { vein.abi.Val.undefined() }
     let a1 = if args.len() > 1 { frame_read_reg(vm, args[1]) } else { vein.abi.Val.undefined() }
     match op {
+        .WordFast => {
+            let x = a0.as_f64() ?? std.f64.NAN
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(x >= 0.0 && x < 4294967296.0 && x == x.trunc()))
+        }
+        .WordPart { op: code, high } => {
+            let bits = vm_word_bits(vm, args, code)
+            let part = if high { bits >> 32 } else { bits & 0xffff_ffff }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(part.to_f64()))
+        }
         .Abs => {
             let x = val_to_number(vm, a0)
             let r = if x == 0.0 { 0.0 } else { x.abs() }
@@ -4552,6 +4575,7 @@ priv fn exec_math_op(
 }
 
 priv fn val_to_num_checked(mut vm: MirVm, v: vein.abi.Val) -> Result<f64, vein.abi.Val> {
+    if vm_is_big(vm, v) { return .Err(alloc_error_val(mut vm, .TypeError, "Cannot convert a BigInt value to a number")) }
     if v.as_symbol() is .Some(_) {
         return .Err(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a number"))
     }
@@ -4572,7 +4596,18 @@ priv fn exec_binop_prim(
     lv: vein.abi.Val,
     rv: vein.abi.Val,
 ) -> Option<vein.abi.Val> {
+    if op == .SameValue {
+        let same = if lv.is_f64() && rv.is_f64() { lv.bits == rv.bits } else { js_strict_eq(vm, lv, rv) }
+        frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(same))
+        return .None
+    }
+    let concat = op == .Add && (get_str_value(vm, lv) is .Some(_) || get_str_value(vm, rv) is .Some(_))
+    if binop_ordinal(op) >= 22 || (!concat && binop_ordinal(op) <= 19 && (vm_is_big(vm, lv) || vm_is_big(vm, rv))) {
+        let result = vein.abi.big_binary(binop_ordinal(op), vm_big_operand(vm, lv), vm_big_operand(vm, rv))
+        return vm_big_finish(mut vm, dst, result)
+    }
     match op {
+        .AsIntN | .AsUintN | .BigString | .BigValue | .SameValue | .PackUint64 | .PackInt64 => .None,
         .Add => {
             if get_str_value(vm, lv) is .Some(_) || get_str_value(vm, rv) is .Some(_) {
                 let ls = match val_to_str_checked(mut vm, lv) { .Ok(s) => s, .Err(e) => return .Some(e) }
@@ -4760,7 +4795,18 @@ priv fn exec_unaryop_prim(
     op: MirUnaryOp,
     v: vein.abi.Val,
 ) -> Option<vein.abi.Val> {
+    let code = unaryop_ordinal(op)
+    if op == .BigInt || op == .RequireBig || (vm_is_big(vm, v) && (code < 3 || code >= 6)) {
+        let result = vein.abi.big_unary(code, vm_big_operand(vm, v))
+        return vm_big_finish(mut vm, dst, result)
+    }
     match op {
+        .BigInt | .RequireBig => {}
+        .NumberCtor | .ToNumeric | .Increment | .Decrement | .BigIndex => {
+            let n = match val_to_num_checked(mut vm, v) { .Ok(x) => x, .Err(e) => return .Some(e) }
+            if op == .BigIndex { return vm_big_finish(mut vm, dst, vein.abi.big_index(n)) }
+            frame_write_reg(mut vm, dst, vein.abi.box_f64(if op == .Increment { n + 1.0 } else if op == .Decrement { n - 1.0 } else { n }))
+        }
         .Neg => {
             let n = match val_to_num_checked(mut vm, v) { .Ok(x) => x, .Err(e) => return .Some(e) }
             let neg = if n.is_nan() { n } else { std.f64.from_bits(n.to_bits() ^ NEG_ZERO_BITS) }
@@ -5092,7 +5138,7 @@ priv fn exec_inst(
         }
         .UnaryOp { dst, op, src } => {
             let v = frame_read_reg(vm, src)
-            if (op == .Neg || op == .Pos || op == .BitNot) && is_object_val(vm, v) {
+            if (op == .Neg || op == .Pos || op == .BitNot || unaryop_ordinal(op) >= 6) && is_object_val(vm, v) {
                 push_to_prim_task(mut vm, v, 1u8, .UnaryOp { dst, op })
                 return .None
             }
@@ -6073,7 +6119,7 @@ priv fn exec_inst(
         .Log { val } => {
             let v = frame_read_reg(vm, val)
             vm.logs.push(v)
-            vm.log_lines.push(if v.bits == 0x8000_0000_0000_0000 { "-0" } else { val_to_str(vm, v) })
+            vm.log_lines.push(if v.bits == 0x8000_0000_0000_0000 { "-0" } else if vm_is_big(vm, v) { "${val_to_str(vm, v)}n" } else { val_to_str(vm, v) })
             .None
         }
         .LogArgs { args_arr } => {
@@ -6084,7 +6130,7 @@ priv fn exec_inst(
                     let v = if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el }
                     vm.logs.push(v)
                     if idx > 0 { line.push(" ") }
-                    line.push(if v.bits == 0x8000_0000_0000_0000 { "-0" } else { val_to_str(vm, v) })
+                    line.push(if v.bits == 0x8000_0000_0000_0000 { "-0" } else if vm_is_big(vm, v) { "${val_to_str(vm, v)}n" } else { val_to_str(vm, v) })
                 }
                 vm.log_lines.push(move line)
             }
@@ -6430,6 +6476,7 @@ priv fn format_l2_val_into(
                             continue
                         }
                         match href {
+                            .Big(i) => out.push("{\"t\":\"bigint\",\"v\":\"${vm.bigs[i].to_str()}\"}"),
                             .Str(si) => {
                                 out.push("{\"t\":\"str\",\"v\":")
                                 out.push(escape_json_str(vm.strs[si]))

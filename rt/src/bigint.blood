@@ -1,0 +1,226 @@
+namespace vein.rt
+
+/// The magnitude of a small integer lives entirely in meta_word. Larger
+/// values store canonical decimal digits and cache their low magnitude word.
+/// Neither shape contains references. A normalized zero has length zero.
+priv fn is_bigint(ctx: vein.abi.VmCtx, value: vein.abi.Val) -> bool needs { std.Unsafe } {
+    if value.as_obj() is .Some(id) && id.raw != 0 {
+        return raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_BIGINT
+    }
+    false
+}
+
+priv fn big_small(mut ctx: vein.abi.VmCtx, neg: bool, mag: u64) -> u64 needs { std.Unsafe, SysMem } {
+    let .Some(id) = alloc_cage_words(mut ctx, 2, false) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let h = vein.abi.HeapHeader.make(vein.abi.KIND_BIGINT, vein.abi.OBJ_FLAG_INIT_DONE,
+        if neg && mag != 0 { 1 } else { 0 }, if mag == 0 { 0 } else { 1 }, mag)
+    raw_write_header(ctx.heap_base, id, h)
+    vein.abi.Val.from_obj(id).bits
+}
+
+priv fn big_pack(mut ctx: vein.abi.VmCtx, n: std.bigint.BigInt) -> u64 needs { std.Unsafe, SysMem } {
+    let mag = n.abs()
+    let word = mag.to_u64_wrapping()
+    if mag.bit_len() <= 64 { return big_small(mut ctx, n.is_neg(), word) }
+    let text = mag.to_str()
+    let bytes: [u8] = text
+    let words = 2 + ((bytes.len() + 7) >> 3)
+    let .Some(id) = alloc_cage_words(mut ctx, words, false) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let h = vein.abi.HeapHeader.make(vein.abi.KIND_BIGINT, vein.abi.OBJ_FLAG_INIT_DONE,
+        if n.is_neg() { 1 } else { 0 }, bytes.len().to_u32(), word)
+    raw_write_header(ctx.heap_base, id, h)
+    let ptr = vein.abi.cage_addr(ctx.heap_base, id)
+    raw_write_u64(ptr, words - 1, 0)
+    let _ = SysMem.copy_bytes(ptr + 16, bytes, std.ffi.CSize.from_u64(bytes.len()))
+    vein.abi.Val.from_obj(id).bits
+}
+
+priv fn big_digits(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, h: vein.abi.HeapHeader) -> str needs { std.Unsafe } {
+    if h.aux_len() <= 1 { return "${h.meta_word}" }
+    let ptr = vein.abi.cage_addr(ctx.heap_base, id) + 16
+    let bytes = std.bytes.Bytes.new()
+    for i in 0u64..h.aux_len().to_u64() { bytes.push_byte(raw_read_u8(ptr, i)) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn big_text(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> str needs { std.Unsafe } {
+    let h = raw_read_header(ctx.heap_base, id)
+    let digits = big_digits(ctx, id, h)
+    if h.shape_id() == 0 { move digits } else { "-$digits" }
+}
+
+/// Content equality and hash use only normalized storage, never addresses.
+pub fn bigint_equals(ctx: vein.abi.VmCtx, a: vein.abi.ObjId, b: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    let x = raw_read_header(ctx.heap_base, a)
+    let y = raw_read_header(ctx.heap_base, b)
+    if x.kind() != vein.abi.KIND_BIGINT || y.kind() != vein.abi.KIND_BIGINT
+        || x.shape_id() != y.shape_id() || x.aux_len() != y.aux_len() || x.meta_word != y.meta_word { return false }
+    let pa = vein.abi.cage_addr(ctx.heap_base, a)
+    let pb = vein.abi.cage_addr(ctx.heap_base, b)
+    for i in 2u64..x.total_words() {
+        if raw_read_u64(pa, i) != raw_read_u64(pb, i) { return false }
+    }
+    true
+}
+
+pub fn bigint_hash(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
+    let h = raw_read_header(ctx.heap_base, id)
+    let ptr = vein.abi.cage_addr(ctx.heap_base, id)
+    let hash = 2166136261u32 ^ h.shape_id().to_u32()
+    for i in 1u64..h.total_words() {
+        let limb = raw_read_u64(ptr, i)
+        hash = (hash ^ vein.abi.unpack_lo_u32(limb)).wrapping_mul(16777619)
+        hash = (hash ^ vein.abi.unpack_hi_u32(limb)).wrapping_mul(16777619)
+    }
+    hash
+}
+
+priv fn big_operand(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> vein.abi.BigOperand needs { std.Unsafe } {
+    match v.classify() {
+        .Bool(b) => .Boolean(b),
+        .Null => .Null,
+        .Symbol(_) => .Symbol,
+        .F64 { bits } => .Number(std.f64.from_bits(bits)),
+        .Obj(id) => {
+            if id.raw == 0 { return .Other }
+            let h = raw_read_header(ctx.heap_base, id)
+            if h.kind() == vein.abi.KIND_STRING { return .Text(aot_val_to_str(ctx, v)) }
+            if h.kind() != vein.abi.KIND_BIGINT { return .Other }
+            let n = if h.aux_len() <= 1 { std.bigint.BigInt.from_u64(h.meta_word) } else {
+                try { std.bigint.BigInt.parse(big_digits(ctx, id, h))? } catch { std.Malformed { .. } => return .Other }
+            }
+            .Integer(if h.shape_id() == 0 { move n } else { n.neg() })
+        }
+        _ => .Other,
+    }
+}
+
+priv fn big_finish(mut ctx: vein.abi.VmCtx, res: Result<vein.abi.BigResult, vein.abi.BigError>) -> u64 needs { std.Unsafe, SysMem } {
+    match res {
+        .Ok(.Integer(n)) => return big_pack(mut ctx, n),
+        .Ok(.Number(n)) => return vein.abi.box_f64(n).bits,
+        .Ok(.Boolean(b)) => return vein.abi.Val.bool_val(b).bits,
+        .Ok(.Text(s)) => {
+            if alloc_string(mut ctx, s, s.len().to_u32()) is .Some(id) { return vein.abi.Val.from_obj(id).bits }
+        }
+        .Err(.Type) => aot_throw_err(mut ctx, AOT_ERR_TYPE, "Invalid BigInt operand"),
+        .Err(.Syntax) => aot_throw_err(mut ctx, AOT_ERR_SYNTAX, "Invalid BigInt syntax"),
+        .Err(.Range) => aot_throw_err(mut ctx, AOT_ERR_RANGE, "BigInt out of range"),
+    }
+    vein.abi.VAL_UNDEFINED_BITS
+}
+
+/// Keep single-word operations out of the arbitrary-precision allocator.
+/// A carry beyond the magnitude word retries the exact operation.
+priv fn big_word_op(
+    mut ctx: vein.abi.VmCtx, op: u32, x: vein.abi.HeapHeader, y: vein.abi.HeapHeader,
+) -> Option<u64> needs { std.Unsafe, SysMem } {
+    if x.aux_len() > 1 || y.aux_len() > 1 { return .None }
+    let a = x.meta_word
+    let b = y.meta_word
+    let neg = x.shape_id() != 0
+    let rhs_neg = (y.shape_id() != 0) != (op == 1)
+    if op <= 1 {
+        if neg != rhs_neg {
+            if a >= b { return .Some(big_small(mut ctx, neg, a - b)) }
+            return .Some(big_small(mut ctx, rhs_neg, b - a))
+        }
+        let sum = a.wrapping_add(b)
+        if sum < a { return .None }
+        return .Some(big_small(mut ctx, neg, sum))
+    }
+    if op == 2 && (a == 0 || b <= 0xffff_ffff_ffff_ffffu64 / a) {
+        return .Some(big_small(mut ctx, neg != rhs_neg, a * b))
+    }
+    if op == 3 && b != 0 { return .Some(big_small(mut ctx, neg != rhs_neg, a / b)) }
+    if op == 4 && b != 0 { return .Some(big_small(mut ctx, neg, a % b)) }
+    if !neg && !rhs_neg && op >= 9 && op <= 11 {
+        return .Some(big_small(mut ctx, false, if op == 9 { a & b } else if op == 10 { a | b } else { a ^ b }))
+    }
+    if op >= 12 && op <= 19 {
+        let cmp = if neg != rhs_neg { if neg { -1i32 } else { 1i32 } } else if a == b { 0i32 }
+            else if (a < b) != neg { -1i32 } else { 1i32 }
+        return .Some(vein.abi.Val.bool_val(vein.abi.big_compare(op, .Some(cmp))).bits)
+    }
+    .None
+}
+
+priv fn big_wrapped_word(mut ctx: vein.abi.VmCtx, width: u64, signed: bool, word: u64) -> u64 needs { std.Unsafe, SysMem } {
+    if width == 0 { return big_small(mut ctx, false, 0) }
+    let mask = if width == 64 { 0xffff_ffff_ffff_ffffu64 } else { (1u64 << width) - 1 }
+    let low = word & mask
+    if signed && (low >> (width - 1)) != 0 { return big_small(mut ctx, true, 0u64.wrapping_sub(low) & mask) }
+    big_small(mut ctx, false, low)
+}
+
+@export("vein_rt_big_binop")
+pub fn rt_big_binop(mut ctx: vein.abi.VmCtx, op: u32, l: u32, r: u32) -> u64 {
+    provide { std.Unsafe, SysMem } { core_big_binop(mut ctx, op, l, r) }
+}
+
+pub fn core_big_binop(mut ctx: vein.abi.VmCtx, op: u32, l: u32, r: u32) -> u64 needs { std.Unsafe, SysMem } {
+    let a = root_get(ctx, vein.abi.RootIdx { raw: l })
+    let b = root_get(ctx, vein.abi.RootIdx { raw: r })
+    let ab = is_bigint(ctx, a)
+    let bb = is_bigint(ctx, b)
+    if op == 26 || op == 20 || op == 21 || op == 16 || op == 17 || (op < 20 && !ab && !bb) {
+        return core_aot_binop(mut ctx, op, l, r)
+    }
+    if ab && bb && op < 20 && a.as_obj() is .Some(i) && b.as_obj() is .Some(j) {
+        let left = raw_read_header(ctx.heap_base, i)
+        let right = raw_read_header(ctx.heap_base, j)
+        if big_word_op(mut ctx, op, left, right) is .Some(v) { return v }
+    }
+    if (op == 22 || op == 23) && bb && b.as_obj() is .Some(id) && a.as_f64() is .Some(width) && width >= 0.0 && width <= 64.0 {
+        let h = raw_read_header(ctx.heap_base, id)
+        let word = if h.shape_id() == 0 { h.meta_word } else { 0u64.wrapping_sub(h.meta_word) }
+        return big_wrapped_word(mut ctx, width.to_u64(), op == 22, word)
+    }
+    if (op == 27 || op == 28) && a.as_f64() is .Some(lo) && b.as_f64() is .Some(hi) {
+        return big_wrapped_word(mut ctx, 64, op == 28, (hi.to_u64() << 32) | lo.to_u64())
+    }
+    if op == 25 && ab { return a.bits }
+    if op == 0 {
+        let other = if ab { b } else { a }
+        if other.as_obj() is .Some(id) && id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING {
+            return core_aot_binop(mut ctx, op, l, r)
+        }
+    }
+    let result = vein.abi.big_binary(op, big_operand(ctx, a), big_operand(ctx, b))
+    big_finish(mut ctx, result)
+}
+
+@export("vein_rt_big_unaryop")
+pub fn rt_big_unaryop(mut ctx: vein.abi.VmCtx, op: u32, src: u32) -> u64 {
+    provide { std.Unsafe, SysMem } { core_big_unaryop(mut ctx, op, src) }
+}
+
+pub fn core_big_unaryop(mut ctx: vein.abi.VmCtx, op: u32, src: u32) -> u64 needs { std.Unsafe, SysMem } {
+    let v = root_get(ctx, vein.abi.RootIdx { raw: src })
+    if op >= 3 && op <= 5 { return core_aot_unaryop(mut ctx, op, src) }
+    if is_bigint(ctx, v) {
+        if op == 6 || op == 7 || op == 9 { return v.bits }
+        if v.as_obj() is .Some(id) {
+            let h = raw_read_header(ctx.heap_base, id)
+            if h.aux_len() <= 1 {
+                if op == 0 { return big_small(mut ctx, h.shape_id() == 0, h.meta_word) }
+                if op == 8 {
+                    let mag = h.meta_word.to_f64()
+                    return vein.abi.box_f64(if h.shape_id() == 0 { mag } else { -mag }).bits
+                }
+                if op == 10 || op == 11 {
+                    let one = vein.abi.HeapHeader.make(vein.abi.KIND_BIGINT, 0, 0, 1, 1)
+                    if big_word_op(mut ctx, op - 10, h, one) is .Some(bits) { return bits }
+                }
+            }
+        }
+    } else if op < 6 {
+        return core_aot_unaryop(mut ctx, op, src)
+    } else if op >= 8 {
+        let .Some(n) = aot_to_number_checked(mut ctx, v) else { return vein.abi.VAL_UNDEFINED_BITS }
+        if op == 12 { return big_finish(mut ctx, vein.abi.big_index(n)) }
+        return vein.abi.box_f64(if op == 10 { n + 1.0 } else if op == 11 { n - 1.0 } else { n }).bits
+    }
+    let result = vein.abi.big_unary(op, big_operand(ctx, v))
+    big_finish(mut ctx, result)
+}

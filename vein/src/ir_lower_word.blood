@@ -1,0 +1,195 @@
+namespace vein.ir
+
+/// A private, uncaptured accumulator is represented by two exact Numbers.
+/// This keeps every root GC-safe even if an operand calls user code. Only
+/// operations commuting with reduction modulo 2^64 are admitted.
+@derive(Copy)
+priv struct WordPair {
+    pub lo: RegId
+    pub hi: RegId
+}
+
+@derive(Copy)
+priv enum WordArg {
+    Constant(u64)
+    Convert
+}
+
+priv struct WordLoop {
+    pub acc: RegId
+    pub word: WordPair
+    pub signed: bool
+    pub input: Option<vein.fe.ExprId>
+    pub steps: Vec<(MirBinOp, WordArg)>
+}
+
+priv fn big_binding_stable(linked: vein.fe.LinkedProgram) -> bool {
+    for lm in linked.modules {
+        let pm = lm.module
+        for e in pm.exprs {
+            match e {
+                .Assign { target, .. } => {
+                    if pm.exprs[target.idx.to_u64()] is .Ident { name } && name == "BigInt" { return false }
+                    if pm.exprs[target.idx.to_u64()] is .ArrayLit { .. } || pm.exprs[target.idx.to_u64()] is .ObjectLit { .. } { return false }
+                }
+                .Unary { op, arg } => {
+                    if (op == .PreInc || op == .PostInc || op == .PreDec || op == .PostDec)
+                        && pm.exprs[arg.idx.to_u64()] is .Ident { name } && name == "BigInt" { return false }
+                }
+                _ => {}
+            }
+        }
+        for s in pm.stmts { if s is .ForOfStmt { assign: true, .. } { return false } }
+    }
+    true
+}
+
+priv fn word_constant(mut prog: MirProgram, mut b: MirBuilder, bits: u64) -> WordPair {
+    let lo = mb_const_f64(mut prog, mut b, (bits & 0xffff_ffff).to_f64())
+    let hi = mb_const_f64(mut prog, mut b, (bits >> 32).to_f64())
+    WordPair { lo, hi }
+}
+
+priv fn word_initial(prog: MirProgram, b: MirBuilder, reg: RegId, signed: bool) -> Option<u64> {
+    let insts = prog.functions[b.fn_id.raw.to_u64()].blocks[b.cur_block.raw.to_u64()].insts
+    let i = insts.len()
+    while i >= 3 {
+        i -= 1
+        if inst_def_reg(insts[i]) != .Some(reg) { continue }
+        let .Copy { src, .. } = insts[i] else { return .None }
+        let .UnaryOp { dst, op: .BigInt, src: input } = insts[i-1] else { return .None }
+        let .ConstStr { dst: text, str_id } = insts[i-2] else { return .None }
+        if dst != src || input != text { return .None }
+        let .Ok(n) = vein.abi.big_parse(prog.strings[str_id.raw.to_u64()]) else { return .None }
+        if n.bit_len() > (if signed { 63u64 } else { 64u64 }) { return .None }
+        return .Some(n.to_u64_wrapping())
+    }
+    .None
+}
+
+priv fn plan_word_loop(
+    mut pl: ProgramLowerer, mut st: FnLowerState, body: vein.fe.StmtId,
+    cond: Option<vein.fe.ExprId>, update: Option<vein.fe.ExprId>,
+) -> Option<WordLoop> {
+    if !st.active_ctrl.is_empty() || !(fn_lookup_var(pl, st, "BigInt") is .Some(.GlobalSlot { .. })) { return .None }
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let sid = if pm.stmts[body.idx.to_u64()] is .Block { stmts } && stmts.len() == 1 { stmts[0] } else { body }
+    let .ExprStmt { expr } = pm.stmts[sid.idx.to_u64()] else { return .None }
+    let .Assign { op: .Assign, target, value } = pm.exprs[expr.idx.to_u64()] else { return .None }
+    let .Ident { name } = pm.exprs[target.idx.to_u64()] else { return .None }
+    let .Some(.LocalReg { reg, is_const: false, .. }) = fn_lookup_var(pl, st, name) else { return .None }
+    let .Call { callee, args, optional: false } = pm.exprs[value.idx.to_u64()] else { return .None }
+    if args.len() != 2 { return .None }
+    let .Member { object, prop, optional: false } = pm.exprs[callee.idx.to_u64()] else { return .None }
+    if prop != "asIntN" && prop != "asUintN" { return .None }
+    let .Ident { name: base } = pm.exprs[object.idx.to_u64()] else { return .None }
+    let .NumberLit { bits } = pm.exprs[args[0].idx.to_u64()] else { return .None }
+    if base != "BigInt" || std.f64.from_bits(bits) != 64.0 { return .None }
+    let signed = prop == "asIntN"
+    let .Some(seed) = word_initial(pl.prog, st.b, reg, signed) else { return .None }
+    let refs = std.Set.new<str>()
+    if cond is .Some(c) { collect_idents_in_expr_tree(pm, c, mut refs) }
+    if update is .Some(u) { collect_idents_in_expr_tree(pm, u, mut refs) }
+    let steps: Vec<(MirBinOp, WordArg)> = []
+    let input: Option<vein.fe.ExprId> = .None
+    let cursor = args[1]
+    while pm.exprs[cursor.idx.to_u64()] is .Binary { op, left, right } {
+        let .Some(code) = map_binary_op(op) else { return .None }
+        if code != .Add && code != .Sub && code != .Mul && code != .BitAnd && code != .BitOr && code != .BitXor { return .None }
+        match pm.exprs[right.idx.to_u64()] {
+            .BigIntLit { digits } => {
+                let .Ok(n) = vein.abi.big_parse(digits) else { return .None }
+                if n.bit_len() > 64 { return .None }
+                steps.push((code, .Constant(n.to_u64_wrapping())))
+            }
+            .Call { callee: fn_e, args: inner, optional: false } => {
+                let .Ident { name: ctor } = pm.exprs[fn_e.idx.to_u64()] else { return .None }
+                if ctor != "BigInt" || inner.len() != 1 || has_spread_arg(pm, inner) { return .None }
+                collect_idents_in_expr_tree(pm, inner[0], mut refs)
+                if input is .Some(_) { return .None }
+                input = .Some(inner[0])
+                steps.push((code, .Convert))
+            }
+            _ => return .None,
+        }
+        cursor = left
+    }
+    let .Ident { name: source } = pm.exprs[cursor.idx.to_u64()] else { return .None }
+    if source != name || steps.is_empty() || refs.contains_str(name) { return .None }
+    // Even a chain of multiplications stays below the magnitude limit for
+    // word-sized operands. Wider conversions take the exact path below.
+    if steps.len() > 32 { return .None }
+    let word = word_constant(mut pl.prog, mut st.b, seed)
+    .Some(WordLoop { acc: reg, word, signed, input, steps })
+}
+
+priv fn word_parts(mut prog: MirProgram, mut b: MirBuilder, op: Option<MirBinOp>, args: Vec<RegId>) -> WordPair {
+    let lo = mb_alloc_reg(mut prog, mut b)
+    let hi = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MathOp { dst: lo, op: .WordPart { op, high: false }, args: args.clone() })
+    mb_emit(mut prog, b, .MathOp { dst: hi, op: .WordPart { op, high: true }, args: args.clone() })
+    WordPair { lo, hi }
+}
+
+priv fn lower_word_step(mut pl: ProgramLowerer, mut st: FnLowerState, plan: WordLoop) {
+    let converted: Option<RegId> = .None
+    let join: Option<BlockId> = .None
+    if plan.input is .Some(input) {
+        let arg = lower_expr(mut pl, mut st, input)
+        converted = .Some(arg)
+        let ok = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .MathOp { dst: ok, op: .WordFast, args: [arg] })
+        let fast = mb_new_block(mut pl.prog, st.b)
+        let slow = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        join = .Some(done)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: ok, then_block: fast, else_block: slow })
+        mb_switch_block(mut st.b, slow)
+        lower_exact_step(mut pl.prog, mut st.b, plan, arg)
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, fast)
+    }
+    let x = plan.word
+    let i = plan.steps.len()
+    while i > 0 {
+        i -= 1
+        let (op, arg) = plan.steps[i]
+        let y = match arg {
+            .Constant(bits) => word_constant(mut pl.prog, mut st.b, bits),
+            .Convert => WordPair { lo: converted ?? plan.word.lo, hi: mb_const_f64(mut pl.prog, mut st.b, 0.0) },
+        }
+        x = word_parts(mut pl.prog, mut st.b, .Some(op), [x.lo, x.hi, y.lo, y.hi])
+    }
+    mb_emit(mut pl.prog, st.b, .Copy { dst: plan.word.lo, src: x.lo })
+    mb_emit(mut pl.prog, st.b, .Copy { dst: plan.word.hi, src: x.hi })
+    if join is .Some(done) {
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
+}
+
+// Input evaluation (including getters) precedes the guard and is never replayed.
+priv fn lower_exact_step(mut prog: MirProgram, mut b: MirBuilder, plan: WordLoop, input: RegId) {
+    finish_word_loop(mut prog, mut b, plan)
+    let x = plan.acc
+    let i = plan.steps.len()
+    while i > 0 {
+        i -= 1
+        let (op, arg) = plan.steps[i]
+        let rhs = if arg is .Constant(bits) { mb_const_str(mut prog, mut b, "$bits") } else { input }
+        let y = mb_unary(mut prog, mut b, .BigInt, rhs)
+        let dst = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .BinOp { dst, op, lhs: x, rhs: y })
+        x = dst
+    }
+    let width = mb_const_f64(mut prog, mut b, 64.0)
+    let boxed = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: boxed, op: if plan.signed { .AsIntN } else { .AsUintN }, lhs: width, rhs: x })
+    let halves = word_parts(mut prog, mut b, .None, [boxed])
+    mb_emit(mut prog, b, .Copy { dst: plan.word.lo, src: halves.lo })
+    mb_emit(mut prog, b, .Copy { dst: plan.word.hi, src: halves.hi })
+}
+
+priv fn finish_word_loop(mut prog: MirProgram, mut b: MirBuilder, plan: WordLoop) {
+    mb_emit(mut prog, b, .BinOp { dst: plan.acc, op: if plan.signed { .PackInt64 } else { .PackUint64 }, lhs: plan.word.lo, rhs: plan.word.hi })
+}

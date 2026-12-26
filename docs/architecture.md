@@ -88,6 +88,16 @@ Every boxed JS value is a 64-bit word (`vein.abi.Val`):
 - `0xFFFB`: `ObjId(u32)` compressed 8-byte-aligned offset into the 4 GiB cage.
 - `0xFFFC`: monotonic `SymbolId(u32)`.
 
+### BigInt values and bounded arithmetic
+
+A BigInt is a primitive carried by an `ObjId` with kind `KIND_BIGINT`. Its immutable header stores a sign and the low 64 bits of the magnitude. Zero has length zero and a clear sign. Magnitudes up to 64 bits fit in the two header words. Larger values append canonical decimal digits with zero padding. Neither layout contains references. Strict equality, SameValue and hashing read normalized content directly, so promotion and compaction preserve key identity. Number keeps its existing representation.
+
+The magnitude limit is **65,536 bits**. The lexer diagnoses oversized literals. Conversion and arithmetic throw `RangeError` on overflow, with explicit checks on shifts and exponents before expansion. A larger width in `asIntN` or `asUintN` is valid when the result still fits. Number comparisons decompose the binary64 input, and conversion back rounds once to nearest with ties to even. Wide arithmetic uses `std.bigint` with a decimal conversion at the cage boundary. This costs time in long chains of wide products.
+
+The compiler selects BigInt arithmetic exports only when the program can use the feature. The prelude performs user conversions and invokes a startup-installed `BigInt.prototype.toJSON` before the JSON replacer. A remaining BigInt throws `TypeError`. Locale formatting currently emits plain decimal digits. BigInt typed arrays and DataView accessors remain open because the numeric view path returns a raw `f64` without allocating.
+
+A straight-line `for` loop updating a private literal-seeded accumulator with `BigInt.asUintN(64, ...)` or `asIntN` can run entirely in machine words. The compiler checks the binding, captures, other reads, and the operation chain. Addition, subtraction, multiplication and bitwise AND/OR/XOR commute with reduction modulo 2⁶⁴. Two exact unsigned 32-bit Numbers hold the word across safepoints, keeping arbitrary bits out of the root stack. A guarded `BigInt(input)` accepts integral unsigned 32-bit Numbers. Other inputs take the exact path with the already evaluated operand. The result is boxed on loop exit.
+
 ### `ARRAY_SHAPE_PACKED_F64` (`shape_id = 2`)
 Empty arrays `[]` and all-number literals `[1, 2, 3]` start in `ARRAY_SHAPE_PACKED_F64`, promising that every slot in `0..aux_len` is a canonical boxed `f64` with zero holes and zero object references:
 - Hot numeric reads/writes load and store contiguous `double` elements directly, allowing LLVM to emit ARM64 NEON vector instructions.

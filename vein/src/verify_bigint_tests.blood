@@ -1,0 +1,129 @@
+namespace vein.verify
+
+test "bigint_five_way primitives, exact relations, errors and JSON" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_big_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (lib, runner) = match five_way_lab(dir) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let primitives = r#"
+const b = 0xffff_ffff_ffff_ffffn;
+console.log(typeof b, b, 0B10_01n, 0o7_77n, 1_000n, (1n<<128n)-1n);
+console.log(BigInt(" 0Xff "), BigInt(true), BigInt(2**80), BigInt(""), BigInt(false));
+console.log(BigInt.asIntN(64,b), BigInt.asUintN(64,-1n), (-(2n**120n)).toString(36), b.toLocaleString("en",{useGrouping:false}));
+let c = b;
+console.log(c++, c, --c, ++c, c--);
+const r = { x: 1n, [b]: "id", 0x10n: "key" };
+r.x *= 10n; r.x **= 3n; r.x >>= 4n; r.x &= 7n;
+console.log(r.x++, r.x, ++r.x, r[b], r[16], b.valueOf(), `id=${b}`, b+"!", "x"+b);
+console.log(!!0n, !(-1n), b === BigInt(String(b)), Object.is(b,BigInt(String(b))), Object.is(-0,0), Object.is(NaN,NaN));
+console.log(b == "18446744073709551615", b < Number(b), b > 1.5, b >= "broken", 0n==false, -3n < -2.5, 1n > true);
+const x = 2n**53n;
+console.log(Number(x+1n),Number(x+3n),Number(-(x+3n)),Number(1n<<1024n));
+const tie=(1n<<1024n)-(1n<<970n);
+console.log(Number(tie-1n), Number(tie), Number(-tie), 1n > "not a number", true <= 1n, "" == 0n, 0n < null);
+console.log((-(1n<<63n)) / -1n, 3n % -2n, (-3n) % 2n, b+b, -b-b, b*b, b>>-8n);
+console.log(Object.is(-0n,0n), Object.is(0n,0), 3n+{valueOf(){ return 4n; }}, 3n=={valueOf(){return 3;}});
+console.log(JSON.stringify(5n,(k,v)=>String(v)));
+console.log(JSON.stringify({b}, (k,v) => typeof v === "bigint" ? String(v) : v));
+for (const f of [()=>b+1,()=>1-b,()=>+b,()=>b>>>0n,()=>b/0n,()=>b%0n,()=>b**-1n,()=>BigInt(1.5),()=>BigInt("1.0"),()=>BigInt(null),()=>BigInt.asIntN(8,42),()=>b.toString(1),()=>JSON.stringify([b])]) {
+  try { console.log(f()); } catch (e) { console.log(e instanceof TypeError, e instanceof RangeError, e instanceof SyntaxError); }
+}
+console.log(BigInt({valueOf() { return "0x123"; }}), Number({valueOf() { return b; }}));
+let v: any = {valueOf() { return 100n; }};
+console.log(v++, v, Number(), Number(undefined));
+const ctor = BigInt;
+let effects=0;
+for (const f of [()=>new ctor(effects++), ()=>BigInt.asIntN(-1,{valueOf(){ effects++; return 2n; }}), ()=>BigInt.asUintN(2**53,3), ()=>BigInt.asIntN(1n,2n)]) {
+  try { console.log(f()); } catch(e) { console.log(e instanceof TypeError,e instanceof RangeError,effects); }
+}
+console.log(BigInt.asIntN(NaN,4n),BigInt.asUintN(3.8,-1n),BigInt.asIntN(-0.5,5n));
+"#
+        let json = r#"
+BigInt.prototype.toJSON = function(k: string) { return k + ":" + this.toString(); };
+console.log(JSON.stringify([1n, {n: -5n}, 123456789012345678901234567890n]));
+"#
+        let fuzz = r#"
+function pair(a: bigint, b: bigint, width: number) {
+  const shift = BigInt(width % 79 - 32);
+  console.log(a+b,a-b,a*b,a/b,a%b,a&b,a|b,a^b,~a,a<<shift,a>>shift);
+  console.log(a < b, a <= b, a > b, a >= b, a == b, a !== b, a == Number(a), a == String(a), a < Number(a));
+  console.log(BigInt.asIntN(width,a),BigInt.asUintN(width,b),Number(a),a.toString(2),b.toString(35));
+}
+const inputs = [@INPUTS];
+for (let j=1; j<inputs.length; j++) pair(inputs[j-1],inputs[j],j);
+"#
+        let rng = Rng64 { state: 0x510b164ab }
+        let inputs = ""
+        for bits in [31u64,32,53,63,64,96,128,255,384,511] {
+            for delta in ["-1n", "+0n", "+1n"] {
+                inputs.push("((1n<<${bits}n)$delta),-((1n<<${bits}n)$delta),")
+            }
+            for i in 0u64..8 {
+                if i % 2 == 0 { inputs.push("-") }
+                inputs.push("0b1")
+                for _ in 1u64..bits { inputs.push(if rng_next(mut rng) & 1 == 0 { "0" } else { "1" }) }
+                inputs.push("n,")
+            }
+        }
+        let words = r#"
+function fold(a:any) {
+  let h=0xabcd_0123_89ff_57abn;
+  for(let i=0;i<a.length;i++) h=BigInt.asUintN(64,((h ^ BigInt(a[i]))*65537n+1789n)&0xff00ffff_ffffffffn);
+  return h;
+}
+function signed(a:any) {
+  let h=0x7fff_ffff_ffff_ffffn;
+  for(let i=0;i<a.length;i++) h=BigInt.asIntN(64,(h+BigInt(a[i]))*3n);
+  return h;
+}
+function constant(n:number) {
+  let x=1n;
+  for(let i=0;i<n;i++) x=BigInt.asUintN(64,x*31n-7n);
+  return x;
+}
+let hits=0;
+const values=[1,2,0xffffffff,3,-1,"80000000000000000000",{valueOf(){ hits++; return -88; }},3n,4,5,6];
+console.log(fold([]),fold(values),signed(values),hits,constant(100));
+try { fold([1,2,1.5]); } catch(e) { console.log(e instanceof RangeError); }
+function shadow(BigInt:any) {
+  let h=0n;
+  for(let i=0;i<4;i++) h=BigInt.asUintN(64,h+3n);
+  return h;
+}
+console.log(shadow({asUintN(k:number,n:bigint){ return n*3n; }}));
+function escape() {
+  let h=1n;
+  const seen=[];
+  for(let i=0;i<10;i++) h=BigInt.asUintN(64,h+BigInt(seen.push(h)));
+  return seen.join(",");
+}
+console.log(escape());
+"#
+        let sample = single_ts("words", words)
+        let .Ok(files) = parse_map_mem(sample.files) else { check_ok(false, "parse failed"); return }
+        let .Ok(lp) = vein.fe.link_modules_in_memory(sample.entry_file, files) else { check_ok(false, "link failed"); return }
+        let .Ok(prog) = vein.ir.lower_linked_program(move lp) else { check_ok(false, "lower failed"); return }
+        let guarded = 0u64
+        for f in prog.functions {
+            for block in f.blocks {
+                for inst in block.insts {
+                    if inst is .MathOp { op: .WordFast, .. } { guarded += 1 }
+                }
+            }
+        }
+        check_ok(guarded == 2, "specialize both guarded folds, never shadowed or escaped bindings")
+        let same = r#"
+const obj = { valueOf(){ throw 42; } };
+console.log(Object.is(obj,obj),Object.is(obj,{}),Object.is(+0,-0),Object.is(NaN,0/0),Object.is("xy","x"+"y"));
+"#
+        let cases: Vec<DiffCase> = [
+            single_ts("primitives", primitives), single_ts("json_hook", json), sample,
+            single_ts("same", same), single_ts("fuzz", fuzz.replace("@INPUTS", inputs)),
+        ]
+        if run_five_way("big", cases, dir, lib, runner, false) is .Err(e) { check_ok(false, e) }
+    }
+}

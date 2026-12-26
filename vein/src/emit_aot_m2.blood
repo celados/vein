@@ -44,7 +44,7 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     }
     out.push("\n")
 
-    out.push(emit_realm_inline_helpers())
+    out.push(emit_realm_inline_helpers(f.uses_bigint))
     out.push("define internal i64 @vein_box_f64(double %v) alwaysinline nounwind {\n")
     out.push("  %ord = fcmp ord double %v, %v\n")
     out.push("  %bits = bitcast double %v to i64\n")
@@ -143,7 +143,12 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     out.push("  %op = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid)\n")
     out.push("  %tw = load i64, ptr %op, align 8\n")
     out.push("  %kl = and i64 %tw, 255\n")
-    out.push("  %is_str = icmp eq i64 %kl, 6\n")
+    if f.uses_bigint {
+        let k_big = vein.abi.KIND_BIGINT.to_u64() << 1
+        out.push("  %str_kind = icmp eq i64 %kl, 6\n  %big_kind = icmp eq i64 %kl, $k_big\n  %is_str = or i1 %str_kind, %big_kind\n")
+    } else {
+        out.push("  %is_str = icmp eq i64 %kl, 6\n")
+    }
     out.push("  br i1 %is_str, label %chk_slen, label %ret_t\n")
     out.push("chk_slen:\n")
     out.push("  %blen = lshr i64 %tw, 32\n")
@@ -3050,7 +3055,7 @@ pub fn emit_mir_fn_m2(
                     kept_known_dbl = true
                 }
                 .BinOp { dst, op, lhs, rhs } => {
-                    let op_n = binop_ordinal(op)
+                    let op_n = vein.ir.binop_ordinal(op)
                     if inline_hot && binop_has_inline_num_fast(op) {
                         let ld_opt = known_dbl.lookup(lhs.raw)
                         let rd_opt = known_dbl.lookup(rhs.raw)
@@ -3113,7 +3118,8 @@ pub fn emit_mir_fn_m2(
                             emit_m2_store_reg(mut fb, rctx, dst, bv)
                             fb.push_line("  br label %bo_done_$iid")
                             fb.push_line("bo_done_$iid:")
-                            if binop_always_returns_num(op) {
+                            // A slow arithmetic result may carry a BigInt ObjId.
+                            if !prog.uses_bigint && binop_always_returns_num(op) {
                                 emit_m2_load_reg(mut fb, rctx, dst, "%bdv_$iid")
                                 fb.push_line("  %kd_$iid = bitcast i64 %bdv_$iid to double")
                                 known_dbl.insert(dst.raw, "%kd_$iid")
@@ -3154,14 +3160,20 @@ pub fn emit_mir_fn_m2(
                         fb.push_line("  %nv_$iid = select i1 %tb_$iid, i64 $false_s, i64 $true_s")
                         emit_m2_store_reg(mut fb, rctx, dst, "%nv_$iid")
                         is_bool_def = true
-                    } else if op == .Neg || op == .Pos || op == .BitNot {
-                        let op_n = unaryop_ordinal(op)
+                    } else if op == .Neg || op == .Pos || op == .BitNot || op == .ToNumeric || op == .Increment || op == .Decrement || op == .NumberCtor {
+                        let op_n = vein.ir.unaryop_ordinal(op)
                         emit_m2_load_reg(mut fb, rctx, src, "%sv_$iid")
                         fb.push_line("  %sf_$iid = icmp ult i64 %sv_$iid, -2251799813685248")
                         fb.push_line("  br i1 %sf_$iid, label %uo_fast_$iid, label %uo_slow_$iid")
                         fb.push_line("uo_fast_$iid:")
-                        if op == .Pos {
+                        if op == .Pos || op == .ToNumeric || op == .NumberCtor {
                             emit_m2_store_reg(mut fb, rctx, dst, "%sv_$iid")
+                        } else if op == .Increment || op == .Decrement {
+                            let add = if op == .Increment { "fadd" } else { "fsub" }
+                            fb.push_line("  %sd_$iid = bitcast i64 %sv_$iid to double")
+                            fb.push_line("  %nd_$iid = $add double %sd_$iid, 1.0")
+                            fb.push_line("  %nb_$iid = call i64 @vein_box_f64(double %nd_$iid)")
+                            emit_m2_store_reg(mut fb, rctx, dst, "%nb_$iid")
                         } else if op == .Neg {
                             fb.push_line("  %sd_$iid = bitcast i64 %sv_$iid to double")
                             fb.push_line("  %nd_$iid = fneg double %sd_$iid")
@@ -3193,7 +3205,7 @@ pub fn emit_mir_fn_m2(
                         emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                         emit_m2_store_reg(mut fb, rctx, dst, "%uv_$iid")
                     } else {
-                        let op_n = unaryop_ordinal(op)
+                        let op_n = vein.ir.unaryop_ordinal(op)
                         emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                         fb.push_line("  %sr_$iid = add i32 %frame_base, ${src.raw}")
                         fb.push_line("  %uc_$iid = call %Comp @${pfx}unaryop(ptr %ctx, i32 $op_n, i32 %sr_$iid)")
@@ -4770,7 +4782,21 @@ pub fn emit_mir_fn_m2(
                 }
                 .MathOp { dst, op, args } => {
                     let op_n = mathop_ordinal(op)
-                    if op == .ToBoolean && args.len() > 0 {
+                    if op is .WordPart { op: code, high } {
+                        emit_word_part(mut fb, rctx, iid, dst, code, high, args)
+                    } else if op == .WordFast {
+                        emit_m2_load_reg(mut fb, rctx, args[0], "%word_in_$iid")
+                        fb.push_line("  %word_d_$iid = bitcast i64 %word_in_$iid to double")
+                        fb.push_line("  %word_t_$iid = call double @llvm.trunc.f64(double %word_d_$iid)")
+                        fb.push_line("  %word_ok0_$iid = fcmp oge double %word_d_$iid, 0.0")
+                        fb.push_line("  %word_ok1_$iid = fcmp olt double %word_d_$iid, 4294967296.0")
+                        fb.push_line("  %word_ok2_$iid = fcmp oeq double %word_t_$iid, %word_d_$iid")
+                        fb.push_line("  %word_ok3_$iid = and i1 %word_ok0_$iid, %word_ok1_$iid")
+                        fb.push_line("  %word_ok_$iid = and i1 %word_ok2_$iid, %word_ok3_$iid")
+                        fb.push_line("  %word_b_$iid = select i1 %word_ok_$iid, i64 $true_s, i64 $false_s")
+                        emit_m2_store_reg(mut fb, rctx, dst, "%word_b_$iid")
+                        is_bool_def = true
+                    } else if op == .ToBoolean && args.len() > 0 {
                         emit_m2_load_reg(mut fb, rctx, args[0], "%mv0_$iid")
                         fb.push_line("  %mb_$iid = call i1 @vein_to_bool_inline(ptr %ctx, i64 %mv0_$iid)")
                         fb.push_line("  %mbv_$iid = select i1 %mb_$iid, i64 $true_s, i64 $false_s")
