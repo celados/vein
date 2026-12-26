@@ -261,6 +261,7 @@ priv enum ToPrimAction {
     PropGet { dst: RegId, target: vein.abi.Val, receiver: vein.abi.Val }
     PropSet { target: vein.abi.Val, val: vein.abi.Val }
     PropSetRecv { dst: RegId, target: vein.abi.Val, val: vein.abi.Val, receiver: vein.abi.Val }
+    LengthSet { ok_dst: Option<RegId>, array: vein.abi.ObjId, input: vein.abi.Val, prior: Option<u32> }
     ViewSet { ok_dst: Option<RegId>, view: vein.abi.Val, key: vein.abi.Val }
     PropToKey { dst: RegId }
     PropDelete { dst: RegId, target: vein.abi.Val }
@@ -2409,6 +2410,23 @@ priv fn finish_to_prim_action(
             vm.tasks.truncate(vm.tasks.len() - 1)
             exec_prop_set_recv_with_key(mut vm, prog, dst, target, prop_key_from_val(vm, prim), val, receiver)
         }
+        .LengthSet { ok_dst, array, input, prior } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            if prim.as_symbol() is .Some(_) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a number"))
+            }
+            let number = val_to_number(vm, prim)
+            let .Some(length) = prior else {
+                push_to_prim_task(mut vm, input, 1u8, .LengthSet { ok_dst, array, input, prior: .Some(to_uint32_js(number)) })
+                return .None
+            }
+            if number != length.to_f64() { return .Some(alloc_error_val(mut vm, .RangeError, "Invalid array length")) }
+            let result = set_own_data_prop(mut vm, array, "length", vein.abi.box_f64(length.to_f64()))
+            if ok_dst is .Some(dst) {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(result is .Ok(_)))
+            } else if result is .Err(msg) { return .Some(alloc_type_or_sealed_err(mut vm, msg)) }
+            .None
+        }
         .ViewSet { ok_dst, view, key } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
             let vid = view.as_obj() ?? vein.abi.ObjId.null()
@@ -4112,6 +4130,12 @@ priv fn exec_prop_get_with_key(
     }
 }
 
+priv fn start_length_set(mut vm: MirVm, array: vein.abi.ObjId, key: str, input: vein.abi.Val, ok_dst: Option<RegId>) -> bool {
+    if key != "length" || !is_object_val(vm, input) || !(get_heap_ref(vm, array) is .Some(.Arr(_))) || !vm_length_writable(vm, array) { return false }
+    push_to_prim_task(mut vm, input, 1u8, .LengthSet { ok_dst, array, input, prior: .None })
+    true
+}
+
 priv fn exec_prop_set_with_key(
     mut vm: MirVm,
     prog: MirProgram,
@@ -4139,6 +4163,7 @@ priv fn exec_prop_set_with_key(
             if !writable {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot assign to read only property"))
             }
+            if start_length_set(mut vm, oid, kstr, v, .None) { return .None }
             match set_own_data_prop(mut vm, oid, kstr, v) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
@@ -4192,10 +4217,11 @@ priv fn exec_prop_set_recv_with_key(
                 push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .Some(dst), view: recv, key })
                 return .None
             }
+            if start_length_set(mut vm, rid, kstr, v, .Some(dst)) { return .None }
             match set_own_data_prop(mut vm, rid, kstr, v) {
                 .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
                 .Err(msg) => {
-                    if msg == "Invalid array length" { return .Some(alloc_error_val(mut vm, .RangeError, msg.clone())) }
+                    if msg == "Invalid array length" || msg == "Cannot convert a Symbol value to a number" { return .Some(alloc_type_or_sealed_err(mut vm, msg)) }
                     if msg.contains("sealed") {
                         return .Some(alloc_sealed_error_val(mut vm, move msg))
                     }
@@ -4217,10 +4243,11 @@ priv fn exec_prop_set_recv_with_key(
                 push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .Some(dst), view: recv, key })
                 return .None
             }
+            if start_length_set(mut vm, rid, kstr, v, .Some(dst)) { return .None }
             match set_own_data_prop(mut vm, rid, kstr, v) {
                 .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
                 .Err(msg) => {
-                    if msg == "Invalid array length" { return .Some(alloc_error_val(mut vm, .RangeError, msg.clone())) }
+                    if msg == "Invalid array length" || msg == "Cannot convert a Symbol value to a number" { return .Some(alloc_type_or_sealed_err(mut vm, msg)) }
                     if msg.contains("sealed") {
                         return .Some(alloc_sealed_error_val(mut vm, move msg))
                     }

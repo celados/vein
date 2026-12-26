@@ -196,9 +196,51 @@ priv fn guard_enumerable(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, ke
     mb_switch_block(mut b, read)
 }
 
+/// ArraySetLength reads the original value twice before consulting the current
+/// length descriptor. A missing value remains a hole and performs no conversion.
+priv fn normalize_length(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, key: RegId, fields: RegId) {
+    let is_array = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .IsArray { dst: is_array, val: obj })
+    let check_key = mb_new_block(mut prog, b)
+    let check_value = mb_new_block(mut prog, b)
+    let convert = mb_new_block(mut prog, b)
+    let bad = mb_new_block(mut prog, b)
+    let store = mb_new_block(mut prog, b)
+    let done = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: is_array, then_block: check_key, else_block: done })
+    mb_switch_block(mut b, check_key)
+    let length = mb_const_str(mut prog, mut b, "length")
+    let match_key = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: match_key, op: .StrictEq, lhs: key, rhs: length })
+    mb_term(mut prog, mut b, .Branch { cond: match_key, then_block: check_value, else_block: done })
+    mb_switch_block(mut b, check_value)
+    let index = mb_const_f64(mut prog, mut b, 2.0)
+    let present = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .HasOwn { dst: present, obj: fields, key: index })
+    mb_term(mut prog, mut b, .Branch { cond: present, then_block: convert, else_block: done })
+    mb_switch_block(mut b, convert)
+    let value = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .ArrayGet { dst: value, arr: fields, idx: index })
+    let first = mb_alloc_reg(mut prog, mut b)
+    let second = mb_alloc_reg(mut prog, mut b)
+    let zero = mb_const_f64(mut prog, mut b, 0.0)
+    mb_emit(mut prog, b, .BinOp { dst: first, op: .UShr, lhs: value, rhs: zero })
+    mb_emit(mut prog, b, .UnaryOp { dst: second, op: .Pos, src: value })
+    let valid = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: valid, op: .StrictEq, lhs: first, rhs: second })
+    mb_term(mut prog, mut b, .Branch { cond: valid, then_block: store, else_block: bad })
+    mb_switch_block(mut b, bad)
+    mb_throw_err(mut prog, mut b, .RangeError, "Invalid array length")
+    mb_switch_block(mut b, store)
+    mb_emit(mut prog, b, .ArraySet { arr: fields, idx: index, val: first })
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, done)
+}
+
 /// Read live bindings through the existing MIR getter protocol. Runtime
 /// descriptor operations never call back into JS.
 priv fn descriptor_op(mut prog: MirProgram, mut b: MirBuilder, op: u32, obj: RegId, key: RegId, arg: RegId) -> RegId {
+    if op != vein.abi.OWN_DESCRIPTOR { normalize_length(mut prog, mut b, obj, key, arg) }
     let exported = property_op(mut prog, mut b, vein.abi.OWN_IS_EXPORT, obj, key, obj)
     let live = mb_new_block(mut prog, b)
     let ordinary = mb_new_block(mut prog, b)
@@ -231,4 +273,28 @@ priv fn object_proto(mut prog: MirProgram, mut b: MirBuilder) -> RegId {
 priv fn box_value(mut prog: MirProgram, mut b: MirBuilder, value: RegId) -> RegId {
     let slot = mb_const_sym(mut prog, mut b, vein.abi.BOX_VALUE)
     property_op(mut prog, mut b, vein.abi.OWN_BOX, value, slot, value)
+}
+
+/// Object called as super ignores its argument and keeps the derived receiver.
+/// Only the constructor call uses this entry. Static inheritance keeps the base.
+priv fn super_constructor_entry(mut pl: ProgramLowerer, mut st: FnLowerState, base: RegId) -> RegId {
+    let .Some(slot) = pl.prelude.global_slots.lookup_str("Object") else { return base }
+    let intrinsic = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .EsmGetBinding { dst: intrinsic, mod_id: pl.prelude.mod_id, slot })
+    let same = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: same, op: .StrictEq, lhs: base, rhs: intrinsic })
+    let entry = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .Copy { dst: entry, src: base })
+    let derived = mb_new_block(mut pl.prog, st.b)
+    let ready = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: same, then_block: derived, else_block: ready })
+    mb_switch_block(mut st.b, derived)
+    let b = mb_new(mut pl.prog, "Object:super", 0)
+    let receiver = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .LoadThis { dst: receiver })
+    mb_term(mut pl.prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: receiver } })
+    mb_emit(mut pl.prog, st.b, .MakeClosure { dst: entry, fn_id: b.fn_id, env: .None })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: ready })
+    mb_switch_block(mut st.b, ready)
+    entry
 }
