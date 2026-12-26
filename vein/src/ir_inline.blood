@@ -144,7 +144,16 @@ priv fn next_reg(mut func: MirFn) -> RegId {
     r
 }
 
-priv fn splice_body(mut func: MirFn, mut depth: Vec<u32>, body: MirFn, call: MirInst, level: u32, after: BlockId) -> BlockId {
+priv fn splice_body(
+    mut func: MirFn,
+    mut depth: Vec<u32>,
+    mut sites: Vec<TraceSite>,
+    body: MirFn,
+    call: MirInst,
+    call_loc: u32,
+    level: u32,
+    after: BlockId,
+) -> BlockId {
     let base = func.blocks.len().to_u32()
     let .Call { dst, this_arg, args, .. } = call else { return after }
     let map: Vec<u32> = Vec.with_capacity<u32>(body.reg_count.to_u64())
@@ -152,6 +161,8 @@ priv fn splice_body(mut func: MirFn, mut depth: Vec<u32>, body: MirFn, call: Mir
     func.reg_count += body.reg_count
     for blk in body.blocks {
         let insts: Vec<MirInst> = Vec.with_capacity<MirInst>(blk.insts.len() + 1)
+        let locs: Vec<u32> = Vec.with_capacity<u32>(blk.insts.len() + 1)
+        for loc in blk.locs { locs.push(inlined_site(mut sites, loc, call_loc)) }
         for inst in blk.insts {
             let moved: MirInst = match rename_inst(inst, map) {
                 .LoadParam { dst: d, index } => if index.to_u64() < args.len() { .Copy { dst: d, src: args[index.to_u64()] } } else { .ConstUndefined { dst: d } },
@@ -171,52 +182,58 @@ priv fn splice_body(mut func: MirFn, mut depth: Vec<u32>, body: MirFn, call: Mir
             },
             .Complete { comp } => {
                 insts.push(.Copy { dst, src: comp.val_reg })
+                locs.push(call_loc)
                 .Jump { target: after }
             }
             other => other,
         }
-        func.blocks.push(MirBlock { id: BlockId { raw: func.blocks.len().to_u32() }, insts, term })
+        func.blocks.push(MirBlock { id: BlockId { raw: func.blocks.len().to_u32() }, insts, locs, term })
         depth.push(level)
     }
     BlockId { raw: base + body.entry_block.raw }
 }
 
-priv fn add_block(mut func: MirFn, mut depth: Vec<u32>, level: u32, move insts: Vec<MirInst>, term: MirTerm) -> BlockId {
+priv fn add_block(mut func: MirFn, mut depth: Vec<u32>, level: u32, move insts: Vec<MirInst>, move locs: Vec<u32>, term: MirTerm) -> BlockId {
     let id = BlockId { raw: func.blocks.len().to_u32() }
-    func.blocks.push(MirBlock { id, insts, term })
+    func.blocks.push(MirBlock { id, insts, locs, term })
     depth.push(level)
     id
 }
 
-priv fn inline_site(mut func: MirFn, mut depth: Vec<u32>, body: MirFn, bi: u64, s: InlineSite) {
+priv fn inline_site(mut func: MirFn, mut depth: Vec<u32>, mut sites: Vec<TraceSite>, body: MirFn, bi: u64, s: InlineSite) {
     let level = depth[bi]
     let old = func.blocks[bi].clone()
     let call = old.insts[s.call].clone()
     let lookup = old.insts[s.lookup].clone()
     let tail: Vec<MirInst> = []
     for i in (s.call + 1)..old.insts.len() { tail.push(old.insts[i].clone()) }
-    let after = add_block(mut func, mut depth, level, move tail, old.term)
+    let call_loc = old.locs[s.call]
+    let after = add_block(mut func, mut depth, level, move tail, old.locs.slice(s.call + 1, old.locs.len()), old.term)
     let args: Vec<MirInst> = []
     for i in (s.lookup + 1)..s.call { args.push(old.insts[i].clone()) }
-    let entry = splice_body(mut func, mut depth, body, call, level + 1, after)
+    let arg_locs = old.locs.slice(s.lookup + 1, s.call)
+    let entry = splice_body(mut func, mut depth, mut sites, body, call, call_loc, level + 1, after)
     let head: Vec<MirInst> = []
     let kept = if s.class is .Some(_) { s.lookup - 1 } else { s.lookup }
     for i in 0u64..kept { head.push(old.insts[i].clone()) }
+    let head_locs = old.locs.slice(0, kept)
     let .Some(cg) = s.class else {
         for a in args { head.push(a.clone()) }
-        func.blocks[bi] = MirBlock { id: old.id, insts: head, term: .Jump { target: entry } }
+        for l in arg_locs { head_locs.push(l) }
+        func.blocks[bi] = MirBlock { id: old.id, insts: head, locs: head_locs, term: .Jump { target: entry } }
         return
     }
     let fits = next_reg(mut func)
     head.push(.IsClassDirect { dst: fits, val: cg.recv, root_class_id: cg.root, root_depth: cg.depth, is_leaf: cg.is_leaf })
-    let real_call = add_block(mut func, mut depth, level, [call], .Jump { target: after })
-    let eval = add_block(mut func, mut depth, level, move args, .Branch { cond: fits, then_block: entry, else_block: real_call })
-    let find = add_block(mut func, mut depth, level, [old.insts[s.lookup - 1].clone(), lookup.clone()], .Jump { target: eval })
+    let real_call = add_block(mut func, mut depth, level, [call], [call_loc], .Jump { target: after })
+    let eval = add_block(mut func, mut depth, level, move args, move arg_locs, .Branch { cond: fits, then_block: entry, else_block: real_call })
+    let find = add_block(mut func, mut depth, level, [old.insts[s.lookup - 1].clone(), lookup.clone()], [old.locs[s.lookup - 1], old.locs[s.lookup]], .Jump { target: eval })
     for d in inst_dst_regs(lookup) { head.push(.ConstUndefined { dst: d }) }
-    func.blocks[bi] = MirBlock { id: old.id, insts: head, term: .Branch { cond: fits, then_block: eval, else_block: find } }
+    while head_locs.len() < head.len() { head_locs.push(call_loc) }
+    func.blocks[bi] = MirBlock { id: old.id, insts: head, locs: head_locs, term: .Branch { cond: fits, then_block: eval, else_block: find } }
 }
 
-priv fn inline_into(prog: MirProgram, spec: ProgramSpec, can: Vec<bool>, source: MirFn) -> Option<MirFn> {
+priv fn inline_into(prog: MirProgram, spec: ProgramSpec, can: Vec<bool>, mut sites: Vec<TraceSite>, source: MirFn) -> Option<MirFn> {
     for blk in source.blocks {
         for inst in blk.insts { if inst is .PushTry { .. } { return .None } }
     }
@@ -238,7 +255,7 @@ priv fn inline_into(prog: MirProgram, spec: ProgramSpec, can: Vec<bool>, source:
                 continue
             }
             work = grown
-            inline_site(mut func, mut depth, body, bi, s)
+            inline_site(mut func, mut depth, mut sites, body, bi, s)
             changed = true
         }
         bi += 1
@@ -293,9 +310,11 @@ pub fn inline_short_calls(move prog: MirProgram) -> MirProgram {
     for fi in 0u64..prog.functions.len() { can.push(small[fi] && !is_recursive(edges, small, fi)) }
     let out = prog
     let swaps: Vec<(u64, MirFn)> = []
+    let sites = out.sites.clone()
     for fi in out.prelude_fn_end..out.functions.len() {
-        if inline_into(out, spec, can, out.functions[fi]) is .Some(f) { swaps.push((fi, f)) }
+        if inline_into(out, spec, can, mut sites, out.functions[fi]) is .Some(f) { swaps.push((fi, f)) }
     }
+    out.sites = sites
     for (fi, f) in swaps { out.functions[fi] = f.clone() }
     out
 }

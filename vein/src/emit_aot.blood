@@ -53,6 +53,10 @@ priv struct AotFeatures {
     pub uses_log: bool
     pub uses_tdz_check: bool
     pub uses_make_error: bool
+    /// `error.stack` and the `Error` members around it.
+    pub uses_trace_op: bool
+    /// Captures stacks: something can show one.
+    pub uses_trace: bool
     pub uses_slots: bool
     pub uses_esm: bool
     pub uses_const_str: bool
@@ -108,6 +112,8 @@ priv fn default_features(l2_mode: bool, gc_stress: bool) -> AotFeatures {
         uses_log: false,
         uses_tdz_check: false,
         uses_make_error: false,
+        uses_trace_op: false,
+        uses_trace: false,
         uses_slots: false,
         uses_esm: false,
         uses_const_str: false,
@@ -397,6 +403,10 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                     }
                     .SymbolNew { .. } => f.uses_symbol_new = true,
                     .MakeError { .. } => f.uses_make_error = true,
+                    .TraceOp { op, .. } => {
+                        f.uses_trace_op = true
+                        if op == .Read || op == .Attach || op == .AttachNew { f.uses_trace = true }
+                    }
                     .Log { .. } => f.uses_log = true,
                     .LogArgs { .. } => f.uses_log = true,
                     .GetArgv { .. } => {
@@ -465,6 +475,7 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
     {
         f.uses_realm = true
     }
+    if f.uses_realm && !f.uses_l2_obs { f.uses_trace = true }
 }
 
 @overflow(wrap)
@@ -527,6 +538,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     }
     out.push("declare i32 @blood_last_trap_code()\n")
     out.push("declare ptr @blood_last_trap_msg()\n\n")
+    if f.uses_trace { out.push(emit_trace_globals(emit_globals)) }
 
     for mode in gc_modes {
         out.push(match mode {
@@ -545,9 +557,9 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
         out.push("declare i32 @vein_rt_aot_realm_init_esm_mod(ptr, i32, i32)\n")
         out.push("declare i64 @vein_rt_aot_realm_reg_str(ptr, i32, i64, i64)\n")
         out.push("declare i64 @vein_rt_aot_get_str(ptr, i32)\n")
-        out.push("declare i64 @vein_rt_aot_ensure_exc_obj(ptr)\n")
+        out.push("declare i64 @vein_rt_aot_ensure_exc_obj(ptr, i64)\n")
         out.push("declare i32 @vein_rt_aot_throw_exit_code(ptr, i32)\n")
-        out.push("declare i64 @vein_rt_aot_format_uncaught_err(ptr, i32)\n")
+        out.push("declare i64 @vein_rt_aot_format_uncaught_err(ptr, i32, i64)\n")
         out.push("declare void @vein_rt_aot_throw_error(ptr, i32, i64, i64)\n")
         out.push("declare i32 @vein_rt_js_to_boolean(ptr, i64)\n")
     }
@@ -658,7 +670,10 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
         out.push("declare i32 @vein_rt_aot_check_tdz(ptr, i64)\n")
     }
     if f.uses_make_error {
-        out.push("declare i64 @vein_rt_aot_make_error(ptr, i32, i32)\n")
+        out.push("declare i64 @vein_rt_aot_make_error(ptr, i32, i32, i64)\n")
+    }
+    if f.uses_trace_op {
+        out.push("declare i64 @vein_rt_aot_trace_op(ptr, i32, i32, i32, i64, i64)\n")
     }
     if f.uses_symbol_new {
         out.push("declare i64 @vein_rt_aot_symbol_new(ptr)\n")
@@ -688,7 +703,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
         out.push("declare i64 @vein_rt_aot_promise_then(ptr, i32, i32, i32, i32, i32)\n")
         out.push("declare i32 @vein_rt_aot_enqueue_job(ptr, i32, i32, i32)\n")
         out.push("declare i32 @vein_rt_aot_microtask_pop(ptr, i32, i32, i32, i32)\n")
-        out.push("declare i64 @vein_rt_aot_check_unhandled_rejections(ptr)\n")
+        out.push("declare i64 @vein_rt_aot_check_unhandled_rejections(ptr, i64)\n")
     }
     if f.uses_json_parse {
         out.push("declare i64 @vein_rt_aot_json_parse(ptr, i32)\n")
@@ -778,7 +793,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     out.push("  %c2 = insertvalue %Comp %c1, i64 %v, 2\n")
     out.push("  ret %Comp %c2\n")
     out.push("}\n\n")
-    out.push("define internal void @vein_trap_abort() cold noreturn noinline {\n")
+    out.push("define internal void @vein_trap_abort() cold noreturn noinline \"frame-pointer\"=\"non-leaf\" {\n")
     out.push("entry:\n")
     out.push("  %w0 = call i64 @write(i32 2, ptr @vein_trap_prefix, i64 19)\n")
     out.push("  %msg = call ptr @blood_last_trap_msg()\n")
@@ -790,6 +805,11 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     out.push("  br label %do_exit\n")
     out.push("do_exit:\n")
     out.push("  %w2 = call i64 @write(i32 2, ptr @vein_trap_nl, i64 1)\n")
+    if f.uses_trace {
+        out.push("  %fp_p = call ptr @llvm.frameaddress.p0(i32 0)\n")
+        out.push("  %fp = ptrtoint ptr %fp_p to i64\n")
+        out.push("  call void @vein_trace_trap(i64 %fp)\n")
+    }
     out.push("  call void @_Exit(i32 101)\n")
     out.push("  unreachable\n")
     out.push("}\n\n")
@@ -819,7 +839,7 @@ priv fn emit_helper_prologue(mut fb: IrFnBuilder, k: u32) {
     fb.push_line("  br i1 %grew_ok, label %init_roots, label %on_roots_oom")
     fb.push_line("on_roots_oom:")
     fb.emit_rt_call(.None, "call void @vein_rt_throw_root_oom(ptr %ctx)", .None)
-    fb.emit_rt_call(.Some("%ovf_e"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx)", .None)
+    fb.emit_rt_call(.Some("%ovf_e"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx, i64 0)", .None)
     fb.push_line("  %ovf_ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
     fb.push_line("  store i32 0, ptr %ovf_ep, align 4")
     fb.push_line("  %ovf_c = call %Comp @vein_make_comp(i32 2, i32 0, i64 %ovf_e)")
@@ -1011,14 +1031,20 @@ priv fn emit_aot_helpers(
 
     if f.uses_realm {
         let b_te = IrFnBuilder.new("${pfx}take_exc", 0)
-        b_te.push_line("entry:")
-        b_te.emit_rt_call(.Some("%ev"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx)", .None)
+        if f.uses_trace {
+            emit_trace_span(mut b_te)
+            b_te.emit_rt_call(.Some("%ev"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx, i64 %span)", .None)
+        } else {
+            b_te.push_line("entry:")
+            b_te.emit_rt_call(.Some("%ev"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx, i64 0)", .None)
+        }
         b_te.push_line("  %ep = getelementptr inbounds %VmCtx, ptr %ctx, i32 0, i32 17")
         b_te.push_line("  store i32 0, ptr %ep, align 4")
         b_te.push_line("  ret i64 %ev")
         out.push(b_te.finish("$link i64 @${pfx}take_exc(ptr %ctx) noinline"))
         out.push("\n")
     }
+    if f.uses_trace { out.push(emit_trace_helpers(f, pfx, link)) }
 
     if f.uses_log || f.uses_l2_obs {
         let b_ws = IrFnBuilder.new("${pfx}write_str", 0)
@@ -2381,6 +2407,7 @@ priv fn emit_run_program_fn(
     let link = if external_linkage { "define" } else { "define internal" }
     let b = IrFnBuilder.new("${pfx}run_program", 3)
     b.push_line("entry:")
+    emit_trace_enter(mut b, f.uses_trace)
     emit_realm_boot(mut b, prog, f, pfx, l2_mode, ic_count)
 
     let entry_m = prog.entry_module.raw.to_u64()
@@ -2419,7 +2446,7 @@ priv fn emit_run_program_fn(
         b.push_line("  %is_unsettled = icmp eq i64 %ok_v, $tdz_s")
         b.push_line("  %ok_rc0 = select i1 %is_unsettled, i32 13, i32 0")
         if f.uses_promises {
-            b.emit_rt_call(.Some("%uh_s"), "call i64 @vein_rt_aot_check_unhandled_rejections(ptr %ctx)", .None)
+            b.emit_rt_call(.Some("%uh_s"), "call i64 @vein_rt_aot_check_unhandled_rejections(ptr %ctx, i64 ${trace_table_arg(f.uses_trace)})", .None)
             b.push_line("  %has_uh = icmp ne i64 %uh_s, $null_s")
             b.push_line("  br i1 %has_uh, label %on_unhandled_rej, label %no_unhandled_rej")
             b.push_line("on_unhandled_rej:")
@@ -2445,7 +2472,7 @@ priv fn emit_run_program_fn(
         b.push_line("  store i32 %fb, ptr %rtop_p, align 4")
         b.push_line("  ret i32 0")
     } else if f.uses_realm {
-        b.emit_rt_call(.Some("%ue_s"), "call i64 @vein_rt_aot_format_uncaught_err(ptr %ctx, i32 %r_res)", .None)
+        b.emit_rt_call(.Some("%ue_s"), "call i64 @vein_rt_aot_format_uncaught_err(ptr %ctx, i32 %r_res, i64 ${trace_table_arg(f.uses_trace)})", .None)
         b.push_line("  call void @${pfx}write_stderr_str(ptr %ctx, i64 %ue_s)")
         b.emit_rt_call(.Some("%exit_c"), "call i32 @vein_rt_aot_throw_exit_code(ptr %ctx, i32 %r_res)", .None)
         emit_realm_table_frees(mut b, f)
@@ -2553,8 +2580,9 @@ pub fn emit_aot_program_ll(
     out.push(emit_m2_program_tables(prog, spec, pfx, ic_total, false))
     out.push(emit_m2_class_guard_fn(spec, pfx, true))
     out.push(emit_aot_helpers(prog, f, pfx, false))
+    let dbg = DebugMeta.new(f.uses_trace)
     for fi in 0u64..prog.functions.len() {
-        let fn_ir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: false, inline_hot: true, fast_path_counters: opts.fast_path_counters }) {
+        let fn_ir = match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: false, inline_hot: true, fast_path_counters: opts.fast_path_counters }, mut dbg) {
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
@@ -2564,6 +2592,7 @@ pub fn emit_aot_program_ll(
     out.push(emit_run_program_fn(prog, f, pfx, l2_mode, false, ic_total))
     out.push("\n")
     out.push(emit_main_wrapper(pfx, gc_stress, f.uses_argv, opts.fast_path_counters))
+    out.push(dbg.finish())
     .Ok(out)
 }
 
@@ -2603,11 +2632,13 @@ pub fn emit_aot_batch_ll(
         out.push(emit_gc_mode_names(opts.modes))
     }
     let case_uses_argv: Vec<bool> = []
+    let dbg = DebugMeta.new(f.uses_trace)
     for ci in 0u64..progs.len() {
         let p = vein.ir.compact_registers(vein.ir.inline_short_calls(progs[ci].clone()))
         let pfx = "vein_c${ci}_"
         let cf = default_features(true, true)
         scan_program_features(p, mut cf)
+        cf.uses_trace = f.uses_trace
         case_uses_argv.push(cf.uses_argv)
         let spec = vein.ir.analyze_program_spec(p)
         let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
@@ -2623,7 +2654,7 @@ pub fn emit_aot_batch_ll(
                 external_linkage: false,
                 inline_hot: is_user_fn,
                 fast_path_counters: opts.fast_path_counters,
-            }) {
+            }, mut dbg) {
                 .Ok(s) => s,
                 .Err(e) => return .Err(e),
             }
@@ -2648,6 +2679,7 @@ pub fn emit_aot_batch_ll(
     }
     bm.push_line("  ret i32 0")
     out.push(bm.finish("define i32 @main()"))
+    out.push(dbg.finish())
     .Ok(out)
 }
 
@@ -2773,6 +2805,7 @@ priv fn emit_unit_helper_decls(f: AotFeatures, pfx: str) -> str {
         out.push("declare i64 @${pfx}take_exc(ptr)\n")
         out.push("declare void @${pfx}write_stderr_str(ptr, i64)\n")
     }
+    out.push(emit_trace_helper_decls(f, pfx))
     if f.uses_log || f.uses_l2_obs {
         out.push("declare void @${pfx}write_str(ptr, i64)\n")
     }
@@ -2974,8 +3007,9 @@ priv fn emit_fn_unit_lls(
         }
         u_ll.push(emit_m2_unit_decls(prog, spec, f, pfx, ic_total, fn_units[ui]))
         u_ll.push(emit_m2_class_guard_fn(spec, pfx, true))
+        let dbg = DebugMeta.new(f.uses_trace)
         for fi in fn_units[ui] {
-            match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: true, inline_hot: !is_prelude_u, fast_path_counters: false }) {
+            match emit_mir_fn_m2(prog, spec, ic_sites, ic_total, fi, pfx, f, M2EmitOpts { external_linkage: true, inline_hot: !is_prelude_u, fast_path_counters: false }, mut dbg) {
                 .Ok(fir) => {
                     u_ll.push(fir)
                     u_ll.push("\n")
@@ -2983,6 +3017,7 @@ priv fn emit_fn_unit_lls(
                 .Err(e) => return .Err("LLVM IR emission error in fn $fi: $e"),
             }
         }
+        u_ll.push(dbg.finish())
         out.push(move u_ll)
     }
     .Ok(out)
@@ -3007,7 +3042,7 @@ pub fn build_aot_cached(
 
     let clang_fp = query_clang_fingerprint()
     let target_fp = if std.os.target() is .MacOs { "macos-arm64" } else { "linux" }
-    let cache_ver = "vein-m4-aot-v27"
+    let cache_ver = "vein-m4-aot-v28"
     let abi_fp = blake3_hex_of_strs([vein.abi.c_types_header()])
     let compile_flags_fp = "opt=-O3|l2=${cfg.l2_mode}|stress=${cfg.gc_stress}|strip=${cfg.strip_pie}"
     let rt_hash = match blake3_hex_of_file(cfg.rt_staticlib_path) {

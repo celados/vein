@@ -1,0 +1,339 @@
+namespace vein.emit
+
+/// Fixed metadata ids of a module that carries trace locations; functions allocate from `DBG_FIRST_ID`.
+priv const DBG_UNIT_ID: u32 = 100
+priv const DBG_FIRST_ID: u32 = 110
+
+/// `DILocation` columns hold 16 bits, so a position travels as `(line + 1) * 2^10 + column / 2^16` and
+/// `column % 2^16`. The offset keeps the line non-zero, which LLVM would read as "no line".
+priv const POS_LINE_SHIFT: u32 = 10
+priv const POS_MAX_LINE: u32 = 0x3f_fffe
+priv const POS_MAX_COL: u32 = 0x3ff_ffff
+
+/// Source position packed for a `DILocation`.
+@derive(Copy, Eq, Show)
+pub struct PackedPos {
+    pub line: u32
+    pub col: u32
+}
+
+pub fn pack_pos(at: vein.fe.SrcPos) -> PackedPos {
+    let l = std.num.min(at.line, POS_MAX_LINE)
+    let c = std.num.min(at.col, POS_MAX_COL)
+    PackedPos { line: ((l + 1) << POS_LINE_SHIFT) | (c >> 16), col: c & 0xffff }
+}
+
+pub fn unpack_pos(p: PackedPos) -> vein.fe.SrcPos {
+    if p.line < (1 << POS_LINE_SHIFT) { return vein.fe.SrcPos { line: 0, col: 0 } }
+    vein.fe.SrcPos {
+        line: (p.line >> POS_LINE_SHIFT) - 1,
+        col: ((p.line & ((1 << POS_LINE_SHIFT) - 1)) << 16) | p.col,
+    }
+}
+
+/// Trace locations of the function being emitted. The metadata id of location `i` is `sp + 1 + i`.
+pub struct FnDebug {
+    priv on: bool
+    priv pfx: str
+    priv sp: u32
+    /// Keeps every call apart from its look-alikes, so each return address has one position.
+    priv distinct_calls: bool
+    priv cur: u32
+    /// Index into `MirProgram.sites` of each location; 0 stands for the function without a position.
+    priv locs: Vec<u32>
+    priv ids: std.Map<u32, u32>
+}
+
+priv fn no_fn_debug() -> FnDebug {
+    FnDebug { on: false, pfx: "", sp: 0, distinct_calls: false, cur: 0, locs: [], ids: std.Map.new<u32, u32>() }
+}
+
+/// Debug metadata of one LLVM module. It exists only to survive optimization and inlining: the trace
+/// table is built from it, and the linker drops it.
+pub struct DebugMeta {
+    pub on: bool
+    priv next: u32
+    priv text: str
+    priv inline_sps: std.Map<u32, u32>
+}
+
+pub fn DebugMeta.new(on: bool) -> DebugMeta {
+    DebugMeta { on, next: DBG_FIRST_ID, text: "", inline_sps: std.Map.new<u32, u32>() }
+}
+
+/// Linkage of a function the trace table refers to from another object.
+priv fn fn_linkage(external: bool, dbg: DebugMeta) -> str {
+    if external { "define" } else if dbg.on { "define hidden" } else { "define internal" }
+}
+
+priv fn begin_fn_debug(mut d: DebugMeta, mut fb: IrFnBuilder, pfx: str, distinct_calls: bool) {
+    if !d.on { return }
+    fb.dbg = FnDebug { on: true, pfx: pfx.clone(), sp: d.next, distinct_calls, cur: 0, locs: [], ids: std.Map.new<u32, u32>() }
+}
+
+/// Position of the calls pushed from here on.
+pub fn IrFnBuilder.set_site(mut b: IrFnBuilder, site: u32) {
+    b.dbg.cur = site
+}
+
+/// Whether `line` calls something that can run JS or raise an error, so its return address may end up in a trace.
+priv fn needs_location(line: str, pfx: str) -> bool {
+    let at = try { line.find("call ")? } catch { std.NotFound {} => return false }
+    let callee = try { line.find_from("(", at)? } catch { std.NotFound {} => return false }
+    let head = line[at..callee]
+    if !head.contains("@") { return head.starts_with("call %Comp %") }
+    head.contains("@$pfx") && !head.ends_with("check_sealed_cls") && !head.ends_with("poly_word")
+        && !head.ends_with("write_str") && !head.ends_with("ctrl_ensure_cap")
+}
+
+priv fn locate_call(mut b: IrFnBuilder, mut line: str) {
+    if !b.dbg.on || !needs_location(line, b.dbg.pfx) { return }
+    let site = b.dbg.cur
+    let idx = if b.dbg.ids.lookup(site) is .Some(known) { known } else {
+        let fresh = b.dbg.locs.len().to_u32()
+        b.dbg.locs.push(site)
+        b.dbg.ids.insert(site, fresh)
+        fresh
+    }
+    if b.dbg.distinct_calls { line.push(" nomerge") }
+    line.push(", !dbg !${b.dbg.sp + 1 + idx}")
+}
+
+priv fn trace_kind_char(kind: vein.ir.TraceKind) -> str {
+    match kind {
+        .Hidden => "H",
+        .Builtin => "B",
+        .User => "U",
+    }
+}
+
+/// Everything a frame shows about its function, as the name of its `DISubprogram`.
+priv fn subprogram_name(prog: vein.ir.MirProgram, fn_id: u32, hidden: bool) -> str {
+    let t = prog.traces[fn_id.to_u64()]
+    if hidden || t.kind == .Hidden { return "H$fn_id:0:" }
+    let file = if t.kind == .User { prog.files[t.file.to_u64()].clone() } else { "" }
+    "${trace_kind_char(t.kind)}$fn_id:${file.len()}:$file${t.name}"
+}
+
+pub fn DebugMeta.push_subprogram(mut d: DebugMeta, id: u32, name: str) {
+    let bytes: [u8] = name
+    d.text.push("!$id = distinct !DISubprogram(name: \"${escape_llvm_bytes(bytes)}\", scope: !${DBG_UNIT_ID + 1}, file: !${DBG_UNIT_ID + 1}, line: 1, type: !${DBG_UNIT_ID + 2}, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !$DBG_UNIT_ID)\n")
+}
+
+pub fn DebugMeta.push_location(mut d: DebugMeta, id: u32, at: vein.fe.SrcPos, scope: u32, inlined_at: u32) {
+    let p = pack_pos(at)
+    let kind = if inlined_at == 0 { "" } else { ", inlinedAt: !$inlined_at" }
+    d.text.push("!$id = !DILocation(line: ${p.line}, column: ${p.col}, scope: !$scope$kind)\n")
+}
+
+/// Writes the metadata of the function in `fb`. `hidden` gives it no frame of its own.
+pub fn DebugMeta.end(mut d: DebugMeta, prog: vein.ir.MirProgram, fb: IrFnBuilder, fn_id: u32, hidden: bool = false) {
+    if !fb.dbg.on { return }
+    let sp = fb.dbg.sp
+    let locs = fb.dbg.locs.clone()
+    d.next = sp + 1 + locs.len().to_u32()
+    d.push_subprogram(sp, subprogram_name(prog, fn_id, hidden))
+    let call_ids = std.Map.new<u32, u32>()
+    for i in 0u64..locs.len() {
+        let id = sp + 1 + i.to_u32()
+        let site = locs[i]
+        if site == 0 {
+            d.push_location(id, vein.fe.SrcPos { line: 0, col: 0 }, sp, 0)
+            continue
+        }
+        let s = prog.sites[site.to_u64()]
+        let inlined_at = d.inlined_call(prog, sp, fn_id, s.parent, mut call_ids)
+        let scope = if s.parent == 0 { sp } else { d.inline_subprogram(prog, s.fn_id) }
+        d.push_location(id, s.at, scope, inlined_at)
+    }
+}
+
+/// `DISubprogram` of a function whose body the MIR inliner copied into another one.
+pub fn DebugMeta.inline_subprogram(mut d: DebugMeta, prog: vein.ir.MirProgram, fn_id: u32) -> u32 {
+    if d.inline_sps.lookup(fn_id) is .Some(id) { return id }
+    let id = d.next
+    d.next = id + 1
+    d.inline_sps.insert(fn_id, id)
+    d.push_subprogram(id, subprogram_name(prog, fn_id, false))
+    id
+}
+
+/// `inlinedAt` location for a body copied to call `site`, and those of the calls around it. 0 for no call.
+pub fn DebugMeta.inlined_call(
+    mut d: DebugMeta,
+    prog: vein.ir.MirProgram,
+    sp: u32,
+    fn_id: u32,
+    site: u32,
+    mut known: std.Map<u32, u32>,
+) -> u32 {
+    let chain: Vec<u32> = []
+    let cur = site
+    while cur != 0 && !known.contains(cur) {
+        chain.push(cur)
+        cur = prog.sites[cur.to_u64()].parent
+    }
+    let outer = if cur == 0 { 0 } else { known.lookup(cur) ?? 0 }
+    while chain.len() > 0 {
+        let c = chain[chain.len() - 1]
+        chain.truncate(chain.len() - 1)
+        let s = prog.sites[c.to_u64()]
+        let scope = if s.parent == 0 && s.fn_id == fn_id { sp } else { d.inline_subprogram(prog, s.fn_id) }
+        let id = d.next
+        d.next = id + 1
+        let p = pack_pos(s.at)
+        let up = if outer == 0 { "" } else { ", inlinedAt: !$outer" }
+        d.text.push("!$id = distinct !DILocation(line: ${p.line}, column: ${p.col}, scope: !$scope$up)\n")
+        known.insert(c, id)
+        outer = id
+    }
+    outer
+}
+
+/// Metadata section closing a module: the compile unit and everything its functions refer to.
+pub fn DebugMeta.finish(d: DebugMeta) -> str {
+    if d.next == DBG_FIRST_ID { return "" }
+    let u = DBG_UNIT_ID
+    let out = "\n!llvm.dbg.cu = !{!$u}\n!llvm.module.flags = !{!${u + 3}, !${u + 4}}\n"
+    out.push("!$u = distinct !DICompileUnit(language: DW_LANG_C99, file: !${u + 1}, producer: \"vein\", isOptimized: true, emissionKind: LineTablesOnly, splitDebugInlining: false, debugInfoForProfiling: true, nameTableKind: None)\n")
+    out.push("!${u + 1} = !DIFile(filename: \"vein\", directory: \"\")\n")
+    out.push("!${u + 2} = !DISubroutineType(types: !{null})\n")
+    out.push("!${u + 3} = !{i32 2, !\"Debug Info Version\", i32 3}\n")
+    out.push("!${u + 4} = !{i32 7, !\"Dwarf Version\", i32 4}\n")
+    out.push(d.text)
+    out
+}
+
+/// Order of `MirTraceOp` in `vein_rt_aot_trace_op`.
+priv fn trace_op_ordinal(op: vein.ir.MirTraceOp) -> u32 {
+    match op {
+        .Read => 0,
+        .Attach => 1,
+        .AttachNew => 2,
+        .GetLimit => 3,
+        .SetLimit => 4,
+    }
+}
+
+/// Address of the trace table as an operand of a runtime call; null in programs without one.
+priv fn trace_table_arg(on: bool) -> str {
+    if on { "ptrtoint (ptr @vein_trace_table to i64)" } else { "0" }
+}
+
+priv const TRAP_TEXT_BYTES: u32 = 4096
+
+/// Module-level part of stack capture. The unit that owns the runtime helpers defines the state; the table
+/// comes from its own object, built from the compiled ones.
+priv fn emit_trace_globals(owner: bool) -> str {
+    if !owner { return "declare void @vein_trace_trap(i64)\n\n" }
+    let out = "@vein_trace_table = external hidden constant i64\n@vein_trace_base = internal global i64 0, align 8\n"
+    out.push("@vein_trace_text = internal global [$TRAP_TEXT_BYTES x i8] zeroinitializer\n")
+    out.push("declare i32 @vein_rt_aot_trace_trap(i64, i64, i64, i64, i32)\n\n")
+    let b = IrFnBuilder.new("vein_trace_trap", 0)
+    b.push_line("entry:")
+    b.push_line("  %base = load i64, ptr @vein_trace_base, align 8")
+    b.push_line("  %n = call i32 @vein_rt_aot_trace_trap(i64 %fp, i64 %base, i64 ${trace_table_arg(true)}, i64 ptrtoint (ptr @vein_trace_text to i64), i32 $TRAP_TEXT_BYTES)")
+    b.push_line("  %again = call i32 @blood_last_trap_code()")
+    b.push_line("  %ok = icmp eq i32 %again, 0")
+    b.push_line("  br i1 %ok, label %show, label %done")
+    b.push_line("show:")
+    b.push_line("  %len = zext i32 %n to i64")
+    b.push_line("  %w = call i64 @write(i32 2, ptr @vein_trace_text, i64 %len)")
+    b.push_line("  br label %done")
+    b.push_line("done:")
+    b.push_line("  ret void")
+    out.push(b.finish("define hidden void @vein_trace_trap(i64 %fp) noinline cold"))
+    out.push("\n")
+    out
+}
+
+/// Marks this function as the outermost one of a run: no trace looks past its frame. A nested run puts
+/// the outer mark back when it returns.
+priv fn emit_trace_enter(mut b: IrFnBuilder, on: bool) {
+    if !on { return }
+    b.push_line("  %tr_outer = load i64, ptr @vein_trace_base, align 8")
+    b.push_line("  %tr_fp = call ptr @llvm.frameaddress.p0(i32 0)")
+    b.push_line("  %tr_here = ptrtoint ptr %tr_fp to i64")
+    b.push_line("  store i64 %tr_here, ptr @vein_trace_base, align 8")
+}
+
+priv fn emit_trace_leave(mut b: IrFnBuilder, on: bool) {
+    if on { b.push_line("  store i64 %tr_outer, ptr @vein_trace_base, align 8") }
+}
+
+/// Return addresses a helper collects itself. The runtime walks the stack again when a trace needs more.
+priv const SPAN_FRAMES: u32 = 48
+
+/// Builds the `StackSpan` a capture reads: this frame, the outermost one, a count and that many return
+/// addresses, innermost first.
+priv fn emit_trace_span(mut b: IrFnBuilder) {
+    b.push_line("entry:")
+    b.push_line("  %span_p = alloca [${SPAN_FRAMES + 3} x i64], align 8")
+    b.push_line("  %fp_p = call ptr @llvm.frameaddress.p0(i32 0)")
+    b.push_line("  %fp = ptrtoint ptr %fp_p to i64")
+    b.push_line("  %base = load i64, ptr @vein_trace_base, align 8")
+    b.push_line("  %pcs = getelementptr inbounds i64, ptr %span_p, i64 3")
+    b.push_line("  br label %walk")
+    b.push_line("walk:")
+    b.push_line("  %cur = phi i64 [ %fp, %entry ], [ %up, %step ]")
+    b.push_line("  %n = phi i64 [ 0, %entry ], [ %n1, %step ]")
+    b.push_line("  %inside = icmp ult i64 %cur, %base")
+    b.push_line("  %room = icmp ult i64 %n, $SPAN_FRAMES")
+    b.push_line("  %go = and i1 %inside, %room")
+    b.push_line("  br i1 %go, label %step, label %walked")
+    b.push_line("step:")
+    b.push_line("  %cur_p = inttoptr i64 %cur to ptr")
+    b.push_line("  %pc_p = getelementptr inbounds i64, ptr %cur_p, i64 1")
+    b.push_line("  %pc = load i64, ptr %pc_p, align 8")
+    b.push_line("  %out_p = getelementptr inbounds i64, ptr %pcs, i64 %n")
+    b.push_line("  store i64 %pc, ptr %out_p, align 8")
+    b.push_line("  %n1 = add i64 %n, 1")
+    b.push_line("  %next = load i64, ptr %cur_p, align 8")
+    b.push_line("  %rises = icmp ugt i64 %next, %cur")
+    b.push_line("  %up = select i1 %rises, i64 %next, i64 -1")
+    b.push_line("  br label %walk")
+    b.push_line("walked:")
+    b.push_line("  %base_p = getelementptr inbounds i64, ptr %span_p, i64 1")
+    b.push_line("  %n_p = getelementptr inbounds i64, ptr %span_p, i64 2")
+    b.push_line("  store i64 %fp, ptr %span_p, align 8")
+    b.push_line("  store i64 %base, ptr %base_p, align 8")
+    b.push_line("  store i64 %n, ptr %n_p, align 8")
+    b.push_line("  %span = ptrtoint ptr %span_p to i64")
+}
+
+/// Out-of-line helpers that hand their own frame to the runtime, which walks the callers from there.
+priv fn emit_trace_helpers(f: AotFeatures, pfx: str, link: str) -> str {
+    let out: str = ""
+    let pend = IrFnBuilder.new("${pfx}trace_pending", 0)
+    emit_trace_span(mut pend)
+    pend.emit_rt_call(.Some("%ev"), "call i64 @vein_rt_aot_ensure_exc_obj(ptr %ctx, i64 %span)", .None)
+    pend.push_line("  ret void")
+    out.push(pend.finish("$link void @${pfx}trace_pending(ptr %ctx) noinline cold"))
+    out.push("\n")
+    if f.uses_make_error {
+        let mk = IrFnBuilder.new("${pfx}make_err", 0)
+        emit_trace_span(mut mk)
+        mk.emit_rt_call(.Some("%ev"), "call i64 @vein_rt_aot_make_error(ptr %ctx, i32 %kind, i32 %msg, i64 %span)", .None)
+        mk.push_line("  ret i64 %ev")
+        out.push(mk.finish("$link i64 @${pfx}make_err(ptr %ctx, i32 %kind, i32 %msg) noinline"))
+        out.push("\n")
+    }
+    if f.uses_trace_op {
+        let op = IrFnBuilder.new("${pfx}trace_op", 0)
+        emit_trace_span(mut op)
+        op.emit_rt_call(.Some("%r"), "call i64 @vein_rt_aot_trace_op(ptr %ctx, i32 %op, i32 %a0, i32 %a1, i64 %span, i64 ${trace_table_arg(true)})", .None)
+        op.push_line("  ret i64 %r")
+        out.push(op.finish("$link i64 @${pfx}trace_op(ptr %ctx, i32 %op, i32 %a0, i32 %a1) noinline"))
+        out.push("\n")
+    }
+    out
+}
+
+/// Declarations of the helpers above for units compiled on their own.
+priv fn emit_trace_helper_decls(f: AotFeatures, pfx: str) -> str {
+    if !f.uses_trace { return "" }
+    let out = "declare void @${pfx}trace_pending(ptr)\n"
+    if f.uses_make_error { out.push("declare i64 @${pfx}make_err(ptr, i32, i32)\n") }
+    if f.uses_trace_op { out.push("declare i64 @${pfx}trace_op(ptr, i32, i32, i32)\n") }
+    out
+}

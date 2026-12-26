@@ -113,6 +113,47 @@ pub fn build_runtime_staticlib_for_tier(
     .Err(last_err)
 }
 
+/// Compiles the inputs whose code can show a stack to objects and appends the trace table built from them.
+/// Returns the inputs to link; files it creates start with `out_bin` and are listed in `made`.
+priv fn with_trace_table(inputs: Vec<str>, out_bin: str, mut made: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    for i in 0u64..inputs.len() {
+        let inp = inputs[i]
+        if inp.ends_with(".ll") {
+            let text = std.sys.Fs.read_text(inp) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .Err("failed to read $inp") }
+            if text.contains("@vein_trace_table = external") {
+                let obj = "$out_bin.unit$i.o"
+                made.push(obj.clone())
+                if compile_ll_to_obj(inp, obj, "-O2") is .Err(e) { return .Err(e) }
+                out.push(obj)
+                continue
+            }
+        }
+        out.push(inp.clone())
+    }
+    let table = match trace_table_of_objects(out) {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    if !table.is_empty() {
+        let ll = "$out_bin.trace.ll"
+        let obj = "$out_bin.trace.o"
+        made.push(ll.clone())
+        made.push(obj.clone())
+        std.sys.write_text(ll, table) catch { std.sys.IoError { .. } => return .Err("failed to write $ll") }
+        if compile_ll_to_obj(ll, obj, "-O0") is .Err(e) { return .Err(e) }
+        out.push(obj)
+    }
+    .Ok(out)
+}
+
+priv fn remove_files(paths: Vec<str>) needs { std.sys.Fs } {
+    for p in paths {
+        // A leftover intermediate file does not make the program wrong.
+        let _removed = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
 /// Compiles one or more `.ll` / `.c` inputs against `libvein_rt.a` using `clang -O2` + dead stripping.
 pub fn link_native_pie(
     inputs: Vec<str>,
@@ -121,7 +162,24 @@ pub fn link_native_pie(
     out_bin: str,
     strip_symbols: bool,
 ) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
-    let args: Vec<str> = ["-O2", "-Wno-override-module"]
+    let made: Vec<str> = []
+    let res = match with_trace_table(inputs, out_bin, mut made) {
+        .Ok(objects) => link_objects(objects, libvein_rt_path, include_dir, out_bin, strip_symbols),
+        .Err(e) => .Err(e),
+    }
+    remove_files(made)
+    res
+}
+
+priv fn link_objects(
+    inputs: Vec<str>,
+    libvein_rt_path: str,
+    include_dir: str,
+    out_bin: str,
+    strip_symbols: bool,
+) -> Result<u64, str> needs { std.sys.Fs, std.sys.Process } {
+    // Debug sections have served their purpose once the trace table exists.
+    let args: Vec<str> = ["-O2", "-Wno-override-module", "-Wl,-S"]
     if include_dir.len() > 0 {
         args.push("-I")
         args.push(include_dir.clone())

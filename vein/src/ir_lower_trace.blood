@@ -1,0 +1,267 @@
+namespace vein.ir
+
+/// Lowers an expression with its source position attached to the instructions it needs.
+priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.ExprId) -> RegId {
+    let outer = set_expr_pos(mut pl, st, eid)
+    let r = lower_expr_kind(mut pl, mut st, eid)
+    pl.prog.cur_pos = outer
+    r
+}
+
+/// Moves the current position to `eid` and returns the previous one.
+priv fn set_expr_pos(mut pl: ProgramLowerer, st: FnLowerState, eid: vein.fe.ExprId) -> vein.fe.SrcPos {
+    let outer = pl.prog.cur_pos
+    let known = pl.linked.modules[st.mod_idx.to_u64()].module.expr_pos
+    let i = eid.idx.to_u64()
+    if i < known.len() { pl.prog.cur_pos = known[i] }
+    outer
+}
+
+/// Names the function `value` is about to create `owner.name`, as V8 does for functions held by an object or class.
+priv fn name_member_fn(mut pl: ProgramLowerer, st: FnLowerState, value: vein.fe.ExprId, owner: str, key: str) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let own_name = match pm.exprs[value.idx.to_u64()] {
+        .FnExpr { decl, named } => if named && pm.decls[decl.idx.to_u64()] is .Func { decl: fd } { fd.name.clone() } else { "" },
+        .ArrowFn { .. } => "",
+        _ => return,
+    }
+    pl.trace_name = member_trace_name(owner, if own_name.is_empty() { key.clone() } else { own_name }, .Method)
+}
+
+priv fn member_trace_name(owner: str, key: str, kind: vein.fe.ClassMemberKind) -> str {
+    if kind == .Getter { return "get $key" }
+    if kind == .Setter { return "set $key" }
+    if key.starts_with("#") || (owner.is_empty() && !key.is_empty()) { return key.clone() }
+    if key.is_empty() { "$owner.<computed>" } else { "$owner.$key" }
+}
+
+/// Starts lowering the function `fd` into `fn_id`: gives it a trace identity and moves the position to its
+/// declaration. Returns the position to restore afterwards.
+priv fn enter_traced_fn(mut pl: ProgramLowerer, fn_id: FnId, mod_idx: u32, fd: vein.fe.HirFnDecl) -> vein.fe.SrcPos {
+    let given = std.mem.replace(mut pl.trace_name, "")
+    let at = vein.fe.SrcPos { line: fd.line, col: fd.col }
+    enter_traced_body(mut pl, fn_id, mod_idx, if given.is_empty() { fd.name.clone() } else { given }, at)
+}
+
+/// Same as `enter_traced_fn` for code without a function declaration: module bodies and default constructors.
+priv fn enter_traced_body(mut pl: ProgramLowerer, fn_id: FnId, mod_idx: u32, name: str, at: vein.fe.SrcPos) -> vein.fe.SrcPos {
+    let outer = pl.prog.cur_pos
+    trace_user_fn(mut pl.prog, fn_id, name, mod_idx, at)
+    pl.prog.cur_pos = at
+    outer
+}
+
+/// Optional error features the program can observe; each costs prelude code only when used.
+@derive(Copy)
+priv struct ErrorUsage {
+    pub stack: bool
+    pub capture: bool
+    pub limit: bool
+    pub cause: bool
+    /// Some class extends an expression that may be an error constructor.
+    pub derived: bool
+}
+
+priv fn no_error_usage() -> ErrorUsage {
+    ErrorUsage { stack: false, capture: false, limit: false, cause: false, derived: false }
+}
+
+priv fn note_error_name(mut u: ErrorUsage, name: str) {
+    if name == "stack" { u.stack = true }
+    if name == "captureStackTrace" { u.capture = true }
+    if name == "stackTraceLimit" { u.limit = true }
+    if name == "cause" { u.cause = true }
+}
+
+priv fn scan_error_usage(linked: vein.fe.LinkedProgram) -> ErrorUsage {
+    let u = no_error_usage()
+    for lm in linked.modules {
+        let pm = lm.module
+        for e in pm.exprs {
+            match e {
+                .Member { prop, .. } => note_error_name(mut u, prop),
+                .StringLit { value } => note_error_name(mut u, value),
+                .ObjectLit { props } => { for p in props { if p.key is .Ident { name } { note_error_name(mut u, name) } } }
+                _ => {}
+            }
+        }
+        for p in pm.patterns {
+            if p is .Object { props } {
+                for op in props { if op.key is .Ident { name } { note_error_name(mut u, name) } }
+            }
+        }
+        for d in pm.decls {
+            if d is .Class { decl } && decl.super_name is .Some(_) { u.derived = true }
+        }
+    }
+    if u.capture { u.stack = true }
+    u
+}
+
+priv fn emit_trace_op(mut prog: MirProgram, mut b: MirBuilder, op: MirTraceOp, args: Vec<RegId>) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .TraceOp { dst, op, args: args.clone() })
+    dst
+}
+
+priv fn mb_return(mut prog: MirProgram, mut b: MirBuilder, val: RegId) {
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: val } })
+}
+
+priv fn emit_stack_getter_fn(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "vein:stack.get", 0)
+    let this = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadThis { dst: this })
+    let text = emit_trace_op(mut prog, mut b, .Read, [this])
+    mb_return(mut prog, mut b, text)
+    b.fn_id
+}
+
+priv fn emit_stack_setter_fn(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "vein:stack.set", 1)
+    let this = mb_alloc_reg(mut prog, mut b)
+    let val = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadThis { dst: this })
+    mb_emit(mut prog, b, .LoadParam { dst: val, index: 0 })
+    mb_def_hidden_prop(mut prog, mut b, this, "stack", val, true)
+    let ru = mb_const_undef(mut prog, mut b)
+    mb_return(mut prog, mut b, ru)
+    b.fn_id
+}
+
+priv fn define_stack_accessor(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, get: FnId, set: FnId) {
+    let key = mb_const_str(mut prog, mut b, "stack")
+    let getter = mb_alloc_reg(mut prog, mut b)
+    let setter = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst: getter, fn_id: get, env: .None })
+    mb_emit(mut prog, b, .MakeClosure { dst: setter, fn_id: set, env: .None })
+    mb_emit(mut prog, b, .DefineAccessor { obj, key, getter: .Some(getter), setter: .Some(setter), setup: .Hidden })
+}
+
+/// `Error.captureStackTrace(obj, until)`. Objects that do not inherit `Error.prototype.stack` get their own.
+priv fn emit_capture_fn(mut prog: MirProgram, get: FnId, set: FnId) -> FnId {
+    let b = mb_new(mut prog, "vein:Error.captureStackTrace", 2)
+    let obj = mb_alloc_reg(mut prog, mut b)
+    let until = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: obj, index: 0 })
+    mb_emit(mut prog, b, .LoadParam { dst: until, index: 1 })
+    let _ = emit_trace_op(mut prog, mut b, .Attach, [obj, until])
+    define_stack_accessor(mut prog, mut b, obj, get, set)
+    let ru = mb_const_undef(mut prog, mut b)
+    mb_return(mut prog, mut b, ru)
+    b.fn_id
+}
+
+priv fn emit_limit_fn(mut prog: MirProgram, set: bool) -> FnId {
+    let b = mb_new(mut prog, if set { "vein:stackTraceLimit.set" } else { "vein:stackTraceLimit.get" }, if set { 1 } else { 0 })
+    let args: Vec<RegId> = []
+    if set {
+        let val = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadParam { dst: val, index: 0 })
+        args.push(val)
+    }
+    let out = emit_trace_op(mut prog, mut b, if set { .SetLimit } else { .GetLimit }, args)
+    mb_return(mut prog, mut b, out)
+    b.fn_id
+}
+
+/// Adds the stack-trace members of the `Error` constructor.
+priv fn define_error_statics(mut prog: MirProgram, mut b: MirBuilder, ctor: RegId, u: ErrorUsage, stack: Option<(FnId, FnId)>) {
+    if u.capture && stack is .Some((get, set)) {
+        mb_def_method(mut prog, mut b, ctor, "captureStackTrace", emit_capture_fn(mut prog, get, set))
+    }
+    if u.limit {
+        let key = mb_const_str(mut prog, mut b, "stackTraceLimit")
+        let getter = mb_alloc_reg(mut prog, mut b)
+        let setter = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .MakeClosure { dst: getter, fn_id: emit_limit_fn(mut prog, false), env: .None })
+        mb_emit(mut prog, b, .MakeClosure { dst: setter, fn_id: emit_limit_fn(mut prog, true), env: .None })
+        mb_emit(mut prog, b, .DefineAccessor { obj: ctor, key, getter: .Some(getter), setter: .Some(setter), setup: .Hidden })
+    }
+}
+
+/// `target.cause = options.cause` when `options` has that property.
+priv fn emit_install_cause(mut prog: MirProgram, mut b: MirBuilder, target: RegId, options: RegId) {
+    let is_obj = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .IsObject { dst: is_obj, val: options })
+    let look = mb_new_block(mut prog, b)
+    let copy = mb_new_block(mut prog, b)
+    let done = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: is_obj, then_block: look, else_block: done })
+    mb_switch_block(mut b, look)
+    let key = mb_const_str(mut prog, mut b, "cause")
+    let has = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: has, op: .In, lhs: key, rhs: options })
+    mb_term(mut prog, mut b, .Branch { cond: has, then_block: copy, else_block: done })
+    mb_switch_block(mut b, copy)
+    let val = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetProp { dst: val, obj: options, key })
+    mb_def_hidden_prop(mut prog, mut b, target, "cause", val, true)
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, done)
+}
+
+priv fn error_proto_kind(kind: MirErrorKind) -> RealmProtoKind {
+    match kind {
+        .Error => .Error,
+        .TypeError => .TypeError,
+        .RangeError => .RangeError,
+        .SyntaxError => .SyntaxError,
+        .ReferenceError => .ReferenceError,
+    }
+}
+
+/// Error constructor `name`, whose closure lives in prelude binding `slot`. A plain construction or call makes
+/// an error record. `super(...)` from a derived class initializes the instance that class allocated.
+priv fn emit_error_ctor_fn(mut prog: MirProgram, name: str, kind: MirErrorKind, p_mod: ModId, slot: u32, u: ErrorUsage) -> FnId {
+    let b = mb_new(mut prog, name, if u.cause { 2 } else { 1 })
+    let msg = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: msg, index: 0 })
+    let options: Option<RegId> = if u.cause { .Some(mb_alloc_reg(mut prog, mut b)) } else { .None }
+    if options is .Some(r) { mb_emit(mut prog, b, .LoadParam { dst: r, index: 1 }) }
+    if u.derived {
+        let this = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadThis { dst: this })
+        let ctor = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .EsmGetBinding { dst: ctor, mod_id: p_mod, slot })
+        let is_mine = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .BinOp { dst: is_mine, op: .InstanceOf, lhs: this, rhs: ctor })
+        let chk = mb_new_block(mut prog, b)
+        let derived = mb_new_block(mut prog, b)
+        let plain = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: is_mine, then_block: chk, else_block: plain })
+        mb_switch_block(mut b, chk)
+        let proto = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .GetPrototypeOf { dst: proto, obj: this })
+        let base = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .GetRealmProto { dst: base, kind: error_proto_kind(kind) })
+        let same = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .BinOp { dst: same, op: .StrictEq, lhs: proto, rhs: base })
+        mb_term(mut prog, mut b, .Branch { cond: same, then_block: plain, else_block: derived })
+        mb_switch_block(mut b, derived)
+        let undef = mb_const_undef(mut prog, mut b)
+        let bare = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .BinOp { dst: bare, op: .StrictEq, lhs: msg, rhs: undef })
+        let with_msg = mb_new_block(mut prog, b)
+        let trace = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: bare, then_block: trace, else_block: with_msg })
+        mb_switch_block(mut b, with_msg)
+        let text = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .StrOp { dst: text, op: .ToStr, args: [msg] })
+        mb_def_hidden_prop(mut prog, mut b, this, "message", text, true)
+        mb_term(mut prog, mut b, .Jump { target: trace })
+        mb_switch_block(mut b, trace)
+        if options is .Some(r) { emit_install_cause(mut prog, mut b, this, r) }
+        let key = mb_const_str(mut prog, mut b, "constructor")
+        let new_target = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .GetProp { dst: new_target, obj: proto, key })
+        let _ = emit_trace_op(mut prog, mut b, .AttachNew, [this, new_target])
+        mb_return(mut prog, mut b, this)
+        mb_switch_block(mut b, plain)
+    }
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeError { dst, kind, msg })
+    if options is .Some(r) { emit_install_cause(mut prog, mut b, dst, r) }
+    mb_return(mut prog, mut b, dst)
+    b.fn_id
+}

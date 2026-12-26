@@ -1,0 +1,431 @@
+namespace vein.verify
+
+/// Prints a stack the same way under every engine: file names without directories, no frames of the host.
+priv const SHOW_STACK: str = r#"export {};
+const show = (e: any): void => {
+  const out: string[] = [];
+  for (const line of String(e.stack).split("\n")) {
+    if (line.includes("node:") || line.includes("at async ") || line.includes("runner.mjs")) continue;
+    const at = line.indexOf("file://");
+    out.push(at < 0 ? line : line.slice(0, at) + line.slice(line.lastIndexOf("/") + 1));
+  }
+  console.log(out.join("\n"));
+};
+const frames = (e: any): void => { const s = e.stack; show({ stack: s.slice(s.indexOf("\n    at ") + 1) }); };
+"#
+
+priv fn stack_case(name: str, src: str) -> DiffCase {
+    single_ts(name, "$SHOW_STACK$src")
+}
+
+priv fn wide_text(n: u64) -> str {
+    let out: str = ""
+    for _ in 0u64..n { out.push("x") }
+    out
+}
+
+priv fn stack_trace_cases() -> Vec<DiffCase> {
+    [
+        stack_case("nested_calls", r#"
+function inner(n: number): number {
+  if (n > 1) throw new TypeError("too big: " + n);
+  return n;
+}
+function middle(n: number) { return inner(n) + inner(n + 1); }
+const outer = (n: number) => middle(n);
+try { outer(1); } catch (e) { show(e); }
+let kept: any = null;
+const make = () => new Error("made here");
+kept = make();
+show(kept);
+show((function () { return new Error("iife"); })());
+show((() => new RangeError())());
+"#),
+        stack_case("classes", r#"
+class Animal {
+  #age = 3;
+  static kinds = 0;
+  name: string;
+  constructor(name: string) { this.name = name; if (!name) throw new Error("no name"); }
+  speak() { return new Error("speak"); }
+  get loud() { return new Error("loud"); }
+  set loud(v: any) { show(new Error("set " + v)); }
+  static of(n: string) { return new Animal(n); }
+  static get top() { return new Error("top"); }
+  nap = () => new Error("nap");
+  #secret() { return new Error("secret " + this.#age); }
+  reveal() {
+    return this
+      .#secret();
+  }
+}
+const cat = new Animal("cat");
+show(cat.speak()); show(cat.loud); cat.loud = 1; show(cat.nap()); show(Animal.top);
+try { Animal.of(""); } catch (e) { show(e); }
+class Boxed { box: any; constructor() { this.box = new Error("boxed"); } }
+class Derived extends Boxed { extra = 1; constructor() { super(); this.extra++; } }
+class Plain extends Boxed {}
+show(new Derived().box); show(new Plain().box);
+const bag = { method() { return new Error("m"); }, arrow: () => new Error("a"), get got() { return new Error("g"); }, deep: { fn: function () { return new Error("d"); } } };
+show(bag.method()); show(bag.arrow()); show(bag.got); show(bag.deep.fn());
+"#),
+        stack_case("callbacks", r#"
+function hit(x: number): number { throw new Error("hit " + x); }
+const first = (f: () => any): void => { try { f(); } catch (e) { show(e); } };
+first(() => [1, 2].map(hit));
+first(() => [1, 2].forEach((v) => { hit(v); }));
+first(() => [1, 2].reduce((a, b) => hit(b)));
+first(() => [[1]].map((row) => row.filter(function keep(v) { return hit(v) > 0; })));
+first(() => JSON.stringify({ toJSON() { return hit(5); } }));
+new Promise((_, no) => { no(new Error("in executor")); hit(9); }).catch(show);
+first(() => Array.from([1], hit));
+first(() => [2].some((v) => [v].every((w) => hit(w) > 0)));
+first(() => "a-b".replace(/-/, () => String(hit(7))));
+"#),
+        stack_case("async_functions", r#"
+const tick = () => Promise.resolve(1);
+async function early() { throw new Error("early"); }
+async function late() { await tick(); throw new Error("late"); }
+class Job { async run() { await null; return this.fail(); } fail() { throw new Error("job"); } static async boot() { return new Error("boot"); } }
+async function chain() { try { await late(); } catch (e) { show(e); throw new Error("chained"); } finally { await tick(); } }
+const arrow = async () => { const v = await tick(); throw new Error("arrow " + v); };
+await early().catch(show); await late().catch(show); await new Job().run().catch(show); show(await Job.boot());
+await chain().catch(show); await arrow().catch(show);
+await tick().then(() => { throw new Error("then"); }).catch(show);
+await tick().then(function named() { return new Error("named"); }).then(show);
+const nest = async (n: number): Promise<any> => { await tick(); if (n === 0) throw new Error("bottom"); return nest(n - 1); };
+await nest(2).catch(show);
+"#),
+        stack_case("rethrow_and_finally", r#"
+function source() { throw new Error("source"); }
+function pass() { try { source(); } catch (e) { throw e; } }
+function replace() { try { source(); } catch (e) { throw new Error("replaced", { cause: e }); } }
+function cleanup() { try { source(); } finally { new Error("ignored"); } }
+function broken() { try { source(); } finally { throw new RangeError("from finally"); } }
+function nested() { try { try { source(); } finally { pass(); } } catch (e) { return e; } }
+for (const f of [pass, replace, cleanup, broken]) { try { f(); } catch (e: any) { show(e); if (e.cause) show(e.cause); } }
+show(nested());
+const once: any = new Error("kept"); const before = once.stack;
+try { throw once; } catch (e: any) { console.log(e.stack === before, e === once); }
+"#),
+        stack_case("runtime_errors", r#"
+const nil: any = undefined, obj: any = {}, num: any = 5;
+function run(f: () => any) { try { f(); console.log("no error"); } catch (e) { frames(e); } }
+run(() => nil.prop); run(() => nil[0]); run(() => obj.a.b.c); run(() => [nil.a, 1]);
+run(() => { return 1 + nil.prop; });
+function assign() { nil.prop = 1; }
+function chained() { obj.first = 1; obj.first.second.third = 2; }
+run(assign); run(chained);
+run(() => obj.missing()); run(() => obj["missing"]()); run(() => new obj.Missing()); run(() => nil()); run(() => num(1));
+run(() => new num());
+run(() => { for (const x of num) return x; });
+run(() => obj instanceof num); run(() => "a" in num);
+run(() => { const n = early + 1; let early = n; });
+run(() => "x".repeat(-1)); run(() => JSON.parse("{"));
+class Base { constructor() { nil.inBase; } } class Child extends Base { constructor() { super(); } }
+run(() => new Child());
+const lines = {
+  spread() {
+    return obj
+      .first
+      .second;
+  },
+};
+run(() => lines.spread());
+"#),
+        stack_case("limits", r#"
+const E: any = Error;
+function deep(n: number): any { return n === 0 ? new Error("deep") : deep(n - 1); }
+console.log(E.stackTraceLimit); show(deep(12));
+E.stackTraceLimit = 3; show(deep(12));
+E.stackTraceLimit = 25; show(deep(30));
+E.stackTraceLimit = 1.9; show(deep(2));
+E.stackTraceLimit = 0; show(deep(2));
+E.stackTraceLimit = -4; show(deep(2));
+E.stackTraceLimit = "none"; console.log(deep(2).stack);
+E.stackTraceLimit = 10; show(deep(1));
+"#),
+        stack_case("capture", r#"
+const E: any = Error;
+function fail(this: any, msg: string) { const o: any = { name: "Custom", message: msg }; E.captureStackTrace(o, fail); return o; }
+function user() { return fail("skipped"); }
+show(user());
+const bare: any = {}; E.captureStackTrace(bare); show(bare); console.log(Object.keys(bare).length);
+class HttpError extends Error { status: number; constructor(status: number, msg: string) { super(msg); this.name = "HttpError"; this.status = status; E.captureStackTrace(this, HttpError); } }
+class NotFound extends HttpError { constructor() { super(404, "gone"); } }
+class Quiet extends TypeError {}
+const send = () => { throw new NotFound(); };
+try { send(); } catch (e: any) { show(e); console.log(e.status, e instanceof HttpError, e instanceof Error, Object.keys(e).join()); }
+show(new Quiet("quiet")); show(new Quiet());
+const again: any = new Error("first"); (function reset() { E.captureStackTrace(again); })(); show(again);
+function elsewhere() {} const none: any = {}; E.captureStackTrace(none, elsewhere); show(none);
+for (const bad of [null, 1]) { try { E.captureStackTrace(bad); } catch (e) { console.log(e instanceof TypeError); } }
+"#),
+        stack_case("stack_property", r#"
+const e: any = new Error("first");
+console.log("stack" in e, typeof e.stack, Object.keys(e).length, JSON.stringify(e));
+e.stack = "mine"; console.log(e.stack);
+const late: any = new Error("before"); late.message = "after"; late.name = "Renamed"; show(late); late.message = "too late"; show(late);
+const blank: any = new Error(); blank.name = ""; blank.message = "only text"; show(blank);
+console.log(Object.hasOwn(new Error(), "message"), Object.hasOwn(new Error(""), "message"), Object.hasOwn(e, "name"));
+const gone: any = new Error("gone"); delete gone.message; console.log("[" + gone.message + "]", String(gone));
+console.log(String(Object.assign(new TypeError("t"), { name: "Own" })), ({} as any).stack);
+const text = new Error("two\nlines"); show(text);
+"#),
+        stack_case("one_line", r#"function a(t:any){return t.x.y}function b(t:any){return a(t)}const c=(t:any)=>b(t),d={e:(t:any)=>c(t)};class F{g(t:any){return d.e(t)}};try{new F().g({})}catch(e){frames(e)}try{[1].map(t=>a(t)+a(null))}catch(e){frames(e)}var s="😀é",u=()=>{throw new Error(s)};try{u()}catch(e){show(e)}"#),
+        stack_case("wide_line", "const pad = \"${wide_text(70_000)}\"; const far = () => { throw new Error(\"far\"); }; try { far(); } catch (e) { show(e); } console.log(pad.length);"),
+        stack_case("positions", r#"
+const big = `one
+two ${1 +
+  1} three`; const after = new Error(big.length + "");
+show(after);
+/* comment
+   over lines */ const next = () => { throw new Error("next"); };	const tabbed = () => next();
+try { tabbed(); } catch (e) { show(e); }
+const pick = (
+  ok: boolean,
+  value = new Error("default"),
+) => ok ? value : new Error("other");
+show(pick(true)); show(pick(false));
+switch (after.message.length) { case 0: break; default: show(new Error("case")); }
+const re = /[/"]\//; show(new Error(String(re.source.length)));
+"#),
+        DiffCase {
+            name: "modules",
+            files: [
+                ("main.ts", "${SHOW_STACK}import run, { Service, boom as bang } from \"./service.ts\";\nimport * as all from \"./service.ts\";\nconst local = () => bang(\"via alias\");\nconst make = all.Service;\nfor (const f of [local, () => new make().start(), () => run(3), () => new Service().start()]) { try { f(); } catch (e) { show(e); } }\n"),
+                ("service.ts", "import { check } from \"./check.ts\";\nexport function boom(m: string) { throw new Error(m); }\nexport class Service {\n  start() { return check(null); }\n}\nexport default function each(n: number) { return [n].map((x) => check(x)); }\n"),
+                ("check.ts", "export const check = (v: any) => {\n  if (v === null || v > 2) throw new RangeError(\"bad \" + v);\n  return v;\n};\n"),
+            ],
+            entry_file: "main.ts",
+            compare_node: true,
+            expect_throw_kind: .None,
+            ignore_node_err_msg: false,
+        },
+    ]
+}
+
+test "stack_trace_five_way positions, names and built-in frames match Node" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_stack_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (lib, runner) = match five_way_lab(dir, .Regex) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        for c in stack_trace_cases() {
+            let name = c.name.clone()
+            if run_five_way(name, [c.clone()], dir, lib, runner, false) is .Err(e) { check_ok(false, e) }
+        }
+    }
+}
+
+priv const FAIL_CHECK_TS: str = r#"export class Store {
+  #limit = 2;
+  read(key: string): string {
+    if (key.length > this.#limit) throw new RangeError("no " + key);
+    return key;
+  }
+}
+export const load = (store: Store, key: string): string => {
+  try {
+    return store.read(key);
+  } catch (e) {
+    throw new Error("load failed", { cause: e });
+  }
+};
+"#
+
+priv const FAIL_MAIN_TS: str = r#"import { load, Store } from "./lib/store.ts";
+const mode: string = process.argv[2] ?? "";
+function start() { return load(new Store(), "abc"); }
+async function job() { await null; return start(); }
+let depth = 0;
+function down(n: number): number { depth = n; return down(n + 1) + 1; }
+if (mode === "sync") start();
+if (mode === "async") job();
+if (mode === "deep") down(0);
+if (mode === "text") throw "just text";
+if (mode === "caught") { try { start(); } catch (e: any) { console.log(e.message, e.cause.message); } }
+"#
+
+priv const STORE_FRAMES: str = "Error: load failed\n    at load (lib/store.ts:12:11)\n    at start (main.ts:3:27)\n"
+priv const CAUSE_FRAMES: str = "RangeError: no abc\n      at Store.read (lib/store.ts:4:41)\n      at load (lib/store.ts:10:18)\n      at start (main.ts:3:27)\n"
+
+priv fn lower_file(path: str) -> Result<vein.ir.MirProgram, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    match vein.fe.check_entry_file(path) {
+        .Ok(lp) => match vein.ir.lower_linked_program(move lp) {
+            .Ok(p) => .Ok(p),
+            .Err(e) => .Err("$e"),
+        },
+        .Err(d) => .Err(vein.fe.format_diag(d)),
+    }
+}
+
+test "stack_trace_uncaught output of a stripped program names frames, causes and no build path" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_uncaught_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(dir, "lib"))?
+        std.sys.write_text(std.path.join(dir, "lib/store.ts"), FAIL_CHECK_TS)?
+        let main_ts = std.path.join(dir, "main.ts")
+        std.sys.write_text(main_ts, FAIL_MAIN_TS)?
+        let (lib, _) = match five_way_lab(dir, .Io) { .Ok(p) => p, .Err(e) => { check_ok(false, e); return } }
+        let prog = match lower_file(main_ts) { .Ok(p) => p, .Err(e) => { check_ok(false, e); return } }
+        let bin = std.path.join(dir, "app")
+        let built = vein.emit.build_aot_cached(prog, vein.emit.AotBuildConfig {
+            cache_dir: std.path.join(dir, "cache"),
+            out_path: bin.clone(),
+            rt_staticlib_path: lib,
+            l2_mode: false,
+            gc_stress: false,
+            strip_pie: true,
+        })
+        if built is .Err(e) { check_ok(false, "build failed: $e") }
+        let image = std.text.from_utf8_lossy(std.sys.Fs.read(bin)?.view_of())
+        check_ok(image.contains("lib/store.ts"), "the program must carry its relative paths")
+        check_ok(!image.contains(std.path.join(dir, "lib")), "the program must not carry the build directory")
+
+        let expected: Vec<(str, i32, str, str)> = [
+            ("sync", 1, "Uncaught $STORE_FRAMES", CAUSE_FRAMES),
+            ("async", 1, "UnhandledPromiseRejection: $STORE_FRAMES", CAUSE_FRAMES),
+            ("deep", 1, "Uncaught RangeError: ", "    at down (main.ts:6:54)\n    at down (main.ts:6:54)\n"),
+            ("text", 1, "Uncaught just text\n", ""),
+            ("caught", 0, "", ""),
+        ]
+        for (mode, code, head, part) in expected {
+            let run = match vein.emit.run_native_binary(bin, [mode.clone()]) { .Ok(r) => r, .Err(e) => { check_ok(false, e); return } }
+            check_ok(run.exit_code == code && run.signaled == 0, "$mode: exit ${run.exit_code} signal ${run.signaled}: ${run.stderr}")
+            check_ok(run.stderr.starts_with(head) && run.stderr.contains(part), "$mode printed:\n${run.stderr}")
+            let vm = vein.ir.MirVm.new(prog)
+            vm.set_argv(["vein", "main.ts", mode.clone()])
+            let told = match vein.ir.run_mir_program_host(mut vm, prog) {
+                .Ok(_) => if vm.first_unhandled_rejection() is .Some(m) { "UnhandledPromiseRejection: $m\n" } else { "" },
+                .UncaughtThrow(v) => "Uncaught ${vm.format_uncaught(v)}\n",
+            }
+            check_ok(told == run.stderr, "$mode: the VM printed:\n${told}the program printed:\n${run.stderr}")
+        }
+    }
+}
+
+priv const TRAP_TS: str = r#"class Tank {
+  level = 1;
+  drain(n: any, times: number): number {
+    if (times > 0) return this.drain(n, times - 1) + 1;
+    return this.level / n;
+  }
+}
+const use = (n: any) => {
+  const left = new Tank().drain(n, 2);
+  return left + 1;
+};
+console.log(use("2"));
+"#
+
+/// Ends the program as a trapped runtime call does. Inlining puts the exit into the calling function.
+priv const POKE_IR: str = "\ndeclare i64 @vein_rt_probe_trap_div(i64, i64)\ndefine internal void @vein_test_poke() alwaysinline {\n  %q = call i64 @vein_rt_probe_trap_div(i64 42, i64 0)\n  %c = call i32 @blood_last_trap_code()\n  %t = icmp ne i32 %c, 0\n  br i1 %t, label %trap, label %fine\ntrap:\n  call void @vein_trap_abort()\n  unreachable\nfine:\n  ret void\n}\n"
+
+priv fn trace_program_ll(dir: str, name: str, src: str) -> Result<str, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let path = std.path.join(dir, name)
+    std.sys.write_text(path, src) catch { std.sys.IoError { .. } => return .Err("cannot write $path") }
+    match lower_file(path) {
+        .Ok(p) => match vein.emit.emit_aot_program_ll(p, vein.emit.AotEmitOptions { l2_mode: false, gc_stress: false, fast_path_counters: false }) {
+            .Ok(ll) => .Ok(ll),
+            .Err(e) => .Err("$e"),
+        },
+        .Err(e) => .Err(e),
+    }
+}
+
+test "stack_trace_trap names the trapped function and the positions of its callers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_trap_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (lib, _) = match five_way_lab(dir, .Regex) { .Ok(p) => p, .Err(e) => { check_ok(false, e); return } }
+        let ll = match trace_program_ll(dir, "tank.ts", TRAP_TS) { .Ok(t) => t, .Err(e) => { check_ok(false, e); return } }
+        let lines = ll.split("\n")
+        let at: u64 = 0
+        for i in 0u64..lines.len() {
+            if lines[i].starts_with("  %bc_") && lines[i].contains("_binop(ptr %ctx, i32 3,") { at = i }
+        }
+        check_ok(at > 0, "the division must have a generic path")
+        let out = std.text.join(lines.slice(0, at), "\n")
+        out.push("\n  call void @vein_test_poke()\n")
+        out.push(std.text.join(lines.slice(at, lines.len()), "\n"))
+        out.push(POKE_IR)
+        let ll_path = std.path.join(dir, "tank.ll")
+        std.sys.write_text(ll_path, out)?
+        let bin = std.path.join(dir, "tank")
+        if vein.emit.link_native_pie([ll_path], lib, dir, bin, true) is .Err(e) { check_ok(false, e) }
+        let run = match vein.emit.run_native_binary(bin, []) { .Ok(r) => r, .Err(e) => { check_ok(false, e); return } }
+        check_ok(run.exit_code == vein.abi.EXIT_CODE_TRAP && run.stdout.is_empty(), "exit ${run.exit_code}: ${run.stderr}")
+        check_ok(run.stderr.starts_with("vein runtime trap:"), run.stderr)
+        check_ok(run.stderr.ends_with("\n    at Tank.drain (tank.ts)\n    at Tank.drain (tank.ts:4:32)\n    at Tank.drain (tank.ts:4:32)\n    at use (tank.ts:9:27)\n    at tank.ts:12:13\n"), run.stderr)
+    }
+}
+
+/// Reads positions out of one module compiled for each supported system.
+test "stack_trace_objects yield the same frames from Mach-O and ELF" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_trace_obj_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let ll = match trace_program_ll(dir, "tank.ts", TRAP_TS) { .Ok(t) => t, .Err(e) => { check_ok(false, e); return } }
+        let ll_path = std.path.join(dir, "tank.ll")
+        std.sys.write_text(ll_path, ll)?
+        for target in ["arm64-apple-macosx15.0.0", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            for level in ["-O0", "-O2"] {
+                let obj = std.path.join(dir, "tank$level.o")
+                let args: Vec<str> = ["-target", target.clone(), level.clone(), "-c", "-Wno-override-module", ll_path.clone(), "-o", obj.clone()]
+                let cc = std.sys.command("clang")
+                cc.args = args
+                let _ = std.sys.Process.run(cc)?
+                let fns = match vein.emit.read_object_positions(std.sys.Fs.read(obj)?) {
+                    .Ok(f) => f,
+                    .Err(e) => { check_ok(false, "$target $level: $e"); return }
+                }
+                let seen = std.Set.new<str>()
+                for f in fns {
+                    check_ok(f.symbol.starts_with("vein_") && f.size > 0, "$target $level: ${f.symbol}")
+                    let last: Option<u64> = .None
+                    for r in f.rows {
+                        check_ok(r.offset < f.size && r.frames.len() > 0, "$target $level: row outside ${f.symbol}")
+                        if last is .Some(o) { check_ok(o < r.offset, "$target $level: rows of ${f.symbol} must ascend") }
+                        last = .Some(r.offset)
+                        for fr in r.frames { let _ = seen.insert("${fr.name}@${fr.at.line}:${fr.at.col}") }
+                    }
+                }
+                for want in ["7:tank.tsTank.drain@5:23", "7:tank.tsuse@9:27", "7:tank.tsuse@10:15", "7:tank.ts@12:13"] {
+                    let found = false
+                    for s in seen.items_view() { if s.starts_with("U") && s.ends_with(":$want") { found = true } }
+                    check_ok(found, "$target $level: no frame $want in ${std.text.join(seen.items_view().to_vec(), " ")}")
+                }
+            }
+        }
+        for broken in ["", "not an object"] {
+            check_ok(vein.emit.read_object_positions(std.bytes.of_str(broken)) is .Err(_), "`$broken` must be refused")
+        }
+        let whole = std.sys.Fs.read(std.path.join(dir, "tank-O2.o"))?
+        let cut: u64 = 4
+        while cut < whole.len() {
+            let _ = vein.emit.read_object_positions(whole.slice(0, cut))
+            cut += cut / 5 + 1
+        }
+    }
+}
+
+test "stack_trace_positions survive packing up to the documented limits" {
+    for line in [0u32, 1, 2, 1023, 1024, 65_535, 4_000_000] {
+        for col in [0u32, 1, 255, 65_535, 65_536, 66_000_000] {
+            let at = vein.fe.SrcPos { line, col }
+            let p = vein.emit.pack_pos(at)
+            assert p.line > 0 && p.col < 65_536
+            assert vein.emit.unpack_pos(p) == at
+        }
+    }
+    let far = vein.emit.unpack_pos(vein.emit.pack_pos(vein.fe.SrcPos { line: std.u32.MAX, col: std.u32.MAX }))
+    assert far.line >= 4_000_000 && far.col >= 66_000_000
+}

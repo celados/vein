@@ -42,7 +42,9 @@ priv const REALM_ARR_EXT_OBJS: u32 = 25
 priv const REALM_ARR_EXT_KEYS: u32 = 26
 priv const REALM_ARR_EXT_VALS: u32 = 27
 priv const REALM_REJECTED_PROMISES: u32 = 28
-priv const REALM_SLOT_COUNT: u32 = 29
+/// `Error.stackTraceLimit`.
+priv const REALM_TRACE_LIMIT: u32 = 29
+priv const REALM_SLOT_COUNT: u32 = 30
 
 /// Sign-bit sticky marker on `ctx.proto_epoch` indicating built-in prototype or custom array prototype mutation.
 pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
@@ -429,7 +431,7 @@ priv fn aot_alloc_error_str_ex(
         return .None
     }
     root_set(ctx, r_msg, vein.abi.Val.from_obj(mid))
-    let .Some(eid) = alloc_record(mut ctx, SHAPE_ERROR, vein.abi.OBJ_FLAG_INIT_DONE, 3, .None) else {
+    let .Some(eid) = alloc_record(mut ctx, SHAPE_ERROR, vein.abi.OBJ_FLAG_INIT_DONE, 4, .None) else {
         return .None
     }
     let _ = record_set_slot(mut ctx, eid, 0, vein.abi.box_f64(kind.to_f64()))
@@ -718,6 +720,7 @@ pub fn core_aot_realm_init(
 
         let .Some(rej_p) = js_alloc_array_cap(mut ctx, 4) else { return 0 }
         aot_realm_set(mut ctx, REALM_REJECTED_PROMISES, vein.abi.Val.from_obj(rej_p))
+        aot_realm_set(mut ctx, REALM_TRACE_LIMIT, vein.abi.box_f64(DEFAULT_TRACE_LIMIT))
 
         aot_realm_set(mut ctx, REALM_L2_MODE, vein.abi.Val.bool_val(l2_mode != 0))
         ctx.next_symbol_id = 16
@@ -1279,7 +1282,7 @@ priv fn aot_lookup_own_prop(
     if kind == vein.abi.KIND_RECORD {
         let sh = hdr.shape_id()
         if sh == SHAPE_ERROR {
-            if string_equals_bytes(ctx, key_id, b"name") {
+            if !aot_realm_proto(ctx, 5).is_some() && string_equals_bytes(ctx, key_id, b"name") {
                 let ek = (record_get_slot(ctx, cur, 0).as_f64() ?? 0.0).to_u32()
                 let kname = aot_err_kind_name(ek)
                 let kb: [u8] = kname
@@ -1290,11 +1293,10 @@ priv fn aot_lookup_own_prop(
                     }
                 }
             }
-            if string_equals_bytes(ctx, key_id, b"message") {
-                let mv = record_get_slot(ctx, cur, 1)
+            if aot_error_message_in_slot(ctx, cur, key_id) {
                 return vein.abi.PropDesc {
-                    kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
-                    payload_val: mv.bits,
+                    kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE | PROP_FLAG_NON_ENUMERABLE,
+                    payload_val: record_get_slot(ctx, cur, 1).bits,
                 }
             }
         }
@@ -1330,6 +1332,14 @@ priv fn aot_lookup_own_prop(
         }
     }
     vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+}
+
+/// Whether `key_id` names the `message` the error record `id` keeps in its slot. An error made without a
+/// message has none there, and a redefined one lives with the other own properties.
+priv fn aot_error_message_in_slot(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, key_id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    record_get_slot(ctx, id, 1).bits != vein.abi.VAL_UNDEFINED_BITS
+        && string_equals_bytes(ctx, key_id, b"message")
+        && (aot_lookup_record_own_dyn(ctx, id, key_id, false).kind_and_flags & 0xff) == vein.abi.PROP_ABSENT
 }
 
 priv fn aot_lookup_record_own_dyn(
@@ -1550,6 +1560,10 @@ priv fn aot_set_own_data_rooted(
             return .Ok(())
         }
     }
+    if sh == SHAPE_ERROR && aot_error_message_in_slot(ctx, tid, kid) {
+        let _ = record_set_slot(mut ctx, tid, 1, root_get(ctx, val_root))
+        return .Ok(())
+    }
     let own = aot_lookup_record_own_dyn(ctx, tid, kid, false)
     let own_kind = own.kind_and_flags & 0xff
     let declared = own_kind != vein.abi.PROP_ABSENT && (own.kind_and_flags & PROP_FLAG_SEALED) != 0
@@ -1587,23 +1601,21 @@ priv fn aot_set_own_data_rooted(
     .Ok(())
 }
 
-/// Allocates a standard JS error record (`SHAPE_ERROR`) (`MayGC`).
+/// Allocates a standard JS error record (`SHAPE_ERROR`) traced through `span`, a `StackSpan` or 0 (`MayGC`).
 @export("vein_rt_aot_make_error")
-pub fn rt_aot_make_error(mut ctx: vein.abi.VmCtx, kind: u32, msg_root_raw: u32) -> u64 {
+pub fn rt_aot_make_error(mut ctx: vein.abi.VmCtx, kind: u32, msg_root_raw: u32, span: u64) -> u64 {
     provide { std.Unsafe, SysMem } {
-        core_aot_make_error(mut ctx, kind, msg_root_raw)
+        core_aot_make_error(mut ctx, kind, msg_root_raw, span)
     }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_make_error")`.
-pub fn core_aot_make_error(mut ctx: vein.abi.VmCtx, kind: u32, msg_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+pub fn core_aot_make_error(mut ctx: vein.abi.VmCtx, kind: u32, msg_root_raw: u32, span: u64) -> u64 needs { std.Unsafe, SysMem } {
         let mv = root_get(ctx, vein.abi.RootIdx { raw: msg_root_raw })
         let mstr = if mv.bits == vein.abi.VAL_UNDEFINED_BITS { "" } else { aot_val_to_str(ctx, mv) }
-        if aot_alloc_error_str(mut ctx, kind, mstr) is .Some(eid) {
-            vein.abi.Val.from_obj(eid).bits
-        } else {
-            vein.abi.VAL_UNDEFINED_BITS
-        }
+        let .Some(eid) = aot_alloc_error_str(mut ctx, kind, mstr) else { return vein.abi.VAL_UNDEFINED_BITS }
+        if mv.bits == vein.abi.VAL_UNDEFINED_BITS { let _ = record_set_slot(mut ctx, eid, 1, mv) }
+        trace_error(mut ctx, vein.abi.Val.from_obj(eid), StackSpan { addr: span }).bits
     }
 
 /// Raises a JS error of category `kind` with a static UTF-8 message (`MayGC`).
@@ -1694,19 +1706,26 @@ pub fn core_aot_throw_exit_code(ctx: vein.abi.VmCtx, err_root_raw: u32) -> i32 n
         1
     }
 
-/// Materializes an active non-user runtime error code on `ctx` into a catchable `SHAPE_ERROR` (`MayGC`).
+/// Materializes an active non-user runtime error code on `ctx` into a catchable `SHAPE_ERROR`, and gives an
+/// error record without a trace the one of `span`, a `StackSpan` or 0 (`MayGC`).
 @export("vein_rt_aot_ensure_exc_obj")
-pub fn rt_aot_ensure_exc_obj(mut ctx: vein.abi.VmCtx) -> u64 {
+pub fn rt_aot_ensure_exc_obj(mut ctx: vein.abi.VmCtx, span: u64) -> u64 {
     provide { std.Unsafe, SysMem } {
-        core_aot_ensure_exc_obj(mut ctx)
+        core_aot_ensure_exc_obj(mut ctx, span)
     }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_ensure_exc_obj")`.
-pub fn core_aot_ensure_exc_obj(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe, SysMem } {
-        if ctx.exc_has == 0 {
-            return vein.abi.VAL_UNDEFINED_BITS
-        }
+pub fn core_aot_ensure_exc_obj(mut ctx: vein.abi.VmCtx, span: u64) -> u64 needs { std.Unsafe, SysMem } {
+    if ctx.exc_has == 0 {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let v = trace_error(mut ctx, vein.abi.Val { bits: aot_pending_exc(mut ctx) }, StackSpan { addr: span })
+    ctx.exc_val = v.bits
+    v.bits
+}
+
+priv fn aot_pending_exc(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe, SysMem } {
         if ctx.last_err_kind == vein.abi.ERR_USER_THROW {
             return ctx.exc_val
         }
@@ -2568,6 +2587,9 @@ pub fn core_aot_define_accessor(
                     let _ = record_set_slot(mut ctx, live_oid, si, vein.abi.Val.tdz_uninit())
                 }
             }
+            if hdr.shape_id() == SHAPE_ERROR && aot_error_message_in_slot(ctx, live_oid, live_kid) {
+                let _ = record_set_slot(mut ctx, live_oid, 1, vein.abi.Val.undefined())
+            }
             let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
             let own_kind = own_chk.kind_and_flags & 0xff
             if own_kind == vein.abi.PROP_ACCESSOR {
@@ -2679,6 +2701,10 @@ pub fn core_aot_delete_prop(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root
                     aot_class_order_remove_key(mut ctx, live_oid, live_kid)
                     return 1
                 }
+            }
+            if hdr.shape_id() == SHAPE_ERROR && aot_error_message_in_slot(ctx, live_oid, live_kid) {
+                let _ = record_set_slot(mut ctx, live_oid, 1, vein.abi.Val.undefined())
+                return 1
             }
             let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
             if (own_chk.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT {
@@ -2894,6 +2920,7 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
                         } else {
                             let od = aot_lookup_record_own_dyn(ctx, oid, okid, false)
                             (od.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT
+                                && (od.kind_and_flags & PROP_FLAG_NON_ENUMERABLE) == 0
                         }
                         if is_live {
                             let kb = string_copy_utf8(ctx, okid)
@@ -6292,18 +6319,18 @@ pub fn core_aot_format_l2_obs(mut ctx: vein.abi.VmCtx, status_ok: i32, val_root_
         }
     }
 
-/// Formats an uncaught JS throw value as a diagnostic line for stderr (`MayGC`).
+/// Formats an uncaught JS throw value, its stack and its causes for stderr (`MayGC`).
 @export("vein_rt_aot_format_uncaught_err")
-pub fn rt_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32) -> u64 {
+pub fn rt_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32, table: u64) -> u64 {
     provide { std.Unsafe, SysMem } {
-        core_aot_format_uncaught_err(mut ctx, err_root_raw)
+        core_aot_format_uncaught_err(mut ctx, err_root_raw, table)
     }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_format_uncaught_err")`.
-pub fn core_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+pub fn core_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32, table: u64) -> u64 needs { std.Unsafe, SysMem } {
     let ev = root_get(ctx, vein.abi.RootIdx { raw: err_root_raw })
-    let s = "Uncaught ${aot_val_to_str(ctx, ev)}\n"
+    let s = "Uncaught ${format_uncaught(mut ctx, ev, table)}\n"
     let sb: [u8] = s
     if alloc_usv_string(mut ctx, sb) is .Some(sid) {
         vein.abi.Val.from_obj(sid).bits
@@ -6314,14 +6341,14 @@ pub fn core_aot_format_uncaught_err(mut ctx: vein.abi.VmCtx, err_root_raw: u32) 
 
 /// Checks for any unhandled rejected Promises and returns a diagnostic `KIND_STRING` or `null` (`MayGC`).
 @export("vein_rt_aot_check_unhandled_rejections")
-pub fn rt_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx) -> u64 {
+pub fn rt_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx, table: u64) -> u64 {
     provide { std.Unsafe, SysMem } {
-        core_aot_check_unhandled_rejections(mut ctx)
+        core_aot_check_unhandled_rejections(mut ctx, table)
     }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_check_unhandled_rejections")`.
-pub fn core_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe, SysMem } {
+pub fn core_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx, table: u64) -> u64 needs { std.Unsafe, SysMem } {
     let .Some(arr_id) = aot_realm_get(ctx, REALM_REJECTED_PROMISES).as_obj() else {
         return vein.abi.VAL_NULL_BITS
     }
@@ -6334,7 +6361,7 @@ pub fn core_aot_check_unhandled_rejections(mut ctx: vein.abi.VmCtx) -> u64 needs
                 let handled = record_get_slot(ctx, pid, 3).bits == vein.abi.VAL_TRUE_BITS
                 if st == 2 && !handled {
                     let reason = record_get_slot(ctx, pid, 1)
-                    let msg = "UnhandledPromiseRejection: ${aot_val_to_str(ctx, reason)}\n"
+                    let msg = "UnhandledPromiseRejection: ${format_uncaught(mut ctx, reason, table)}\n"
                     let mb: [u8] = msg
                     if alloc_usv_string(mut ctx, mb) is .Some(sid) {
                         return vein.abi.Val.from_obj(sid).bits

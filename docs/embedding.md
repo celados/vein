@@ -87,6 +87,7 @@ Each process hosts a single Vein runtime bound to the thread that called `vein_e
 | `VEIN_ERR_RESULT` | `4` | Exported function ran, but its return value did not match the declared boundary type (for example out-of-range `VeinHandle`) |
 
 - Except for an uncaught top-level exception during `vein_embed_init`, the runtime remains `ACTIVE` and usable after any error return.
+- `vein_embed_last_error()` holds the error name and message. TypeScript that wants the location catches the error and reads `e.stack`, which works as in an executable.
 - If a `host_<name>` callback returns a non-zero `int`, Vein converts it into a catchable JavaScript `Error` at the `declare function` call site. Rust callbacks must catch panics (`std::panic::catch_unwind`) and return a non-zero error code rather than unwinding across the `extern "C"` ABI.
 - On an unrecoverable internal runtime invariant failure, Vein prints a diagnostic and terminates fail-closed via `_Exit(101)` rather than continuing with a corrupted heap.
 

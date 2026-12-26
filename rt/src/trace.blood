@@ -1,0 +1,451 @@
+namespace vein.rt
+
+/// Slot of a `SHAPE_ERROR` record holding its trace: undefined, a capture, or the finished text.
+priv const ERROR_SLOT_TRACE: u32 = 3
+/// Hidden own property playing the same part on every other object.
+priv const TRACE_KEY: str = "\u{2}#trace"
+
+// A capture is a KIND_STRING whose first byte no UTF-8 text starts with. Word 0 holds that mark, the
+// flags and, in its high half, the frame limit. Word 1 is the function to start below, plus one, or 0.
+// Return addresses follow, innermost first. Nothing in it is a heap reference.
+priv const CAPTURE_MARK: u64 = 0xff
+priv const CAPTURE_STRICT: u64 = 0x100
+priv const CAPTURE_NOT_SHOWN: u64 = 0x200
+priv const CAPTURE_HEAD_WORDS: u64 = 2
+
+priv const DEFAULT_TRACE_LIMIT: f64 = 10.0
+priv const MAX_TRACE_LIMIT: f64 = 200.0
+priv const MAX_CAPTURE_FRAMES: u64 = 1024
+priv const MAX_CAUSE_DEPTH: u64 = 8
+
+priv const FRAME_KIND_BUILTIN: u8 = 1
+
+/// What a generated helper hands over for a capture: its frame pointer, that of the function that entered
+/// the program, a count and that many return addresses, innermost first. Every frame between the two
+/// belongs to generated code and keeps the frame-pointer chain. Address 0 asks for no capture.
+@derive(Copy)
+priv struct StackSpan {
+    pub addr: u64
+}
+
+priv const SPAN_HEAD_WORDS: u64 = 3
+/// Return addresses the helper collects at most.
+priv const SPAN_FRAMES: u64 = 48
+
+priv struct RtFrame {
+    pub kind: u8
+    pub fn_id: u64
+    pub name: str
+    pub file: str
+    pub line: u64
+    pub col: u64
+}
+
+priv fn next_frame(fp: u64) -> u64 needs { std.Unsafe } {
+    let up = raw_read_u64(fp, 0)
+    if up > fp && (up & 7) == 0 { up } else { 0 }
+}
+
+/// Frames available to a capture that wants at most `max`.
+priv fn count_frames(span: StackSpan, max: u64) -> u64 needs { std.Unsafe } {
+    let ready = raw_read_u64(span.addr, 2)
+    if ready < SPAN_FRAMES || max <= SPAN_FRAMES { return std.num.min(ready, max) }
+    let base = raw_read_u64(span.addr, 1)
+    let n: u64 = 0
+    let fp = raw_read_u64(span.addr, 0)
+    while fp != 0 && fp < base && n < max {
+        n += 1
+        fp = next_frame(fp)
+    }
+    n
+}
+
+/// Copies the return addresses of the running program into a fresh capture (`MayGC`).
+priv fn capture_stack(mut ctx: vein.abi.VmCtx, span: StackSpan, until: u64, strict: bool) -> Option<vein.abi.ObjId> needs { std.Unsafe, SysMem } {
+    let head = CAPTURE_MARK
+    if strict { head |= CAPTURE_STRICT }
+    let n: u64 = 0
+    if aot_realm_get(ctx, REALM_TRACE_LIMIT).as_f64() is .Some(limit) {
+        let show = if limit >= MAX_TRACE_LIMIT { MAX_TRACE_LIMIT.to_u64() } else if limit >= 1.0 { limit.to_u64() } else { 0 }
+        head |= show << 32
+        // Glue between two frames of the program takes up to three native frames.
+        let max = if show == 0 { 0 } else if until != 0 { MAX_CAPTURE_FRAMES } else { show * 4 + 8 }
+        n = count_frames(span, max)
+    } else {
+        head |= CAPTURE_NOT_SHOWN
+    }
+    let bytes = (CAPTURE_HEAD_WORDS + n) << 3
+    let .Some(id) = alloc_flat_string(mut ctx, bytes, bytes.to_u32()) else {
+        clear_error(mut ctx)
+        return .None
+    }
+    let addr = string_payload(ctx, id)
+    raw_write_u64(addr, 0, head)
+    raw_write_u64(addr, 1, until)
+    let out = addr + (CAPTURE_HEAD_WORDS << 3)
+    if n <= SPAN_FRAMES {
+        let _ = SysMem.c_memcpy(out, span.addr + (SPAN_HEAD_WORDS << 3), std.ffi.CSize.from_u64(n << 3))
+        return .Some(id)
+    }
+    let fp = raw_read_u64(span.addr, 0)
+    for i in 0u64..n {
+        raw_write_u64(out, i, raw_read_u64(fp, 1))
+        fp = next_frame(fp)
+    }
+    .Some(id)
+}
+
+priv fn is_error_record(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> bool needs { std.Unsafe } {
+    let .Some(id) = v.as_obj() else { return false }
+    if id.raw == 0 { return false }
+    let hdr = raw_read_header(ctx.heap_base, id)
+    hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_ERROR
+}
+
+/// Gives the error record `v` a trace unless it has one. Returns its value after the allocation (`MayGC`).
+priv fn trace_error(mut ctx: vein.abi.VmCtx, v: vein.abi.Val, span: StackSpan) -> vein.abi.Val needs { std.Unsafe, SysMem } {
+    if span.addr == 0 || !is_error_record(ctx, v) { return v }
+    let .Some(id) = v.as_obj() else { return v }
+    if record_get_slot(ctx, id, ERROR_SLOT_TRACE).bits != vein.abi.VAL_UNDEFINED_BITS { return v }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else {
+        clear_error(mut ctx)
+        return v
+    }
+    defer frame_leave(mut ctx, base)
+    let r_err = vein.abi.RootIdx { raw: base }
+    root_set(ctx, r_err, v)
+    let cap = capture_stack(mut ctx, span, 0, false)
+    let live = root_get(ctx, r_err)
+    if cap is .Some(cid) && live.as_obj() is .Some(eid) {
+        let _ = record_set_slot(mut ctx, eid, ERROR_SLOT_TRACE, vein.abi.Val.from_obj(cid))
+    }
+    live
+}
+
+/// Raw trace value of an object: a capture, a finished text, or undefined (`NoGC`).
+priv fn trace_value(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> vein.abi.Val needs { std.Unsafe } {
+    let .Some(id) = v.as_obj() else { return vein.abi.Val.undefined() }
+    if is_error_record(ctx, v) { return record_get_slot(ctx, id, ERROR_SLOT_TRACE) }
+    aot_dyn_get_str_prop(ctx, id, TRACE_KEY) ?? vein.abi.Val.undefined()
+}
+
+priv fn set_trace_value(mut ctx: vein.abi.VmCtx, r_obj: vein.abi.RootIdx, r_trace: vein.abi.RootIdx) -> bool needs { std.Unsafe, SysMem } {
+    let v = root_get(ctx, r_obj)
+    if is_error_record(ctx, v) {
+        if v.as_obj() is .Some(id) { let _ = record_set_slot(mut ctx, id, ERROR_SLOT_TRACE, root_get(ctx, r_trace)) }
+        return true
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return false }
+    defer frame_leave(mut ctx, base)
+    let .Some(kid) = alloc_usv_string(mut ctx, TRACE_KEY) else { return false }
+    root_set(ctx, vein.abi.RootIdx { raw: base }, vein.abi.Val.from_obj(kid))
+    core_aot_define_data_prop(mut ctx, r_obj.raw, base, r_trace.raw, 1, 1, 0) != 0
+}
+
+/// Reader over the table the linker step appends to a program; `vein.emit` writes it.
+@derive(Copy)
+priv struct TraceTable {
+    pub addr: u64
+}
+
+@overflow(wrap)
+priv fn read_uleb(mut at: u64) -> u64 needs { std.Unsafe } {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let b = raw_read_u8(at, 0).to_u64()
+        at += 1
+        out |= (b & 0x7f) << shift
+        if b < 0x80 { break }
+        shift += 7
+    }
+    out
+}
+
+priv fn read_text(at: u64) -> str needs { std.Unsafe } {
+    let cur = at
+    let n = read_uleb(mut cur)
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n { bytes.push(raw_read_u8(cur, i)) }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Appends the frames of the call returning to `pc`: its function first, then the ones it was inlined into.
+@overflow(wrap)
+priv fn TraceTable.push_frames(t: TraceTable, pc: u64, mut out: Vec<RtFrame>) needs { std.Unsafe } {
+    if t.addr == 0 { return }
+    let head = raw_read_u64(t.addr, 0)
+    let data = t.addr + (head >> 32)
+    // Entry `i + 1`: distance from the table to the function, then the offset of its rows.
+    let best: u64 = 0
+    let best_rows: u64 = 0
+    let here = pc - 1 - t.addr
+    for i in 1u64..=(head & 0xffff_ffff) {
+        let e = raw_read_u64(t.addr, i)
+        let low = e & 0xffff_ffff
+        let start = if low >= 0x8000_0000 { low | 0xffff_ffff_0000_0000 } else { low }
+        let dist = here - start
+        if dist < 0x8000_0000 && (best_rows == 0 || dist < best) {
+            best = dist
+            best_rows = e >> 32
+        }
+    }
+    if best_rows == 0 { return }
+    let at = data + best_rows
+    let size = read_uleb(mut at)
+    if best >= size { return }
+    let rows = read_uleb(mut at)
+    let row_pc: u64 = 0
+    let node: u64 = 0
+    let found: u64 = 0
+    for _ in 0u64..rows {
+        row_pc += read_uleb(mut at)
+        let z = read_uleb(mut at)
+        node += (z >> 1) ^ (0 - (z & 1))
+        if row_pc > best { break }
+        found = node
+    }
+    while found != 0 {
+        let n = data + found
+        let info = data + read_uleb(mut n)
+        let line = read_uleb(mut n)
+        let col = read_uleb(mut n)
+        found = read_uleb(mut n)
+        let kind = raw_read_u8(info, 0)
+        info += 1
+        let fn_id = read_uleb(mut info)
+        let file = data + read_uleb(mut info)
+        out.push(RtFrame { kind, fn_id, name: read_text(info), file: read_text(file), line, col })
+    }
+}
+
+/// Frames of a capture as the program sees them: everything above `until` cut off, each run of built-ins
+/// reduced to the one the program called, at most `limit` left.
+priv fn shown_frames(ctx: vein.abi.VmCtx, cap: vein.abi.ObjId, t: TraceTable) -> Vec<RtFrame> needs { std.Unsafe } {
+    let addr = string_payload(ctx, cap)
+    let head = raw_read_u64(addr, 0)
+    let until = raw_read_u64(addr, 1)
+    let n = (raw_read_header(ctx.heap_base, cap).aux_len().to_u64() >> 3) - CAPTURE_HEAD_WORDS
+    let limit = head >> 32
+    let raw: Vec<RtFrame> = []
+    let out: Vec<RtFrame> = []
+    let started = until == 0
+    for i in 0u64..n {
+        raw.clear()
+        t.push_frames(raw_read_u64(addr, CAPTURE_HEAD_WORDS + i), mut raw)
+        for f in raw {
+            if !started {
+                started = f.fn_id + 1 == until
+                // Kept until the function shows up, in case it never does.
+                if started { out.clear() } else if (head & CAPTURE_STRICT) == 0 { push_shown(mut out, f) }
+                continue
+            }
+            push_shown(mut out, f)
+        }
+        if started && out.len() > limit { break }
+    }
+    if out.len() > limit { out.truncate(limit) }
+    out
+}
+
+priv fn push_shown(mut out: Vec<RtFrame>, f: RtFrame) {
+    let n = out.len()
+    if f.kind == FRAME_KIND_BUILTIN && n > 0 && out[n - 1].kind == FRAME_KIND_BUILTIN { out.truncate(n - 1) }
+    out.push(RtFrame { kind: f.kind, fn_id: f.fn_id, name: f.name.clone(), file: f.file.clone(), line: f.line, col: f.col })
+}
+
+priv fn push_frame_line(mut out: str, f: RtFrame) {
+    out.push("\n    at ")
+    if f.kind == FRAME_KIND_BUILTIN {
+        out.push(f.name)
+        out.push(" (<anonymous>)")
+        return
+    }
+    let at = if f.line == 0 { f.file.clone() } else { "${f.file}:${f.line}:${f.col}" }
+    if f.name.is_empty() {
+        out.push(at)
+        return
+    }
+    out.push(f.name)
+    out.push(" (")
+    out.push(at)
+    out.push(")")
+}
+
+/// Value of data property `key` on the object at `r_obj` or its prototypes; accessors never run (`MayGC`).
+priv fn data_prop(mut ctx: vein.abi.VmCtx, r_obj: vein.abi.RootIdx, key: str, own: bool) -> vein.abi.Val needs { std.Unsafe, SysMem } {
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.Val.undefined() }
+    defer frame_leave(mut ctx, base)
+    let r_key = vein.abi.RootIdx { raw: base }
+    let .Some(kid) = alloc_usv_string(mut ctx, key) else { return vein.abi.Val.undefined() }
+    root_set(ctx, r_key, vein.abi.Val.from_obj(kid))
+    let d = if own { aot_lookup_own_prop(mut ctx, r_obj, r_key, false) } else { aot_lookup_chain_rooted(mut ctx, r_obj, r_key, false) }
+    if (d.kind_and_flags & 0xff) == vein.abi.PROP_DATA { vein.abi.Val { bits: d.payload_val } } else { vein.abi.Val.undefined() }
+}
+
+/// `Name: message` of an error, as `Error.prototype.toString` builds it (`MayGC`).
+priv fn error_header(mut ctx: vein.abi.VmCtx, r_obj: vein.abi.RootIdx) -> str needs { std.Unsafe, SysMem } {
+    let nv = data_prop(mut ctx, r_obj, "name", false)
+    let name = if nv.bits == vein.abi.VAL_UNDEFINED_BITS { "Error" } else { aot_val_to_str(ctx, nv) }
+    let mv = data_prop(mut ctx, r_obj, "message", false)
+    let msg = if mv.bits == vein.abi.VAL_UNDEFINED_BITS { "" } else { aot_val_to_str(ctx, mv) }
+    if name.is_empty() { msg } else if msg.is_empty() { name } else { "$name: $msg" }
+}
+
+/// `stack` of the object at `r_obj`: a string, or undefined when nothing was captured (`MayGC`).
+priv fn read_stack(mut ctx: vein.abi.VmCtx, r_obj: vein.abi.RootIdx, table: u64) -> vein.abi.Val needs { std.Unsafe, SysMem } {
+    let v = root_get(ctx, r_obj)
+    let is_error = is_error_record(ctx, v)
+    let lines: str = ""
+    let captured = false
+    if trace_value(ctx, v).as_obj() is .Some(cap) {
+        let head = raw_read_u64(string_payload(ctx, cap), 0)
+        if (head & 0xff) != CAPTURE_MARK { return trace_value(ctx, v) }
+        if (head & CAPTURE_NOT_SHOWN) != 0 { return vein.abi.Val.undefined() }
+        captured = true
+        for f in shown_frames(ctx, cap, TraceTable { addr: table }) { push_frame_line(mut lines, f) }
+    } else if !is_error {
+        return vein.abi.Val.undefined()
+    }
+    let text = error_header(mut ctx, r_obj)
+    text.push(lines)
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.Val.undefined() }
+    defer frame_leave(mut ctx, base)
+    let r_text = vein.abi.RootIdx { raw: base }
+    let .Some(sid) = alloc_usv_string(mut ctx, text) else { return vein.abi.Val.undefined() }
+    root_set(ctx, r_text, vein.abi.Val.from_obj(sid))
+    if captured { let _ = set_trace_value(mut ctx, r_obj, r_text) }
+    root_get(ctx, r_text)
+}
+
+priv fn uncaught_text(mut ctx: vein.abi.VmCtx, r_val: vein.abi.RootIdx, table: u64, nested: bool) -> str needs { std.Unsafe, SysMem } {
+    let v = root_get(ctx, r_val)
+    if trace_value(ctx, v).bits == vein.abi.VAL_UNDEFINED_BITS {
+        let text = aot_val_to_str(ctx, v)
+        return if nested && is_heap_string(ctx, v) { "'$text'" } else { text }
+    }
+    let own = data_prop(mut ctx, r_val, "stack", true)
+    if is_heap_string(ctx, own) { return aot_val_to_str(ctx, own) }
+    let stack = read_stack(mut ctx, r_val, table)
+    if is_heap_string(ctx, stack) { aot_val_to_str(ctx, stack) } else { error_header(mut ctx, r_val) }
+}
+
+priv fn is_heap_string(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> bool needs { std.Unsafe } {
+    let .Some(id) = v.as_obj() else { return false }
+    id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING
+}
+
+/// Text for a value nobody caught: the stack for errors, then the chain of `cause` values nested the way
+/// Node prints them (`MayGC`).
+priv fn format_uncaught(mut ctx: vein.abi.VmCtx, v: vein.abi.Val, table: u64) -> str needs { std.Unsafe, SysMem } {
+    let .Some((base, _)) = frame_enter(mut ctx, MAX_CAUSE_DEPTH.to_u32() + 1) else { return aot_val_to_str(ctx, v) }
+    defer frame_leave(mut ctx, base)
+    root_set(ctx, vein.abi.RootIdx { raw: base }, v)
+    let out: str = ""
+    let pad: str = ""
+    let depth: u32 = 0
+    loop {
+        let r_cur = vein.abi.RootIdx { raw: base + depth }
+        out.push(uncaught_text(mut ctx, r_cur, table, depth > 0).replace("\n", "\n$pad"))
+        if trace_value(ctx, root_get(ctx, r_cur)).bits == vein.abi.VAL_UNDEFINED_BITS { break }
+        let cause = data_prop(mut ctx, r_cur, "cause", true)
+        if cause.bits == vein.abi.VAL_UNDEFINED_BITS { break }
+        depth += 1
+        pad.push("  ")
+        out.push(" {\n$pad[cause]: ")
+        let seen = for i in 0u32..depth { if root_get(ctx, vein.abi.RootIdx { raw: base + i }).bits == cause.bits { break true } } else { false }
+        if seen || depth.to_u64() >= MAX_CAUSE_DEPTH {
+            out.push("[Circular]")
+            break
+        }
+        root_set(ctx, vein.abi.RootIdx { raw: base + depth }, cause)
+    }
+    while depth > 0 {
+        depth -= 1
+        out.push("\n${"  ".repeat(depth.to_u64())}}")
+    }
+    out
+}
+
+priv const TRACE_OP_READ: u32 = 0
+priv const TRACE_OP_ATTACH: u32 = 1
+priv const TRACE_OP_ATTACH_NEW: u32 = 2
+priv const TRACE_OP_GET_LIMIT: u32 = 3
+
+/// Backs `error.stack`, `Error.captureStackTrace` and `Error.stackTraceLimit` (`MirTraceOp` order) (`MayGC`).
+@export("vein_rt_aot_trace_op")
+pub fn rt_aot_trace_op(mut ctx: vein.abi.VmCtx, op: u32, a0: u32, a1: u32, span: u64, table: u64) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_aot_trace_op(mut ctx, op, a0, a1, span, table)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_trace_op")`.
+pub fn core_aot_trace_op(mut ctx: vein.abi.VmCtx, op: u32, a0: u32, a1: u32, span: u64, table: u64) -> u64 needs { std.Unsafe, SysMem } {
+    if op == TRACE_OP_GET_LIMIT { return aot_realm_get(ctx, REALM_TRACE_LIMIT).bits }
+    let r_obj = vein.abi.RootIdx { raw: a0 }
+    let v = root_get(ctx, r_obj)
+    let is_object = v.as_obj() is .Some(id) && id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() != vein.abi.KIND_STRING
+    if op == TRACE_OP_READ {
+        return if is_object { read_stack(mut ctx, r_obj, table).bits } else { vein.abi.VAL_UNDEFINED_BITS }
+    }
+    if op == TRACE_OP_ATTACH || op == TRACE_OP_ATTACH_NEW {
+        if !is_object {
+            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Invalid object passed to captureStackTrace")
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        let until: u64 = 0
+        if root_get(ctx, vein.abi.RootIdx { raw: a1 }).as_obj() is .Some(cid) && js_closure_fn_id(ctx, cid) is .Some(f) { until = f.to_u64() + 1 }
+        let .Some((slot, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+        defer frame_leave(mut ctx, slot)
+        let .Some(cap) = capture_stack(mut ctx, StackSpan { addr: span }, until, op == TRACE_OP_ATTACH) else { return vein.abi.VAL_UNDEFINED_BITS }
+        let r_cap = vein.abi.RootIdx { raw: slot }
+        root_set(ctx, r_cap, vein.abi.Val.from_obj(cap))
+        let _ = set_trace_value(mut ctx, r_obj, r_cap)
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    aot_realm_set(mut ctx, REALM_TRACE_LIMIT, v)
+    vein.abi.VAL_UNDEFINED_BITS
+}
+
+priv const MAX_TRAP_FRAMES: u64 = 64
+
+/// Describes the program's stack after a runtime trap: writes up to `cap` bytes of frame lines to `buf` and
+/// returns how many. `fp` is the frame of the abort helper and `base` the outermost one. Uses no context:
+/// the heap may be in any state (`NoGC`).
+@export("vein_rt_aot_trace_trap")
+pub fn rt_aot_trace_trap(fp: u64, base: u64, table: u64, buf: u64, cap: u32) -> u32 {
+    provide { std.Unsafe } {
+        core_aot_trace_trap(fp, base, table, buf, cap)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_trace_trap")`.
+pub fn core_aot_trace_trap(fp: u64, base: u64, table: u64, buf: u64, cap: u32) -> u32 needs { std.Unsafe } {
+    let t = TraceTable { addr: table }
+    let out: Vec<RtFrame> = []
+    let cur = fp
+    let n: u64 = 0
+    while cur != 0 && cur < base && n < MAX_TRAP_FRAMES {
+        let raw: Vec<RtFrame> = []
+        t.push_frames(raw_read_u64(cur, 1), mut raw)
+        if n == 0 && raw.len() > 0 {
+            // All failed calls of a function share one exit, so only the function itself is certain here.
+            raw[raw.len() - 1].line = 0
+            push_shown(mut out, raw[raw.len() - 1])
+        } else {
+            for f in raw { push_shown(mut out, f) }
+        }
+        cur = next_frame(cur)
+        n += 1
+    }
+    let text: str = ""
+    let shown = std.num.min(out.len(), DEFAULT_TRACE_LIMIT.to_u64())
+    for i in 0u64..shown { push_frame_line(mut text, out[i]) }
+    text.push("\n")
+    let bytes: [u8] = text
+    // The abort message already ended its line.
+    let len = if bytes.len() > 1 { std.num.min(bytes.len(), cap.to_u64()) - 1 } else { 0 }
+    for i in 0u64..len { raw_write_u8(buf, i, bytes[i + 1]) }
+    len.to_u32()
+}

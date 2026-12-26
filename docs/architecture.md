@@ -103,7 +103,32 @@ Empty arrays `[]` and all-number literals `[1, 2, 3]` start in `ARRAY_SHAPE_PACK
 
 ---
 
-## 4. Three-Tier Single-Archive Runtime Ladder
+## 4. Stack Traces
+
+`error.stack`, uncaught errors, unhandled rejections and `_Exit(101)` traps report function names with TypeScript files, lines and columns. The design rule is that running code never records where it is: a position exists only as data next to the machine code, read when somebody asks for a trace.
+
+```mermaid
+flowchart LR
+  POS["Parser: line and UTF-16 column<br/>per expression"] --> MIR["MIR: one position per instruction,<br/>call-site chain per inlined body"]
+  MIR --> VMT["MIR VM: walks its own frames"]
+  MIR --> DBG["LLVM: !dbg on calls that can<br/>throw or re-enter JS"]
+  DBG --> OBJ["clang object file<br/>with DWARF line tables"]
+  OBJ --> TAB["vein_trace_table: read-only map from<br/>code offset to inline chain"]
+  TAB --> BIN["Executable or .a<br/>(debug sections dropped)"]
+```
+
+- **Why the native frame chain**: a shadow call stack costs a store on every call, and unwinding through `.eh_frame` needs an unwinder and tables several times larger. Generated functions already keep a frame, so `"frame-pointer"="non-leaf"` makes the return addresses a linked list at no measurable cost.
+- **Why LLVM's own line tables**: after `clang -O2` only LLVM knows which address belongs to which call and what it inlined where. Each generated function gets a `DISubprogram`, each call that can throw or re-enter JavaScript a `DILocation`, and each body inlined in MIR an `inlinedAt` chain, so both inliners report the inlined function as a frame of its own.
+- **Table** (`emit_trace_obj.blood`, `emit_trace_table.blood`): after compiling, Vein reads the Mach-O or ELF objects, reduces the line tables to a compact read-only table, and links it in. DWARF never reaches the output, so the table survives stripping. Names and paths are the only text in it; paths are relative to the entry's project root, as in compiler diagnostics.
+- **Capture** (`rt/src/trace.blood`): constructing or throwing an error copies up to `Error.stackTraceLimit` return addresses (default 10) into a heap string that holds no references, so `R01–R10` need no new rule. The first read of `stack` turns it into text and caches that. A program that throws often pays for the copy, not for the text.
+- **Pay for use**: programs that cannot report an error (`console.log("hello")`) carry no table, and `stack`, `captureStackTrace` and `stackTraceLimit` add prelude code only when the program names them.
+- **Oracle**: the MIR VM derives frames from MIR positions without this table, so `Node == VM == AOT == AOT StressMoveAll` also checks names and positions.
+
+Known differences from V8: methods are named after the class that declares them (`Animal.speak`, not `Dog.speak`); `at async` frames and Node's own frames are absent; a failed destructuring is reported at the initializer instead of the first property; stack overflow points at the declaration of the innermost function. Trap exits of one native function are merged, so a trap names that function and its file, and gives exact positions from its caller on.
+
+---
+
+## 5. Three-Tier Single-Archive Runtime Ladder
 
 Linking multiple Blood `staticlib` archives into one C link line would duplicate embedded `std.rt` symbols. Vein solves this cleanly with a **three-tier single-archive ladder** combined with per-subsystem `@export` entry points and `-Wl,-dead_strip`:
 
@@ -115,7 +140,7 @@ Linking multiple Blood `staticlib` archives into one C link line would duplicate
 
 ---
 
-## 5. Workspace Package Map
+## 6. Workspace Package Map
 
 | Directory | Namespace(s) | `std.Unsafe` | Responsibility |
 |---|---|---|---|

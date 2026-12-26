@@ -1,0 +1,557 @@
+namespace vein.emit
+
+/// One function in a position's inline chain. `name` is what `DISubprogram` carried.
+@derive(Eq, Show)
+pub struct ObjFrame {
+    pub name: str
+    pub at: vein.fe.SrcPos
+}
+
+/// Machine code from `offset` bytes into a function on, attributed to `frames`, innermost first.
+@derive(Eq, Show)
+pub struct ObjRow {
+    pub offset: u64
+    pub frames: Vec<ObjFrame>
+}
+
+/// Positions of one compiled function.
+@derive(Eq, Show)
+pub struct ObjFn {
+    pub symbol: str
+    pub size: u64
+    pub rows: Vec<ObjRow>
+}
+
+@derive(Copy)
+priv struct ObjSection {
+    pub off: u64
+    pub len: u64
+}
+
+priv struct ObjSymbol {
+    pub addr: u64
+    pub name: str
+}
+
+/// Debug sections of a relocatable object with relocations applied, so every address is unique in it.
+priv struct ObjImage {
+    pub bytes: Vec<u8>
+    pub abbrev: ObjSection
+    pub info: ObjSection
+    pub strs: ObjSection
+    pub line: ObjSection
+    pub ranges: ObjSection
+    pub symbols: Vec<ObjSymbol>
+    pub undefined: Vec<str>
+}
+
+/// Little-endian integer of `n` bytes. Reads as zero past the end, so damaged input ends loops, never traps.
+priv fn rd(b: [u8], mut at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    if at + n <= b.len() {
+        for i in 0u64..n { out |= b[at + i].to_u64() << (8 * i) }
+    }
+    at += n
+    out
+}
+
+priv fn rd_at(b: [u8], at: u64, n: u64) -> u64 {
+    let cur = at
+    rd(b, mut cur, n)
+}
+
+priv fn rd_uleb(b: [u8], mut at: u64) -> u64 {
+    let out: u64 = 0
+    let shift: u64 = 0
+    while at < b.len() {
+        let x = b[at].to_u64()
+        at += 1
+        if shift < 64 { out |= (x & 0x7f) << shift }
+        shift += 7
+        if x < 0x80 { break }
+    }
+    out
+}
+
+priv fn rd_sleb(b: [u8], mut at: u64) -> i64 {
+    let start = at
+    let raw = rd_uleb(b, mut at)
+    let bits = (at - start) * 7
+    if bits == 0 || bits >= 64 || (raw >> (bits - 1)) & 1 == 0 { return sign_bits(raw) }
+    sign_bits(raw | (std.u64.MAX << bits))
+}
+
+priv fn sign_bits(raw: u64) -> i64 {
+    raw.to_i64()
+}
+
+@overflow(wrap)
+priv fn add_signed(a: u64, d: i64) -> u64 {
+    a + d.to_u64()
+}
+
+priv fn rd_cstr(b: [u8], at: u64) -> str {
+    let end = at
+    while end < b.len() && b[end] != 0 { end += 1 }
+    if at >= end { "" } else { std.text.from_utf8_lossy(b[at..end]) }
+}
+
+priv fn rd_fixed_name(b: [u8], at: u64, n: u64) -> str {
+    let end = at
+    while end < b.len() && end < at + n && b[end] != 0 { end += 1 }
+    if at >= end { "" } else { std.text.from_utf8_lossy(b[at..end]) }
+}
+
+priv fn no_section() -> ObjSection {
+    ObjSection { off: 0, len: 0 }
+}
+
+priv fn empty_image(move bytes: Vec<u8>) -> ObjImage {
+    ObjImage { bytes, abbrev: no_section(), info: no_section(), strs: no_section(), line: no_section(), ranges: no_section(), symbols: [], undefined: [] }
+}
+
+priv fn set_debug_section(mut img: ObjImage, name: str, sec: ObjSection) {
+    if name == "debug_abbrev" { img.abbrev = sec }
+    if name == "debug_info" { img.info = sec }
+    if name == "debug_str" { img.strs = sec }
+    if name == "debug_line" { img.line = sec }
+    if name == "debug_ranges" { img.ranges = sec }
+}
+
+/// Mach-O objects lay all sections out in one address space and store addresses in place.
+priv fn load_macho(move bytes: Vec<u8>) -> ObjImage {
+    let img = empty_image([])
+    let b: [u8] = bytes
+    let ncmds = rd_at(b, 16, 4)
+    let at: u64 = 32
+    for _ in 0u64..ncmds {
+        let cmd = rd_at(b, at, 4)
+        let size = rd_at(b, at + 4, 4)
+        if size == 0 { break }
+        if cmd == 0x19 {
+            for si in 0u64..rd_at(b, at + 64, 4) {
+                let s = at + 72 + si * 80
+                let name = rd_fixed_name(b, s, 16)
+                if name.starts_with("__") {
+                    set_debug_section(mut img, name[2..name.len()], ObjSection { off: rd_at(b, s + 48, 4), len: rd_at(b, s + 40, 8) })
+                }
+            }
+        } else if cmd == 0x2 {
+            let syms = rd_at(b, at + 8, 4)
+            let names = rd_at(b, at + 16, 4)
+            for i in 0u64..rd_at(b, at + 12, 4) {
+                let e = syms + i * 16
+                let raw = rd_cstr(b, names + rd_at(b, e, 4))
+                if !raw.starts_with("_") { continue }
+                let name = raw[1..raw.len()].clone()
+                let kind = rd_at(b, e + 4, 1)
+                if (kind & 0xe0) != 0 { continue }
+                if (kind & 0x0e) == 0x0e {
+                    img.symbols.push(ObjSymbol { addr: rd_at(b, e + 8, 8), name })
+                } else if (kind & 0x0e) == 0 {
+                    img.undefined.push(name)
+                }
+            }
+        }
+        at += size
+    }
+    img.bytes = bytes
+    img
+}
+
+/// Sections of an ELF object all start at zero. Bias addresses by section so they do not collide.
+priv const ELF_SECTION_SHIFT: u64 = 32
+
+priv fn elf_section(b: [u8], shoff: u64, i: u64) -> u64 { shoff + i * 64 }
+
+priv fn load_elf(move bytes: Vec<u8>) -> ObjImage {
+    let img = empty_image([])
+    let shoff = rd_at(bytes, 0x28, 8)
+    let shnum = rd_at(bytes, 0x3c, 2)
+    let machine = rd_at(bytes, 0x12, 2)
+    let names = rd_at(bytes, elf_section(bytes, shoff, rd_at(bytes, 0x3e, 2)) + 24, 8)
+    let sym_values: Vec<u64> = []
+    for i in 0u64..shnum {
+        let s = elf_section(bytes, shoff, i)
+        let name = rd_cstr(bytes, names + rd_at(bytes, s, 4))
+        let sec = ObjSection { off: rd_at(bytes, s + 24, 8), len: rd_at(bytes, s + 32, 8) }
+        if name.starts_with(".debug_") { set_debug_section(mut img, name[1..name.len()], sec) }
+        if rd_at(bytes, s + 4, 4) != 2 { continue }
+        let strs = rd_at(bytes, elf_section(bytes, shoff, rd_at(bytes, s + 40, 4)) + 24, 8)
+        for k in 0u64..sec.len / 24 {
+            let e = sec.off + k * 24
+            let shndx = rd_at(bytes, e + 6, 2)
+            let addr = if shndx > 0 && shndx < 0xff00 { (shndx << ELF_SECTION_SHIFT) + rd_at(bytes, e + 8, 8) } else { 0 }
+            sym_values.push(addr)
+            let sym = rd_cstr(bytes, strs + rd_at(bytes, e, 4))
+            if sym.is_empty() { continue }
+            if shndx == 0 {
+                img.undefined.push(sym)
+            } else if (rd_at(bytes, e + 4, 1) & 0xf) == 2 {
+                img.symbols.push(ObjSymbol { addr, name: sym })
+            }
+        }
+    }
+    for i in 0u64..shnum {
+        let s = elf_section(bytes, shoff, i)
+        if rd_at(bytes, s + 4, 4) != 4 { continue }
+        let t = elf_section(bytes, shoff, rd_at(bytes, s + 44, 4))
+        if !rd_cstr(bytes, names + rd_at(bytes, t, 4)).starts_with(".debug_") { continue }
+        let target = rd_at(bytes, t + 24, 8)
+        let rel = rd_at(bytes, s + 24, 8)
+        for k in 0u64..rd_at(bytes, s + 32, 8) / 24 {
+            let e = rel + k * 24
+            let info = rd_at(bytes, e + 8, 8)
+            let kind = info & 0xffff_ffff
+            let wide = if machine == 183 { kind == 257 } else { kind == 1 }
+            let sym = info >> 32
+            let base = if sym < sym_values.len() { sym_values[sym] } else { 0 }
+            // Offsets into other debug sections are 32 bits and must stay free of the section bias.
+            let value = if wide { base + rd_at(bytes, e + 16, 8) } else { (base & 0xffff_ffff) + rd_at(bytes, e + 16, 8) }
+            let at = target + rd_at(bytes, e, 8)
+            for j in 0u64..(if wide { 8 } else { 4 }) {
+                if at + j < bytes.len() { bytes[at + j] = ((value >> (8 * j)) & 0xff).to_u8() }
+            }
+        }
+    }
+    img.bytes = bytes
+    img
+}
+
+priv fn load_object(move bytes: Vec<u8>) -> Option<ObjImage> {
+    let magic = rd_at(bytes, 0, 4)
+    if magic == 0xfeed_facf { return .Some(load_macho(move bytes)) }
+    if magic == 0x464c_457f { return .Some(load_elf(move bytes)) }
+    .None
+}
+
+/// Attributes this reader keeps from a debugging entry.
+priv struct DieAttrs {
+    pub name_at: u64
+    pub low: u64
+    pub high: u64
+    pub high_is_len: bool
+    pub ranges: Option<u64>
+    pub origin: u64
+    pub call_line: u64
+    pub call_col: u64
+}
+
+priv struct AbbrevDef {
+    pub tag: u64
+    pub children: bool
+    /// Attribute, form pairs.
+    pub specs: Vec<(u64, u64)>
+}
+
+priv fn read_abbrevs(b: [u8], sec: ObjSection, off: u64) -> std.Map<u64, AbbrevDef> {
+    let out = std.Map.new<u64, AbbrevDef>()
+    let at = sec.off + off
+    let end = sec.off + sec.len
+    while at < end {
+        let code = rd_uleb(b, mut at)
+        if code == 0 { break }
+        let tag = rd_uleb(b, mut at)
+        let children = rd(b, mut at, 1) != 0
+        let specs: Vec<(u64, u64)> = []
+        while at < end {
+            let attr = rd_uleb(b, mut at)
+            let form = rd_uleb(b, mut at)
+            if attr == 0 && form == 0 { break }
+            specs.push((attr, form))
+        }
+        out.insert(code, AbbrevDef { tag, children, specs })
+    }
+    out
+}
+
+/// Value of an attribute; blocks and inline strings yield where they start. `None` for a form DWARF 4 lacks.
+priv fn read_form(b: [u8], mut at: u64, form: u64) -> Option<u64> {
+    match form {
+        0x01 | 0x07 | 0x14 | 0x20 => .Some(rd(b, mut at, 8)),
+        0x05 | 0x12 => .Some(rd(b, mut at, 2)),
+        0x06 | 0x0e | 0x10 | 0x13 | 0x17 => .Some(rd(b, mut at, 4)),
+        0x0b | 0x0c | 0x11 => .Some(rd(b, mut at, 1)),
+        0x0d => .Some(rd_sleb(b, mut at).to_u64()),
+        0x0f | 0x15 => .Some(rd_uleb(b, mut at)),
+        0x19 => .Some(1),
+        0x08 => {
+            let start = at
+            while at < b.len() && b[at] != 0 { at += 1 }
+            at += 1
+            .Some(start)
+        }
+        0x03 | 0x04 | 0x09 | 0x0a | 0x18 => {
+            let n = match form {
+                0x03 => rd(b, mut at, 2),
+                0x04 => rd(b, mut at, 4),
+                0x0a => rd(b, mut at, 1),
+                _ => rd_uleb(b, mut at),
+            }
+            let start = at
+            at += n
+            .Some(start)
+        }
+        _ => .None,
+    }
+}
+
+priv fn read_attrs(img: ObjImage, mut at: u64, def: AbbrevDef, unit: u64) -> Option<DieAttrs> {
+    let a = DieAttrs { name_at: 0, low: 0, high: 0, high_is_len: false, ranges: .None, origin: 0, call_line: 0, call_col: 0 }
+    for (attr, form) in def.specs {
+        let .Some(v) = read_form(img.bytes, mut at, form) else { return .None }
+        match attr {
+            0x03 => { a.name_at = if form == 0x0e { img.strs.off + v } else { v } }
+            0x11 => { a.low = v }
+            0x12 => {
+                a.high = v
+                a.high_is_len = form != 0x01
+            }
+            0x55 => { a.ranges = .Some(v) }
+            0x31 => { a.origin = if form == 0x10 { img.info.off + v } else { unit + v } }
+            0x59 => { a.call_line = v }
+            0x57 => { a.call_col = v }
+            _ => {}
+        }
+    }
+    .Some(a)
+}
+
+/// An inlined body: the function it came from, where it was called, the code it covers.
+priv struct InlineScope {
+    pub origin: u64
+    pub call: PackedPos
+    /// Index of the scope around it, or `None` for the function itself.
+    pub outer: Option<u64>
+    pub ranges: Vec<(u64, u64)>
+}
+
+priv struct CodeScope {
+    pub name: str
+    pub low: u64
+    pub high: u64
+    pub inlined: Vec<InlineScope>
+}
+
+@derive(Copy)
+priv struct LineRow {
+    pub addr: u64
+    pub pos: PackedPos
+    pub end: bool
+}
+
+priv fn scope_ranges(img: ObjImage, a: DieAttrs, unit_low: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some(off) = a.ranges else {
+        out.push((a.low, if a.high_is_len { a.low + a.high } else { a.high }))
+        return out
+    }
+    let at = img.ranges.off + off
+    let base = unit_low
+    while at + 16 <= img.ranges.off + img.ranges.len {
+        let lo = rd(img.bytes, mut at, 8)
+        let hi = rd(img.bytes, mut at, 8)
+        if lo == 0 && hi == 0 { break }
+        if lo == std.u64.MAX {
+            base = hi
+            continue
+        }
+        out.push((base + lo, base + hi))
+    }
+    out
+}
+
+/// Functions with code in `.debug_info`, plus the name of every entry an inlined body can refer to.
+priv fn read_scopes(img: ObjImage, mut names: std.Map<u64, str>) -> Option<Vec<CodeScope>> {
+    let out: Vec<CodeScope> = []
+    let b: [u8] = img.bytes
+    let at = img.info.off
+    let end = img.info.off + img.info.len
+    while at < end {
+        let unit = at
+        let unit_end = at + 4 + rd(b, mut at, 4)
+        if rd(b, mut at, 2) != 4 { return .None }
+        let abbrevs = read_abbrevs(b, img.abbrev, rd(b, mut at, 4))
+        let _ = rd(b, mut at, 1)
+        let unit_low: u64 = 0
+        // For each open entry, the inline scope its children belong to.
+        let open: Vec<Option<u64>> = []
+        let in_code = false
+        while at < unit_end {
+            let die = at
+            let code = rd_uleb(b, mut at)
+            if code == 0 {
+                if open.len() > 0 { open.truncate(open.len() - 1) }
+                if open.len() == 0 { break }
+                continue
+            }
+            let .Some(def) = abbrevs.lookup(code) else { return .None }
+            let .Some(a) = read_attrs(img, mut at, def, unit) else { return .None }
+            let scope: Option<u64> = if open.len() > 0 { open[open.len() - 1] } else { .None }
+            if a.name_at != 0 { names.insert(die, rd_cstr(b, a.name_at)) }
+            if def.tag == 0x11 { unit_low = a.low }
+            if def.tag == 0x2e {
+                scope = .None
+                in_code = a.high != 0
+                if in_code {
+                    names.insert(die, rd_cstr(b, a.name_at))
+                    out.push(CodeScope {
+                        name: if a.name_at != 0 { rd_cstr(b, a.name_at) } else { "@${a.origin}" },
+                        low: a.low,
+                        high: if a.high_is_len { a.low + a.high } else { a.high },
+                        inlined: [],
+                    })
+                }
+            }
+            if def.tag == 0x1d && in_code && out.len() > 0 {
+                let fi = out.len() - 1
+                out[fi].inlined.push(InlineScope {
+                    origin: a.origin,
+                    call: PackedPos { line: a.call_line.to_u32(), col: a.call_col.to_u32() },
+                    outer: scope,
+                    ranges: scope_ranges(img, a, unit_low),
+                })
+                scope = .Some(out[fi].inlined.len() - 1)
+            }
+            if def.children { open.push(scope) }
+        }
+        at = unit_end
+    }
+    // A function that was also inlined keeps its name on the abstract entry.
+    for i in 0u64..out.len() {
+        if out[i].name.starts_with("@") {
+            let origin = std.num.parse_u64(out[i].name[1..out[i].name.len()].clone()) catch { std.Malformed { .. } | std.Overflow {} => 0 }
+            out[i].name = names.lookup(origin) ?? ""
+        }
+    }
+    .Some(out)
+}
+
+/// Runs the line-number programs of the object.
+priv fn read_lines(img: ObjImage) -> Vec<LineRow> {
+    let out: Vec<LineRow> = []
+    let b: [u8] = img.bytes
+    let at = img.line.off
+    let end = img.line.off + img.line.len
+    while at < end {
+        let unit_end = at + 4 + rd(b, mut at, 4)
+        let _ = rd(b, mut at, 2)
+        let prog = rd(b, mut at, 4)
+        prog += at
+        let min_inst = rd(b, mut at, 1)
+        let _ = rd(b, mut at, 2)
+        let line_base = rd(b, mut at, 1).to_i64()
+        if line_base > 127 { line_base -= 256 }
+        let line_range = std.num.max(rd(b, mut at, 1), 1)
+        let opcode_base = std.num.max(rd(b, mut at, 1), 1)
+        let arg_counts = at
+        at = prog
+        let addr: u64 = 0
+        let line: u64 = 1
+        let col: u64 = 0
+        while at < unit_end {
+            let op = rd(b, mut at, 1)
+            if op >= opcode_base {
+                let adj = op - opcode_base
+                addr += adj / line_range * min_inst
+                line = add_signed(line, line_base + (adj % line_range).to_i64())
+                out.push(line_row(addr, line, col, false))
+                continue
+            }
+            match op {
+                0 => {
+                    let n = rd_uleb(b, mut at)
+                    let next = at + n
+                    let sub = rd(b, mut at, 1)
+                    if sub == 1 {
+                        out.push(line_row(addr, line, col, true))
+                        addr = 0
+                        line = 1
+                        col = 0
+                    } else if sub == 2 {
+                        addr = rd(b, mut at, 8)
+                    }
+                    at = next
+                }
+                1 => out.push(line_row(addr, line, col, false)),
+                2 => { addr += rd_uleb(b, mut at) * min_inst }
+                3 => { line = add_signed(line, rd_sleb(b, mut at)) }
+                5 => { col = rd_uleb(b, mut at) }
+                8 => { addr += (255 - opcode_base) / line_range * min_inst }
+                9 => { addr += rd(b, mut at, 2) }
+                _ => { for _ in 0u64..rd_at(b, arg_counts + op - 1, 1) { let _ = rd_uleb(b, mut at) } }
+            }
+        }
+        at = unit_end
+    }
+    out
+}
+
+priv fn line_row(addr: u64, line: u64, col: u64, end: bool) -> LineRow {
+    LineRow { addr, pos: PackedPos { line: (line & 0xffff_ffff).to_u32(), col: (col & 0xffff_ffff).to_u32() }, end }
+}
+
+priv fn covers(ranges: Vec<(u64, u64)>, addr: u64) -> bool {
+    for (lo, hi) in ranges { if addr >= lo && addr < hi { return true } }
+    false
+}
+
+/// Frames at `addr`, innermost first.
+priv fn frames_at(f: CodeScope, names: std.Map<u64, str>, addr: u64, pos: PackedPos) -> Vec<ObjFrame> {
+    let inner: Option<u64> = .None
+    // Children follow their parents, so the last scope covering the address is the innermost one.
+    for i in 0u64..f.inlined.len() { if covers(f.inlined[i].ranges, addr) { inner = .Some(i) } }
+    let out: Vec<ObjFrame> = []
+    let at = pos
+    while inner is .Some(i) {
+        out.push(ObjFrame { name: names.lookup(f.inlined[i].origin) ?? "", at: unpack_pos(at) })
+        at = f.inlined[i].call
+        inner = f.inlined[i].outer
+    }
+    out.push(ObjFrame { name: f.name.clone(), at: unpack_pos(at) })
+    out
+}
+
+/// Whether the object refers to `symbol` without defining it.
+pub fn object_needs(move bytes: Vec<u8>, symbol: str) -> bool {
+    let .Some(img) = load_object(move bytes) else { return false }
+    img.undefined.contains(symbol)
+}
+
+/// Positions of every function in a Mach-O or ELF object that carries the metadata of `DebugMeta`.
+pub fn read_object_positions(move bytes: Vec<u8>) -> Result<Vec<ObjFn>, str> {
+    let .Some(img) = load_object(move bytes) else { return .Err("not a 64-bit Mach-O or ELF object") }
+    let out: Vec<ObjFn> = []
+    if img.info.len == 0 { return .Ok(out) }
+    let names = std.Map.new<u64, str>()
+    let .Some(fns) = read_scopes(img, mut names) else { return .Err("debug information uses an unsupported format") }
+    let lines = read_lines(img)
+    lines.sort_by { a, b => a.addr.cmp(b.addr) }
+    let symbols = std.Map.new<u64, str>()
+    for s in img.symbols { if s.name.starts_with("vein_") { symbols.insert(s.addr, s.name.clone()) } }
+    fns.sort_by { a, b => a.low.cmp(b.low) }
+    let li: u64 = 0
+    for f in fns {
+        let .Some(symbol) = symbols.lookup(f.low) else { return .Err("no symbol for the function at ${f.low}") }
+        let rows: Vec<ObjRow> = []
+        while li < lines.len() && lines[li].addr < f.low { li += 1 }
+        while li < lines.len() && lines[li].addr < f.high {
+            let row = lines[li]
+            li += 1
+            // Line 0 marks code without a location. No traced call is in it, so the row before may cover it.
+            if row.end || row.pos.line == 0 { continue }
+            let frames = frames_at(f, names, row.addr, row.pos)
+            if rows.len() > 0 {
+                let last = rows.len() - 1
+                if rows[last].frames == frames { continue }
+                if rows[last].offset == row.addr - f.low {
+                    rows[last].frames = frames
+                    continue
+                }
+            }
+            rows.push(ObjRow { offset: row.addr - f.low, frames })
+        }
+        out.push(ObjFn { symbol, size: f.high - f.low, rows })
+    }
+    .Ok(out)
+}
