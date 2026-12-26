@@ -16,11 +16,17 @@ test "stringify_allocation_cost includes task frames, external buffers and LOS" 
         let .Some(arr) = alloc_array_holes(mut ctx, 1024) else { assert false; return }
         root_set(ctx, input, vein.abi.Val.from_obj(arr))
         for i in 0u32..1024 { assert array_set(mut ctx, arr, i, vein.abi.box_f64(12345678.0)) }
-        for indent in 0i32..2 {
-            let before = allocated_bytes(ctx)
+        for mode in 0i32..3 {
             let space = vein.abi.RootIdx { raw: base + 2 }
-            root_set(ctx, space, vein.abi.box_f64(0.0))
-            let task = core_aot_json_stringify_init(mut ctx, base, 0, base, indent, space.raw)
+            let rep = vein.abi.RootIdx { raw: base + 3 }
+            root_set(ctx, space, vein.abi.box_f64(2.0))
+            root_set(ctx, rep, vein.abi.Val.null())
+            if mode == 2 {
+                let .Some(keys) = alloc_array_holes(mut ctx, 0) else { assert false; return }
+                root_set(ctx, rep, vein.abi.Val.from_obj(keys))
+            }
+            let before = allocated_bytes(ctx)
+            let task = core_aot_json_stringify_init(mut ctx, base, 1, rep.raw, if mode == 1 { 1 } else { 0 }, space.raw)
             root_set(ctx, vein.abi.RootIdx { raw: base + 1 }, vein.abi.Val { bits: task })
             assert core_aot_json_stringify_step(mut ctx, base + 1, 0, base + 2, base + 3, base + 4, base + 5, base + 6) == 0
             assert ctx.exc_has == 0 && external_slab_bytes_count(ctx) == 0
@@ -28,8 +34,8 @@ test "stringify_allocation_cost includes task frames, external buffers and LOS" 
             let n = string_byte_len(ctx, result).to_u64()
             let cost = allocated_bytes(ctx) - before
             std.sys.Stdio.eprintln("stringify: $cost allocated bytes for $n bytes")
-            assert n == 9217
-            assert cost <= n * (if indent == 0 { 3u64 } else { 64u64 })
+            assert n == (if mode == 1 { 12290u64 } else { 9217u64 })
+            assert cost <= n * (if mode != 2 { 3u64 } else { 64u64 })
         }
     }
 }
@@ -82,5 +88,96 @@ test "append_spare_capacity is optional under tight LOS pressure" {
         let .Some(joined) = js_str_concat_rooted(mut ctx, a, b) else { assert false; return }
         assert ctx.exc_has == 0 && string_byte_len(ctx, joined) == 14001
         assert string_char_code_at(ctx, joined, 14000).as_f64() == .Some(33.0)
+    }
+}
+
+test "parse_shape_cost reuses ordered keys, independent mutable arrays" {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_generational(4096, 131_072, 131_072, 128))
+        defer destroy_vm(mut ctx)
+        let doc = std.bytes.Bytes.new()
+        doc.push_str("[")
+        for i in 0u32..512 {
+            if i != 0 { doc.push_str(",") }
+            doc.push_str(r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6}"#)
+        }
+        doc.push_str("]")
+        let before = allocated_bytes(ctx)
+        let .Some(v) = parse_json_utf8(mut ctx, doc.view_of()) else { assert false; return }
+        let cost = allocated_bytes(ctx) - before
+        std.sys.Stdio.eprintln("parse rows: $cost bytes")
+        let .Some(rows) = v.as_obj() else { assert false; return }
+        let .Some(a) = array_get(ctx, rows, 0).as_obj() else { assert false; return }
+        let .Some(b) = array_get(ctx, rows, 511).as_obj() else { assert false; return }
+        assert json_object_keys_array(ctx, a) != json_object_keys_array(ctx, b)
+        assert json_object_key_at(ctx, a, 1) == json_object_key_at(ctx, b, 1)
+        assert cost <= doc.len() * 6
+    }
+}
+
+test "once_concat_cost keeps 80-byte pairs flat" {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_generational(4096, 131_072, 131_072, 128))
+        defer destroy_vm(mut ctx)
+        let .Some((base, _)) = frame_enter(mut ctx, 1) else { assert false; return }
+        defer frame_leave(mut ctx, base)
+        let root = vein.abi.RootIdx { raw: base }
+        let .Some(s) = alloc_string(mut ctx, b"0123456789012345678901234567890123456789", 40) else { assert false; return }
+        root_set(ctx, root, vein.abi.Val.from_obj(s))
+        let before = allocated_bytes(ctx)
+        let .Some(id) = js_str_concat_rooted(mut ctx, root, root) else { assert false; return }
+        let cost = allocated_bytes(ctx) - before
+        std.sys.Stdio.eprintln("once: $cost bytes")
+        assert string_byte_len(ctx, id) == 80 && cost == 96
+    }
+}
+
+test "class_json_cost fixed data slots return a finished string" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_generational(4096, 131_072, 131_072, 128))
+        defer destroy_vm(mut ctx)
+        assert core_aot_realm_init(mut ctx, 0, 1, 1, 0) == 1
+        assert core_aot_realm_reg_class(mut ctx, 0, 1, 1) == 1
+        let .Some(key) = alloc_string(mut ctx, b"x", 1) else { assert false; return }
+        let .Some(strings) = aot_realm_get(ctx, REALM_STRINGS).as_obj() else { assert false; return }
+        assert array_set(mut ctx, strings, 0, vein.abi.Val.from_obj(key))
+        assert core_aot_realm_reg_class_slot(mut ctx, 0, 0, 0) == 1
+        let .Some((base, _)) = frame_enter(mut ctx, 2) else { assert false; return }
+        defer frame_leave(mut ctx, base)
+        let input = vein.abi.RootIdx { raw: base }
+        let .Some(arr) = alloc_array_holes(mut ctx, 512) else { assert false; return }
+        root_set(ctx, input, vein.abi.Val.from_obj(arr))
+        for i in 0u32..512 {
+            let obj = vein.abi.Val { bits: core_aot_new_class_inst(mut ctx, 0, 1, 1, 0, 0) }
+            let .Some(id) = obj.as_obj() else { assert false; return }
+            assert record_set_slot(mut ctx, id, 0, vein.abi.box_f64(1.0))
+            core_aot_mark_init_done(ctx, obj.bits)
+            let .Some(live) = root_get(ctx, input).as_obj() else { assert false; return }
+            assert array_set(mut ctx, live, i, obj)
+        }
+        let before = allocated_bytes(ctx)
+        let result = vein.abi.Val { bits: core_aot_json_stringify_init(mut ctx, base, 0, 0, 0, 0) }
+        let .Some(id) = result.as_obj() else { assert false; return }
+        assert string_byte_len(ctx, id) == 4097
+        assert allocated_bytes(ctx) - before <= 3 * 4097
+    }
+}
+
+test "parse_shape_spill works with only four free roots and GC stress" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_stress(4096, 32768, 128, true))
+        defer destroy_vm(mut ctx)
+        let .Some((base, _)) = frame_enter(mut ctx, 124) else { assert false; return }
+        defer frame_leave(mut ctx, base)
+        let .Some(value) = parse_json_utf8(mut ctx, r#"[{"key":"a"},{"key":"b"},{"key":"c","key":"d"}]"#) else { assert false; return }
+        let .Some(rows) = value.as_obj() else { assert false; return }
+        let .Some(last) = array_get(ctx, rows, 2).as_obj() else { assert false; return }
+        let .Some(v) = json_object_get_bytes(ctx, last, b"key") else { assert false; return }
+        let .Some(id) = v.as_obj() else { assert false; return }
+        assert string_equals_bytes(ctx, id, b"d")
     }
 }

@@ -4321,9 +4321,15 @@ pub fn rt_aot_json_parse(mut ctx: vein.abi.VmCtx, text_root_raw: u32) -> u64 {
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_json_parse")`.
 pub fn core_aot_json_parse(mut ctx: vein.abi.VmCtx, text_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
-        let s = aot_val_to_str(ctx, root_get(ctx, vein.abi.RootIdx { raw: text_root_raw }))
-        let bytes: [u8] = s
-        if parse_json_utf8(mut ctx, bytes) is .Some(v) {
+        let input = vein.abi.RootIdx { raw: text_root_raw }
+        let value = root_get(ctx, input)
+        let parsed = if value.as_obj() is .Some(id) && id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING {
+            parse_json_string_root(mut ctx, input)
+        } else {
+            let s = aot_val_to_str(ctx, value)
+            parse_json_utf8(mut ctx, s)
+        }
+        if parsed is .Some(v) {
             return v.bits
         }
         let err_k = ctx.last_err_kind
@@ -4794,12 +4800,40 @@ pub fn core_aot_json_stringify_init(
     has_sp: i32,
     sp_root_raw: u32,
 ) -> u64 needs { std.Unsafe, SysMem } {
-    let no_rep = has_rep == 0 || root_get(ctx, vein.abi.RootIdx { raw: rep_root_raw }).bits == vein.abi.VAL_UNDEFINED_BITS
-    let no_gap = has_sp == 0 || root_get(ctx, vein.abi.RootIdx { raw: sp_root_raw }).bits == vein.abi.VAL_UNDEFINED_BITS
-    if no_rep && no_gap {
-        if try_plain_json(mut ctx, vein.abi.RootIdx { raw: val_root_raw }) is .Some(bits) { return bits }
+    let gap = stringify_gap(ctx, has_sp, sp_root_raw)
+    let rep = if has_rep == 0 { vein.abi.Val.undefined() } else { root_get(ctx, vein.abi.RootIdx { raw: rep_root_raw }) }
+    if rep.bits == vein.abi.VAL_UNDEFINED_BITS || rep.bits == vein.abi.VAL_NULL_BITS {
+        if try_plain_json(mut ctx, vein.abi.RootIdx { raw: val_root_raw }, gap) is .Some(bits) { return bits }
     }
-    init_stringify_task(mut ctx, val_root_raw, has_rep, rep_root_raw, has_sp, sp_root_raw)
+    init_stringify_task(mut ctx, val_root_raw, has_rep, rep_root_raw, gap)
+}
+
+priv fn stringify_gap(ctx: vein.abi.VmCtx, has_sp: i32, sp_root_raw: u32) -> str needs { std.Unsafe } {
+    let gap_str = ""
+    if has_sp != 0 {
+        let sv = root_get(ctx, vein.abi.RootIdx { raw: sp_root_raw })
+        if sv.as_f64() is .Some(f) {
+            if !f.is_nan() && f > 0.0 {
+                let cnt = if f >= 10.0 { 10u64 } else { f.trunc().to_u64() }
+                for _ in 0u64..cnt { gap_str.push(" ") }
+            }
+        } else if sv.as_obj() is .Some(sid) && raw_read_header(ctx.heap_base, sid).kind() == vein.abi.KIND_STRING {
+            let sfull = aot_val_to_str(ctx, sv)
+            let sb: [u8] = sfull
+            let pos: u64 = 0
+            let units: u32 = 0
+            while pos < sb.len() {
+                let b0 = sb[pos]
+                let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                let u: u32 = if step == 4 { 2 } else { 1 }
+                if units + u > 10 || pos + step > sb.len() { break }
+                units += u
+                pos += step
+            }
+            gap_str = std.text.from_utf8_lossy(sb[0..pos])
+        }
+    }
+    gap_str
 }
 
 priv fn init_stringify_task(
@@ -4807,8 +4841,7 @@ priv fn init_stringify_task(
     val_root_raw: u32,
     has_rep: i32,
     rep_root_raw: u32,
-    has_sp: i32,
-    sp_root_raw: u32,
+    gap_str: str,
 ) -> u64 needs { std.Unsafe, SysMem } {
         let r_val = vein.abi.RootIdx { raw: val_root_raw }
         let .Some((base, _)) = frame_enter(mut ctx, 10) else { return vein.abi.VAL_UNDEFINED_BITS }
@@ -4863,30 +4896,6 @@ priv fn init_stringify_task(
                         }
                     }
                 }
-            }
-        }
-        let gap_str = ""
-        if has_sp != 0 {
-            let sv = root_get(ctx, vein.abi.RootIdx { raw: sp_root_raw })
-            if sv.as_f64() is .Some(f) {
-                if !f.is_nan() && f > 0.0 {
-                    let cnt = if f >= 10.0 { 10u64 } else { f.trunc().to_u64() }
-                    for _ in 0u64..cnt { gap_str.push(" ") }
-                }
-            } else if sv.as_obj() is .Some(sid) && raw_read_header(ctx.heap_base, sid).kind() == vein.abi.KIND_STRING {
-                let sfull = aot_val_to_str(ctx, sv)
-                let sb: [u8] = sfull
-                let pos: u64 = 0
-                let units: u32 = 0
-                while pos < sb.len() {
-                    let b0 = sb[pos]
-                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
-                    let u: u32 = if step == 4 { 2 } else { 1 }
-                    if units + u > 10 || pos + step > sb.len() { break }
-                    units += u
-                    pos += step
-                }
-                gap_str = std.text.from_utf8_lossy(sb[0..pos])
             }
         }
         let gb: [u8] = gap_str

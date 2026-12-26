@@ -9,12 +9,15 @@ pub const ERR_SYNTAX_JSON: u32 = 7
 /// `HeapHeader.shape_id` tag marking a JSON object `KIND_RECORD` (`slot 0 = keys_arr`, `slot 1 = vals_arr`).
 pub const SHAPE_JSON_OBJECT: u16 = 0x4a53
 
+// The first slots of the traced stack hold a bounded per-document key cache.
+priv const JSON_KEY_CACHE: u32 = 32
 priv const JSON_SLOT_KEYS: u32 = 0
 priv const JSON_SLOT_VALS: u32 = 1
 
 @derive(Copy, Eq)
 priv struct JsonContainerFrame {
     pub is_object: bool
+    pub matching: bool
     pub stack_slot: u32
     pub count: u32
     pub cap: u32
@@ -22,6 +25,7 @@ priv struct JsonContainerFrame {
 
 @derive(Copy)
 priv struct JsonRoots {
+    pub direct: u32
     pub stack: vein.abi.RootIdx
     pub tmp0: vein.abi.RootIdx
     pub tmp1: vein.abi.RootIdx
@@ -102,10 +106,8 @@ priv fn ensure_gc_stack_cap(
     roots: JsonRoots,
     needed_slot: u32,
 ) -> bool needs { SysMem, std.Unsafe } {
-    let .Some(cur_id) = root_get(ctx, roots.stack).as_obj() else {
-        return false
-    }
-    let cur_cap = array_len(ctx, cur_id)
+    if needed_slot <= roots.direct { return true }
+    let cur_cap = if root_get(ctx, roots.stack).as_obj() is .Some(id) { array_len(ctx, id) } else { 0u32 }
     if needed_slot < cur_cap {
         return true
     }
@@ -116,18 +118,18 @@ priv fn ensure_gc_stack_cap(
     let .Some(new_id) = alloc_array(mut ctx, next_cap, vein.abi.Val.undefined()) else {
         return false
     }
-    let .Some(live_old_id) = root_get(ctx, roots.stack).as_obj() else {
-        return false
-    }
-    for i in 0u32..cur_cap {
-        let v = array_get(ctx, live_old_id, i)
-        let _ = array_set(mut ctx, new_id, i, v)
+    if root_get(ctx, roots.stack).as_obj() is .Some(live_old_id) {
+        for i in roots.direct..cur_cap {
+            let v = array_get(ctx, live_old_id, i)
+            let _ = array_set(mut ctx, new_id, i, v)
+        }
     }
     root_set(ctx, roots.stack, vein.abi.Val.from_obj(new_id))
     true
 }
 
 priv fn gc_stack_get(ctx: vein.abi.VmCtx, roots: JsonRoots, slot: u32) -> vein.abi.Val needs { std.Unsafe } {
+    if slot < roots.direct { return root_get(ctx, vein.abi.RootIdx { raw: roots.tmp2.raw + 1 + slot }) }
     let .Some(stack_id) = root_get(ctx, roots.stack).as_obj() else {
         return vein.abi.Val.undefined()
     }
@@ -135,7 +137,9 @@ priv fn gc_stack_get(ctx: vein.abi.VmCtx, roots: JsonRoots, slot: u32) -> vein.a
 }
 
 priv fn gc_stack_set(mut ctx: vein.abi.VmCtx, roots: JsonRoots, slot: u32, val: vein.abi.Val) needs { std.Unsafe } {
-    if root_get(ctx, roots.stack).as_obj() is .Some(stack_id) {
+    if slot < roots.direct {
+        root_set(ctx, vein.abi.RootIdx { raw: roots.tmp2.raw + 1 + slot }, val)
+    } else if root_get(ctx, roots.stack).as_obj() is .Some(stack_id) {
         let _ = array_set(mut ctx, stack_id, slot, val)
     }
 }
@@ -192,7 +196,7 @@ priv fn attach_val_to_frame(
     let vals_slot = f.stack_slot + 1
     let key_slot = f.stack_slot + 2
 
-    if f.count > 0 {
+    if f.count > 0 && !f.matching {
         let .Some(keys_id) = gc_stack_get(ctx, roots, keys_slot).as_obj() else {
             return false
         }
@@ -213,7 +217,10 @@ priv fn attach_val_to_frame(
     }
 
     if f.count == f.cap {
-        let next_cap = if f.cap == 0 { 4u32 } else { f.cap * 2 }
+        let next_cap = if f.matching && f.cap == 0 {
+            let .Some(previous) = gc_stack_get(ctx, roots, f.stack_slot + 3).as_obj() else { return false }
+            array_len(ctx, previous)
+        } else if f.cap == 0 { 4u32 } else { f.cap * 2 }
         if !resize_stack_array(mut ctx, roots, keys_slot, f.count, next_cap) {
             return false
         }
@@ -238,6 +245,15 @@ priv fn attach_val_to_frame(
     true
 }
 
+priv fn finish_json_array(mut ctx: vein.abi.VmCtx, roots: JsonRoots, slot: u32, f: JsonContainerFrame) -> bool needs { SysMem, std.Unsafe } {
+    if f.cap == 0 { return resize_stack_array(mut ctx, roots, slot, 0, 0) }
+    if f.count != f.cap {
+        let .Some(id) = gc_stack_get(ctx, roots, slot).as_obj() else { return false }
+        array_set_len(ctx, id, f.count)
+    }
+    true
+}
+
 priv fn finalize_top_frame(
     mut ctx: vein.abi.VmCtx,
     roots: JsonRoots,
@@ -248,11 +264,7 @@ priv fn finalize_top_frame(
     frames.truncate(top_idx)
 
     if !f.is_object {
-        if f.count != f.cap || f.cap == 0 {
-            if !resize_stack_array(mut ctx, roots, f.stack_slot, f.count, f.count) {
-                return false
-            }
-        }
+        if !finish_json_array(mut ctx, roots, f.stack_slot, f) { return false }
         let arr_val = gc_stack_get(ctx, roots, f.stack_slot)
         root_set(ctx, roots.tmp0, arr_val)
         gc_stack_set(mut ctx, roots, f.stack_slot, vein.abi.Val.undefined())
@@ -262,14 +274,8 @@ priv fn finalize_top_frame(
     let keys_slot = f.stack_slot
     let vals_slot = f.stack_slot + 1
     let key_slot = f.stack_slot + 2
-    if f.count != f.cap || f.cap == 0 {
-        if !resize_stack_array(mut ctx, roots, keys_slot, f.count, f.count) {
-            return false
-        }
-        if !resize_stack_array(mut ctx, roots, vals_slot, f.count, f.count) {
-            return false
-        }
-    }
+    gc_stack_set(mut ctx, roots, f.stack_slot + 3, vein.abi.Val.undefined())
+    if !finish_json_array(mut ctx, roots, keys_slot, f) || !finish_json_array(mut ctx, roots, vals_slot, f) { return false }
     root_set(ctx, roots.tmp1, gc_stack_get(ctx, roots, keys_slot))
     root_set(ctx, roots.tmp2, gc_stack_get(ctx, roots, vals_slot))
     gc_stack_set(mut ctx, roots, keys_slot, vein.abi.Val.undefined())
@@ -296,25 +302,72 @@ priv fn push_container_frame(
     is_object: bool,
 ) -> bool needs { SysMem, std.Unsafe } {
     let next_slot: u32 = if frames.len() == 0 {
-        0
+        JSON_KEY_CACHE
     } else {
         let prev = frames[frames.len() - 1]
-        prev.stack_slot + (if prev.is_object { 3u32 } else { 1u32 })
+        prev.stack_slot + (if prev.is_object { 4u32 } else { 1u32 })
     }
-    let slots_needed: u32 = if is_object { 3 } else { 1 }
+    let slots_needed: u32 = if is_object { 4 } else { 1 }
     if !ensure_gc_stack_cap(mut ctx, roots, next_slot + slots_needed) {
         return false
     }
     for i in 0u32..slots_needed {
         gc_stack_set(mut ctx, roots, next_slot + i, vein.abi.Val.undefined())
     }
+    // A previous sibling predicts the exact key order and capacity. Each
+    // object still owns its arrays because delete can shift the keys in place.
+    let matching = false
+    if is_object && !frames.is_empty() {
+        let parent = frames[frames.len() - 1]
+        if !parent.is_object && parent.count > 0
+            && gc_stack_get(ctx, roots, parent.stack_slot).as_obj() is .Some(rows)
+            && array_get(ctx, rows, parent.count - 1).as_obj() is .Some(prev)
+            && json_object_keys_array(ctx, prev) is .Some(keys) && array_len(ctx, keys) <= 64 {
+            gc_stack_set(mut ctx, roots, next_slot + 3, vein.abi.Val.from_obj(keys))
+            matching = true
+        }
+    }
     frames.push(JsonContainerFrame {
         is_object,
+        matching,
         stack_slot: next_slot,
         count: 0,
         cap: 0,
     })
     true
+}
+
+// Pull and Doc already validated the decoded bytes and normalized surrogates.
+// The bulk ASCII check avoids scalar decoding for ordinary strings.
+priv fn json_text(mut ctx: vein.abi.VmCtx, bytes: [u8]) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if bytes.len() <= MAX_STRING_BYTES && std.bytes.is_ascii(bytes) {
+        return alloc_string(mut ctx, bytes, bytes.len().to_u32())
+    }
+    alloc_usv_string(mut ctx, bytes)
+}
+
+priv fn json_key(mut ctx: vein.abi.VmCtx, roots: JsonRoots, mut frames: Vec<JsonContainerFrame>, bytes: [u8]) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let i = frames.len() - 1
+    let f = frames[i]
+    if f.matching {
+        if gc_stack_get(ctx, roots, f.stack_slot + 3).as_obj() is .Some(keys)
+            && array_get(ctx, keys, f.count).as_obj() is .Some(id) && string_equals_bytes(ctx, id, bytes) {
+            return .Some(id)
+        }
+        // From the first mismatch onward check duplicates normally, including
+        // keys already emitted by the matching prefix.
+        frames[i].matching = false
+    }
+    if bytes.len() > 256 { return json_text(mut ctx, bytes) }
+    let hash = bytes.len().to_u32()
+    for b in bytes { hash = ((hash & 31) * 31) ^ b.to_u32() }
+    let slot = hash % JSON_KEY_CACHE
+    if gc_stack_get(ctx, roots, slot).as_obj() is .Some(id) && string_equals_bytes(ctx, id, bytes) {
+        return .Some(id)
+    }
+    let .Some(id) = json_text(mut ctx, bytes) else { return .None }
+    gc_stack_set(mut ctx, roots, slot, vein.abi.Val.from_obj(id))
+    .Some(id)
 }
 
 priv fn box_json_number_raw(raw: [u8]) -> Option<vein.abi.Val> {
@@ -405,7 +458,7 @@ priv fn build_from_pull(
                             return .None
                         },
                     }
-                    let .Some(sid) = alloc_usv_string(mut ctx, sbytes) else {
+                    let .Some(sid) = json_text(mut ctx, sbytes) else {
                         return .None
                     }
                     root_set(ctx, roots.tmp0, vein.abi.Val.from_obj(sid))
@@ -471,7 +524,7 @@ priv fn build_from_pull(
                         },
                     }
                     if next_key is .Some(kbytes) {
-                        let .Some(kid) = alloc_usv_string(mut ctx, kbytes) else {
+                        let .Some(kid) = json_key(mut ctx, roots, mut frames, kbytes) else {
                             return .None
                         }
                         let top = frames[frames.len() - 1]
@@ -520,7 +573,7 @@ priv fn build_from_pull(
                 },
             }
             if next_key is .Some(kbytes) {
-                let .Some(kid) = alloc_usv_string(mut ctx, kbytes) else {
+                let .Some(kid) = json_key(mut ctx, roots, mut frames, kbytes) else {
                     return .None
                 }
                 let live_top = frames[frames.len() - 1]
@@ -584,7 +637,7 @@ priv fn build_from_deep_doc(
                 }
                 .Str => {
                     let sbytes = cur_node.as_str_bytes() ?? b""
-                    let .Some(sid) = alloc_usv_string(mut ctx, sbytes) else {
+                    let .Some(sid) = json_text(mut ctx, sbytes) else {
                         return .None
                     }
                     root_set(ctx, roots.tmp0, vein.abi.Val.from_obj(sid))
@@ -613,7 +666,7 @@ priv fn build_from_deep_doc(
                     }
                     let it = cur_node.fields()
                     if it.next(cur_node) is .Some(first_field) {
-                        let .Some(kid) = alloc_usv_string(mut ctx, first_field.key()) else {
+                        let .Some(kid) = json_key(mut ctx, roots, mut frames, first_field.key()) else {
                             return .None
                         }
                         let top = frames[frames.len() - 1]
@@ -661,7 +714,7 @@ priv fn build_from_deep_doc(
             let it = field_iters[fi]
             if it.next(owner) is .Some(next_field) {
                 field_iters[fi] = it
-                let .Some(kid) = alloc_usv_string(mut ctx, next_field.key()) else {
+                let .Some(kid) = json_key(mut ctx, roots, mut frames, next_field.key()) else {
                     return .None
                 }
                 let live_top = frames[frames.len() - 1]
@@ -682,42 +735,41 @@ priv fn build_from_deep_doc(
 
 /// Parses one strict RFC 8259 / ES JSON document from UTF-8 bytes into the Vein heap (`MayGC`, `R08`).
 ///
-/// Uses `std.json.Cursor.next_doc` + `at_end()` on the fast path (`depth <= std.json.MAX_DEPTH`)
+/// Uses `std.json.Pull` + `at_end()` on the fast path (`depth <= std.json.MAX_DEPTH`)
 /// and falls back to `std.json.Doc` for valid nesting depths `129..=MAX_JSON_DEPTH (512)`.
 /// Sets `ERR_RANGE_STACK` on nesting `> 512` and `ERR_SYNTAX_JSON` on trailing tokens or syntax errors.
 pub fn parse_json_utf8(mut ctx: vein.abi.VmCtx, src: [u8]) -> Option<vein.abi.Val> needs { SysMem, std.Unsafe } {
-    let .Some((frame_base, _)) = frame_enter(mut ctx, 4) else {
+    // Use spare root slots for the hot prefix. Tight embedder root stacks
+    // and deeper documents spill to a traced heap array.
+    let direct = if ctx.roots_cap - ctx.roots_top >= 68 { 64u32 } else { 0u32 }
+    let .Some((frame_base, _)) = frame_enter(mut ctx, 4 + direct) else {
         return .None
     }
     defer frame_leave(mut ctx, frame_base)
 
     let roots = JsonRoots {
+        direct,
         stack: vein.abi.RootIdx { raw: frame_base },
         tmp0: vein.abi.RootIdx { raw: frame_base + 1 },
         tmp1: vein.abi.RootIdx { raw: frame_base + 2 },
         tmp2: vein.abi.RootIdx { raw: frame_base + 3 },
     }
-    let .Some(init_stack) = alloc_array(mut ctx, 64, vein.abi.Val.undefined()) else {
+    let pull = std.json.Pull.with_surrogates(src, .Replace)
+    let result = build_from_pull(mut ctx, roots, mut pull)
+    if result is .None {
+        if ctx.last_err_kind == vein.abi.ERR_RANGE_STACK {
+            clear_error(mut ctx)
+            // Drop partial roots before restarting with the deeper Doc parser.
+            for i in frame_base..ctx.roots_top { root_set(ctx, vein.abi.RootIdx { raw: i }, vein.abi.Val.undefined()) }
+            return build_from_deep_doc(mut ctx, roots, src)
+        }
         return .None
     }
-    root_set(ctx, roots.stack, vein.abi.Val.from_obj(init_stack))
-
-    let cursor = std.json.Cursor.new(src)
-    let has_doc = try { cursor.next_doc()? is .Some(_) } catch {
-        e => {
-            if is_depth_bad(e) {
-                return build_from_deep_doc(mut ctx, roots, src)
-            }
-            set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
-            return .None
-        },
-    }
-    if !has_doc || !cursor.at_end() {
+    if !pull.at_end() {
         set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
         return .None
     }
-    let pull = std.json.Pull.with_surrogates(src[0..cursor.offset()], .Replace)
-    build_from_pull(mut ctx, roots, mut pull)
+    result
 }
 
 /// Parses a heap `KIND_STRING` rooted at `str_root` as a single JSON document (`MayGC`, `R08`).
@@ -734,6 +786,11 @@ pub fn parse_json_string_root(
         set_error(mut ctx, ERR_SYNTAX_JSON, vein.abi.Val.undefined())
         return .None
     }
-    let src_copy = string_copy_utf8(ctx, str_id)
-    parse_json_utf8(mut ctx, src_copy.view_of())
+    // Keep one stable byte snapshot while allocations can move the source.
+    let n = hdr.aux_len().to_u64()
+    let src = Vec.filled<u8>(n, 0)
+    if n > 0 {
+        let _ = SysMem.read_bytes(mut src, string_payload(ctx, str_id), std.ffi.CSize.from_u64(n))
+    }
+    parse_json_utf8(mut ctx, src.view_of())
 }

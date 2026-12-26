@@ -113,38 +113,47 @@ Measured across 7 interleaved rounds on Apple M1 Pro:
 |---|---:|---:|---:|---:|---|
 | **`sqlite_query`** (2,000 WAL inserts + 200 parameterized aggregate queries) | **19.10 ms** | 31.70 ms | 52.93 ms | **6.16 MB** | **1.66× faster than Bun, 2.77× faster than Node** at 1/8th Node's memory; statically linked pure Blood `pkg/bsqlite` with zero VM cold-start tax. |
 | **`regexp_extract`** (4,000 lines × dual `/u` regexes including `\1` backreference) | 2,374.08 ms | 22.15 ms | 63.27 ms | **11.61 MB** | **Known bottleneck**: backreference `\1` routes to the interpreted pure Blood `PcreMatcher` (no JIT regex compiler like V8 Irregexp / JSC YARR), and each `exec` currently copies input UTF-8 across the C ABI and allocates a fresh JS match array + named-prop metadata. |
-| [`json_roundtrip`](../bench/json-roundtrip.ts) (2,000 six-field objects × 5 stringify + parse rounds) | **46.18 ms** | 31.42 ms | 86.98 ms | **16.63 MB** | Repeated concatenation used to copy the entire prefix at each token. Plain data now writes directly into a growable buffer. A getter or toJSON transfers the partial output and traversal state to the callback task. |
+| [`json_roundtrip`](../bench/json-roundtrip.ts) (2,000 six-field objects × 5 stringify + parse rounds) | **31.87 ms** | 35.40 ms | 103.15 ms | **7.80 MB** | Repeated concatenation used to copy the entire prefix at each token. Plain data now writes directly into a growable buffer. A getter or toJSON transfers the partial output and traversal state to the callback task. Parsing uses one validating pull pass and reuses repeated keys. |
 
 Build with `target/vein build bench/json-roundtrip.ts -o target/round`. Compare `target/round`, `bun bench/json-roundtrip.ts` and `node bench/json-roundtrip.ts` including startup. All print `1076130`. For stringify alone change the last line to `run(n, false)` for each size and rebuild. Before the plain-data fast path, five buffered calls at 500, 1,000 and 2,000 rows took 30.79, 58.13 and 112.12 ms (seven-run medians). The last case writes 213,226 bytes per call. The previous 2,910 ms row had no checked-in fixture, so use the linked workload for comparisons going forward.
 
 ### Strings and JSON (Apple M6, Node 26.14)
 
-Run `node bench/strings.mjs` after building `target/vein`. The driver emits the same workload with two monotonic clock adapters, checks the observations, and reports five-run medians in milliseconds. Each cell includes all iterations, excluding setup, compilation and process startup. The two sizes use 1,000 and 2,000 chunks or rows unless stated otherwise. The results measure the specified observations, including cases where a VM can defer materializing bytes when only length is observed.
+Run `node bench/strings.mjs` after building `target/vein`. These measurements use a shared host. The driver emits the same workload with two monotonic clock adapters, checks the observations, and reports five-run medians in milliseconds. Each cell includes all iterations, excluding setup, compilation and process startup. The two sizes use 1,000 and 2,000 chunks or rows unless stated otherwise. The results measure the specified observations, including cases where a VM can defer materializing bytes when only length is observed.
 
 | Workload | Iterations | Vein small / large | Node small / large |
 |---|---:|---:|---:|
-| append 10 bytes, 10k / 20k / 40k | 5 | 1.755 / 3.479 / 6.971 | 0.670 / 0.802 / 1.631 |
-| short concat and read | 100,000 | 17.252 | 0.559 |
-| join | 10 | 2.072 / 4.139 | 0.039 / 0.087 |
-| template, 40 / 80 parts | 200 | 1.001 / 2.071 | 0.058 / 0.200 |
-| split | 10 | 0.355 / 0.815 | 0.122 / 0.246 |
-| replace | 100 | 0.198 / 0.236 | 0.015 / 0.013 |
-| replaceAll | 1 | 0.564 / 1.123 | 0.014 / 0.025 |
-| repeat | 100 | 0.115 / 0.293 | 0.004 / 0.005 |
-| slice | 500 | 0.112 / 0.264 | 0.014 / 0.013 |
-| indexOf, absent needle | 500 | 1.676 / 3.246 | 0.053 / 0.085 |
-| ASCII toLowerCase | 100 | 0.765 / 1.313 | 0.051 / 0.041 |
-| charCodeAt, ASCII | 2 | 1.129 / 2.251 | 0.102 / 0.174 |
-| indexed read, ASCII | 2 | 0.546 / 1.092 | 0.093 / 0.160 |
-| charCodeAt, mixed UTF-8 | 2 | 1.595 / 3.190 | 0.101 / 0.130 |
-| indexed read, mixed UTF-8 | 2 | 1.403 / 2.888 | 0.101 / 0.197 |
-| stringify nested rows | 3 | 0.251 / 0.440 | 0.083 / 0.140 |
-| stringify numbers | 5 | 0.039 / 0.085 | 0.015 / 0.032 |
-| stringify escaped string, 100 / 200 kB | 5 | 0.731 / 1.404 | 0.432 / 0.782 |
-| stringify 2,000 six-field rows | 100 | 31.453 | 10.608 |
-| parse string array, 1 / 10 MB | 1 | 2.112 / 22.127 | 0.298 / 3.393 |
+| append 10 bytes, 10k / 20k / 40k | 5 | 2.149 / 4.312 / 8.925 | 0.689 / 0.832 / 1.630 |
+| short concat and read | 100,000 | 9.980 | 0.595 |
+| join | 10 | 2.484 / 5.235 | 0.045 / 0.090 |
+| template, 40 / 80 parts | 200 | 1.265 / 2.518 | 0.064 / 0.217 |
+| split | 10 | 0.625 / 1.091 | 0.126 / 0.302 |
+| replace | 100 | 0.126 / 0.288 | 0.014 / 0.014 |
+| replaceAll | 1 | 0.686 / 1.400 | 0.015 / 0.028 |
+| repeat | 100 | 0.118 / 0.490 | 0.004 / 0.005 |
+| slice | 500 | 0.247 / 0.281 | 0.012 / 0.012 |
+| indexOf, absent needle | 500 | 2.850 / 5.566 | 0.050 / 0.088 |
+| ASCII toLowerCase | 100 | 0.891 / 1.830 | 0.051 / 0.044 |
+| charCodeAt, ASCII | 2 | 0.515 / 1.026 | 0.101 / 0.183 |
+| indexed read, ASCII | 2 | 0.649 / 1.297 | 0.088 / 0.115 |
+| charCodeAt, mixed UTF-8 | 2 | 1.009 / 2.037 | 0.096 / 0.172 |
+| indexed read, mixed UTF-8 | 2 | 1.585 / 3.237 | 0.107 / 0.179 |
+| stringify nested rows | 3 | 0.304 / 0.515 | 0.084 / 0.140 |
+| stringify numbers | 5 | 0.045 / 0.094 | 0.015 / 0.033 |
+| stringify escaped string, 100 / 200 kB | 5 | 0.743 / 1.414 | 0.394 / 0.825 |
+| stringify 2,000 six-field rows | 100 | 34.332 | 10.820 |
+| stringify 2,000 six-field rows, two-space indent | 100 | 38.475 | 23.662 |
+| stringify 2,000 sealed class instances | 100 | 31.210 | 18.714 |
+| parse 2,000 six-field rows | 10 | 10.419 | 2.209 |
+| parse string array, 1 / 10 MB | 1 | 0.100 / 2.462 | 0.265 / 3.564 |
 
-The separate short-only control (15 interleaved runs, 100,000 iterations) took 17.312 ms before prefix sharing and 17.315 ms after. Concatenation, join and templates share the append implementation. Repeated literal replacement also needed a search starting at the supplied cursor instead of rebuilding a UTF-16 copy of the entire input at each match. Dynamic Unicode indexing now uses the same checkpoint stride as literals. The remaining gaps include per-element calls and eager flat results. Parsing takes 7.1× and 6.5× Node's time on these documents and scales with input length.
+The separate short-only control (15 interleaved runs, 100,000 iterations) took 18.844 ms with prefix sharing, 24.671 ms after the plain JSON writer landed, and 10.388 ms with the string prototype cache. The cache guards the receiver kind and prototype epoch and excludes indices and length.
+
+Concatenation, join and templates share the append implementation. Repeated literal replacement also needed a search starting at the supplied cursor instead of rebuilding a UTF-16 copy of the entire input at each match. Dynamic Unicode indexing now uses the same checkpoint stride as literals. The remaining gaps include per-element calls and eager flat results.
+
+Parsing the string arrays fell from 2.112 / 22.127 ms to 0.100 / 2.462 ms (0.38× / 0.69× Node). On the object-heavy input, each row needs a record and separate mutable arrays for keys and values. Reusing key strings and the previous row's layout reduced managed allocation from 295,536 to 90,480 bytes for 512 six-number rows. The six-field workload still takes 4.72× Node's time.
+
+Build `target/vein build bench/concat-once.ts -o target/once` and run `target/once`. The output is a checksum (105000000) and elapsed nanoseconds. A million distinct 40 + 40 byte pairs are consumed immediately. The flat result uses 96 bytes instead of 128 for a backing, index and prefix, reducing cumulative result allocation from 128 MB to 96 MB. These are allocation counts, independent of peak RSS. Nine interleaved runs took 426.87 ms with unconditional backing allocation, 418.37 ms with flat pairs and 163.90 ms with both flat pairs and the string prototype cache (medians).
 
 ---
 
