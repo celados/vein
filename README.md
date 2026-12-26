@@ -145,7 +145,7 @@ Runnable C11 and zero-dependency Rust hosts live in **[`examples/embed/`](exampl
 Vein ships batteries-included native modules (`vein:sqlite`, `vein:http`, `vein:time`, `vein:zlib`) backed by pure Blood packages—dead-stripped per subsystem so you only pay for the symbols you import:
 
 ```sh
-# 1.48 MiB native CLI log analyzer (/u RegExp + timezone formatting + gzip roundtrip)
+# 1.55 MiB native CLI log analyzer (/u RegExp + timezone formatting + gzip roundtrip)
 ./target/vein build examples/cli_log_analyzer.ts -o target/cli_log_analyzer
 ./target/cli_log_analyzer --tz-offset 28800 --filter 'INFO|ERROR'
 

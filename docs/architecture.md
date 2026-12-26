@@ -103,7 +103,7 @@ Linking multiple Blood `staticlib` archives into one C link line would duplicate
 |---|---|---|---|
 | **Tier 0** | `libvein_rt.a` (`rt/`) | Pure TS/JS compute, classes, closures, `Promise`, JSON, `TypedArray` | **`68 KB`** (`hello` / `vein doctor`) |
 | **Tier 1** | `libvein_regex.a` (`regex_rt/` + thin `rt` forwards) | Program uses `RegExp` literals, `new RegExp`, or regex `String` methods | `~700 KB – 1.4 MiB` |
-| **Tier 2** | `libvein_io.a` (`io_rt/` + thin `rt` & `regex_rt` forwards) | Program uses timers or `vein:{sqlite,http,time,zlib}` (8 split `@export` symbols dead-strip unused subsystems) | **`1.48 MiB`** (`cli_log_analyzer.ts`) to **`6.96 MiB`** (full HTTP + SQLite + TLS + RegExp + zlib) |
+| **Tier 2** | `libvein_io.a` (`io_rt/` + thin `rt` & `regex_rt` forwards) | Program uses timers or `vein:{sqlite,http,time,zlib}` (8 split `@export` symbols dead-strip unused subsystems) | **`1.55 MiB`** (`cli_log_analyzer.ts`) to **`6.96 MiB`** (full HTTP + SQLite + TLS + RegExp + zlib) |
 
 ---
 

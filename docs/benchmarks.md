@@ -60,7 +60,7 @@ Measured across **21 interleaved rounds** on Apple M1 Pro (10-core ARM64, 32 GiB
 | **Vein AOT (`hello.ts`, Tier 0)** | **68,152 B (66.6 KB)** | **2.61 ms** | **2.99 ms** | **+0.22 ms** | **1.39 MB** |
 | Bun 1.4.5 (`hello.ts`) | runtime binary | 18.27 ms | 19.92 ms | +15.88 ms (`7.0×` slower) | 13.81 MB (`9.9×`) |
 | Node v26.15.1 (`--experimental-strip-types`) | runtime binary | 55.39 ms | 57.00 ms | +53.00 ms (`21.2×` slower) | 68.33 MB (`49.2×`) |
-| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,552,480 B (1.48 MiB)** | — | — | `/u` RegExp + `vein:time` + `vein:zlib` | — |
+| **Vein AOT (`examples/cli_log_analyzer.ts`)** | **1,620,688 B (1.55 MiB)** | — | — | `/u` RegExp + `vein:time` + `vein:zlib` | — |
 | **Vein AOT (`examples/http_sqlite_service.ts`)** | **7,294,160 B (6.96 MiB)** | — | — | HTTP/1.1 + WAL SQLite + RegExp + time + gzip | **1.84 MiB** |
 
 ### Live Microservice Physical Memory Breakdown (`vmmap -summary`)
