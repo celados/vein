@@ -1,0 +1,345 @@
+namespace vein.ir
+
+priv fn uses_implicit(pm: vein.fe.ParsedModule, fd: vein.fe.HirFnDecl, binding: str) -> bool {
+    let refs = std.Set.new<str>()
+    for p in fd.params {
+        if p.default_val is .Some(d) { collect_idents_in_expr_tree(pm, d, mut refs) }
+    }
+    if refs.contains_str(binding) { return true }
+    for name in collect_idents_in_stmts(pm, fd.body) {
+        if name == binding { return true }
+    }
+    false
+}
+
+/// Strict argument indices are independent own properties. Reuse the generic array iterator.
+priv fn bind_arguments(mut pl: ProgramLowerer, mut st: FnLowerState, args: RegId, capture: bool, slot: u32) -> u32 {
+    let next = fn_bind_local_in_top_scope(mut pl, mut st, "arguments", true, false, capture, slot)
+    let proto = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetRealmProto { dst: proto, kind: .Object })
+    let obj = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .NewObject { dst: obj, proto: .Some(proto), sealed_builtin: false })
+    let len = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayLen { dst: len, arr: args })
+    mb_def_const_prop(mut pl.prog, mut st.b, obj, "length", len, true)
+    let key = mb_const_sym(mut pl.prog, mut st.b, 1)
+    let iter = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: iter, obj: args, key })
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key, val: iter, writable: true, allow_sealed_setup: true })
+    let i = mb_const_f64(mut pl.prog, mut st.b, 0.0)
+    let one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
+    let head = mb_new_block(mut pl.prog, st.b)
+    let body = mb_new_block(mut pl.prog, st.b)
+    let done = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Jump { target: head })
+    mb_switch_block(mut st.b, head)
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .Lt, lhs: i, rhs: len })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: body, else_block: done })
+    mb_switch_block(mut st.b, body)
+    let val = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayGet { dst: val, arr: args, idx: i })
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, allow_sealed_setup: true })
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: head })
+    mb_switch_block(mut st.b, done)
+    fn_write_var(mut pl, mut st, "arguments", obj, true)
+    next
+}
+
+priv fn bind_field_this(mut pl: ProgramLowerer, mut st: FnLowerState, fields: Vec<vein.fe.HirClassMember>) {
+    let refs = std.Set.new<str>()
+    for f in fields {
+        if f.init_expr is .Some(init) {
+            collect_idents_in_expr_tree(pl.linked.modules[st.mod_idx.to_u64()].module, init, mut refs)
+        }
+    }
+    if !refs.contains_str("*this*") { return }
+    let .Some(receiver) = st.this_reg else { return }
+    push_capture(mut pl, mut st, "*this*", receiver)
+}
+
+priv fn push_capture(mut pl: ProgramLowerer, mut st: FnLowerState, name: str, val: RegId) {
+    let env = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .MakeEnv { dst: env, parent: fn_cur_env_reg(st), slot_count: 1 })
+    mb_emit(mut pl.prog, st.b, .EnvStore { env, depth: 0, slot: 0, val })
+    let id = st.next_env_id
+    st.next_env_id += 1
+    let vars = std.Map.new<str, VarStorage>()
+    vars.insert(name.clone(), .EnvSlot { env_id: id, slot: 0, is_const: true, is_tdz: false })
+    st.scopes.push(ScopeFrame { env_id: .Some(id), env_reg: .Some(env), vars })
+}
+
+priv fn class_member_key(mut pl: ProgramLowerer, mut st: FnLowerState, member: vein.fe.HirClassMember, id: ClassId) -> RegId {
+    if member.computed is .Some(expr) {
+        return fn_read_var(mut pl, mut st, "*key${expr.idx}", false)
+    }
+    mb_const_str(mut pl.prog, mut st.b, mangle_private_prop(id, member.name))
+}
+
+priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.ClassMemberKind, obj: RegId, key: RegId, method: RegId) {
+    if kind == .Getter || kind == .Setter {
+        mb_emit(mut prog, b, .DefineAccessor {
+            obj, key,
+            getter: if kind == .Getter { .Some(method) } else { .None },
+            setter: if kind == .Setter { .Some(method) } else { .None },
+            allow_sealed_setup: true,
+        })
+    } else {
+        mb_emit(mut prog, b, .DefineDataProp { obj, key, val: method, writable: kind != .PrivateMethod, allow_sealed_setup: true })
+    }
+}
+
+priv fn checked_key(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, prop: str) -> RegId {
+    let name = mangle_member_in_state(pl, prop)
+    let key = mb_const_str(mut pl.prog, mut st.b, name)
+    if prop.starts_with("#") { let _ = check_private(mut pl, mut st, obj, key, false) }
+    key
+}
+
+priv fn check_private(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, key: RegId, brand_test: bool) -> RegId {
+    let ok = mb_new_block(mut pl.prog, st.b)
+    let fail_block = mb_new_block(mut pl.prog, st.b)
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    if brand_test {
+        mb_emit(mut pl.prog, st.b, .IsObject { dst: cond, val: obj })
+    } else {
+        mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj, key })
+    }
+    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: ok, else_block: fail_block })
+    mb_switch_block(mut st.b, fail_block)
+    mb_throw_err(mut pl.prog, mut st.b, .TypeError, "Invalid private member receiver")
+    mb_switch_block(mut st.b, ok)
+    if brand_test { mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj, key }) }
+    cond
+}
+
+priv fn super_target(mut pl: ProgramLowerer, mut st: FnLowerState) -> RegId {
+    let home = if st.class_ctx is .Some(cc) && cc.home_proto_reg is .Some(hp) {
+        hp
+    } else { fn_read_var(mut pl, mut st, "*home*", false) }
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetPrototypeOf { dst, obj: home })
+    dst
+}
+
+priv fn assign_super(mut pl: ProgramLowerer, mut st: FnLowerState, key: RegId, op: vein.fe.AssignOp, value: vein.fe.ExprId) -> RegId {
+    let receiver = fn_load_this_checked(mut pl, mut st)
+    let target = super_target(mut pl, mut st)
+    let val = mb_alloc_reg(mut pl.prog, mut st.b)
+    let done = mb_new_block(mut pl.prog, st.b)
+    if op != .Assign {
+        mb_emit(mut pl.prog, st.b, .GetPropReceiver { dst: val, target, key, receiver })
+        if op == .LogicalOrAssign || op == .LogicalAndAssign || op == .NullishAssign {
+            let rhs = mb_new_block(mut pl.prog, st.b)
+            let cond = if op == .NullishAssign { is_nullish(mut pl.prog, mut st.b, val) } else { val }
+            let skip = op == .LogicalOrAssign
+            mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: if skip { done } else { rhs }, else_block: if skip { rhs } else { done } })
+            mb_switch_block(mut st.b, rhs)
+        }
+    }
+    let rhs = lower_expr(mut pl, mut st, value)
+    if map_assign_binop(op) is .Some(bin) {
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: val, op: bin, lhs: val, rhs })
+    } else {
+        mb_emit(mut pl.prog, st.b, .Copy { dst: val, src: rhs })
+    }
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .SetPropReceiver { dst, target, key, receiver, val })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+    mb_switch_block(mut st.b, done)
+    val
+}
+
+priv fn is_nullish(mut prog: MirProgram, mut b: MirBuilder, val: RegId) -> RegId {
+    let nil = mb_const_null(mut prog, mut b)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst, op: .LooseEq, lhs: val, rhs: nil })
+    dst
+}
+
+/// A contiguous optional chain has one short circuit exit. Parentheses start a new chain.
+priv fn lower_optional_chain(mut pl: ProgramLowerer, mut st: FnLowerState, root: vein.fe.ExprId, deleting: bool) -> RegId {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let path: Vec<vein.fe.ExprId> = []
+    let base = root
+    loop {
+        let parent = match pm.exprs[base.idx.to_u64()] {
+            .Member { object, .. } => object,
+            .Index { object, .. } => object,
+            .Call { callee, .. } => callee,
+            _ => break,
+        }
+        if pm.exprs[parent.idx.to_u64()] is .SuperExpr { break }
+        path.push(base)
+        base = parent
+    }
+    let val = lower_expr(mut pl, mut st, base)
+    let undef = mb_const_undef(mut pl.prog, mut st.b)
+    let receiver = if pm.exprs[base.idx.to_u64()] is .Member { .. } || pm.exprs[base.idx.to_u64()] is .Index { .. } {
+        fn_load_this_checked(mut pl, mut st)
+    } else { undef }
+    let result = if deleting { mb_const_bool(mut pl.prog, mut st.b, true) } else { mb_const_undef(mut pl.prog, mut st.b) }
+    let done = mb_new_block(mut pl.prog, st.b)
+    while path.len() > 0 {
+        let step = try { path.pop()? } catch { std.NotFound {} => break }
+        let expr = pm.exprs[step.idx.to_u64()]
+        let guard = match expr {
+            .Member { optional, .. } => optional,
+            .Index { optional, .. } => optional,
+            .Call { optional, .. } => optional,
+            _ => false,
+        }
+        if guard {
+            let cond = is_nullish(mut pl.prog, mut st.b, val)
+            let next = mb_new_block(mut pl.prog, st.b)
+            mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: done, else_block: next })
+            mb_switch_block(mut st.b, next)
+        }
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        if expr is .Call { args, .. } {
+            if has_spread_arg(pm, args) {
+                let args_arr = lower_args_spread_arr(mut pl, mut st, args)
+                mb_emit(mut pl.prog, st.b, .CallSpread { dst, callee: val, this_arg: receiver, args_arr })
+            } else {
+                let regs: Vec<RegId> = []
+                for arg in args { regs.push(lower_expr(mut pl, mut st, arg)) }
+                mb_emit(mut pl.prog, st.b, .Call { dst, callee: val, this_arg: receiver, args: move regs })
+            }
+            receiver = undef
+        } else {
+            let key = match expr {
+                .Member { prop, .. } => checked_key(mut pl, mut st, val, prop),
+                .Index { index, .. } => lower_expr(mut pl, mut st, index),
+                _ => undef,
+            }
+            if deleting && step == root {
+                mb_emit(mut pl.prog, st.b, .DeleteProp { dst: result, obj: val, key })
+            } else {
+                mb_emit(mut pl.prog, st.b, .GetProp { dst, obj: val, key })
+            }
+            receiver = val
+        }
+        val = dst
+    }
+    if !deleting { mb_emit(mut pl.prog, st.b, .Copy { dst: result, src: val }) }
+    mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+    mb_switch_block(mut st.b, done)
+    result
+}
+
+priv fn reads_metadata(linked: vein.fe.LinkedProgram) -> bool {
+    for lm in linked.modules {
+        for expr in lm.module.exprs {
+            if expr is .Member { prop, .. } && (prop == "length" || prop == "name") { return true }
+            if expr is .Index { .. } { return true }
+            if expr is .StringLit { value } && (value == "length" || value == "name") { return true }
+        }
+    }
+    false
+}
+
+priv fn expected_arguments(fd: vein.fe.HirFnDecl) -> u32 {
+    let count: u32 = 0
+    for param in fd.params {
+        if param.is_rest || param.default_val is .Some(_) { break }
+        count += 1
+    }
+    count
+}
+
+priv fn function_properties(mut prog: MirProgram, mut b: MirBuilder, closure: RegId, name: str, length: u32) {
+    let n = mb_const_str(mut prog, mut b, name)
+    let len = mb_const_f64(mut prog, mut b, length.to_f64())
+    mb_def_const_prop(mut prog, mut b, closure, "name", n, false)
+    mb_def_const_prop(mut prog, mut b, closure, "length", len, false)
+}
+
+priv const FROZEN_TEMPLATE: str = "\u{2}#frozen"
+
+priv fn emit_template_array(mut prog: MirProgram, mut b: MirBuilder, parts: Vec<str>) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    let elems: Vec<RegId> = []
+    for part in parts { elems.push(mb_const_str(mut prog, mut b, part)) }
+    mb_emit(mut prog, b, .NewArray { dst, elems })
+    let yes = mb_const_bool(mut prog, mut b, true)
+    mb_def_const_prop(mut prog, mut b, dst, FROZEN_TEMPLATE, yes, false)
+    dst
+}
+
+/// A prelude slot belongs to one syntactic site and one realm, even across closure factories.
+priv fn emit_template_object(mut prog: MirProgram, mut b: MirBuilder, cooked: Vec<str>, raw: Vec<str>) -> RegId {
+    let strings = emit_template_array(mut prog, mut b, cooked)
+    let original = emit_template_array(mut prog, mut b, raw)
+    mb_def_const_prop(mut prog, mut b, strings, "raw", original, false)
+    mb_emit(mut prog, b, .SealObject { obj: original, sealed_builtin: true, sealed_class: false })
+    mb_emit(mut prog, b, .SealObject { obj: strings, sealed_builtin: true, sealed_class: false })
+    strings
+}
+
+priv fn emit_is_frozen(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "Object.isFrozen", 1)
+    let obj = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: obj, index: 0 })
+    let key = mb_const_str(mut prog, mut b, FROZEN_TEMPLATE)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .HasOwn { dst, obj, key })
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
+    b.fn_id
+}
+
+priv fn parameter_tdz(fd: vein.fe.HirFnDecl) -> bool {
+    for p in fd.params {
+        if p.default_val is .Some(_) || p.pattern is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn require_object_coercible(mut prog: MirProgram, mut b: MirBuilder, val: RegId) {
+    let cond = is_nullish(mut prog, mut b, val)
+    let bad = mb_new_block(mut prog, b)
+    let ok = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond, then_block: bad, else_block: ok })
+    mb_switch_block(mut b, bad)
+    mb_throw_err(mut prog, mut b, .TypeError, "Cannot destructure null or undefined")
+    mb_switch_block(mut b, ok)
+}
+
+priv const CONSTRUCT_ENTRY: str = "\u{2}#construct"
+
+/// Ordinary functions observing new.target have two closures sharing one compiled body.
+priv fn construct_entry(mut pl: ProgramLowerer, mut st: FnLowerState, ctor: RegId) -> RegId {
+    if !pl.uses_new_target { return ctor }
+    let key = mb_const_str(mut pl.prog, mut st.b, CONSTRUCT_ENTRY)
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj: ctor, key })
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .Copy { dst, src: ctor })
+    let special = mb_new_block(mut pl.prog, st.b)
+    let done = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: special, else_block: done })
+    mb_switch_block(mut st.b, special)
+    mb_emit(mut pl.prog, st.b, .GetProp { dst, obj: ctor, key })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+    mb_switch_block(mut st.b, done)
+    dst
+}
+
+priv fn class_new_target(mut pl: ProgramLowerer, mut st: FnLowerState) -> RegId {
+    let target = fn_read_var(mut pl, mut st, "*ctor*", false)
+    let raw = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .LoadThis { dst: raw })
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .IsObject { dst: cond, val: raw })
+    let inherited = mb_new_block(mut pl.prog, st.b)
+    let done = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: inherited, else_block: done })
+    mb_switch_block(mut st.b, inherited)
+    let proto = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetPrototypeOf { dst: proto, obj: raw })
+    let key = mb_const_str(mut pl.prog, mut st.b, "constructor")
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: target, obj: proto, key })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+    mb_switch_block(mut st.b, done)
+    target
+}

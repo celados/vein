@@ -1,0 +1,52 @@
+namespace vein.ir
+
+/// Preserve a dependency's promise or namespace across a reaction without capturing the caller.
+priv fn return_value_callback(mut prog: MirProgram, mut b: MirBuilder, val: RegId) -> RegId {
+    let cb = mb_new(mut prog, "import:completion", 0)
+    let parent = mb_alloc_reg(mut prog, mut cb)
+    let result = mb_alloc_reg(mut prog, mut cb)
+    mb_emit(mut prog, cb, .LoadCalleeEnv { dst: parent })
+    mb_emit(mut prog, cb, .EnvLoad { dst: result, env: parent, depth: 0, slot: 0 })
+    mb_term(mut prog, mut cb, .Complete { comp: CompletionVal { kind: .Return, val_reg: result } })
+    let env = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeEnv { dst: env, parent: .None, slot_count: 1 })
+    mb_emit(mut prog, b, .EnvStore { env, depth: 0, slot: 0, val })
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst, fn_id: cb.fn_id, env: .Some(env) })
+    dst
+}
+
+/// Link literal imports eagerly but schedule evaluation only when import() executes. A module's
+/// first evaluation promise (including rejection) is shared by subsequent imports.
+priv fn lower_import(mut pl: ProgramLowerer, mut st: FnLowerState, spec: str) -> RegId {
+    let .Some(mid) = pl.mod_metas[st.mod_idx.to_u64()].spec_to_mod.lookup_str(spec) else {
+        return mb_const_undef(mut pl.prog, mut st.b)
+    }
+    let order = vein.fe.compute_esm_postorder(pl.linked.modules, mid)
+    let undef = mb_const_undef(mut pl.prog, mut st.b)
+    let promise = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .PromiseResolve { dst: promise, val: undef })
+    for dep in order {
+        if pl.linked.esm_eval_order.contains(dep) { continue }
+        let saved = fn_read_var(mut pl, mut st, "*evaluation:$dep", false)
+        let start = mb_new_block(mut pl.prog, st.b)
+        let reuse = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: saved, then_block: reuse, else_block: start })
+        mb_switch_block(mut st.b, start)
+        let body = fn_read_var(mut pl, mut st, "*body:$dep", false)
+        mb_emit(mut pl.prog, st.b, .PromiseThen { dst: promise, promise, on_fulfilled: .Some(body), on_rejected: .None })
+        fn_write_var(mut pl, mut st, "*evaluation:$dep", promise, true)
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, reuse)
+        let wait = return_value_callback(mut pl.prog, mut st.b, saved)
+        mb_emit(mut pl.prog, st.b, .PromiseThen { dst: promise, promise, on_fulfilled: .Some(wait), on_rejected: .None })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
+    let ns = fn_read_var(mut pl, mut st, "*import:$spec", false)
+    let finish = return_value_callback(mut pl.prog, mut st.b, ns)
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .PromiseThen { dst, promise, on_fulfilled: .Some(finish), on_rejected: .None })
+    dst
+}

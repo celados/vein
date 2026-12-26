@@ -1365,21 +1365,27 @@ pub fn lex_source_with_mode(file: str, src: str, is_ts: bool) -> Result<Vec<Toke
         }
 
         if b == 96 {
+            let raw_start = st.pos + 1
             let (kind, text) = match read_template_chunk(mut st, true) {
                 .Ok(pair) => pair,
                 .Err(e) => return .Err(e),
             }
-            emit_tok(mut st, mut out, kind, text, "", 0, line, col)
+            let raw_end = if kind == .TemplateHead || kind == .TemplateMiddle { st.pos - 2 } else { st.pos - 1 }
+            let raw = slice_utf8(st.src, raw_start, raw_end).replace("\r\n", "\n").replace("\r", "\n")
+            emit_tok(mut st, mut out, kind, text, raw, 0, line, col)
             continue
         }
 
         if b == 125 && st.brace_stack.len() > 0 && st.brace_stack[st.brace_stack.len() - 1] == .TemplateExpr {
             let _ = try { st.brace_stack.pop()? } catch { std.NotFound {} => BraceCtx.Block }
+            let raw_start = st.pos + 1
             let (kind, text) = match read_template_chunk(mut st, false) {
                 .Ok(pair) => pair,
                 .Err(e) => return .Err(e),
             }
-            emit_tok(mut st, mut out, kind, text, "", 0, line, col)
+            let raw_end = if kind == .TemplateHead || kind == .TemplateMiddle { st.pos - 2 } else { st.pos - 1 }
+            let raw = slice_utf8(st.src, raw_start, raw_end).replace("\r\n", "\n").replace("\r", "\n")
+            emit_tok(mut st, mut out, kind, text, raw, 0, line, col)
             continue
         }
 
@@ -1392,34 +1398,18 @@ pub fn lex_source_with_mode(file: str, src: str, is_ts: bool) -> Result<Vec<Toke
             continue
         }
 
-        if b == 35 {
-            let _ = lex_advance(mut st)
-            if st.pos >= st.len || !is_ident_start(lex_peek(st)) {
-                return .Err(make_diag(.LexError, st.file, line, col, "expected private identifier after `#`", "provide a valid identifier name"))
+        if b == 35 || is_ident_start(b) || b == 92 {
+            let private_id = b == 35
+            if private_id { let _ = lex_advance(mut st) }
+            let word = match read_identifier(mut st) {
+                .Ok(s) => s,
+                .Err(e) => return .Err(e),
             }
-            let id_start = st.pos
-            loop {
-                if st.pos >= st.len || !is_ident_part(lex_peek(st)) {
-                    break
-                }
-                let _ = lex_advance(mut st)
+            if private_id {
+                emit_tok(mut st, mut out, .PrivateIdent, "#$word", "", 0, line, col)
+            } else {
+                emit_tok(mut st, mut out, keyword_kind(word), word, "", 0, line, col)
             }
-            let name = slice_utf8(st.src, id_start, st.pos)
-            emit_tok(mut st, mut out, .PrivateIdent, "#$name", "", 0, line, col)
-            continue
-        }
-
-        if is_ident_start(b) {
-            let id_start = st.pos
-            loop {
-                if st.pos >= st.len || !is_ident_part(lex_peek(st)) {
-                    break
-                }
-                let _ = lex_advance(mut st)
-            }
-            let word = slice_utf8(st.src, id_start, st.pos)
-            let kind = keyword_kind(word)
-            emit_tok(mut st, mut out, kind, word, "", 0, line, col)
             continue
         }
 
@@ -1642,4 +1632,42 @@ pub fn lex_source_with_mode(file: str, src: str, is_ts: bool) -> Result<Vec<Toke
             }
         }
     }
+}
+
+priv fn read_identifier(mut st: LexState) -> Result<str, FeDiagnostic> {
+    let start = st.pos
+    let part = start
+    let out = std.text.Builder.new()
+    while st.pos < st.len {
+        let b = lex_peek(st)
+        if b == 92 {
+            let line = st.line
+            let col = st.col
+            let initial = st.pos == start
+            out.push_str_range(st.src, part, st.pos - part)
+            let _ = lex_advance(mut st)
+            if lex_peek(st) != 117 {
+                return .Err(make_diag(.LexError, st.file, line, col, "expected Unicode identifier escape", "use a Unicode escape"))
+            }
+            let _ = lex_advance(mut st)
+            let cp = match read_unicode_escape(mut st, line, col) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            if (cp < 128 && !(if initial { is_ident_start(cp.to_u8()) } else { is_ident_part(cp.to_u8()) }))
+                || (cp >= 0xd800 && cp <= 0xdfff) || cp == 0xfeff || cp == 0x2028 || cp == 0x2029 {
+                return .Err(make_diag(.LexError, st.file, line, col, "invalid identifier escape", "use a valid identifier character"))
+            }
+            push_unicode_scalar(mut out, cp)
+            part = st.pos
+        } else if is_ident_part(b) && (st.pos != start || is_ident_start(b)) {
+            let _ = lex_advance(mut st)
+        } else { break }
+    }
+    if start == st.pos {
+        return .Err(make_diag(.LexError, st.file, st.line, st.col, "expected private identifier after `#`", "provide a valid identifier name"))
+    }
+    if part == start { return .Ok(slice_utf8(st.src, start, st.pos)) }
+    out.push_str_range(st.src, part, st.pos - part)
+    .Ok(out.finish())
 }

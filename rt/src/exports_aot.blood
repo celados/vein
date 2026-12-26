@@ -2560,6 +2560,13 @@ pub fn core_aot_define_accessor(
             }
             let own_chk = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, false)
             let own_kind = own_chk.kind_and_flags & 0xff
+            if own_kind == vein.abi.PROP_ACCESSOR {
+                if has_get == 0 { root_set(ctx, r_get, vein.abi.Val { bits: own_chk.payload_val }) }
+                if has_set == 0 {
+                    let setter = aot_lookup_record_own_dyn(ctx, live_oid, live_kid, true)
+                    root_set(ctx, r_set, vein.abi.Val { bits: setter.payload_val })
+                }
+            }
             existed = own_kind != vein.abi.PROP_ABSENT
             was_non_conf = existed && (own_chk.kind_and_flags & PROP_FLAG_NON_CONFIGURABLE) != 0
             if existed && allow_sealed_setup == 0 && (own_chk.kind_and_flags & PROP_FLAG_SEALED) != 0 {
@@ -2786,12 +2793,35 @@ pub fn core_aot_has_own(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, key_root_raw
         if (desc.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT { 1 } else { 0 }
     }
 
+priv fn aot_enumerate_keys(ctx: vein.abi.VmCtx, obj: vein.abi.ObjId) -> Vec<str> needs { std.Unsafe } {
+    let names = std.Set.new<str>()
+    let visited = std.Set.new<u32>()
+    let out: Vec<str> = []
+    let cur: Option<vein.abi.ObjId> = .Some(obj)
+    while cur is .Some(id) {
+        if !visited.insert(id.raw) || aot_is_sealed_builtin(ctx, id) { break }
+        let hdr = raw_read_header(ctx.heap_base, id)
+        if !aot_is_sealed_class(ctx, id) || hdr.shape_id() >= SHAPE_CLASS_INST_BASE {
+            for name in aot_collect_own_keys_vec(ctx, id) {
+                if names.insert(name.clone()) { out.push(name.clone()) }
+            }
+        }
+        cur = aot_get_proto_of(ctx, id)
+    }
+    out
+}
+
 priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Vec<str> needs { std.Unsafe } {
     if oid.raw == 0 {
         return []
     }
     let hdr = raw_read_header(ctx.heap_base, oid)
     let kind = hdr.kind()
+    if kind == vein.abi.KIND_STRING {
+        let out: Vec<str> = []
+        for i in 0u32..string_utf16_len(ctx, oid) { out.push("$i") }
+        return out
+    }
     if kind == vein.abi.KIND_ARRAY {
         let out: Vec<str> = []
         let n = array_len(ctx, oid)
@@ -2956,22 +2986,22 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
 
 /// Allocates a JS Array of own enumerable keys in ECMA-262 `OrdinaryOwnPropertyKeys` order (`MayGC`).
 @export("vein_rt_aot_own_keys")
-pub fn rt_aot_own_keys(mut ctx: vein.abi.VmCtx, obj_root_raw: u32) -> u64 {
+pub fn rt_aot_own_keys(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, inherited: i32) -> u64 {
     provide { std.Unsafe, SysMem } {
-        core_aot_own_keys(mut ctx, obj_root_raw)
+        core_aot_own_keys(mut ctx, obj_root_raw, inherited)
     }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_aot_own_keys")`.
-pub fn core_aot_own_keys(mut ctx: vein.abi.VmCtx, obj_root_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+pub fn core_aot_own_keys(mut ctx: vein.abi.VmCtx, obj_root_raw: u32, inherited: i32) -> u64 needs { std.Unsafe, SysMem } {
         let r_obj = vein.abi.RootIdx { raw: obj_root_raw }
         let v = root_get(ctx, r_obj)
-        if v.bits == vein.abi.VAL_NULL_BITS || v.bits == vein.abi.VAL_UNDEFINED_BITS {
+        if inherited == 0 && (v.bits == vein.abi.VAL_NULL_BITS || v.bits == vein.abi.VAL_UNDEFINED_BITS) {
             aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot convert undefined or null to object")
             return vein.abi.VAL_UNDEFINED_BITS
         }
         let keys: Vec<str> = if v.as_obj() is .Some(oid) {
-            aot_collect_own_keys_vec(ctx, oid)
+            if inherited != 0 { aot_enumerate_keys(ctx, oid) } else { aot_collect_own_keys_vec(ctx, oid) }
         } else {
             []
         }
@@ -5931,7 +5961,8 @@ pub fn core_aot_log(mut ctx: vein.abi.VmCtx, val_root_raw: u32) -> u64 needs { s
             let _ = aot_realm_push_arr(mut ctx, REALM_LOGS, r_val)
             return vein.abi.VAL_UNDEFINED_BITS
         }
-        let out = aot_val_to_str(ctx, root_get(ctx, r_val))
+        let value = root_get(ctx, r_val)
+        let out = if value.bits == 0x8000_0000_0000_0000 { "-0" } else { aot_val_to_str(ctx, value) }
         out.push("\n")
         let ob: [u8] = out
         if alloc_usv_string(mut ctx, ob) is .Some(sid) {
@@ -5976,7 +6007,7 @@ pub fn core_aot_log_args(mut ctx: vein.abi.VmCtx, args_root_raw: u32) -> u64 nee
             if root_get(ctx, r_args).as_obj() is .Some(aid) {
                 let raw = aot_raw_array_elem(ctx, aid, i)
                 let v = if raw.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { raw }
-                out.push(aot_val_to_str(ctx, v))
+                out.push(if v.bits == 0x8000_0000_0000_0000 { "-0" } else { aot_val_to_str(ctx, v) })
             }
         }
         out.push("\n")
