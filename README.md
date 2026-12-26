@@ -194,7 +194,7 @@ We benchmark to find bottlenecks, not to hide them. Here is where Vein stands to
 | **`T2` sealed-prototype compatibility** | **`0.0%` false-positive rate (`0 / 28` npm libs)** | Zero audited modern npm libraries mutate built-in prototypes after startup. |
 | **Heavy `JSON.stringify` throughput** | **Slower than V8 / JSC today** | `JSON.parse` streams natively via `std.json.Cursor`, but `JSON.stringify` currently reflects through `vein:prelude` (`toJSON`/proxy-safe) with string concatenations instead of a native `Vec<u8>` fast path for plain objects. |
 | **Backreference RegExp hot loops** | **Slower than JIT regex engines today** | Linear `/u` patterns run through `pkg/regex` `pike_unicode`, while backreferences (`\1`) run an interpreted pure Blood PCRE matcher without runtime machine-code generation. |
-| **Standard library & ES2022 surface** | **Active expansion** | `18 / 28` audited npm packages already compile to native PIE; wiring global `Map`, `Set`, `Date`, `BigInt`, global `Uint8Array` ctor, `decodeURIComponent`, `#private` fields, and `function*` generators is next on the roadmap. |
+| **Standard library & ES2022 surface** | **Active expansion** | `18 / 28` audited npm packages already compile to native PIE; wiring global `Map`, `Set`, `Date`, `BigInt`, global `Uint8Array` ctor, `decodeURIComponent`, and `#private` fields is next on the roadmap. |
 
 ---
 

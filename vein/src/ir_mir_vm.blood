@@ -1,7 +1,7 @@
 namespace vein.ir
 
 /// Default maximum JS call-frame depth before raising a catchable `RangeError`.
-pub const DEFAULT_MAX_CALL_DEPTH: u64 = 128
+pub const DEFAULT_MAX_CALL_DEPTH: u64 = 512
 
 /// Default execution step budget per VM run before raising a catchable `RangeError`.
 pub const DEFAULT_MAX_STEPS: u64 = 500_000
@@ -42,6 +42,14 @@ priv struct VmObject {
     pub class_slot_orders: Vec<u64>
     pub props: Vec<VmPropEntry>
     pub next_prop_order: u64
+    /// Coroutine frame of a generator object; `Some(undefined)` marks `%GeneratorPrototype%`.
+    pub generator: Option<VmGenerator>
+}
+
+@derive(Copy, Eq)
+priv struct VmGenerator {
+    pub frame: vein.abi.Val
+    pub is_async: bool
 }
 
 priv struct VmArray {
@@ -89,7 +97,8 @@ priv enum VmPromiseState {
 priv struct VmPromiseReaction {
     pub on_fulfilled: Option<vein.abi.Val>
     pub on_rejected: Option<vein.abi.Val>
-    pub derived_promise: vein.abi.ObjId
+    /// `None` marks a coroutine step, which calls `on_fulfilled(mode, value)` for either outcome.
+    pub derived_promise: Option<vein.abi.ObjId>
 }
 
 priv struct VmPromise {
@@ -153,6 +162,7 @@ priv struct VmCallFrame {
     pub regs: Vec<vein.abi.Val>
     pub params: Vec<vein.abi.Val>
     pub this_val: vein.abi.Val
+    pub callee: vein.abi.Val
     pub callee_env: Option<vein.abi.ObjId>
     pub control_stack: Vec<ControlEntry>
     pub on_return: FrameReturnAction
@@ -176,6 +186,7 @@ priv enum MicrotaskRef {
     CallJob(u64)
     ResolveThenable { promise_id: vein.abi.ObjId, thenable: vein.abi.Val, then_fn: vein.abi.Val }
     PromiseReaction { reaction: VmPromiseReaction, is_fulfill: bool, arg: vein.abi.Val }
+    AdoptPromise { reaction: VmPromiseReaction, source: u64 }
 }
 
 priv enum StringifyPhase {
@@ -501,6 +512,7 @@ priv fn alloc_plain_obj(mut vm: MirVm, proto: Option<vein.abi.ObjId>, sealed_bui
         class_slot_orders: [],
         props: [],
         next_prop_order: 1,
+        generator: .None,
     })
     push_heap_ref(mut vm, .Obj(idx))
 }
@@ -529,6 +541,7 @@ priv fn alloc_class_obj(
         class_slot_orders: move orders,
         props: [],
         next_prop_order: 1,
+        generator: .None,
     })
     push_heap_ref(mut vm, .Obj(idx))
 }
@@ -2143,6 +2156,7 @@ priv fn make_call_frame(
     prog: MirProgram,
     fn_id: FnId,
     this_val: vein.abi.Val,
+    callee: vein.abi.Val,
     callee_env: Option<vein.abi.ObjId>,
     move args: Vec<vein.abi.Val>,
     on_return: FrameReturnAction,
@@ -2160,6 +2174,7 @@ priv fn make_call_frame(
         regs,
         params: move args,
         this_val,
+        callee,
         callee_env,
         control_stack: [],
         on_return,
@@ -2188,6 +2203,14 @@ priv fn frame_jump(mut vm: MirVm, target: BlockId) {
     let fi = vm.frames.len() - 1
     vm.frames[fi].block_id = target
     vm.frames[fi].ip = 0
+}
+
+priv fn subscribe_promise(mut vm: MirVm, pi: u64, reaction: VmPromiseReaction) {
+    match vm.promises[pi].state {
+        .Pending => vm.promises[pi].reactions.push(reaction),
+        .Fulfilled(fv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: fv }),
+        .Rejected(rv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: false, arg: rv }),
+    }
 }
 
 priv fn settle_promise_fulfill(mut vm: MirVm, promise_id: vein.abi.ObjId, val: vein.abi.Val) {
@@ -2254,14 +2277,10 @@ priv fn resolve_promise_with_val(
         let reaction = VmPromiseReaction {
             on_fulfilled: .None,
             on_rejected: .None,
-            derived_promise: promise_id,
+            derived_promise: .Some(promise_id),
         }
         vm.promises[src_pi].handled = true
-        match vm.promises[src_pi].state {
-            .Pending => vm.promises[src_pi].reactions.push(reaction),
-            .Fulfilled(fv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: fv }),
-            .Rejected(rv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: false, arg: rv }),
-        }
+        vm.microtasks.push(.AdoptPromise { reaction, source: src_pi })
         if dst is .Some(d) {
             frame_write_reg(mut vm, d, vein.abi.Val.from_obj(promise_id))
         }
@@ -2338,7 +2357,7 @@ priv fn push_call_val(
         .Closure(ci) => {
             let fn_id = vm.closures[ci].fn_id
             let env = vm.closures[ci].env
-            let frame = make_call_frame(prog, fn_id, this_val, env, move args, on_return)
+            let frame = make_call_frame(prog, fn_id, this_val, callee, env, move args, on_return)
             vm.frames.push(move frame)
             .None
         }
@@ -3615,7 +3634,14 @@ priv fn drain_one_microtask(mut vm: MirVm, prog: MirProgram) -> bool {
                 }
             }
         }
+        .AdoptPromise { reaction, source } => subscribe_promise(mut vm, source, reaction),
         .PromiseReaction { reaction, is_fulfill, arg } => {
+            let Option.Some(derived) = reaction.derived_promise else {
+                let mode = vein.abi.box_f64(if is_fulfill { 0.0 } else { 1.0 })
+                let step = reaction.on_fulfilled ?? vein.abi.Val.undefined()
+                let _ = push_call_val(mut vm, prog, step, vein.abi.Val.undefined(), move [mode, arg], .Discard)
+                return true
+            }
             let handler_opt = if is_fulfill { reaction.on_fulfilled } else { reaction.on_rejected }
             if handler_opt is .Some(hfn) && is_callable_val(vm, hfn) {
                 if push_call_val(
@@ -3624,14 +3650,14 @@ priv fn drain_one_microtask(mut vm: MirVm, prog: MirProgram) -> bool {
                     hfn,
                     vein.abi.Val.undefined(),
                     move [arg],
-                    .ReactionFinish { derived_promise: reaction.derived_promise },
+                    .ReactionFinish { derived_promise: derived },
                 ) is .Some(err) {
-                    settle_promise_reject(mut vm, reaction.derived_promise, err)
+                    settle_promise_reject(mut vm, derived, err)
                 }
             } else if is_fulfill {
-                let _ = resolve_promise_with_val(mut vm, prog, reaction.derived_promise, arg, .None)
+                let _ = resolve_promise_with_val(mut vm, prog, derived, arg, .None)
             } else {
-                settle_promise_reject(mut vm, reaction.derived_promise, arg)
+                settle_promise_reject(mut vm, derived, arg)
             }
         }
     }
@@ -5031,6 +5057,49 @@ priv fn exec_inst(
             frame_write_reg(mut vm, dst, v)
             .None
         }
+        .LoadCallee { dst } => {
+            let v = vm.frames[vm.frames.len() - 1].callee
+            frame_write_reg(mut vm, dst, v)
+            .None
+        }
+        .AwaitThen { step, val } => {
+            let reaction = VmPromiseReaction {
+                on_fulfilled: .Some(frame_read_reg(vm, step)),
+                on_rejected: .None,
+                derived_promise: .None,
+            }
+            let v = frame_read_reg(vm, val)
+            if v.as_obj() is .Some(id) && get_heap_ref(vm, id) is .Some(.Promise(pi)) {
+                vm.promises[pi].handled = true
+                subscribe_promise(mut vm, pi, reaction)
+            } else {
+                vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: v })
+            }
+            .None
+        }
+        .NewGenerator { dst, proto, frame, is_async } => {
+            let gid = alloc_plain_obj(mut vm, frame_read_reg(vm, proto).as_obj(), false)
+            if get_heap_ref(vm, gid) is .Some(.Obj(oi)) {
+                vm.objs[oi].generator = .Some(VmGenerator { frame: frame_read_reg(vm, frame), is_async })
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(gid))
+            .None
+        }
+        .GeneratorFrame { dst, val, is_async } => {
+            let v = frame_read_reg(vm, val)
+            let frame = vein.abi.Val.undefined()
+            if v.as_obj() is .Some(id) && get_heap_ref(vm, id) is .Some(.Obj(oi))
+                && vm.objs[oi].generator is .Some(g) && g.is_async == is_async
+            {
+                frame = g.frame
+            }
+            frame_write_reg(mut vm, dst, frame)
+            .None
+        }
+        .IsPristineGenerator { dst, .. } => {
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(false))
+            .None
+        }
         .LoadCalleeEnv { dst } => {
             let fi = vm.frames.len() - 1
             let v = if vm.frames[fi].callee_env is .Some(eid) {
@@ -5773,6 +5842,7 @@ priv fn exec_inst(
                         prog,
                         init_fn,
                         exports_val,
+                        vein.abi.Val.undefined(),
                         .None,
                         move [vein.abi.Val.from_obj(module_obj), exports_val],
                         .CjsFinish { dst, mod_id, module_obj },
@@ -5915,13 +5985,9 @@ priv fn exec_inst(
             let reaction = VmPromiseReaction {
                 on_fulfilled: of_val,
                 on_rejected: or_val,
-                derived_promise: derived,
+                derived_promise: .Some(derived),
             }
-            match vm.promises[pi].state {
-                .Pending => vm.promises[pi].reactions.push(reaction),
-                .Fulfilled(fv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: true, arg: fv }),
-                .Rejected(rv) => vm.microtasks.push(.PromiseReaction { reaction, is_fulfill: false, arg: rv }),
-            }
+            subscribe_promise(mut vm, pi, reaction)
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(derived))
             .None
         }
@@ -6254,7 +6320,7 @@ priv fn top_task_target_depth(vm: MirVm) -> u64 {
 
 /// Runs `entry_fn` on `vm` using an explicit iterative frame loop (zero host recursion for JS calls).
 pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutcome {
-    let entry_frame = make_call_frame(prog, entry_fn, vein.abi.Val.undefined(), .None, move [], .TopLevel)
+    let entry_frame = make_call_frame(prog, entry_fn, vein.abi.Val.undefined(), vein.abi.Val.undefined(), .None, move [], .TopLevel)
     vm.frames.push(move entry_frame)
 
     loop {

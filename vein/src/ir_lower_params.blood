@@ -1,0 +1,212 @@
+namespace vein.ir
+
+/// Names a function body declares at its top level, as `FunctionDeclarationInstantiation` sees them.
+priv struct BodyNames {
+    priv vars: Vec<str>
+    priv fn_decls: Vec<vein.fe.DeclId>
+    priv lexicals: Vec<(str, bool)>
+}
+
+priv fn collect_body_names(pm: vein.fe.ParsedModule, fd: vein.fe.HirFnDecl) -> BodyNames {
+    let (vars, fn_decls) = collect_hoisted_vars_and_fns(pm, fd.body)
+    BodyNames { vars, fn_decls, lexicals: collect_block_lexicals(pm, fd.body) }
+}
+
+priv fn param_names(pm: vein.fe.ParsedModule, fd: vein.fe.HirFnDecl) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in fd.params { collect_var_decl_names(pm, p.name, p.pattern, mut out) }
+    out
+}
+
+priv fn hoisted_fn_name(pm: vein.fe.ParsedModule, decl: vein.fe.DeclId) -> str {
+    if pm.decls[decl.idx.to_u64()] is .Func { decl: hfd } { hfd.name.clone() } else { "" }
+}
+
+/// True for a function declaration, whose closure exists before its statement list starts.
+priv fn is_hoisted_fn(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId) -> bool {
+    pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } && hoisted_fn_name(pm, decl).len() > 0
+}
+
+/// Environment slots the parameters and body of `fd` need for the names in `captured`. A name that is
+/// both a parameter and a body `var` counts twice, because it can need two bindings.
+priv fn count_captured_slots(pm: vein.fe.ParsedModule, fd: vein.fe.HirFnDecl, names: BodyNames, captured: std.Set<str>) -> u32 {
+    let n: u32 = 0
+    for pn in param_names(pm, fd) { if captured.contains_str(pn) { n += 1 } }
+    for vn in names.vars { if captured.contains_str(vn) { n += 1 } }
+    for d in names.fn_decls { if captured.contains_str(hoisted_fn_name(pm, d)) { n += 1 } }
+    for (ln, _) in names.lexicals { if captured.contains_str(ln) { n += 1 } }
+    n
+}
+
+/// Drops the uninitialized check from a binding that the code after this point sees initialized.
+priv fn settle_binding(mut st: FnLowerState, name: str) {
+    let top_i = st.scopes.len() - 1
+    let vs = try { st.scopes[top_i].vars.get(name)? } catch { std.NotFound { .. } => return }
+    let settled: VarStorage = match vs {
+        .LocalReg { reg, is_const, .. } => .LocalReg { reg, is_const, is_tdz: false },
+        .EnvSlot { env_id, slot, is_const, .. } => .EnvSlot { env_id, slot, is_const, is_tdz: false },
+        _ => return,
+    }
+    st.scopes[top_i].vars.insert(name.clone(), settled)
+}
+
+/// Lowers a statement of the innermost scope. Everything after a lexical declaration in the same
+/// statement list runs with it initialized, and so do closures created there.
+priv fn lower_scope_stmt(mut pl: ProgramLowerer, mut st: FnLowerState, sid: vein.fe.StmtId, in_async: bool) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    if is_hoisted_fn(pm, sid) { return }
+    lower_stmt(mut pl, mut st, sid, in_async)
+    let declared: Vec<(str, bool)> = []
+    if pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } && pm.decls[decl.idx.to_u64()] is .Class { decl: cd } {
+        declared.push((cd.name.clone(), false))
+    }
+    push_lexical_decl_names(pm, sid, mut declared)
+    for (name, _) in declared { settle_binding(mut st, name) }
+}
+
+/// Binds and evaluates the parameters, then binds the names the body declares. Parameter expressions
+/// run before the body names exist, so they see outer variables, and closures they create keep the
+/// parameter binding when the body redeclares it with `var`.
+priv fn lower_params(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    fd: vein.fe.HirFnDecl,
+    names: BodyNames,
+    captured: std.Set<str>,
+    first_slot: u32,
+) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let next_slot = first_slot
+    let params = param_names(pm, fd)
+    let read_early = std.Set.new<str>()
+    collect_parameter_refs(pm, fd, mut read_early)
+    for pn in params {
+        next_slot = fn_bind_local_in_top_scope(mut pl, mut st, pn, false, read_early.contains_str(pn), captured.contains_str(pn), next_slot)
+    }
+    for pi in 0u64..fd.params.len() {
+        let p = fd.params[pi]
+        let r_pv = mb_alloc_reg(mut pl.prog, mut st.b)
+        if p.is_rest {
+            mb_emit(mut pl.prog, st.b, .LoadRestParams { dst: r_pv, start_idx: pi.to_u32() })
+        } else {
+            mb_emit(mut pl.prog, st.b, .LoadParam { dst: r_pv, index: pi.to_u32() })
+        }
+        if p.default_val is .Some(def_e) { emit_default(mut pl, mut st, r_pv, def_e) }
+        if p.pattern is .Some(pid) {
+            lower_pattern_bind(mut pl, mut st, pid, r_pv, true)
+        } else if p.name.len() > 0 && p.name != "_destructured" {
+            fn_write_var(mut pl, mut st, p.name, r_pv, true)
+        }
+    }
+    for pn in params { settle_binding(mut st, pn) }
+
+    let split = std.Set.new<str>()
+    if read_early.len() > 0 {
+        let exprs: Vec<vein.fe.ExprId> = []
+        parameter_exprs(pm, fd, mut exprs)
+        let in_closures = collect_captured(pm, [], exprs)
+        for pn in params { if in_closures.contains_str(pn) { let _ = split.insert(pn.clone()) } }
+    }
+    for vn in names.vars {
+        if split.contains_str(vn) {
+            let r_param = fn_read_var(mut pl, mut st, vn, false)
+            next_slot = fn_bind_local_in_top_scope(mut pl, mut st, vn, false, false, captured.contains_str(vn), next_slot)
+            fn_write_var(mut pl, mut st, vn, r_param, true)
+            let _ = split.remove(vn)
+        } else if !st.scopes[st.scopes.len() - 1].vars.contains(vn) {
+            next_slot = fn_bind_local_in_top_scope(mut pl, mut st, vn, false, false, captured.contains_str(vn), next_slot)
+        }
+    }
+    for d in names.fn_decls {
+        let name = hoisted_fn_name(pm, d)
+        if name.len() > 0 && (split.contains_str(name) || !st.scopes[st.scopes.len() - 1].vars.contains(name)) {
+            next_slot = fn_bind_local_in_top_scope(mut pl, mut st, name, false, false, captured.contains_str(name), next_slot)
+            let _ = split.remove(name)
+        }
+    }
+    for (ln, is_c) in names.lexicals {
+        if !st.scopes[st.scopes.len() - 1].vars.contains(ln) {
+            next_slot = fn_bind_local_in_top_scope(mut pl, mut st, ln, is_c, true, captured.contains_str(ln), next_slot)
+        }
+    }
+}
+
+/// Pushes the scope of a statement list: its lexical names, uninitialized, and its function
+/// declarations, which are callable from the first statement on.
+priv fn open_block_scope(mut pl: ProgramLowerer, mut st: FnLowerState, stmts: Vec<vein.fe.StmtId>) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let lexicals = collect_block_lexicals(pm, stmts)
+    let fn_decls: Vec<vein.fe.DeclId> = []
+    for s in stmts {
+        if is_hoisted_fn(pm, s) && pm.stmts[s.idx.to_u64()] is .DeclStmt { decl } { fn_decls.push(decl) }
+    }
+    let captured = collect_captured_by_nested(pm, stmts)
+    let slots: u32 = 0
+    for (ln, _) in lexicals { if captured.contains_str(ln) { slots += 1 } }
+    for d in fn_decls { if captured.contains_str(hoisted_fn_name(pm, d)) { slots += 1 } }
+    let env_id: Option<u32> = .None
+    let env_reg: Option<RegId> = .None
+    if slots > 0 {
+        let r_env = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .MakeEnv { dst: r_env, parent: fn_cur_env_reg(st), slot_count: slots })
+        env_id = .Some(st.next_env_id)
+        env_reg = .Some(r_env)
+        st.next_env_id += 1
+    }
+    st.scopes.push(ScopeFrame { env_id, env_reg, vars: std.Map.new<str, VarStorage>() })
+    let top_i = st.scopes.len() - 1
+    let slot: u32 = 0
+    for (ln, is_c) in lexicals {
+        if !st.scopes[top_i].vars.contains(ln) {
+            slot = fn_bind_local_in_top_scope(mut pl, mut st, ln, is_c, true, captured.contains_str(ln), slot)
+        }
+    }
+    for d in fn_decls {
+        let name = hoisted_fn_name(pm, d)
+        if !st.scopes[top_i].vars.contains(name) {
+            slot = fn_bind_local_in_top_scope(mut pl, mut st, name, false, false, captured.contains_str(name), slot)
+        }
+    }
+    for d in fn_decls {
+        let r_cls = lower_fn_decl_to_closure(mut pl, mut st, d, .None)
+        fn_write_var(mut pl, mut st, hoisted_fn_name(pm, d), r_cls, true)
+    }
+}
+
+/// Replaces `r_val` with the value of `default_expr` when it is `undefined`.
+priv fn emit_default(mut pl: ProgramLowerer, mut st: FnLowerState, r_val: RegId, default_expr: vein.fe.ExprId) {
+    let ru = mb_const_undef(mut pl.prog, mut st.b)
+    let r_isu = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_isu, op: .StrictEq, lhs: r_val, rhs: ru })
+    let b_go = mb_if(mut pl.prog, mut st.b, r_isu)
+    let r_dv = lower_expr(mut pl, mut st, default_expr)
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_val, src: r_dv })
+    mb_jump(mut pl.prog, mut st.b, b_go)
+    mb_switch_block(mut st.b, b_go)
+}
+
+/// Evaluates the iterable of a `for` head whose names it can see but not read: they are uninitialized
+/// until the first iteration binds them.
+priv fn lower_for_of_iterable(mut pl: ProgramLowerer, mut st: FnLowerState, head: ForOfHead, iterable: vein.fe.ExprId) -> RegId {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let refs = std.Set.new<str>()
+    collect_idents_in_expr_tree(pm, iterable, mut refs)
+    let bound: Vec<str> = []
+    collect_var_decl_names(pm, head.binding, head.pattern, mut bound)
+    let hidden: Vec<str> = []
+    for bn in bound { if refs.contains_str(bn) { hidden.push(bn.clone()) } }
+    if hidden.len() == 0 || !(head.kind == .Let || head.kind == .Const) { return lower_expr(mut pl, mut st, iterable) }
+    let captured = collect_captured(pm, [], [iterable])
+    let env_id = st.next_env_id
+    st.next_env_id += 1
+    let r_env = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .MakeEnv { dst: r_env, parent: fn_cur_env_reg(st), slot_count: hidden.len().to_u32() })
+    st.scopes.push(ScopeFrame { env_id: .Some(env_id), env_reg: .Some(r_env), vars: std.Map.new<str, VarStorage>() })
+    let slot: u32 = 0
+    for hn in hidden {
+        slot = fn_bind_local_in_top_scope(mut pl, mut st, hn, false, true, captured.contains_str(hn), slot)
+    }
+    let r_iterable = lower_expr(mut pl, mut st, iterable)
+    st.scopes.truncate(st.scopes.len() - 1)
+    r_iterable
+}

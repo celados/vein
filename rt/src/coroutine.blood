@@ -1,0 +1,158 @@
+namespace vein.rt
+
+/// `SHAPE_JOB` kind that resumes a suspended coroutine: `[kind, step, value, is_fulfilled]`.
+pub const JOB_KIND_STEP: u32 = 3
+
+/// `SHAPE_JOB` kind that subscribes a reaction to a native Promise: `[kind, reaction, promise]`.
+pub const JOB_KIND_ADOPT: u32 = 4
+
+/// Subscribes the coroutine driver at `step_root` to the settlement of `val_root` (`MayGC`).
+/// A value that is not a native Promise resumes the coroutine in the next microtask.
+@export("vein_rt_aot_await_then")
+pub fn rt_aot_await_then(mut ctx: vein.abi.VmCtx, step_root_raw: u32, val_root_raw: u32) {
+    provide { std.Unsafe, SysMem } {
+        core_aot_await_then(mut ctx, step_root_raw, val_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_await_then")`.
+pub fn core_aot_await_then(mut ctx: vein.abi.VmCtx, step_root_raw: u32, val_root_raw: u32) needs { std.Unsafe, SysMem } {
+    let r_step = vein.abi.RootIdx { raw: step_root_raw }
+    let r_val = vein.abi.RootIdx { raw: val_root_raw }
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else { return }
+    defer frame_leave(mut ctx, base)
+    let r_flag = vein.abi.RootIdx { raw: base }
+    let r_arg = vein.abi.RootIdx { raw: base + 1 }
+    let r_react = vein.abi.RootIdx { raw: base + 2 }
+    root_set(ctx, r_react, vein.abi.Val.undefined())
+    root_set(ctx, r_flag, vein.abi.Val.bool_val(true))
+    root_set(ctx, r_arg, root_get(ctx, r_val))
+    if aot_promise_id(ctx, r_val) is .Some(pid) {
+        let _ = record_set_slot(mut ctx, pid, 3, vein.abi.Val.bool_val(true))
+        aot_untrack_rejected_promise(mut ctx, pid)
+        let state = (record_get_slot(ctx, pid, 0).as_f64() ?? 0.0).to_u32()
+        if state == 0 {
+            let .Some(rid) = alloc_record(mut ctx, SHAPE_REACTION, vein.abi.OBJ_FLAG_INIT_DONE, 3, .None) else { return }
+            let _ = record_set_slot(mut ctx, rid, 0, root_get(ctx, r_step))
+            let _ = record_set_slot(mut ctx, rid, 1, root_get(ctx, r_step))
+            let _ = record_set_slot(mut ctx, rid, 2, vein.abi.Val.null())
+            root_set(ctx, r_react, vein.abi.Val.from_obj(rid))
+            aot_subscribe_rooted(mut ctx, r_val, r_react)
+            return
+        }
+        root_set(ctx, r_flag, vein.abi.Val.bool_val(state == 1))
+        root_set(ctx, r_arg, record_get_slot(ctx, pid, 1))
+    }
+    let _ = aot_enqueue_job_rec_rooted(mut ctx, JOB_KIND_STEP, r_step, r_arg, r_flag, r_react)
+}
+
+priv fn aot_promise_id(ctx: vein.abi.VmCtx, r: vein.abi.RootIdx) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
+    let .Some(id) = root_get(ctx, r).as_obj() else { return .None }
+    if id.raw == 0 { return .None }
+    let hdr = raw_read_header(ctx.heap_base, id)
+    if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_PROMISE { .Some(id) } else { .None }
+}
+
+/// Registers the reaction record at `react_root` on the native Promise at `promise_root` (`MayGC`).
+priv fn aot_subscribe_rooted(
+    mut ctx: vein.abi.VmCtx,
+    promise_root: vein.abi.RootIdx,
+    react_root: vein.abi.RootIdx,
+) needs { SysMem, std.Unsafe } {
+    let .Some(pid) = aot_promise_id(ctx, promise_root) else { return }
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else { return }
+    defer frame_leave(mut ctx, base)
+    let r_flag = vein.abi.RootIdx { raw: base }
+    let r_arg = vein.abi.RootIdx { raw: base + 1 }
+    let r_undef = vein.abi.RootIdx { raw: base + 2 }
+    root_set(ctx, r_undef, vein.abi.Val.undefined())
+    let _ = record_set_slot(mut ctx, pid, 3, vein.abi.Val.bool_val(true))
+    aot_untrack_rejected_promise(mut ctx, pid)
+    let state = (record_get_slot(ctx, pid, 0).as_f64() ?? 0.0).to_u32()
+    if state == 0 {
+        root_set(ctx, r_arg, record_get_slot(ctx, pid, 2))
+        if js_array_push_rooted(mut ctx, r_arg, react_root) is .Some(grown) && aot_promise_id(ctx, promise_root) is .Some(owner) {
+            let _ = record_set_slot(mut ctx, owner, 2, vein.abi.Val.from_obj(grown))
+        }
+        return
+    }
+    root_set(ctx, r_flag, vein.abi.Val.bool_val(state == 1))
+    root_set(ctx, r_arg, record_get_slot(ctx, pid, 1))
+    let _ = aot_enqueue_job_rec_rooted(mut ctx, 2, react_root, r_flag, r_arg, r_undef)
+}
+
+/// Resolves the promise at `promise_root` with the native Promise at `source_root`: a job of its own
+/// calls the built-in `then`, as `NewPromiseResolveThenableJob` does (`MayGC`).
+priv fn aot_adopt_promise_rooted(
+    mut ctx: vein.abi.VmCtx,
+    promise_root: vein.abi.RootIdx,
+    source_root: vein.abi.RootIdx,
+) needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return }
+    defer frame_leave(mut ctx, base)
+    let r_react = vein.abi.RootIdx { raw: base }
+    let r_undef = vein.abi.RootIdx { raw: base + 1 }
+    root_set(ctx, r_undef, vein.abi.Val.undefined())
+    let .Some(rid) = alloc_record(mut ctx, SHAPE_REACTION, vein.abi.OBJ_FLAG_INIT_DONE, 3, .None) else { return }
+    let _ = record_set_slot(mut ctx, rid, 2, root_get(ctx, promise_root))
+    root_set(ctx, r_react, vein.abi.Val.from_obj(rid))
+    let _ = aot_enqueue_job_rec_rooted(mut ctx, JOB_KIND_ADOPT, r_react, source_root, r_undef, r_undef)
+}
+
+/// Allocates a generator object over the coroutine frame at `frame_root` (`MayGC`).
+@export("vein_rt_aot_new_generator")
+pub fn rt_aot_new_generator(mut ctx: vein.abi.VmCtx, proto_root_raw: u32, frame_root_raw: u32, is_async: i32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_aot_new_generator(mut ctx, proto_root_raw, frame_root_raw, is_async)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_new_generator")`.
+pub fn core_aot_new_generator(
+    mut ctx: vein.abi.VmCtx,
+    proto_root_raw: u32,
+    frame_root_raw: u32,
+    is_async: i32,
+) -> u64 needs { std.Unsafe, SysMem } {
+    let shape = if is_async != 0 { vein.abi.SHAPE_ASYNC_GENERATOR } else { vein.abi.SHAPE_GENERATOR }
+    let r_proto = vein.abi.RootIdx { raw: proto_root_raw }
+    aot_register_proto_target(ctx, r_proto)
+    let proto = Option<vein.abi.RootIdx>.Some(r_proto)
+    let .Some(gid) = alloc_record(mut ctx, shape, vein.abi.OBJ_FLAG_INIT_DONE, 1, proto) else {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let _ = record_set_slot(mut ctx, gid, 0, root_get(ctx, vein.abi.RootIdx { raw: frame_root_raw }))
+    vein.abi.Val.from_obj(gid).bits
+}
+
+/// Whether iterating `val_bits` can only reach the built-in sync generator methods: a sync generator
+/// whose prototype chain has no own properties before `%GeneratorPrototype%` (`NoGC`).
+///
+/// `%GeneratorPrototype%` is the only `vein.abi.SHAPE_GENERATOR` record without a frame, and it is sealed.
+@export("vein_rt_aot_is_pristine_generator")
+pub fn rt_aot_is_pristine_generator(ctx: vein.abi.VmCtx, val_bits: u64) -> i32 {
+    provide { std.Unsafe } {
+        core_aot_is_pristine_generator(ctx, val_bits)
+    }
+}
+
+priv const PRISTINE_CHAIN_MAX: u32 = 4
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_is_pristine_generator")`.
+pub fn core_aot_is_pristine_generator(ctx: vein.abi.VmCtx, val_bits: u64) -> i32 needs { std.Unsafe } {
+    let cur = vein.abi.Val { bits: val_bits }.as_obj() ?? vein.abi.ObjId.null()
+    for depth in 0u32..PRISTINE_CHAIN_MAX {
+        if cur.raw == 0 { return 0 }
+        let hdr = raw_read_header(ctx.heap_base, cur)
+        if hdr.kind() != vein.abi.KIND_RECORD { return 0 }
+        let is_gen = hdr.shape_id() == vein.abi.SHAPE_GENERATOR
+        if is_gen && record_get_slot(ctx, cur, 0).as_obj() is .None {
+            return if depth > 0 { 1 } else { 0 }
+        }
+        if depth == 0 && !is_gen { return 0 }
+        if !is_gen && hdr.shape_id() != SHAPE_DYN_OBJECT { return 0 }
+        if vein.abi.unpack_hi_u32(hdr.meta_word) != 0 { return 0 }
+        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+    }
+    0
+}

@@ -20,7 +20,7 @@ priv fn bind_arguments(mut pl: ProgramLowerer, mut st: FnLowerState, args: RegId
     let len = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .ArrayLen { dst: len, arr: args })
     mb_def_hidden_prop(mut pl.prog, mut st.b, obj, "length", len, true)
-    let key = mb_const_sym(mut pl.prog, mut st.b, 1)
+    let key = mb_const_sym(mut pl.prog, mut st.b, SYM_ITERATOR)
     let iter = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: iter, obj: args, key })
     mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key, val: iter, writable: true, setup: .Hidden })
@@ -30,7 +30,7 @@ priv fn bind_arguments(mut pl: ProgramLowerer, mut st: FnLowerState, args: RegId
     mb_emit(mut pl.prog, st.b, .MakeClosure { dst: poison, fn_id: thrower.fn_id, env: .None })
     let callee = mb_const_str(mut pl.prog, mut st.b, "callee")
     mb_emit(mut pl.prog, st.b, .DefineAccessor { obj, key: callee, getter: .Some(poison), setter: .Some(poison), setup: .Hidden })
-    copy_args(mut pl, mut st, obj, args, len, 0, false)
+    copy_args(mut pl, mut st, obj, args, len)
     fn_write_var(mut pl, mut st, "arguments", obj, true)
     next
 }
@@ -277,7 +277,7 @@ priv fn computed_function_name(mut prog: MirProgram, mut b: MirBuilder, closure:
     mb_emit(mut prog, b, .BinOp { dst: cond, op: .StrictEq, lhs: ty, rhs: sym_type })
     mb_term(mut prog, mut b, .Branch { cond, then_block: symbol, else_block: plain })
     mb_switch_block(mut b, symbol)
-    for (id, desc) in [(1u32, "Symbol.iterator"), (2u32, "Symbol.toPrimitive")] {
+    for (id, desc) in [(SYM_ITERATOR, "Symbol.iterator"), (SYM_ASYNC_ITERATOR, "Symbol.asyncIterator"), (2u32, "Symbol.toPrimitive")] {
         let sym = mb_const_sym(mut prog, mut b, id)
         mb_emit(mut prog, b, .BinOp { dst: cond, op: .StrictEq, lhs: key, rhs: sym })
         let known = mb_new_block(mut prog, b)
@@ -336,13 +336,6 @@ priv fn emit_is_frozen(mut prog: MirProgram) -> FnId {
     b.fn_id
 }
 
-priv fn parameter_tdz(fd: vein.fe.HirFnDecl) -> bool {
-    for p in fd.params {
-        if p.default_val is .Some(_) || p.pattern is .Some(_) { return true }
-    }
-    false
-}
-
 priv fn require_object_coercible(mut prog: MirProgram, mut b: MirBuilder, val: RegId) {
     let cond = is_nullish(mut prog, mut b, val)
     let bad = mb_new_block(mut prog, b)
@@ -393,8 +386,10 @@ priv fn class_new_target(mut pl: ProgramLowerer, mut st: FnLowerState) -> RegId 
 }
 
 priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId, excluded_regs: Vec<RegId>) -> RegId {
+    let r_proto = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetRealmProto { dst: r_proto, kind: .Object })
     let r_rest = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .NewObject { dst: r_rest, proto: .None, sealed_builtin: false })
+    mb_emit(mut pl.prog, st.b, .NewObject { dst: r_rest, proto: .Some(r_proto), sealed_builtin: false })
     let r_keys = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .OwnKeys { inherited: false, dst: r_keys, obj: val_reg })
     let r_len = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -431,25 +426,8 @@ priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId
     r_rest
 }
 
-priv fn assignment_reference(mut pl: ProgramLowerer, mut st: FnLowerState, target: vein.fe.ExprId) -> Option<(RegId, RegId)> {
-    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
-    match pm.exprs[target.idx.to_u64()] {
-        .Member { object, prop, .. } => {
-            let obj = lower_expr(mut pl, mut st, object)
-            let key = checked_key(mut pl, mut st, obj, prop)
-            .Some((obj, key))
-        }
-        .Index { object, index, .. } => {
-            let obj = lower_expr(mut pl, mut st, object)
-            let key = lower_expr(mut pl, mut st, index)
-            .Some((obj, key))
-        }
-        _ => .None,
-    }
-}
-
-priv fn copy_args(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, args: RegId, len: RegId, start: u32, rest: bool) {
-    let i = mb_const_f64(mut pl.prog, mut st.b, start.to_f64())
+priv fn copy_args(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, args: RegId, len: RegId) {
+    let i = mb_const_f64(mut pl.prog, mut st.b, 0.0)
     let one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
     let head = mb_new_block(mut pl.prog, st.b)
     let body = mb_new_block(mut pl.prog, st.b)
@@ -462,11 +440,7 @@ priv fn copy_args(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, args
     mb_switch_block(mut st.b, body)
     let val = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .ArrayGet { dst: val, arr: args, idx: i })
-    if rest {
-        mb_emit(mut pl.prog, st.b, .ArrayPush { arr: obj, val })
-    } else {
-        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, setup: .Field })
-    }
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, setup: .Field })
     mb_emit(mut pl.prog, st.b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
     mb_term(mut pl.prog, mut st.b, .Jump { target: head })
     mb_switch_block(mut st.b, done)

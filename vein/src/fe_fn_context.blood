@@ -1,0 +1,225 @@
+namespace vein.fe
+
+/// What `yield` and `await` mean at the current token, and whether a parameter list is being read.
+@derive(Copy)
+priv struct FnContext {
+    priv is_async: bool
+    priv is_generator: bool
+    priv in_params: bool
+    /// `await` is reserved although this function is not async: arrow parameters inside one that is.
+    priv await_reserved: bool
+    /// `super(...)` and `super.x` are allowed; arrows inherit both from the function around them.
+    priv super_call: bool
+    priv super_prop: bool
+}
+
+priv const MODULE_CONTEXT: FnContext = FnContext { is_async: true, is_generator: false, in_params: false, await_reserved: false, super_call: false, super_prop: false }
+
+priv fn cur_fn_context(p: Parser) -> FnContext {
+    if p.fn_contexts.len() == 0 { MODULE_CONTEXT } else { p.fn_contexts[p.fn_contexts.len() - 1] }
+}
+
+/// Opens the scope of a function whose parameter list comes next.
+priv fn push_fn_scope(mut p: Parser, is_async: bool, is_generator: bool, is_arrow: bool) {
+    let outer = cur_fn_context(p)
+    let in_function = p.fn_contexts.len() > 1
+    let in_static_block = p.static_block_depth == p.fn_scope_stack.len()
+    push_scope(mut p)
+    p.fn_scope_stack.push(p.cur_scope)
+    p.fn_contexts.push(FnContext {
+        is_async,
+        is_generator,
+        in_params: true,
+        await_reserved: is_arrow && (in_static_block || (in_function && (outer.is_async || outer.await_reserved))),
+        super_call: is_arrow && outer.super_call,
+        super_prop: is_arrow && outer.super_prop,
+    })
+}
+
+/// Marks the innermost function as a method, or with `call` as the constructor of a derived class.
+priv fn allow_super(mut p: Parser, call: bool) {
+    let ctx = cur_fn_context(p)
+    ctx.super_prop = true
+    ctx.super_call = call
+    if p.fn_contexts.len() > 0 { p.fn_contexts[p.fn_contexts.len() - 1] = ctx }
+}
+
+/// Refuses `super` where the function around it has no home object or no parent constructor.
+priv fn check_super(p: Parser) -> Result<(), FeDiagnostic> {
+    let ctx = cur_fn_context(p)
+    if peek_kind_at(p, 1) == .LParen {
+        if ctx.super_call { return .Ok(()) }
+        return .Err(parse_err(p, "`super()` outside a derived constructor", "call it in the constructor of a class with `extends`"))
+    }
+    if ctx.super_prop { return .Ok(()) }
+    .Err(parse_err(p, "`super` outside a method", "use it in a class or object method"))
+}
+
+/// Marks the parameters of the innermost function as read: `yield` and `await` are operators in the
+/// body and early errors before it.
+priv fn enter_fn_body(mut p: Parser) {
+    let ctx = cur_fn_context(p)
+    ctx.in_params = false
+    ctx.await_reserved = false
+    if p.fn_contexts.len() > 0 { p.fn_contexts[p.fn_contexts.len() - 1] = ctx }
+}
+
+priv fn pop_fn_scope(mut p: Parser) {
+    if p.fn_scope_stack.len() > 1 {
+        p.fn_scope_stack.truncate(p.fn_scope_stack.len() - 1)
+        p.fn_contexts.truncate(p.fn_scope_stack.len())
+    }
+    pop_scope(mut p)
+}
+
+/// A field initializer is a method body of its own: the enclosing function's `yield` and `await` do
+/// not reach into it. Returns the context to restore.
+priv fn enter_field_init(mut p: Parser) -> FnContext {
+    let outer = cur_fn_context(p)
+    if p.fn_contexts.len() > 0 {
+        p.fn_contexts[p.fn_contexts.len() - 1] = FnContext { is_async: false, is_generator: false, in_params: false, await_reserved: false, super_call: false, super_prop: true }
+    }
+    outer
+}
+
+priv fn leave_field_init(mut p: Parser, outer: FnContext) {
+    if p.fn_contexts.len() > 0 { p.fn_contexts[p.fn_contexts.len() - 1] = outer }
+}
+
+priv fn in_generator_body(p: Parser) -> bool {
+    let ctx = cur_fn_context(p)
+    ctx.is_generator && !ctx.in_params
+}
+
+/// True where `await` cannot be an identifier.
+priv fn await_is_reserved(p: Parser) -> bool {
+    let ctx = cur_fn_context(p)
+    ctx.await_reserved || (ctx.is_async && p.fn_contexts.len() > 1)
+}
+
+/// Refuses the names that are operators here as a label or an identifier.
+priv fn check_reserved_name(p: Parser, name: str, line: u32, col: u32) -> Result<(), FeDiagnostic> {
+    if name == "yield" || (name == "await" && await_is_reserved(p)) {
+        return .Err(make_diag(.ParseError, p.file, line, col, "`$name` is reserved here", "rename the identifier"))
+    }
+    .Ok(())
+}
+
+/// `await` at the start of a unary expression: true when it is the operator.
+priv fn at_await_operator(p: Parser) -> Result<bool, FeDiagnostic> {
+    if !is_contextual(p, "await") { return .Ok(false) }
+    let ctx = cur_fn_context(p)
+    if await_is_reserved(p) {
+        if ctx.in_params {
+            return .Err(parse_err(p, "`await` is not allowed in the parameters of an async function", "await the value in the function body"))
+        }
+        return .Ok(true)
+    }
+    let next = peek_kind_at(p, 1)
+    if next == .Semicolon || next == .RParen || next == .RBracket || next == .RBrace || next == .Comma || next == .Dot || next == .Eq || next == .Eof {
+        return .Ok(false)
+    }
+    if !ctx.is_async {
+        return .Err(parse_err(p, "`await` needs an async function", "mark the enclosing function `async`"))
+    }
+    .Ok(true)
+}
+
+priv fn duplicate_name(names: Vec<str>) -> Option<str> {
+    let seen = std.Set.new<str>()
+    for n in names {
+        if seen.contains_str(n) { return .Some(n.clone()) }
+        let _ = seen.insert(n.clone())
+    }
+    .None
+}
+
+priv fn push_pattern_names(m: ParsedModule, root: PatternId, mut out: Vec<str>) {
+    let work: Vec<PatternId> = [root]
+    while work.len() > 0 {
+        let pid = try { work.pop()? } catch { std.NotFound { .. } => break }
+        match m.patterns[pid.idx.to_u64()] {
+            .Ident { name } => out.push(name.clone()),
+            .Assign { target, .. } => work.push(target),
+            .Object { props } => { for pr in props { work.push(pr.value) } }
+            .Array { elems, rest } => {
+                for el in elems { if el is .Some(e) { work.push(e) } }
+                if rest is .Some(r) { work.push(r) }
+            }
+        }
+    }
+}
+
+priv fn push_lexical_names(m: ParsedModule, sid: StmtId, mut out: Vec<str>) {
+    match m.stmts[sid.idx.to_u64()] {
+        .VarDecl { kind, name, pattern, .. } if kind != .Var => {
+            if pattern is .Some(pid) { push_pattern_names(m, pid, mut out) } else { out.push(name.clone()) }
+        }
+        .DeclList { decls } => { for d in decls { push_lexical_names(m, d, mut out) } }
+        .DeclStmt { decl } => { if m.decls[decl.idx.to_u64()] is .Class { decl: cd } { out.push(cd.name.clone()) } }
+        _ => {}
+    }
+}
+
+priv fn has_use_strict(m: ParsedModule, body: Vec<StmtId>) -> bool {
+    for sid in body {
+        let .ExprStmt { expr } = m.stmts[sid.idx.to_u64()] else { return false }
+        let .StringLit { value } = m.exprs[expr.idx.to_u64()] else { return false }
+        if value == "use strict" { return true }
+    }
+    false
+}
+
+/// Early errors that relate a parameter list to itself and to the body.
+priv fn check_fn_early_errors(p: Parser, params: Vec<HirParam>, body: Vec<StmtId>, line: u32, col: u32) -> Result<(), FeDiagnostic> {
+    let names: Vec<str> = []
+    let simple = true
+    for prm in params {
+        if prm.pattern is .Some(pid) { push_pattern_names(p.mod_out, pid, mut names) } else { names.push(prm.name.clone()) }
+        if prm.pattern is .Some(_) || prm.default_val is .Some(_) || prm.is_rest { simple = false }
+    }
+    if duplicate_name(names) is .Some(dup) {
+        return .Err(make_diag(.ParseError, p.file, line, col, "duplicate parameter `$dup`", "give every parameter its own name"))
+    }
+    if !simple && has_use_strict(p.mod_out, body) {
+        return .Err(make_diag(.ParseError, p.file, line, col, "`\"use strict\"` in a function with a default, rest, or destructured parameter", "remove the directive; Vein code is always strict"))
+    }
+    let lexical: Vec<str> = []
+    for sid in body { push_lexical_names(p.mod_out, sid, mut lexical) }
+    for ln in lexical {
+        if (for n in names { if n == ln { break true } } else { false }) {
+            return .Err(make_diag(.ParseError, p.file, line, col, "`$ln` is declared as a parameter and again in the body", "rename one of them"))
+        }
+    }
+    .Ok(())
+}
+
+/// Refuses a declaration where the grammar wants a statement, as in a loop body without braces.
+priv fn check_statement_position(p: Parser) -> Result<(), FeDiagnostic> {
+    let k = peek_kind(p)
+    let is_async_fn = is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction && !p.tokens[(p.pos + 1).to_u64()].line_before
+    if k == .KwLet || k == .KwConst || k == .KwClass || k == .KwFunction || is_async_fn {
+        return .Err(parse_err(p, "a declaration cannot be the body of a statement", "wrap it in `{ }`"))
+    }
+    .Ok(())
+}
+
+/// Refuses `in` as an operator directly in the first part of a `for (;;)` head, where the grammar
+/// reads it as the start of `for...in`.
+priv fn check_for_init(p: Parser) -> Result<(), FeDiagnostic> {
+    let depth: i32 = 0
+    for i in p.pos.to_u64()..p.tokens.len() {
+        match p.tokens[i].kind {
+            .LParen | .LBracket | .LBrace | .TemplateHead | .Question => depth += 1,
+            .RParen | .RBracket | .RBrace | .TemplateTail | .Colon => depth -= 1,
+            .Semicolon if depth <= 0 => return .Ok(()),
+            .KwIn if depth <= 0 => {
+                let t = p.tokens[i]
+                return .Err(make_diag(.ParseError, p.file, t.line, t.col, "`in` is not an operator in a `for` initializer", "wrap the expression in parentheses"))
+            }
+            _ => {}
+        }
+        if depth < 0 { return .Ok(()) }
+    }
+    .Ok(())
+}

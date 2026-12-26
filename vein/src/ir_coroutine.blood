@@ -1,0 +1,710 @@
+namespace vein.ir
+
+/// What a coroutine body belongs to, which decides who drives it and what its results mean.
+@derive(Copy, Eq)
+priv enum CoroKind {
+    Async
+    Generator
+    AsyncGenerator
+}
+
+/// Registers of a coroutine body under construction. All three are redefined on every resumption.
+@derive(Copy)
+priv struct CoroCtx {
+    priv kind: CoroKind
+    priv frame: RegId
+    priv mode: RegId
+    priv value: RegId
+}
+
+/// One suspension point: `block` ends by returning a value to the driver, and the next
+/// `resume(mode, value)` call continues at `resume` with the control entries `ctrl` active again.
+priv struct SuspendSite {
+    priv fn_id: FnId
+    priv block: BlockId
+    priv resume: BlockId
+    priv ctrl: Vec<ActiveCtrlEntry>
+    priv kind: u32
+}
+
+/// Frame slot of the program counter: `site * 4 + SUSPEND_*`, `CORO_PC_RUNNING`, or `CORO_PC_DONE`.
+priv const CORO_SLOT_PC: u32 = 0
+priv const CORO_SLOT_RESUME: u32 = 1
+priv const CORO_SLOT_PROMISE: u32 = 2
+priv const CORO_SLOT_STEP: u32 = 3
+priv const CORO_SLOT_QUEUE_HEAD: u32 = 2
+priv const CORO_SLOT_STATE: u32 = 4
+priv const CORO_SLOT_QUEUE_TAIL: u32 = 5
+
+priv const SUSPEND_YIELD: u32 = 0
+/// The driver hands the value out as a finished iterator result (`yield*` over a sync iterator).
+priv const SUSPEND_YIELD_RAW: u32 = 1
+priv const SUSPEND_AWAIT: u32 = 2
+
+priv const CORO_PC_DONE: f64 = -1.0
+priv const CORO_PC_RUNNING: f64 = -2.0
+
+priv const RESUME_NEXT: f64 = 0.0
+priv const RESUME_THROW: f64 = 1.0
+priv const RESUME_RETURN: f64 = 2.0
+
+priv fn coro_header_slots(kind: CoroKind) -> u32 {
+    match kind {
+        .Generator => 2,
+        .Async => 4,
+        .AsyncGenerator => 6,
+    }
+}
+
+/// Static control stack of a block, as a chain of parents. Every coroutine region is lexically
+/// nested, so one visit per block determines it; stale labels are popped by `PopLabel` in the block.
+@derive(Copy)
+priv enum CtrlNode {
+    Root
+    Label { parent: u64, label: u32, break_block: BlockId, continue_block: BlockId }
+    Try { parent: u64, catch_block: Option<BlockId>, catch_reg: RegId, finally_block: Option<BlockId>, after_block: BlockId }
+    Catch { parent: u64, finally_block: Option<BlockId>, after_block: BlockId }
+    Finally { parent: u64, after_block: BlockId }
+}
+
+priv struct CoroCfg {
+    priv nodes: Vec<CtrlNode>
+    priv order: Vec<u64>
+    priv seen: Vec<bool>
+    priv succs: Vec<Vec<u64>>
+    priv handlers: Vec<Vec<(u64, RegId)>>
+    priv work: Vec<(u64, u64)>
+}
+
+priv fn ctrl_parent(node: CtrlNode) -> u64 {
+    match node {
+        .Root => 0,
+        .Label { parent, .. } => parent,
+        .Try { parent, .. } => parent,
+        .Catch { parent, .. } => parent,
+        .Finally { parent, .. } => parent,
+    }
+}
+
+/// The finally block a completion leaving `node` has to run first, with the entry it runs under.
+priv fn ctrl_finally(node: CtrlNode) -> Option<(BlockId, CtrlNode)> {
+    match node {
+        .Try { parent, finally_block: .Some(fb), after_block, .. } => .Some((fb, .Finally { parent, after_block })),
+        .Catch { parent, finally_block: .Some(fb), after_block } => .Some((fb, .Finally { parent, after_block })),
+        _ => .None,
+    }
+}
+
+priv fn cfg_push(mut cfg: CoroCfg, node: CtrlNode) -> u64 {
+    cfg.nodes.push(node)
+    cfg.nodes.len() - 1
+}
+
+priv fn cfg_edge(mut cfg: CoroCfg, from: u64, target: BlockId, stack: u64) {
+    let t = target.raw.to_u64()
+    cfg.succs[from].push(t)
+    cfg.work.push((t, stack))
+}
+
+priv fn cfg_add_handler(mut cfg: CoroCfg, from: u64, target: BlockId, catch_reg: RegId, node: CtrlNode) {
+    let t = target.raw.to_u64()
+    for (h, _) in cfg.handlers[from] { if h == t { return } }
+    cfg.handlers[from].push((t, catch_reg))
+    let entry = cfg_push(mut cfg, node)
+    cfg.work.push((t, entry))
+}
+
+/// Adds the edge a throw takes from `from` when `stack` is active.
+priv fn cfg_handler_edge(mut cfg: CoroCfg, from: u64, stack: u64) {
+    let cur = stack
+    while cur != 0 {
+        let node = cfg.nodes[cur]
+        if node is .Try { parent, catch_block: .Some(cb), catch_reg, finally_block, after_block } {
+            cfg_add_handler(mut cfg, from, cb, catch_reg, .Catch { parent, finally_block, after_block })
+            return
+        }
+        if ctrl_finally(node) is .Some((fb, entry)) {
+            cfg_add_handler(mut cfg, from, fb, RegId { raw: std.u32.MAX }, entry)
+            return
+        }
+        cur = ctrl_parent(node)
+    }
+}
+
+/// Adds the edges of every completion that may leave a finally block: which one was pending is not
+/// tracked, so each enclosing label and the next enclosing finally block count as targets.
+priv fn cfg_pending_edges(mut cfg: CoroCfg, from: u64, stack: u64) {
+    let cur = stack
+    while cur != 0 {
+        let node = cfg.nodes[cur]
+        if node is .Label { parent, break_block, continue_block, .. } {
+            cfg_edge(mut cfg, from, break_block, parent)
+            cfg_edge(mut cfg, from, continue_block, cur)
+        }
+        if ctrl_finally(node) is .Some((fb, entry)) {
+            let target = cfg_push(mut cfg, entry)
+            cfg_edge(mut cfg, from, fb, target)
+            return
+        }
+        cur = ctrl_parent(node)
+    }
+}
+
+priv fn cfg_push_label(mut cfg: CoroCfg, parent: u64, label: u32, break_block: BlockId, continue_block: Option<BlockId>) -> u64 {
+    cfg_push(mut cfg, .Label { parent, label, break_block, continue_block: continue_block ?? break_block })
+}
+
+priv fn cfg_visit_block(mut cfg: CoroCfg, func: MirFn, bi: u64, entry_stack: u64) {
+    let stack = entry_stack
+    cfg_handler_edge(mut cfg, bi, stack)
+    let blk = func.blocks[bi]
+    for inst in blk.insts {
+        match inst {
+            .PushTry { catch_block, catch_reg, finally_block, after_block } => {
+                stack = cfg_push(mut cfg, .Try { parent: stack, catch_block, catch_reg, finally_block, after_block })
+                cfg_handler_edge(mut cfg, bi, stack)
+            }
+            .PushLabel { label, break_block, continue_block } => {
+                stack = cfg_push_label(mut cfg, stack, label, break_block, continue_block)
+            }
+            .PopLabel { label } => {
+                if cfg.nodes[stack] is .Label { parent, label: top, .. } && top == label { stack = parent }
+            }
+            _ => {}
+        }
+    }
+    match blk.term {
+        .Jump { target } => cfg_edge(mut cfg, bi, target, stack),
+        .Branch { then_block, else_block, .. } => {
+            cfg_edge(mut cfg, bi, then_block, stack)
+            cfg_edge(mut cfg, bi, else_block, stack)
+        }
+        .LeaveTry | .LeaveCatch => {
+            let leaving_try = blk.term is .LeaveTry
+            while stack != 0 {
+                let node = cfg.nodes[stack]
+                let after = match node {
+                    .Try { after_block, .. } => if leaving_try { Option<BlockId>.Some(after_block) } else { Option<BlockId>.None },
+                    .Catch { after_block, .. } => if leaving_try { Option<BlockId>.None } else { Option<BlockId>.Some(after_block) },
+                    _ => Option<BlockId>.None,
+                }
+                if after is .Some(ab) {
+                    if ctrl_finally(node) is .Some((fb, entry)) {
+                        let inner = cfg_push(mut cfg, entry)
+                        cfg_edge(mut cfg, bi, fb, inner)
+                    } else {
+                        cfg_edge(mut cfg, bi, ab, ctrl_parent(node))
+                    }
+                    return
+                }
+                stack = ctrl_parent(node)
+            }
+        }
+        .FinallyEnd => {
+            while stack != 0 {
+                let node = cfg.nodes[stack]
+                stack = ctrl_parent(node)
+                if node is .Finally { after_block, .. } {
+                    cfg_edge(mut cfg, bi, after_block, stack)
+                    cfg_pending_edges(mut cfg, bi, stack)
+                    return
+                }
+            }
+        }
+        .Complete { comp } => {
+            if comp.kind is .Normal || comp.kind is .Throw { return }
+            while stack != 0 {
+                let node = cfg.nodes[stack]
+                if node is .Label { parent, label, break_block, continue_block } {
+                    if comp.kind is .Break { label: target } && label == target {
+                        cfg_edge(mut cfg, bi, break_block, parent)
+                        return
+                    }
+                    if comp.kind is .Continue { label: target } && label == target {
+                        cfg_edge(mut cfg, bi, continue_block, stack)
+                        return
+                    }
+                }
+                if ctrl_finally(node) is .Some((fb, entry)) {
+                    let inner = cfg_push(mut cfg, entry)
+                    cfg_edge(mut cfg, bi, fb, inner)
+                    return
+                }
+                stack = ctrl_parent(node)
+            }
+        }
+    }
+}
+
+/// Explores the blocks reachable from `roots`, each entered with the given control entries.
+priv fn coro_cfg(func: MirFn, roots: Vec<(BlockId, Vec<ActiveCtrlEntry>)>) -> CoroCfg {
+    let nb = func.blocks.len()
+    let cfg = CoroCfg {
+        nodes: [.Root],
+        order: [],
+        seen: Vec.with_capacity<bool>(nb),
+        succs: Vec.with_capacity<Vec<u64>>(nb),
+        handlers: Vec.with_capacity<Vec<(u64, RegId)>>(nb),
+        work: [],
+    }
+    for _ in 0u64..nb {
+        cfg.seen.push(false)
+        cfg.succs.push([])
+        cfg.handlers.push([])
+    }
+    for (blk, ctrl) in roots {
+        let stack: u64 = 0
+        for entry in ctrl {
+            match entry {
+                .Label { label, break_block, continue_block } => {
+                    stack = cfg_push_label(mut cfg, stack, label, break_block, continue_block)
+                }
+                .Try { info } => {
+                    stack = cfg_push(mut cfg, .Try {
+                        parent: stack,
+                        catch_block: info.catch_block,
+                        catch_reg: info.catch_reg,
+                        finally_block: info.finally_block,
+                        after_block: info.after_block,
+                    })
+                }
+                .Region { .. } => {}
+            }
+        }
+        cfg.work.push((blk.raw.to_u64(), stack))
+        while cfg.work.len() > 0 {
+            let (bi, st) = try { cfg.work.pop()? } catch { std.NotFound { .. } => break }
+            if cfg.seen[bi] { continue }
+            cfg.seen[bi] = true
+            cfg.order.push(bi)
+            cfg_visit_block(mut cfg, func, bi, st)
+        }
+    }
+    cfg
+}
+
+priv struct RegSet {
+    priv words: Vec<u64>
+}
+
+priv fn reg_set(reg_count: u32) -> RegSet {
+    let words: Vec<u64> = []
+    for _ in 0u32..(reg_count + 63) / 64 { words.push(0) }
+    RegSet { words }
+}
+
+priv fn reg_set_add(mut s: RegSet, r: RegId) {
+    let w = (r.raw / 64).to_u64()
+    s.words[w] = s.words[w] | (1u64 << (r.raw % 64).to_u64())
+}
+
+priv fn reg_set_remove(mut s: RegSet, r: RegId) {
+    let w = (r.raw / 64).to_u64()
+    s.words[w] = s.words[w] & ~(1u64 << (r.raw % 64).to_u64())
+}
+
+priv fn reg_set_has(s: RegSet, r: RegId) -> bool {
+    (s.words[(r.raw / 64).to_u64()] >> (r.raw % 64).to_u64()) & 1 == 1
+}
+
+/// Adds `src` to `dst`; returns whether `dst` grew.
+priv fn reg_set_union(mut dst: RegSet, src: RegSet) -> bool {
+    let grew = false
+    for w in 0u64..dst.words.len() {
+        let next = dst.words[w] | src.words[w]
+        if next != dst.words[w] {
+            dst.words[w] = next
+            grew = true
+        }
+    }
+    grew
+}
+
+/// `src` without the members of `minus`.
+priv fn reg_set_minus(src: RegSet, minus: RegSet) -> RegSet {
+    let words: Vec<u64> = Vec.with_capacity<u64>(src.words.len())
+    for w in 0u64..src.words.len() { words.push(src.words[w] & ~minus.words[w]) }
+    RegSet { words }
+}
+
+/// Result of splitting a coroutine: the ramp keeps the original function id and must build the frame
+/// at the end of `ramp_block`, storing `spills` and a closure of `resume_fn`.
+priv struct CoroSplit {
+    priv resume_fn: FnId
+    priv ramp_block: BlockId
+    priv slot_count: u32
+    priv spills: Vec<(RegId, u32)>
+}
+
+priv fn remap_block(b: BlockId, map: Vec<u32>) -> BlockId {
+    BlockId { raw: map[b.raw.to_u64()] }
+}
+
+priv fn remap_block_opt(b: Option<BlockId>, map: Vec<u32>) -> Option<BlockId> {
+    if b is .Some(x) { .Some(remap_block(x, map)) } else { .None }
+}
+
+priv fn remap_inst_blocks(inst: MirInst, map: Vec<u32>) -> MirInst {
+    match inst {
+        .PushTry { catch_block, catch_reg, finally_block, after_block } => .PushTry {
+            catch_block: remap_block_opt(catch_block, map),
+            catch_reg,
+            finally_block: remap_block_opt(finally_block, map),
+            after_block: remap_block(after_block, map),
+        },
+        .PushLabel { label, break_block, continue_block } => .PushLabel {
+            label,
+            break_block: remap_block(break_block, map),
+            continue_block: remap_block_opt(continue_block, map),
+        },
+        _ => inst.clone(),
+    }
+}
+
+priv fn remap_term_blocks(term: MirTerm, map: Vec<u32>) -> MirTerm {
+    match term {
+        .Jump { target } => .Jump { target: remap_block(target, map) },
+        .Branch { cond, then_block, else_block } => .Branch {
+            cond,
+            then_block: remap_block(then_block, map),
+            else_block: remap_block(else_block, map),
+        },
+        _ => term,
+    }
+}
+
+priv fn block_map(nb: u64, order: Vec<u64>, base: u32) -> Vec<u32> {
+    let map: Vec<u32> = Vec.with_capacity<u32>(nb)
+    for _ in 0u64..nb { map.push(0) }
+    for i in 0u64..order.len() { map[order[i]] = base + i.to_u32() }
+    map
+}
+
+/// Per-call state that only the ramp's own call can read. The body reads a register loaded there.
+priv struct EntryLoads {
+    priv this_reg: Option<RegId>
+    priv env_reg: Option<RegId>
+    priv argc_reg: Option<RegId>
+    priv params: Vec<(u32, RegId)>
+    priv rests: Vec<(u32, RegId)>
+    priv next_reg: u32
+}
+
+priv fn entry_load_reg(mut el: EntryLoads, inst: MirInst) -> Option<RegId> {
+    let fresh = RegId { raw: el.next_reg }
+    match inst {
+        .LoadThis { .. } => {
+            if el.this_reg is .Some(r) { return .Some(r) }
+            el.this_reg = .Some(fresh)
+        }
+        .LoadCalleeEnv { .. } => {
+            if el.env_reg is .Some(r) { return .Some(r) }
+            el.env_reg = .Some(fresh)
+        }
+        .LoadParamCount { .. } => {
+            if el.argc_reg is .Some(r) { return .Some(r) }
+            el.argc_reg = .Some(fresh)
+        }
+        .LoadParam { index, .. } => {
+            for (i, r) in el.params { if i == index { return .Some(r) } }
+            el.params.push((index, fresh))
+        }
+        .LoadRestParams { start_idx, .. } => {
+            for (i, r) in el.rests { if i == start_idx { return .Some(r) } }
+            el.rests.push((start_idx, fresh))
+        }
+        _ => return .None,
+    }
+    el.next_reg += 1
+    .Some(fresh)
+}
+
+/// Rewrites body instructions that read per-call state into copies, and loads that state in the ramp.
+priv fn hoist_entry_loads(mut func: MirFn, body: Vec<u64>, ramp_block: BlockId) {
+    let el = EntryLoads { this_reg: .None, env_reg: .None, argc_reg: .None, params: [], rests: [], next_reg: func.reg_count }
+    for bi in body {
+        for i in 0u64..func.blocks[bi].insts.len() {
+            let inst = func.blocks[bi].insts[i]
+            if entry_load_reg(mut el, inst) is .Some(src) && inst_def_reg(inst) is .Some(dst) {
+                func.blocks[bi].insts[i] = .Copy { dst, src }
+            }
+        }
+    }
+    let rb = ramp_block.raw.to_u64()
+    if el.this_reg is .Some(dst) { func.blocks[rb].insts.push(.LoadThis { dst }) }
+    if el.env_reg is .Some(dst) { func.blocks[rb].insts.push(.LoadCalleeEnv { dst }) }
+    if el.argc_reg is .Some(dst) { func.blocks[rb].insts.push(.LoadParamCount { dst }) }
+    for (index, dst) in el.params { func.blocks[rb].insts.push(.LoadParam { dst, index }) }
+    for (start_idx, dst) in el.rests { func.blocks[rb].insts.push(.LoadRestParams { dst, start_idx }) }
+    func.reg_count = el.next_reg
+}
+
+priv struct BodyFlow {
+    priv live_in: Vec<RegSet>
+    priv dirty_out: Vec<RegSet>
+}
+
+/// Liveness over the body, with suspension points as edges, and the registers redefined since the
+/// last suspension, which are the only ones a site has to store again.
+priv fn analyze_body(func: MirFn, cfg: CoroCfg, sites: Vec<SuspendSite>, ctx: CoroCtx) -> BodyFlow {
+    let nb = func.blocks.len()
+    let uses: Vec<RegSet> = Vec.with_capacity<RegSet>(nb)
+    let defs: Vec<RegSet> = Vec.with_capacity<RegSet>(nb)
+    let live_in: Vec<RegSet> = Vec.with_capacity<RegSet>(nb)
+    let dirty_in: Vec<RegSet> = Vec.with_capacity<RegSet>(nb)
+    let dirty_out: Vec<RegSet> = Vec.with_capacity<RegSet>(nb)
+    let resume_of: Vec<Option<u64>> = Vec.with_capacity<Option<u64>>(nb)
+    let fresh = reg_set(func.reg_count)
+    reg_set_add(mut fresh, ctx.frame)
+    reg_set_add(mut fresh, ctx.mode)
+    reg_set_add(mut fresh, ctx.value)
+    for bi in 0u64..nb {
+        let u = reg_set(func.reg_count)
+        let d = reg_set(func.reg_count)
+        if cfg.seen[bi] {
+            for inst in func.blocks[bi].insts {
+                if !(inst is .PushTry { .. }) {
+                    for r in inst_use_regs(inst) { if !reg_set_has(d, r) { reg_set_add(mut u, r) } }
+                }
+                for r in inst_dst_regs(inst) { reg_set_add(mut d, r) }
+            }
+            let falls_off = func.blocks[bi].term is .Complete { comp } && comp.kind is .Normal
+            if !falls_off && term_use_reg(func.blocks[bi].term) is .Some(r) && !reg_set_has(d, r) { reg_set_add(mut u, r) }
+        }
+        uses.push(u)
+        defs.push(d)
+        live_in.push(reg_set(func.reg_count))
+        dirty_in.push(reg_set(func.reg_count))
+        dirty_out.push(reg_set(func.reg_count))
+        resume_of.push(.None)
+    }
+    for s in sites { resume_of[s.block.raw.to_u64()] = .Some(s.resume.raw.to_u64()) }
+    let changed = true
+    while changed {
+        changed = false
+        let i = cfg.order.len()
+        while i > 0 {
+            i -= 1
+            let bi = cfg.order[i]
+            let acc = reg_set(func.reg_count)
+            for s in cfg.succs[bi] { let _ = reg_set_union(mut acc, live_in[s]) }
+            if resume_of[bi] is .Some(rb) { let _ = reg_set_union(mut acc, reg_set_minus(live_in[rb], fresh)) }
+            let out = reg_set_minus(acc, defs[bi])
+            let _ = reg_set_union(mut out, uses[bi])
+            for (h, catch_reg) in cfg.handlers[bi] {
+                let caught = reg_set(func.reg_count)
+                if catch_reg.raw < func.reg_count { reg_set_add(mut caught, catch_reg) }
+                let _ = reg_set_union(mut out, reg_set_minus(live_in[h], caught))
+            }
+            if reg_set_union(mut live_in[bi], out) { changed = true }
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        for bi in cfg.order {
+            let _ = reg_set_union(mut dirty_out[bi], defs[bi])
+            let _ = reg_set_union(mut dirty_out[bi], dirty_in[bi])
+            for s in cfg.succs[bi] {
+                if reg_set_union(mut dirty_in[s], dirty_out[bi]) { changed = true }
+            }
+            for (h, catch_reg) in cfg.handlers[bi] {
+                if reg_set_union(mut dirty_in[h], dirty_out[bi]) { changed = true }
+                if catch_reg.raw < func.reg_count { reg_set_add(mut dirty_in[h], catch_reg) }
+            }
+        }
+    }
+    BodyFlow { live_in, dirty_out }
+}
+
+/// Constants assigned exactly once are rebuilt on resumption instead of travelling through the frame.
+priv fn single_def_consts(func: MirFn) -> Vec<Option<MirInst>> {
+    let count: Vec<u32> = Vec.with_capacity<u32>(func.reg_count.to_u64())
+    let value: Vec<Option<MirInst>> = Vec.with_capacity<Option<MirInst>>(func.reg_count.to_u64())
+    for _ in 0u32..func.reg_count {
+        count.push(0)
+        value.push(.None)
+    }
+    for blk in func.blocks {
+        for inst in blk.insts {
+            for r in inst_dst_regs(inst) { count[r.raw.to_u64()] += 1 }
+            match inst {
+                .PushTry { catch_reg, .. } => { count[catch_reg.raw.to_u64()] += 2 }
+                .ConstF64 { dst, .. } | .ConstBool { dst, .. } | .ConstNull { dst } | .ConstUndefined { dst }
+                | .ConstStr { dst, .. } | .ConstSymbol { dst, .. } => {
+                    value[dst.raw.to_u64()] = .Some(inst.clone())
+                }
+                _ => {}
+            }
+        }
+    }
+    for i in 0u64..count.len() { if count[i] != 1 { value[i] = .None } }
+    value
+}
+
+priv fn new_split_block(mut blocks: Vec<MirBlock>) -> u64 {
+    let id = BlockId { raw: blocks.len().to_u32() }
+    let undef = RegId { raw: 0 }
+    blocks.push(MirBlock { id, insts: [], term: .Complete { comp: CompletionVal { kind: .Return, val_reg: undef } } })
+    blocks.len() - 1
+}
+
+/// Emits the program-counter switch as a balanced comparison tree over the resume targets.
+priv fn emit_resume_dispatch(mut blocks: Vec<MirBlock>, targets: Vec<u32>, r_pc: RegId, mut next_reg: u32) {
+    let work: Vec<(u64, u64, u64)> = [(0, 0, targets.len())]
+    while work.len() > 0 {
+        let (bi, lo, hi) = try { work.pop()? } catch { std.NotFound { .. } => break }
+        if hi - lo == 1 {
+            blocks[bi].term = .Jump { target: BlockId { raw: targets[lo] } }
+            continue
+        }
+        let mid = (lo + hi) / 2
+        let r_limit = RegId { raw: next_reg }
+        let r_below = RegId { raw: next_reg + 1 }
+        next_reg += 2
+        blocks[bi].insts.push(.ConstF64 { dst: r_limit, bits: (mid * 4).to_f64().to_bits() })
+        blocks[bi].insts.push(.BinOp { dst: r_below, op: .Lt, lhs: r_pc, rhs: r_limit })
+        let sides: Vec<BlockId> = []
+        for (l, h) in [(lo, mid), (mid, hi)] {
+            if h - l == 1 {
+                sides.push(BlockId { raw: targets[l] })
+            } else {
+                let nb = new_split_block(mut blocks)
+                sides.push(BlockId { raw: nb.to_u32() })
+                work.push((nb, l, h))
+            }
+        }
+        blocks[bi].term = .Branch { cond: r_below, then_block: sides[0], else_block: sides[1] }
+    }
+}
+
+/// Splits a lowered coroutine in two. Blocks reachable from the entry stay in the ramp, which runs
+/// up to the first site (`sites[0]`, where the caller builds the frame); blocks reachable from a
+/// resumption move to a new `resume(mode, value)` function whose closure environment is the frame.
+///
+/// Registers live across a site travel through frame slots, so locals stay in registers between
+/// suspensions and the garbage collector sees suspended state as an ordinary environment record.
+priv fn split_coroutine(mut prog: MirProgram, fn_id: FnId, ctx: CoroCtx, sites: Vec<SuspendSite>) -> CoroSplit {
+    let fi = fn_id.raw.to_u64()
+    let func = prog.functions[fi].clone()
+    let nb = func.blocks.len()
+    let roots: Vec<(BlockId, Vec<ActiveCtrlEntry>)> = []
+    for s in sites { roots.push((s.resume, s.ctrl.clone())) }
+    let body = coro_cfg(func, roots)
+    let ramp = coro_cfg(func, [(func.entry_block, []), (sites[0].block, [])])
+    hoist_entry_loads(mut func, body.order, sites[0].block)
+    let flow = analyze_body(func, body, sites, ctx)
+    let consts = single_def_consts(func)
+
+    let slot_of: Vec<u32> = Vec.with_capacity<u32>(func.reg_count.to_u64())
+    for _ in 0u32..func.reg_count { slot_of.push(0) }
+    let next_slot = coro_header_slots(ctx.kind)
+    let live: Vec<Vec<RegId>> = []
+    for s in sites {
+        let regs: Vec<RegId> = []
+        for ri in 0u32..func.reg_count {
+            let r = RegId { raw: ri }
+            if r == ctx.frame || r == ctx.mode || r == ctx.value { continue }
+            if !reg_set_has(flow.live_in[s.resume.raw.to_u64()], r) { continue }
+            regs.push(r)
+            if slot_of[ri.to_u64()] == 0 && consts[ri.to_u64()] is .None {
+                slot_of[ri.to_u64()] = next_slot
+                next_slot += 1
+            }
+        }
+        live.push(regs)
+    }
+
+    let body_map = block_map(nb, body.order, 1)
+    let next_reg = func.reg_count
+    let r_pc = RegId { raw: next_reg }
+    let r_run = RegId { raw: next_reg + 1 }
+    next_reg += 2
+    let blocks: Vec<MirBlock> = []
+    let _ = new_split_block(mut blocks)
+    blocks[0].insts.push(.LoadCalleeEnv { dst: ctx.frame })
+    blocks[0].insts.push(.LoadParam { dst: ctx.mode, index: 0 })
+    blocks[0].insts.push(.LoadParam { dst: ctx.value, index: 1 })
+    blocks[0].insts.push(.EnvLoad { dst: r_pc, env: ctx.frame, depth: 0, slot: CORO_SLOT_PC })
+    if ctx.kind == .Generator {
+        blocks[0].insts.push(.ConstF64 { dst: r_run, bits: CORO_PC_RUNNING.to_bits() })
+        blocks[0].insts.push(.EnvStore { env: ctx.frame, depth: 0, slot: CORO_SLOT_PC, val: r_run })
+    }
+    for bi in body.order {
+        let nbi = new_split_block(mut blocks)
+        for si in 0u64..sites.len() {
+            if sites[si].resume.raw.to_u64() != bi { continue }
+            for r in live[si] {
+                if consts[r.raw.to_u64()] is .Some(ci) {
+                    blocks[nbi].insts.push(ci.clone())
+                } else {
+                    blocks[nbi].insts.push(.EnvLoad { dst: r, env: ctx.frame, depth: 0, slot: slot_of[r.raw.to_u64()] })
+                }
+            }
+            for entry in sites[si].ctrl {
+                match entry {
+                    .Try { info } => blocks[nbi].insts.push(remap_inst_blocks(.PushTry {
+                        catch_block: info.catch_block,
+                        catch_reg: info.catch_reg,
+                        finally_block: info.finally_block,
+                        after_block: info.after_block,
+                    }, body_map)),
+                    .Label { label, break_block, continue_block } => {
+                        blocks[nbi].insts.push(remap_inst_blocks(.PushLabel { label, break_block, continue_block }, body_map))
+                    }
+                    .Region { .. } => {}
+                }
+            }
+        }
+        for inst in func.blocks[bi].insts { blocks[nbi].insts.push(remap_inst_blocks(inst, body_map)) }
+        for si in 1u64..sites.len() {
+            if sites[si].block.raw.to_u64() != bi { continue }
+            for r in live[si] {
+                if consts[r.raw.to_u64()] is .None && reg_set_has(flow.dirty_out[bi], r) {
+                    blocks[nbi].insts.push(.EnvStore { env: ctx.frame, depth: 0, slot: slot_of[r.raw.to_u64()], val: r })
+                }
+            }
+            let r_next = RegId { raw: next_reg }
+            next_reg += 1
+            blocks[nbi].insts.push(.ConstF64 { dst: r_next, bits: (si * 4 + sites[si].kind.to_u64()).to_f64().to_bits() })
+            blocks[nbi].insts.push(.EnvStore { env: ctx.frame, depth: 0, slot: CORO_SLOT_PC, val: r_next })
+        }
+        blocks[nbi].term = remap_term_blocks(func.blocks[bi].term, body_map)
+    }
+    let targets: Vec<u32> = []
+    for s in sites { targets.push(body_map[s.resume.raw.to_u64()]) }
+    emit_resume_dispatch(mut blocks, targets, r_pc, mut next_reg)
+    let resume_fn = prog.add_fn("${prog.strings[func.name.raw.to_u64()]}:resume", 2, 1)
+    let ri = resume_fn.raw.to_u64()
+    prog.functions[ri].blocks = blocks
+    prog.functions[ri].reg_count = next_reg
+
+    let ramp_defs = reg_set(func.reg_count)
+    let entry_defs = reg_set(func.reg_count)
+    for bi in ramp.order {
+        for inst in func.blocks[bi].insts {
+            for r in inst_dst_regs(inst) {
+                reg_set_add(mut ramp_defs, r)
+                if bi == func.entry_block.raw.to_u64() { reg_set_add(mut entry_defs, r) }
+            }
+        }
+    }
+    let ramp_map = block_map(nb, ramp.order, 0)
+    let ramp_blocks: Vec<MirBlock> = []
+    let spills: Vec<(RegId, u32)> = []
+    for bi in ramp.order {
+        let nbi = new_split_block(mut ramp_blocks)
+        if ramp_blocks.len() == 1 {
+            for r in live[0] {
+                if consts[r.raw.to_u64()] is .Some(_) || !reg_set_has(ramp_defs, r) { continue }
+                spills.push((r, slot_of[r.raw.to_u64()]))
+                if !reg_set_has(entry_defs, r) { ramp_blocks[nbi].insts.push(.ConstUndefined { dst: r }) }
+            }
+        }
+        for inst in func.blocks[bi].insts { ramp_blocks[nbi].insts.push(remap_inst_blocks(inst, ramp_map)) }
+        ramp_blocks[nbi].term = remap_term_blocks(func.blocks[bi].term, ramp_map)
+    }
+    prog.functions[fi].blocks = ramp_blocks
+    prog.functions[fi].reg_count = func.reg_count
+    CoroSplit { resume_fn, ramp_block: remap_block(sites[0].block, ramp_map), slot_count: next_slot, spills }
+}

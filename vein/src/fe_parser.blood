@@ -89,6 +89,7 @@ priv struct Parser {
     class_depth: u32
     private_refs: Vec<Token>
     controls: Vec<ParseControl>
+    fn_contexts: Vec<FnContext>
     binding_events: Vec<(u32, str)>
     pending_scope_checks: Vec<PendingScopeCheck>
     cover_inits: Vec<CoverInitEntry>
@@ -139,6 +140,7 @@ priv fn restore_full_cp(mut p: Parser, fcp: FullCheckpoint) {
     p.cur_scope = fcp.cur_scope
     p.private_refs.truncate(fcp.private_refs_len)
     p.fn_scope_stack.truncate(fcp.fn_scopes_len)
+    p.fn_contexts.truncate(fcp.fn_scopes_len)
     p.binding_events.truncate(fcp.binding_events_len)
     p.pending_scope_checks.truncate(fcp.pending_checks_len)
     p.cover_inits.truncate(fcp.cover_inits_len)
@@ -161,18 +163,6 @@ priv fn pop_scope(mut p: Parser) {
             p.cur_scope = parent_id
         }
     }
-}
-
-priv fn push_fn_scope(mut p: Parser) {
-    push_scope(mut p)
-    p.fn_scope_stack.push(p.cur_scope)
-}
-
-priv fn pop_fn_scope(mut p: Parser) {
-    if p.fn_scope_stack.len() > 1 {
-        p.fn_scope_stack.truncate(p.fn_scope_stack.len() - 1)
-    }
-    pop_scope(mut p)
 }
 
 priv fn bind_lexical(mut p: Parser, name: str) {
@@ -326,7 +316,7 @@ priv fn peek_col(p: Parser) -> u32 {
 }
 
 priv fn is_contextual(p: Parser, word: str) -> bool {
-    peek_kind(p) == .Ident && peek_text(p) == word && (word != "async" || p.tokens[p.pos.to_u64()].extra.is_empty())
+    peek_kind(p) == .Ident && peek_text(p) == word && ((word != "async" && word != "of") || p.tokens[p.pos.to_u64()].extra.is_empty())
 }
 
 priv fn advance(mut p: Parser) -> Token {
@@ -454,7 +444,7 @@ priv fn strict_reserved(name: str) -> bool {
 }
 
 priv fn is_strict_forbidden_binding(name: str) -> bool {
-    name == "eval" || name == "arguments"
+    name == "eval" || name == "arguments" || name == "yield"
 }
 
 priv fn check_strict_binding(p: Parser, name: str, line: u32, col: u32) -> Result<(), FeDiagnostic> {
@@ -471,6 +461,7 @@ priv fn check_strict_binding(p: Parser, name: str, line: u32, col: u32) -> Resul
             "rename identifier `$name` (T5 strict mode)",
         ))
     }
+    if name == "await" { return check_reserved_name(p, name, line, col) }
     .Ok(())
 }
 
@@ -1437,7 +1428,40 @@ priv fn parse_assign_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     res
 }
 
+priv fn parse_yield_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    if !in_generator_body(p) {
+        return .Err(parse_err(p, "`yield` is a reserved word outside a generator body", "use `yield` directly inside `function*` or a `*method`"))
+    }
+    let _ = advance(mut p)
+    if !peek_line_before(p) {
+        match peek_kind(p) {
+            .Star => {
+                let _ = advance(mut p)
+                let arg = match parse_assign_expr(mut p) {
+                    .Ok(e) => e,
+                    .Err(e) => return .Err(e),
+                }
+                return .Ok(push_expr(mut p, .YieldExpr { arg: .Some(arg), delegate: true }))
+            }
+            .RParen | .RBracket | .RBrace | .Comma | .Semicolon | .Colon | .Eof | .KwIn | .TemplateMiddle | .TemplateTail => {}
+            _ => {
+                if !is_contextual(p, "of") {
+                    let arg = match parse_assign_expr(mut p) {
+                        .Ok(e) => e,
+                        .Err(e) => return .Err(e),
+                    }
+                    return .Ok(push_expr(mut p, .YieldExpr { arg: .Some(arg), delegate: false }))
+                }
+            }
+        }
+    }
+    .Ok(push_expr(mut p, .YieldExpr { arg: .None, delegate: false }))
+}
+
 priv fn parse_assign_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
+    if is_contextual(p, "yield") {
+        return parse_yield_expr(mut p)
+    }
     let k = peek_kind(p)
     if k == .Ident && peek_kind_at(p, 1) == .Arrow && !p.tokens[(p.pos + 1).to_u64()].line_before {
         return parse_single_param_arrow(mut p, false)
@@ -1479,8 +1503,12 @@ priv fn parse_assign_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
 }
 
 priv fn parse_single_param_arrow(mut p: Parser, is_async: bool) -> Result<ExprId, FeDiagnostic> {
+    push_fn_scope(mut p, is_async, false, true)
     let tok = advance(mut p)
-    if check_strict_binding(p, tok.text, tok.line, tok.col) is .Err(e) {
+    let bound = check_strict_binding(p, tok.text, tok.line, tok.col)
+    enter_fn_body(mut p)
+    if bound is .Err(e) {
+        pop_fn_scope(mut p)
         return .Err(e)
     }
     let _ = match expect_kind(mut p, .Arrow, "`=>`") {
@@ -1494,7 +1522,6 @@ priv fn parse_single_param_arrow(mut p: Parser, is_async: bool) -> Result<ExprId
         default_val: .None,
         is_rest: false,
     }]
-    push_fn_scope(mut p)
     bind_lexical(mut p, tok.text)
     let body_res = parse_arrow_body(mut p)
     pop_fn_scope(mut p)
@@ -1509,6 +1536,7 @@ priv fn parse_single_param_arrow(mut p: Parser, is_async: bool) -> Result<ExprId
             return_hint: .Any,
             body,
             is_async,
+            is_generator: false,
             is_arrow: true,
             host_idx: .None,
             line: tok.line,
@@ -1531,7 +1559,7 @@ priv fn parse_arrow_fn(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             return .Err(parse_err(p, "invalid generic arrow type parameter list", "check `<T>` syntax"))
         }
     }
-    push_fn_scope(mut p)
+    push_fn_scope(mut p, is_async, false, true)
     let params = match parse_param_list(mut p) {
         .Ok(ps) => ps,
         .Err(e) => {
@@ -1557,12 +1585,14 @@ priv fn parse_arrow_fn(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             return .Err(e)
         }
     }
+    enter_fn_body(mut p)
     let body_res = parse_arrow_body(mut p)
     pop_fn_scope(mut p)
     let body = match body_res {
         .Ok(b) => b,
         .Err(e) => return .Err(e),
     }
+    if check_fn_early_errors(p, params, body, start_line, start_col) is .Err(e) { return .Err(e) }
     let decl_id = push_decl(mut p, .Func {
         decl: HirFnDecl {
             name: "",
@@ -1570,6 +1600,7 @@ priv fn parse_arrow_fn(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             return_hint,
             body,
             is_async,
+            is_generator: false,
             is_arrow: true,
             host_idx: .None,
             line: start_line,
@@ -1775,16 +1806,17 @@ priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             ops.push(PrefixOp { op: .PreDec, is_await: false, line, col })
             continue
         }
-        if is_contextual(p, "await") {
-            if p.static_block_depth == p.fn_scope_stack.len() {
-                return .Err(parse_err(p, "await is invalid in a class static block", "move asynchronous work to an async method"))
-            }
-            let next_k = peek_kind_at(p, 1)
-            if next_k != .Semicolon && next_k != .RParen && next_k != .RBracket && next_k != .RBrace && next_k != .Comma && next_k != .Dot && next_k != .Eq {
+        if is_contextual(p, "await") && p.static_block_depth == p.fn_scope_stack.len() {
+            return .Err(parse_err(p, "await is invalid in a class static block", "move asynchronous work to an async method"))
+        }
+        match at_await_operator(p) {
+            .Ok(true) => {
                 let _ = advance(mut p)
                 ops.push(PrefixOp { op: .Plus, is_await: true, line, col })
                 continue
             }
+            .Ok(false) => {}
+            .Err(e) => return .Err(e.clone()),
         }
         break
     }
@@ -2295,8 +2327,12 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
             let _ = advance(mut p)
         }
     }
+    let is_generator = peek_kind(p) == .Star && kind == .Init
+    if is_generator {
+        let _ = advance(mut p)
+    }
 
-    let key_is_ident = peek_kind(p) == .Ident
+    let key_is_ident = peek_kind(p) == .Ident && !is_generator
     let key = if peek_kind(p) == .LBracket {
         let _ = advance(mut p)
         let kexpr = match parse_assign_expr(mut p) {
@@ -2308,7 +2344,7 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
             .Err(e) => return .Err(e),
         }
         PropKey.Computed { expr: kexpr }
-    } else if peek_kind(p) == .StringLit || peek_kind(p) == .Number || is_word_or_keyword(peek_kind(p)) {
+    } else if peek_kind(p) == .StringLit || peek_kind(p) == .Number || (is_word_or_keyword(peek_kind(p)) && peek_kind(p) != .PrivateIdent) {
         let kt = advance(mut p)
         PropKey.Ident { name: kt.text.clone() }
     } else {
@@ -2319,7 +2355,8 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
         if p.is_ts && peek_kind(p) == .Lt {
             let _ = try_skip_type_params(mut p)
         }
-        push_fn_scope(mut p)
+        push_fn_scope(mut p, is_async, is_generator, false)
+        allow_super(mut p, false)
         let params = match parse_param_list(mut p) {
             .Ok(ps) => ps,
             .Err(e) => {
@@ -2338,12 +2375,14 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
                 }
             }
         }
+        enter_fn_body(mut p)
         let body_res = parse_block_stmts(mut p)
         pop_fn_scope(mut p)
         let body = match body_res {
             .Ok(b) => b,
             .Err(e) => return .Err(e),
         }
+        if check_fn_early_errors(p, params, body, start_line, start_col) is .Err(e) { return .Err(e) }
         let fn_name = match key {
             .Ident { name } => name.clone(),
             .Computed { .. } => "",
@@ -2355,6 +2394,7 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
                 return_hint: ret_hint,
                 body,
                 is_async,
+                is_generator,
                 is_arrow: false,
                 host_idx: .None,
                 line: start_line,
@@ -2366,6 +2406,9 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
         return .Ok(HirObjProp { key, kind: final_kind, value: val, is_spread: false })
     }
 
+    if is_generator {
+        return .Err(parse_err(p, "expected `(` after generator method name", "write `*name() { ... }`"))
+    }
     if peek_kind(p) == .Colon {
         let _ = advance(mut p)
         let val = match parse_assign_expr(mut p) {
@@ -2381,6 +2424,7 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
             if !key_is_ident {
                 return .Err(parse_err(p, "expected `:` after property key `$name`", "add `: <value>` for non-identifier property keys"))
             }
+            if check_reserved_name(p, name, start_line, start_col) is .Err(e) { return .Err(e) }
             let id_val = push_expr(mut p, .Ident { name: name.clone() })
             if peek_kind(p) == .Eq {
                 let eq_line = peek_line(p)
@@ -2460,9 +2504,7 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
         return .Ok(push_expr(mut p, .ThisExpr))
     }
     if k == .KwSuper {
-        if p.static_block_depth == p.fn_scope_stack.len() && peek_kind_at(p, 1) == .LParen {
-            return .Err(parse_err(p, "super() is invalid in a class static block", "use super() in a derived constructor"))
-        }
+        if check_super(p) is .Err(e) { return .Err(e) }
         let _ = advance(mut p)
         return .Ok(push_expr(mut p, .SuperExpr))
     }
@@ -2541,6 +2583,7 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
         if t.text == "arguments" && p.static_block_depth == p.fn_scope_stack.len() {
             return .Err(parse_err(p, "arguments is invalid in a class static block", "use an explicit binding"))
         }
+        if check_reserved_name(p, t.text, t.line, t.col) is .Err(e) { return .Err(e) }
         if t.text == "undefined" {
             return .Ok(push_expr(mut p, .UndefinedLit))
         }
@@ -2932,13 +2975,17 @@ priv fn parse_block_stmts(mut p: Parser) -> Result<Vec<StmtId>, FeDiagnostic> {
 
 priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Result<DeclId, FeDiagnostic> {
     let fn_tok = advance(mut p)
-    if peek_kind(p) == .Star {
+    let is_generator = peek_kind(p) == .Star
+    if is_generator {
         let _ = advance(mut p)
     }
     let name = if peek_kind(p) == .Ident {
         let nt = advance(mut p)
         if check_strict_binding(p, nt.text, nt.line, nt.col) is .Err(e) {
             return .Err(e)
+        }
+        if nt.text == "await" && is_async && !require_name {
+            return .Err(parse_err(p, "an async function expression cannot be named `await`", "rename the function"))
         }
         nt.text
     } else if require_name {
@@ -2954,7 +3001,7 @@ priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Resu
             return .Err(parse_err(p, "invalid function type parameter list", "check `<T>` syntax"))
         }
     }
-    push_fn_scope(mut p)
+    push_fn_scope(mut p, is_async, is_generator, false)
     if !require_name && name.len() > 0 {
         bind_lexical(mut p, name)
     }
@@ -2980,6 +3027,7 @@ priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Resu
             }
         }
     }
+    enter_fn_body(mut p)
     let body_res: Result<Vec<StmtId>, FeDiagnostic> = if peek_kind(p) == .LBrace {
         parse_block_stmts(mut p)
     } else if p.is_ts {
@@ -2993,6 +3041,7 @@ priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Resu
         .Ok(b) => b,
         .Err(e) => return .Err(e),
     }
+    if check_fn_early_errors(p, params, body, fn_tok.line, fn_tok.col) is .Err(e) { return .Err(e) }
     .Ok(push_decl(mut p, .Func {
         decl: HirFnDecl {
             name,
@@ -3000,6 +3049,7 @@ priv fn parse_fn_decl(mut p: Parser, is_async: bool, require_name: bool) -> Resu
             return_hint,
             body,
             is_async,
+            is_generator,
             is_arrow: false,
             host_idx: .None,
             line: fn_tok.line,
@@ -3065,7 +3115,7 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
     }
     let first_ref = p.private_refs.len()
     p.class_depth += 1
-    let members_res = parse_class_body_members(mut p)
+    let members_res = parse_class_body_members(mut p, super_name is .Some(_))
     p.class_depth -= 1
     if has_expr_name_scope {
         pop_scope(mut p)
@@ -3088,7 +3138,7 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
     }))
 }
 
-priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, FeDiagnostic> {
+priv fn parse_class_body_members(mut p: Parser, is_derived: bool) -> Result<Vec<HirClassMember>, FeDiagnostic> {
     let members: Vec<HirClassMember> = []
     loop {
         if peek_kind(p) == .RBrace {
@@ -3158,7 +3208,9 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
         }
 
         if is_static && peek_kind(p) == .LBrace {
-            push_fn_scope(mut p)
+            push_fn_scope(mut p, false, false, false)
+            allow_super(mut p, false)
+            enter_fn_body(mut p)
             let enclosing = p.static_block_depth
             p.static_block_depth = p.fn_scope_stack.len()
             let result = parse_block_stmts(mut p)
@@ -3169,7 +3221,7 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                 .Err(e) => return .Err(e),
             }
             let decl = push_decl(mut p, .Func(HirFnDecl {
-                name: "<static>", params: [], return_hint: .Any, body, is_async: false,
+                name: "<static>", params: [], return_hint: .Any, body, is_async: false, is_generator: false,
                 is_arrow: false, host_idx: .None, line: m_line, col: m_col,
             }))
             members.push(HirClassMember {
@@ -3177,6 +3229,10 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                 type_hint: .Any, init_expr: .None, func_decl: .Some(decl),
             })
             continue
+        }
+        let is_generator = peek_kind(p) == .Star && accessor_kind is .None
+        if is_generator {
+            let _ = advance(mut p)
         }
         let is_private = peek_kind(p) == .PrivateIdent
         let computed: Option<ExprId> = .None
@@ -3204,7 +3260,12 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
             if p.is_ts && peek_kind(p) == .Lt {
                 let _ = try_skip_type_params(mut p)
             }
-            push_fn_scope(mut p)
+            let is_ctor = mname == "constructor" && !is_static && computed is .None
+            if is_ctor && (is_async || is_generator || accessor_kind is .Some(_)) {
+                return .Err(parse_err(p, "a constructor cannot be an accessor, a generator, or async", "rename the method"))
+            }
+            push_fn_scope(mut p, is_async, is_generator, false)
+            allow_super(mut p, is_ctor && is_derived)
             let params = match parse_param_list(mut p) {
                 .Ok(ps) => ps,
                 .Err(e) => {
@@ -3233,6 +3294,7 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                     }
                 }
             }
+            enter_fn_body(mut p)
             let has_body = peek_kind(p) == .LBrace
             let body_res: Result<Vec<StmtId>, FeDiagnostic> = if has_body {
                 parse_block_stmts(mut p)
@@ -3247,6 +3309,7 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                 .Ok(b) => b,
                 .Err(e) => return .Err(e),
             }
+            if check_fn_early_errors(p, params, body, m_line, m_col) is .Err(e) { return .Err(e) }
             if !is_erased_member && has_body {
                 let fdecl = push_decl(mut p, .Func {
                     decl: HirFnDecl {
@@ -3255,6 +3318,7 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                         return_hint: ret_hint,
                         body,
                         is_async,
+                        is_generator,
                         is_arrow: false,
                         host_idx: .None,
                         line: m_line,
@@ -3295,7 +3359,10 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
             }
             let init_expr: Option<ExprId> = if peek_kind(p) == .Eq {
                 let _ = advance(mut p)
-                let e = match parse_assign_expr(mut p) {
+                let outer = enter_field_init(mut p)
+                let value = parse_assign_expr(mut p)
+                leave_field_init(mut p, outer)
+                let e = match value {
                     .Ok(v) => v,
                     .Err(err) => return .Err(err),
                 }
@@ -4124,6 +4191,7 @@ priv fn skip_declare_stmt(mut p: Parser) -> Result<(), FeDiagnostic> {
     if k == .KwFunction || (is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction) {
         if is_contextual(p, "async") { let _ = advance(mut p) }
         let _ = advance(mut p)
+        if peek_kind(p) == .Star { let _ = advance(mut p) }
         if peek_kind(p) == .Ident { let _ = advance(mut p) }
         if peek_kind(p) == .Lt { let _ = try_skip_type_params(mut p) }
         if !skip_balanced_parens(mut p) {
@@ -4209,42 +4277,61 @@ priv fn parse_if_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
 
 priv fn parse_for_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
     let _ = advance(mut p)
-    if is_contextual(p, "await") {
-        return .Err(parse_err(p, "for await...of is not supported yet", "use explicit asynchronous iteration"))
+    let is_await = is_contextual(p, "await")
+    if is_await {
+        if !cur_fn_context(p).is_async {
+            return .Err(parse_err(p, "`for await` needs an async function", "mark the enclosing function `async`"))
+        }
+        let _ = advance(mut p)
     }
     let _ = match expect_kind(mut p, .LParen, "`(` after `for`") {
         .Ok(t) => t,
         .Err(e) => return .Err(e),
     }
     push_scope(mut p)
-    let res = parse_for_stmt_body(mut p)
+    let res = parse_for_stmt_body(mut p, is_await)
     pop_scope(mut p)
     res
 }
 
-priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+/// Parses a `for` head from `of` or `in` on, and the loop body.
+priv fn parse_for_of_tail(
+    mut p: Parser,
+    kind: VarKind,
+    binding: str,
+    pattern: Option<PatternId>,
+    target: Option<ExprId>,
+    is_await: bool,
+) -> Result<StmtId, FeDiagnostic> {
+    let enumerate = peek_kind(p) == .KwIn
+    if enumerate && is_await {
+        return .Err(parse_err(p, "`for await` needs `of`", "write `for await (const x of iterable)`"))
+    }
+    let _ = advance(mut p)
+    let iterable = match if enumerate { parse_expr(mut p) } else { parse_assign_expr(mut p) } {
+        .Ok(e) => e,
+        .Err(e) => return .Err(e),
+    }
+    let _ = match expect_kind(mut p, .RParen, "`)`") {
+        .Ok(t) => t,
+        .Err(e) => return .Err(e),
+    }
+    let body = match parse_required_stmt(mut p) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    .Ok(push_stmt(mut p, .ForOfStmt { enumerate, kind, binding: binding.clone(), pattern, target, iterable, body, is_await }))
+}
+
+priv fn parse_for_stmt_body(mut p: Parser, is_await: bool) -> Result<StmtId, FeDiagnostic> {
     if is_contextual(p, "using") && peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text != "of" {
         return .Err(parse_err(p, "using declarations are not supported yet", "use try/finally for explicit cleanup"))
     }
     let k = peek_kind(p)
-    let of_loop = peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text == "of" && peek_kind_at(p, 2) != .Arrow
-    if of_loop && is_contextual(p, "async") {
+    let names_of = peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text == "of"
+    let of_arrow = names_of && peek_kind_at(p, 2) == .Arrow
+    if names_of && !of_arrow && !is_await && is_contextual(p, "async") {
         return .Err(parse_err(p, "async is not a for-of assignment target", "use a different loop variable"))
-    }
-    if k == .Ident && (peek_kind_at(p, 1) == .KwIn || of_loop) {
-        let tok = advance(mut p)
-        if check_strict_binding(p, tok.text, tok.line, tok.col) is .Err(e) { return .Err(e) }
-        let enumerate = advance(mut p).kind == .KwIn
-        let iterable = match parse_expr(mut p) {
-            .Ok(e) => e,
-            .Err(e) => return .Err(e),
-        }
-        if expect_kind(mut p, .RParen, "`)`") is .Err(e) { return .Err(e) }
-        let body = match parse_required_stmt(mut p) {
-            .Ok(s) => s,
-            .Err(e) => return .Err(e),
-        }
-        return .Ok(push_stmt(mut p, .ForOfStmt { enumerate, assign: true, kind: .Var, binding: tok.text, pattern: .None, iterable, body }))
     }
     if k == .KwLet || k == .KwConst || k == .KwVar {
         let fcp = save_full_cp(p)
@@ -4262,48 +4349,41 @@ priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
                     return .Err(e)
                 }
                 if is_var { bind_var(mut p, btok.text) } else { bind_lexical(mut p, btok.text) }
-                let enumerate = advance(mut p).kind == .KwIn
-                let iterable = match parse_expr(mut p) {
-                    .Ok(e) => e,
-                    .Err(e) => return .Err(e),
-                }
-                let _ = match expect_kind(mut p, .RParen, "`)`") {
-                    .Ok(t) => t,
-                    .Err(e) => return .Err(e),
-                }
-                let body = match parse_required_stmt(mut p) {
-                    .Ok(s) => s,
-                    .Err(e) => return .Err(e),
-                }
-                return .Ok(push_stmt(mut p, .ForOfStmt { enumerate, assign: false, kind: vk, binding: btok.text, pattern: .None, iterable, body }))
+                return parse_for_of_tail(mut p, vk, btok.text, .None, .None, is_await)
             }
         } else if peek_kind(p) == .LBrace || peek_kind(p) == .LBracket {
             let bound_names: Vec<str> = []
             let pat_res = parse_binding_pattern(mut p, mut bound_names, is_var)
             let is_for_iter = is_contextual(p, "of") || peek_kind(p) == .KwIn
+            if pat_res is .Ok(_) && is_for_iter && !is_var && duplicate_name(bound_names) is .Some(dup) {
+                return .Err(parse_err(p, "`$dup` is bound twice", "give every binding its own name"))
+            }
             if pat_res is .Ok(pid) && is_for_iter {
-                let enumerate = advance(mut p).kind == .KwIn
-                let iterable = match parse_expr(mut p) {
-                    .Ok(e) => e,
-                    .Err(e) => return .Err(e),
-                }
-                let _ = match expect_kind(mut p, .RParen, "`)`") {
-                    .Ok(t) => t,
-                    .Err(e) => return .Err(e),
-                }
-                let body = match parse_required_stmt(mut p) {
-                    .Ok(s) => s,
-                    .Err(e) => return .Err(e),
-                }
-                return .Ok(push_stmt(mut p, .ForOfStmt { enumerate, assign: false, kind: vk, binding: "_destructured", pattern: .Some(pid), iterable, body }))
+                return parse_for_of_tail(mut p, vk, "_destructured", .Some(pid), .None, is_await)
             }
             if pat_res is .Err(e) && is_for_iter {
                 return .Err(e)
             }
         }
         restore_full_cp(mut p, fcp)
+    } else if k != .Semicolon && k != .PrivateIdent && !of_arrow {
+        let fcp = save_full_cp(p)
+        let line = peek_line(p)
+        let col = peek_col(p)
+        if parse_postfix_expr(mut p) is .Ok(target) && (is_contextual(p, "of") || peek_kind(p) == .KwIn) {
+            if validate_assign_target(mut p, target, true, line, col, 0) is .Err(e) { return .Err(e) }
+            return parse_for_of_tail(mut p, .Var, "", .None, .Some(target), is_await)
+        }
+        restore_full_cp(mut p, fcp)
+    }
+    if is_await {
+        return .Err(parse_err(p, "`for await` needs `of`", "write `for await (const x of iterable)`"))
     }
 
+    if k == .PrivateIdent {
+        return .Err(parse_err(p, "a private name is not an assignment target", "assign to a member such as `this.#name`"))
+    }
+    if check_for_init(p) is .Err(e) { return .Err(e) }
     let init: Option<StmtId> = if peek_kind(p) == .Semicolon {
         .None
     } else if peek_kind(p) == .KwLet || peek_kind(p) == .KwConst || peek_kind(p) == .KwVar {
@@ -4516,6 +4596,7 @@ priv fn parse_try_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
 }
 
 priv fn parse_required_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    if check_statement_position(p) is .Err(e) { return .Err(e) }
     let opt = match parse_stmt(mut p, false) {
         .Ok(v) => v,
         .Err(e) => return .Err(e),
@@ -4827,7 +4908,9 @@ priv fn parse_stmt_inner(mut p: Parser, allow_module_items: bool) -> Result<Opti
         return .Ok(.Some(s))
     }
     if k == .Ident && peek_kind_at(p, 1) == .Colon {
-        let label = advance(mut p).text
+        let lt = advance(mut p)
+        if check_reserved_name(p, lt.text, lt.line, lt.col) is .Err(e) { return .Err(e) }
+        let label = lt.text
         let _ = advance(mut p)
         let body = match parse_required_stmt(mut p) {
             .Ok(s) => s,
@@ -4946,6 +5029,7 @@ pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic
         class_depth: 0,
         private_refs: [],
         controls: [],
+        fn_contexts: [MODULE_CONTEXT],
         binding_events: [],
         pending_scope_checks: [],
         cover_inits: [],

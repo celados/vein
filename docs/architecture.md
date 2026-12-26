@@ -103,6 +103,17 @@ Empty arrays `[]` and all-number literals `[1, 2, 3]` start in `ARRAY_SHAPE_PACK
 - **Bounded Short-Call Inlining** (`ir_inline.blood`): Module functions and monomorphic sealed class methods (`<= 28` work instructions, `<= 4` basic blocks, depth `<= 2`, caller delta `<= 40` work instructions) inline directly in MIR behind an `IsClassDirect` receiver guard placed at the original method-lookup site.
 - **Pristine Array Iteration & Fast Allocation** (`emit_aot_alloc.blood`): `for..of`, array destructuring, and array spread test `IsPristineArray` once at loop entry and iterate by index without allocating iterator/result objects. Sealed class `new C(...)` and multi-argument `arr.push(a, b, ...)` bump-allocate and write slots inline.
 
+### Coroutines: One Suspension Mechanism for `async`, Generators & Async Generators
+Every `async function`, `function*`, `async function*`, and module with top-level `await` is lowered once and then split by `ir_coroutine.blood` into a ramp and a `<name>:resume(mode, value)` function:
+
+- **Frame**: The frame is an ordinary heap environment (`MakeEnv`) that doubles as the closure environment of `resume`. Registers live across a suspension are spilled to frame slots through `EnvStore`, so the GC traces and moves a suspended coroutine like any other object, with no stack copying and no new root kinds (`R01`). Slot 0 is the program counter: `site * 4 + kind`, `-1` when finished, or `-2` while running, which is how re-entry throws `TypeError`.
+- **`try` regions**: A native handler cannot be re-entered, so a `try` that contains a suspension or a `return` becomes a region of ordinary code that records how it was left (normal, `return`, `throw`, or a jump) and continues that completion after its finalizer. `resume` with mode `return` is therefore just another completion, and `yield` and `await` work inside `catch` and `finally`.
+- **Drivers** (`ir_lower_generator.blood`): The next/throw/return methods, the async-generator request queue, `yield*` delegation, and `%AsyncFromSyncIterator%` are MIR functions in the prelude. They are emitted only for programs that use them, and after the cached prelude unit so they get the inline fast paths. The runtime contributes two microtask kinds and never calls back into JS (`T1`).
+- **Iteration** (`ir_lower_iter.blood`): `for...of`, spread, destructuring, `Array.from`, and `yield*` share one cursor. A loop over a pristine generator resumes its frame directly and allocates no result object; anything patched falls back to the protocol. Result objects are instances of an open class with fixed `value` and `done` slots.
+
+### Uninitialized Bindings
+A `let`, `const`, `class`, parameter, or loop-head binding that a closure or an initializer can read early holds a marker until its declaration runs. The check is emitted only for code that can run before the declaration: closures created earlier, hoisted functions, and `switch` cases. Statements after the declaration, and closures they create, read the slot unchecked.
+
 ---
 
 ## 4. Three-Tier Single-Archive Runtime Ladder

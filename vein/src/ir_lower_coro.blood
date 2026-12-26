@@ -1,0 +1,809 @@
+namespace vein.ir
+
+/// Hidden prelude slots holding the intrinsics that coroutines reach by identity.
+priv const SLOT_GEN_FN_PROTO: str = "%GeneratorFunction.prototype%"
+priv const SLOT_GEN_PROTO: str = "%GeneratorPrototype%"
+priv const SLOT_ASYNC_GEN_FN_PROTO: str = "%AsyncGeneratorFunction.prototype%"
+priv const SLOT_ASYNC_GEN_PROTO: str = "%AsyncGeneratorPrototype%"
+priv const SLOT_GET_ASYNC_ITER: str = "%GetAsyncIterator%"
+
+/// Suspension and `return` use of a piece of HIR, not counting nested functions.
+@derive(Copy)
+priv struct BodyScan {
+    priv suspends: bool
+    priv returns: bool
+}
+
+priv fn scan_body(
+    pm: vein.fe.ParsedModule,
+    stmts: Vec<vein.fe.StmtId>,
+    exprs: Vec<vein.fe.ExprId>,
+    patterns: Vec<vein.fe.PatternId>,
+) -> BodyScan {
+    let out = BodyScan { suspends: false, returns: false }
+    let swork = stmts.clone()
+    let ework = exprs.clone()
+    let pwork = patterns.clone()
+    loop {
+        if ework.len() > 0 {
+            let eid = try { ework.pop()? } catch { std.NotFound { .. } => break }
+            match pm.exprs[eid.idx.to_u64()] {
+                .AwaitExpr { arg } => {
+                    out.suspends = true
+                    ework.push(arg)
+                }
+                .YieldExpr { arg, .. } => {
+                    out.suspends = true
+                    if arg is .Some(a) { ework.push(a) }
+                }
+                .TemplateLit { exprs: es, .. } => { for e in es { ework.push(e) } }
+                .ArrayLit { elems, .. } => { for eo in elems { if eo is .Some(e) { ework.push(e) } } }
+                .ObjectLit { props } => {
+                    for pr in props {
+                        if pr.key is .Computed { expr } { ework.push(expr) }
+                        ework.push(pr.value)
+                    }
+                }
+                .Member { object, .. } => ework.push(object),
+                .Index { object, index, .. } => { ework.push(object); ework.push(index) }
+                .Call { callee, args, .. } | .NewExpr { callee, args } => {
+                    ework.push(callee)
+                    for a in args { ework.push(a) }
+                }
+                .Unary { arg, .. } | .Spread { arg } => ework.push(arg),
+                .Binary { left, right, .. } => { ework.push(left); ework.push(right) }
+                .Ternary { cond, then_expr, else_expr } => { ework.push(cond); ework.push(then_expr); ework.push(else_expr) }
+                .Assign { target, value, .. } => { ework.push(target); ework.push(value) }
+                .Sequence { exprs: es } => { for e in es { ework.push(e) } }
+                .OptionalChain { expr } => ework.push(expr),
+                .ClassExpr { decl } => push_class_key_exprs(pm, decl, mut ework),
+                _ => {}
+            }
+        } else if pwork.len() > 0 {
+            let pid = try { pwork.pop()? } catch { std.NotFound { .. } => break }
+            match pm.patterns[pid.idx.to_u64()] {
+                .Ident { .. } => {}
+                .Assign { target, default_expr } => { pwork.push(target); ework.push(default_expr) }
+                .Object { props } => {
+                    for pr in props {
+                        if pr.key is .Computed { expr } { ework.push(expr) }
+                        pwork.push(pr.value)
+                    }
+                }
+                .Array { elems, rest } => {
+                    for el in elems { if el is .Some(p) { pwork.push(p) } }
+                    if rest is .Some(p) { pwork.push(p) }
+                }
+            }
+        } else if swork.len() > 0 {
+            let sid = try { swork.pop()? } catch { std.NotFound { .. } => break }
+            match pm.stmts[sid.idx.to_u64()] {
+                .Block { stmts: bs } => { for s in bs { swork.push(s) } }
+                .DeclList { decls } => { for s in decls { swork.push(s) } }
+                .ExprStmt { expr } | .ExportDefaultExpr { expr } => ework.push(expr),
+                .VarDecl { init, pattern, .. } => {
+                    if init is .Some(ie) { ework.push(ie) }
+                    if pattern is .Some(p) { pwork.push(p) }
+                }
+                .IfStmt { cond, then_branch, else_branch } => {
+                    ework.push(cond)
+                    swork.push(then_branch)
+                    if else_branch is .Some(eb) { swork.push(eb) }
+                }
+                .WhileStmt { cond, body } | .DoWhileStmt { body, cond } => { ework.push(cond); swork.push(body) }
+                .ForStmt { init, cond, update, body } => {
+                    if init is .Some(ins) { swork.push(ins) }
+                    if cond is .Some(ce) { ework.push(ce) }
+                    if update is .Some(ue) { ework.push(ue) }
+                    swork.push(body)
+                }
+                .ForOfStmt { iterable, body, pattern, target, is_await, .. } => {
+                    if target is .Some(te) { ework.push(te) }
+                    if is_await { out.suspends = true }
+                    ework.push(iterable)
+                    swork.push(body)
+                    if pattern is .Some(p) { pwork.push(p) }
+                }
+                .SwitchStmt { disc, cases } => {
+                    ework.push(disc)
+                    for c in cases {
+                        if c.case_expr is .Some(ce) { ework.push(ce) }
+                        for cs in c.body { swork.push(cs) }
+                    }
+                }
+                .ReturnStmt { value } => {
+                    out.returns = true
+                    if value is .Some(ve) { ework.push(ve) }
+                }
+                .LabeledStmt { body, .. } => swork.push(body),
+                .ThrowStmt { value } => ework.push(value),
+                .TryStmt { try_body, catch_pattern, catch_body, finally_body, .. } => {
+                    for s in try_body { swork.push(s) }
+                    if catch_pattern is .Some(p) { pwork.push(p) }
+                    if catch_body is .Some(cb) { for s in cb { swork.push(s) } }
+                    if finally_body is .Some(fb) { for s in fb { swork.push(s) } }
+                }
+                .DeclStmt { decl } => push_class_key_exprs(pm, decl, mut ework),
+                _ => {}
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Computed member names, the parts of a class that run in the function around it.
+priv fn push_class_key_exprs(pm: vein.fe.ParsedModule, decl: vein.fe.DeclId, mut out: Vec<vein.fe.ExprId>) {
+    if pm.decls[decl.idx.to_u64()] is .Class { decl: cd } {
+        for m in cd.members { if m.computed is .Some(e) { out.push(e) } }
+    }
+}
+
+/// Whether a statement's native `try` form would lose state inside a coroutine: a suspension cannot
+/// re-enter a native handler, and a `return` must run its closers before the coroutine is finished.
+priv fn loop_body_escapes(pm: vein.fe.ParsedModule, head: ForOfHead) -> bool {
+    let pats: Vec<vein.fe.PatternId> = if head.pattern is .Some(p) { [p] } else { [] }
+    let exprs: Vec<vein.fe.ExprId> = if head.target is .Some(te) { [te] } else { [] }
+    let sc = scan_body(pm, [head.body], exprs, pats)
+    sc.suspends || sc.returns
+}
+
+priv fn targets_suspend(pm: vein.fe.ParsedModule, elems: Vec<ElemTarget>, rest: Option<ElemTarget>) -> bool {
+    let exprs: Vec<vein.fe.ExprId> = []
+    let pats: Vec<vein.fe.PatternId> = []
+    let all = elems.clone()
+    if rest is .Some(r) { all.push(r) }
+    for el in all {
+        match el {
+            .Hole => {}
+            .Bind { pattern } => pats.push(pattern),
+            .Assign { target } => exprs.push(target),
+        }
+    }
+    scan_body(pm, [], exprs, pats).suspends
+}
+
+/// The coroutine kind a function body needs. An async function that never awaits needs none.
+priv fn coro_kind_of(pm: vein.fe.ParsedModule, fd: vein.fe.HirFnDecl) -> Option<CoroKind> {
+    if fd.is_generator { return .Some(if fd.is_async { CoroKind.AsyncGenerator } else { .Generator }) }
+    if fd.is_async && scan_body(pm, fd.body, [], []).suspends { return .Some(.Async) }
+    .None
+}
+
+priv fn begin_coroutine(mut pl: ProgramLowerer, mut st: FnLowerState, kind: CoroKind) {
+    st.coro = .Some(CoroCtx {
+        kind,
+        frame: mb_alloc_reg(mut pl.prog, mut st.b),
+        mode: mb_alloc_reg(mut pl.prog, mut st.b),
+        value: mb_alloc_reg(mut pl.prog, mut st.b),
+    })
+}
+
+/// Ends the current block by handing `val` to the driver and continues where the coroutine resumes.
+/// The mode and value it is resumed with are in `st.coro` until the next suspension.
+priv fn emit_suspend(mut pl: ProgramLowerer, mut st: FnLowerState, val: RegId, kind: u32) {
+    if st.b.terminated { return }
+    let block = st.b.cur_block
+    let resume = mb_new_block(mut pl.prog, st.b)
+    mb_return(mut pl.prog, mut st.b, val)
+    pl.suspend_sites.push(SuspendSite { fn_id: st.b.fn_id, block, resume, ctrl: st.active_ctrl.clone(), kind })
+    mb_switch_block(mut st.b, resume)
+}
+
+/// Separates the ramp, which runs inside the call, from the body, which runs on the first resumption.
+priv fn emit_initial_suspend(mut pl: ProgramLowerer, mut st: FnLowerState) {
+    if st.b.terminated {
+        let b_dead = mb_new_block(mut pl.prog, st.b)
+        mb_switch_block(mut st.b, b_dead)
+    }
+    let ru = mb_const_undef(mut pl.prog, mut st.b)
+    emit_suspend(mut pl, mut st, ru, SUSPEND_YIELD)
+}
+
+priv fn intrinsic_reg(mut pl: ProgramLowerer, mut b: MirBuilder, name: str) -> RegId {
+    let Option.Some(slot) = pl.prelude.global_slots.lookup_str(name) else { return mb_const_undef(mut pl.prog, mut b) }
+    let dst = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .EsmGetBinding { dst, mod_id: pl.prelude.mod_id, slot })
+    dst
+}
+
+/// Splits the finished body off and completes the ramp: build the frame, then start the async
+/// function or return the generator object.
+priv fn finish_coroutine(mut pl: ProgramLowerer, mut st: FnLowerState) {
+    let Option.Some(ctx) = st.coro else { return }
+    if !st.b.terminated {
+        let ru = mb_const_undef(mut pl.prog, mut st.b)
+        emit_coro_return(mut pl, mut st, ru)
+    }
+    let sites: Vec<SuspendSite> = []
+    let others: Vec<SuspendSite> = []
+    for s in move std.mem.replace(mut pl.suspend_sites, []) {
+        if s.fn_id == st.b.fn_id { sites.push(move s) } else { others.push(move s) }
+    }
+    pl.suspend_sites = others
+    let split = split_coroutine(mut pl.prog, st.b.fn_id, ctx, sites)
+    st.b.next_reg = pl.prog.functions[st.b.fn_id.raw.to_u64()].reg_count
+    mb_switch_block(mut st.b, split.ramp_block)
+    let b = st.b
+    mb_emit(mut pl.prog, b, .MakeEnv { dst: ctx.frame, parent: .None, slot_count: split.slot_count })
+    mb_env_set_f64(mut pl.prog, mut b, ctx.frame, CORO_SLOT_PC, 0.0)
+    for (r, slot) in split.spills { mb_env_set(mut pl.prog, b, ctx.frame, slot, r) }
+    let r_resume = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .MakeClosure { dst: r_resume, fn_id: split.resume_fn, env: .Some(ctx.frame) })
+    mb_env_set(mut pl.prog, b, ctx.frame, CORO_SLOT_RESUME, r_resume)
+    match ctx.kind {
+        .Async => {
+            let r_prom = mb_alloc_reg(mut pl.prog, mut b)
+            mb_emit(mut pl.prog, b, .PromiseNew { dst: r_prom })
+            mb_env_set(mut pl.prog, b, ctx.frame, CORO_SLOT_PROMISE, r_prom)
+            let r_step = emit_step_closure(mut pl.prog, mut b, pl.prelude.async_step_fn, ctx.frame)
+            let ru = mb_const_undef(mut pl.prog, mut b)
+            let r_mode = mb_const_f64(mut pl.prog, mut b, RESUME_NEXT)
+            let _ = mb_call(mut pl.prog, mut b, r_step, ru, move [r_mode, ru])
+            mb_return(mut pl.prog, mut b, r_prom)
+        }
+        .Generator | .AsyncGenerator => {
+            let is_async = ctx.kind == .AsyncGenerator
+            if is_async {
+                let ru = mb_const_undef(mut pl.prog, mut b)
+                mb_env_set(mut pl.prog, b, ctx.frame, CORO_SLOT_QUEUE_HEAD, ru)
+                mb_env_set(mut pl.prog, b, ctx.frame, CORO_SLOT_QUEUE_TAIL, ru)
+                mb_env_set_f64(mut pl.prog, mut b, ctx.frame, CORO_SLOT_STATE, AG_START)
+                let _ = emit_step_closure(mut pl.prog, mut b, pl.prelude.async_gen_step_fn, ctx.frame)
+            }
+            let r_callee = mb_alloc_reg(mut pl.prog, mut b)
+            mb_emit(mut pl.prog, b, .LoadCallee { dst: r_callee })
+            let r_proto = mb_get_named(mut pl.prog, mut b, r_callee, "prototype")
+            let r_own = mb_is_object(mut pl.prog, mut b, r_proto)
+            let b_go = mb_new_block(mut pl.prog, b)
+            let b_intrinsic = mb_new_block(mut pl.prog, b)
+            mb_term(mut pl.prog, mut b, .Branch { cond: r_own, then_block: b_go, else_block: b_intrinsic })
+            mb_switch_block(mut b, b_intrinsic)
+            let r_ip = intrinsic_reg(mut pl, mut b, if is_async { SLOT_ASYNC_GEN_PROTO } else { SLOT_GEN_PROTO })
+            mb_emit(mut pl.prog, b, .Copy { dst: r_proto, src: r_ip })
+            mb_jump(mut pl.prog, mut b, b_go)
+            mb_switch_block(mut b, b_go)
+            let r_gen = mb_alloc_reg(mut pl.prog, mut b)
+            mb_emit(mut pl.prog, b, .NewGenerator { dst: r_gen, proto: r_proto, frame: ctx.frame, is_async })
+            mb_return(mut pl.prog, mut b, r_gen)
+        }
+    }
+    st.b = b
+}
+
+priv fn emit_step_closure(mut prog: MirProgram, mut b: MirBuilder, step_fn: Option<FnId>, frame: RegId) -> RegId {
+    let r_step = mb_const_undef(mut prog, mut b)
+    if step_fn is .Some(fn_id) {
+        mb_emit(mut prog, b, .MakeClosure { dst: r_step, fn_id, env: .Some(frame) })
+    }
+    mb_env_set(mut prog, b, frame, CORO_SLOT_STEP, r_step)
+    r_step
+}
+
+/// Gives a generator function its own `prototype` object and the intrinsic function prototype.
+priv fn emit_generator_fn_setup(mut pl: ProgramLowerer, mut st: FnLowerState, r_closure: RegId, is_async: bool) {
+    let r_fp = intrinsic_reg(mut pl, mut st.b, if is_async { SLOT_ASYNC_GEN_FN_PROTO } else { SLOT_GEN_FN_PROTO })
+    let r_gp = intrinsic_reg(mut pl, mut st.b, if is_async { SLOT_ASYNC_GEN_PROTO } else { SLOT_GEN_PROTO })
+    let r_proto = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .NewObject { dst: r_proto, proto: .Some(r_gp), sealed_builtin: false })
+    mb_def_const_prop(mut pl.prog, mut st.b, r_closure, "prototype", r_proto, true)
+    mb_emit(mut pl.prog, st.b, .SetPrototypeOf { obj: r_closure, proto: r_fp })
+}
+
+/// Wraps an async function without suspension points: it runs to completion inside the call and only
+/// its result travels through a promise.
+priv fn emit_async_wrapper(mut pl: ProgramLowerer, name: str, inner_fn: FnId, param_count: u32, has_rest: bool) -> FnId {
+    let b = mb_new(mut pl.prog, name, param_count)
+    let r_env = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .LoadCalleeEnv { dst: r_env })
+    let r_this = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .LoadThis { dst: r_this })
+    let args: Vec<RegId> = []
+    if has_rest {
+        let r_args = mb_alloc_reg(mut pl.prog, mut b)
+        mb_emit(mut pl.prog, b, .LoadRestParams { dst: r_args, start_idx: 0 })
+        args.push(r_args)
+    } else {
+        for index in 0u32..param_count {
+            let r = mb_alloc_reg(mut pl.prog, mut b)
+            mb_emit(mut pl.prog, b, .LoadParam { dst: r, index })
+            args.push(r)
+        }
+    }
+    let r_prom = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .PromiseNew { dst: r_prom })
+    let r_err = mb_alloc_reg(mut pl.prog, mut b)
+    let b_catch = mb_new_block(mut pl.prog, b)
+    let b_after = mb_new_block(mut pl.prog, b)
+    mb_emit(mut pl.prog, b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_after })
+    let r_inner = mb_alloc_reg(mut pl.prog, mut b)
+    mb_emit(mut pl.prog, b, .MakeClosure { dst: r_inner, fn_id: inner_fn, env: .Some(r_env) })
+    let r_ret = mb_alloc_reg(mut pl.prog, mut b)
+    if has_rest {
+        mb_emit(mut pl.prog, b, .CallSpread { dst: r_ret, callee: r_inner, this_arg: r_this, args_arr: args[0] })
+    } else {
+        mb_emit(mut pl.prog, b, .Call { dst: r_ret, callee: r_inner, this_arg: r_this, args })
+    }
+    mb_term(mut pl.prog, mut b, .LeaveTry)
+    mb_switch_block(mut b, b_catch)
+    mb_emit(mut pl.prog, b, .PromiseRejectExisting { promise: r_prom, reason: r_err })
+    mb_return(mut pl.prog, mut b, r_prom)
+    mb_switch_block(mut b, b_after)
+    mb_emit(mut pl.prog, b, .PromiseResolveExisting { promise: r_prom, val: r_ret })
+    mb_return(mut pl.prog, mut b, r_prom)
+    b.fn_id
+}
+
+/// A completion that left a region through its escape label, encoded as `3 + index` in the kind.
+@derive(Copy)
+priv struct RegionEscape {
+    priv escape_label: u32
+    priv is_break: bool
+    priv target: u32
+}
+
+priv const REGION_NORMAL: f64 = 0.0
+priv const REGION_RETURN: f64 = 1.0
+priv const REGION_THROW: f64 = 2.0
+
+/// A `try` region whose finalizer is ordinary code, so suspension inside either part needs no
+/// handler state beyond the registers here. Completions leave it by recording their kind and
+/// breaking to `escape_label`.
+@derive(Copy)
+priv struct CoroRegion {
+    priv escape_label: u32
+    priv kind: RegId
+    priv val: RegId
+    priv err: RegId
+    priv b_throw: BlockId
+    priv b_leave: BlockId
+    priv b_fin: BlockId
+}
+
+priv fn open_region(mut pl: ProgramLowerer, mut st: FnLowerState) -> CoroRegion {
+    let rg = CoroRegion {
+        escape_label: pl.next_label_id,
+        kind: mb_const_f64(mut pl.prog, mut st.b, REGION_NORMAL),
+        val: mb_const_undef(mut pl.prog, mut st.b),
+        err: mb_alloc_reg(mut pl.prog, mut st.b),
+        b_throw: mb_new_block(mut pl.prog, st.b),
+        b_leave: mb_new_block(mut pl.prog, st.b),
+        b_fin: mb_new_block(mut pl.prog, st.b),
+    }
+    pl.next_label_id += 1
+    let info = ActiveTryInfo { catch_block: .Some(rg.b_throw), catch_reg: rg.err, finally_block: .None, after_block: rg.b_leave }
+    mb_emit(mut pl.prog, st.b, .PushLabel { label: rg.escape_label, break_block: rg.b_fin, continue_block: .None })
+    mb_emit(mut pl.prog, st.b, .PushTry { catch_block: info.catch_block, catch_reg: rg.err, finally_block: .None, after_block: rg.b_leave })
+    st.active_ctrl.push(.Label { label: rg.escape_label, break_block: rg.b_fin, continue_block: .None })
+    st.active_ctrl.push(.Region { escape_label: rg.escape_label, kind_reg: rg.kind, val_reg: rg.val })
+    st.active_ctrl.push(.Try { info })
+    rg
+}
+
+/// Ends the protected part and continues in the finalizer.
+priv fn close_region(mut pl: ProgramLowerer, mut st: FnLowerState, rg: CoroRegion) {
+    if !st.b.terminated {
+        mb_set_f64(mut pl.prog, mut st.b, rg.kind, REGION_NORMAL)
+        mb_term(mut pl.prog, mut st.b, .LeaveTry)
+    }
+    mb_switch_block(mut st.b, rg.b_throw)
+    mb_set_f64(mut pl.prog, mut st.b, rg.kind, REGION_THROW)
+    mb_emit(mut pl.prog, st.b, .Copy { dst: rg.val, src: rg.err })
+    mb_term(mut pl.prog, mut st.b, .LeaveCatch)
+    mb_switch_block(mut st.b, rg.b_leave)
+    mb_emit(mut pl.prog, st.b, .PopLabel { label: rg.escape_label })
+    mb_jump(mut pl.prog, mut st.b, rg.b_fin)
+    st.active_ctrl.truncate(st.active_ctrl.len() - 3)
+    mb_switch_block(mut st.b, rg.b_fin)
+}
+
+/// Continues the completion that entered the finalizer.
+priv fn dispatch_region(mut pl: ProgramLowerer, mut st: FnLowerState, rg: CoroRegion) {
+    if st.b.terminated { return }
+    let b_after = mb_new_block(mut pl.prog, st.b)
+    let b_abrupt = mb_new_block(mut pl.prog, st.b)
+    let r_normal = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, rg.kind, REGION_NORMAL)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_normal, then_block: b_after, else_block: b_abrupt })
+    mb_switch_block(mut st.b, b_abrupt)
+    let exits: Vec<(u32, bool)> = []
+    let returns = false
+    for esc in pl.region_escapes {
+        if esc.escape_label != rg.escape_label { continue }
+        if esc.target == 0 { returns = true }
+        exits.push((esc.target, esc.is_break))
+    }
+    if returns {
+        let r_is = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, rg.kind, REGION_RETURN)
+        let b_next = mb_if(mut pl.prog, mut st.b, r_is)
+        emit_coro_return(mut pl, mut st, rg.val)
+        mb_switch_block(mut st.b, b_next)
+    }
+    for i in 0u64..exits.len() {
+        let (target, is_break) = exits[i]
+        if target == 0 { continue }
+        let r_is = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, rg.kind, 3.0 + i.to_f64())
+        let b_next = mb_if(mut pl.prog, mut st.b, r_is)
+        emit_coro_jump(mut pl, mut st, target, is_break)
+        mb_switch_block(mut st.b, b_next)
+    }
+    mb_throw(mut pl.prog, mut st.b, rg.val)
+    mb_switch_block(mut st.b, b_after)
+}
+
+/// Leaves the innermost region with the given completion. Returns false when no region is active
+/// inside the statement labelled `target`, so the completion can take effect directly.
+priv fn escape_region(mut pl: ProgramLowerer, mut st: FnLowerState, target: u32, is_break: bool, val: Option<RegId>) -> bool {
+    let i = st.active_ctrl.len()
+    while i > 0 {
+        i -= 1
+        match st.active_ctrl[i] {
+            .Label { label, .. } => { if label == target { return false } }
+            .Try { .. } => {}
+            .Region { escape_label, kind_reg, val_reg } => {
+                let index: u64 = 0
+                let known = for esc in pl.region_escapes {
+                    if esc.escape_label != escape_label { continue }
+                    if esc.target == target && esc.is_break == is_break { break true }
+                    index += 1
+                } else { false }
+                if !known { pl.region_escapes.push(RegionEscape { escape_label, is_break, target }) }
+                mb_set_f64(mut pl.prog, mut st.b, kind_reg, if target == 0 { REGION_RETURN } else { 3.0 + index.to_f64() })
+                if val is .Some(v) { mb_emit(mut pl.prog, st.b, .Copy { dst: val_reg, src: v }) }
+                let ru = mb_const_undef(mut pl.prog, mut st.b)
+                mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Break { label: escape_label }, val_reg: ru } })
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `return rv` inside a coroutine body: runs enclosing finalizers, then finishes the coroutine.
+priv fn emit_coro_return(mut pl: ProgramLowerer, mut st: FnLowerState, rv: RegId) {
+    let Option.Some(ctx) = st.coro else {
+        mb_return(mut pl.prog, mut st.b, rv)
+        return
+    }
+    if escape_region(mut pl, mut st, 0, false, .Some(rv)) { return }
+    mb_env_set_f64(mut pl.prog, mut st.b, ctx.frame, CORO_SLOT_PC, CORO_PC_DONE)
+    mb_return(mut pl.prog, mut st.b, rv)
+}
+
+priv fn emit_coro_jump(mut pl: ProgramLowerer, mut st: FnLowerState, target: u32, is_break: bool) {
+    if st.coro is .Some(_) && escape_region(mut pl, mut st, target, is_break, .None) { return }
+    let ru = mb_const_undef(mut pl.prog, mut st.b)
+    let kind = if is_break { CompletionKind.Break { label: target } } else { CompletionKind.Continue { label: target } }
+    mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind, val_reg: ru } })
+}
+
+/// Branches on the resumption mode: continues on the normal path; `b_abrupt` receives the others.
+priv fn emit_await(mut pl: ProgramLowerer, mut st: FnLowerState, val: RegId) -> RegId {
+    let Option.Some(ctx) = st.coro else { return val }
+    emit_suspend(mut pl, mut st, val, SUSPEND_AWAIT)
+    let b_ok = mb_if(mut pl.prog, mut st.b, ctx.mode)
+    mb_throw(mut pl.prog, mut st.b, ctx.value)
+    mb_switch_block(mut st.b, b_ok)
+    mb_copy(mut pl.prog, mut st.b, ctx.value)
+}
+
+/// Yields `val` and returns the received completion as `(mode, value)`. In an async generator a
+/// `return` request awaits its value first and turns into a throw when that rejects.
+priv fn emit_yield_received(mut pl: ProgramLowerer, mut st: FnLowerState, ctx: CoroCtx, val: RegId, kind: u32) -> (RegId, RegId) {
+    emit_suspend(mut pl, mut st, val, kind)
+    let r_mode = mb_copy(mut pl.prog, mut st.b, ctx.mode)
+    let r_val = mb_copy(mut pl.prog, mut st.b, ctx.value)
+    if ctx.kind == .AsyncGenerator {
+        let r_is_ret = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, r_mode, RESUME_RETURN)
+        let b_go = mb_if(mut pl.prog, mut st.b, r_is_ret)
+        emit_suspend(mut pl, mut st, r_val, SUSPEND_AWAIT)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_val, src: ctx.value })
+        let b_kept = mb_if(mut pl.prog, mut st.b, ctx.mode)
+        mb_set_f64(mut pl.prog, mut st.b, r_mode, RESUME_THROW)
+        mb_jump(mut pl.prog, mut st.b, b_go)
+        mb_switch_block(mut st.b, b_kept)
+        mb_jump(mut pl.prog, mut st.b, b_go)
+        mb_switch_block(mut st.b, b_go)
+    }
+    (r_mode, r_val)
+}
+
+priv fn lower_yield_expr(mut pl: ProgramLowerer, mut st: FnLowerState, arg: Option<vein.fe.ExprId>, delegate: bool) -> RegId {
+    let r_arg = if arg is .Some(a) { lower_expr(mut pl, mut st, a) } else { mb_const_undef(mut pl.prog, mut st.b) }
+    let Option.Some(ctx) = st.coro else {
+        mb_throw_err(mut pl.prog, mut st.b, .SyntaxError, "yield outside a generator")
+        return r_arg
+    }
+    if delegate { return lower_yield_star(mut pl, mut st, ctx, r_arg) }
+    let r_out = if ctx.kind == .AsyncGenerator { emit_await(mut pl, mut st, r_arg) } else { r_arg }
+    let (r_mode, r_val) = emit_yield_received(mut pl, mut st, ctx, r_out, SUSPEND_YIELD)
+    let b_next = mb_if(mut pl.prog, mut st.b, r_mode)
+    let r_is_throw = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, r_mode, RESUME_THROW)
+    let b_ret = mb_if(mut pl.prog, mut st.b, r_is_throw)
+    mb_throw(mut pl.prog, mut st.b, r_val)
+    mb_switch_block(mut st.b, b_ret)
+    emit_coro_return(mut pl, mut st, r_val)
+    mb_switch_block(mut st.b, b_next)
+    r_val
+}
+
+priv fn emit_open_delegate(mut pl: ProgramLowerer, mut st: FnLowerState, val: RegId, is_async: bool) -> RegId {
+    if !is_async { return mb_get_iterator(mut pl.prog, mut st.b, val) }
+    let r_open = intrinsic_reg(mut pl, mut st.b, SLOT_GET_ASYNC_ITER)
+    let ru = mb_const_undef(mut pl.prog, mut st.b)
+    mb_call(mut pl.prog, mut st.b, r_open, ru, move [val])
+}
+
+/// `yield* val`: forwards every resumption to the inner iterator until it reports completion.
+priv fn lower_yield_star(mut pl: ProgramLowerer, mut st: FnLowerState, ctx: CoroCtx, val: RegId) -> RegId {
+    let is_async = ctx.kind == .AsyncGenerator
+    let r_it = emit_open_delegate(mut pl, mut st, val, is_async)
+    let r_next = mb_get_named(mut pl.prog, mut st.b, r_it, "next")
+    let r_mode = mb_const_f64(mut pl.prog, mut st.b, RESUME_NEXT)
+    let r_val = mb_const_undef(mut pl.prog, mut st.b)
+    let r_res = mb_const_undef(mut pl.prog, mut st.b)
+    let b_loop = mb_new_block(mut pl.prog, st.b)
+    let b_got = mb_new_block(mut pl.prog, st.b)
+    mb_jump(mut pl.prog, mut st.b, b_loop)
+
+    mb_switch_block(mut st.b, b_loop)
+    let b_next = mb_if(mut pl.prog, mut st.b, r_mode)
+    let r_is_throw = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, r_mode, RESUME_THROW)
+    let b_return = mb_if(mut pl.prog, mut st.b, r_is_throw)
+
+    let r_tm = mb_get_named(mut pl.prog, mut st.b, r_it, "throw")
+    let r_no_throw = mb_is_nullish(mut pl.prog, mut st.b, r_tm)
+    let b_forward_throw = mb_if(mut pl.prog, mut st.b, r_no_throw)
+    if is_async {
+        emit_async_iterator_close(mut pl, mut st, r_it)
+    } else {
+        mb_iterator_close(mut pl.prog, mut st.b, r_it, .None)
+    }
+    mb_throw_err(mut pl.prog, mut st.b, .TypeError, "The iterator does not provide a 'throw' method")
+    mb_switch_block(mut st.b, b_forward_throw)
+    mb_emit(mut pl.prog, st.b, .Call { dst: r_res, callee: r_tm, this_arg: r_it, args: [r_val] })
+    mb_jump(mut pl.prog, mut st.b, b_got)
+
+    mb_switch_block(mut st.b, b_return)
+    let r_rm = mb_get_named(mut pl.prog, mut st.b, r_it, "return")
+    let r_no_return = mb_is_nullish(mut pl.prog, mut st.b, r_rm)
+    let b_forward_return = mb_if(mut pl.prog, mut st.b, r_no_return)
+    let r_ret = if is_async { emit_await(mut pl, mut st, r_val) } else { r_val }
+    emit_coro_return(mut pl, mut st, r_ret)
+    mb_switch_block(mut st.b, b_forward_return)
+    mb_emit(mut pl.prog, st.b, .Call { dst: r_res, callee: r_rm, this_arg: r_it, args: [r_val] })
+    mb_jump(mut pl.prog, mut st.b, b_got)
+
+    mb_switch_block(mut st.b, b_next)
+    mb_emit(mut pl.prog, st.b, .Call { dst: r_res, callee: r_next, this_arg: r_it, args: [r_val] })
+    mb_jump(mut pl.prog, mut st.b, b_got)
+
+    mb_switch_block(mut st.b, b_got)
+    if is_async {
+        let r_settled = emit_await(mut pl, mut st, r_res)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_res, src: r_settled })
+    }
+    mb_require_object(mut pl.prog, mut st.b, r_res, "Iterator result is not an object")
+    let r_done = mb_get_named(mut pl.prog, mut st.b, r_res, "done")
+    let b_more = mb_if(mut pl.prog, mut st.b, r_done)
+    let r_out = mb_get_named(mut pl.prog, mut st.b, r_res, "value")
+    let r_returning = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, r_mode, RESUME_RETURN)
+    let b_end = mb_if(mut pl.prog, mut st.b, r_returning)
+    emit_coro_return(mut pl, mut st, r_out)
+
+    mb_switch_block(mut st.b, b_more)
+    let (r_m, r_v) = if is_async {
+        let r_item = mb_get_named(mut pl.prog, mut st.b, r_res, "value")
+        emit_yield_received(mut pl, mut st, ctx, r_item, SUSPEND_YIELD)
+    } else {
+        emit_yield_received(mut pl, mut st, ctx, r_res, SUSPEND_YIELD_RAW)
+    }
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_mode, src: r_m })
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_val, src: r_v })
+    mb_jump(mut pl.prog, mut st.b, b_loop)
+    mb_switch_block(mut st.b, b_end)
+    r_out
+}
+
+/// `AsyncIteratorClose` for a normal, `return`, or jump completion.
+priv fn emit_async_iterator_close(mut pl: ProgramLowerer, mut st: FnLowerState, iter: RegId) {
+    let r_rm = mb_get_named(mut pl.prog, mut st.b, iter, "return")
+    let r_none = mb_is_nullish(mut pl.prog, mut st.b, r_rm)
+    let b_end = mb_new_block(mut pl.prog, st.b)
+    let b_call = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_none, then_block: b_end, else_block: b_call })
+    mb_switch_block(mut st.b, b_call)
+    let r_res = mb_call(mut pl.prog, mut st.b, r_rm, iter, move [])
+    let r_settled = emit_await(mut pl, mut st, r_res)
+    mb_require_object(mut pl.prog, mut st.b, r_settled, "Iterator result is not an object")
+    mb_jump(mut pl.prog, mut st.b, b_end)
+    mb_switch_block(mut st.b, b_end)
+}
+
+/// Closes `iter` in the finalizer of `rg`; a pending throw wins over errors of the close itself.
+priv fn emit_region_iterator_close(mut pl: ProgramLowerer, mut st: FnLowerState, rg: CoroRegion, iter: RegId) {
+    let r_threw = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, rg.kind, REGION_THROW)
+    let b_plain = mb_if(mut pl.prog, mut st.b, r_threw)
+    let b_end = mb_new_block(mut pl.prog, st.b)
+    mb_iterator_close(mut pl.prog, mut st.b, iter, .Some(rg.val))
+    mb_jump(mut pl.prog, mut st.b, b_end)
+    mb_switch_block(mut st.b, b_plain)
+    mb_iterator_close(mut pl.prog, mut st.b, iter, .None)
+    mb_jump(mut pl.prog, mut st.b, b_end)
+    mb_switch_block(mut st.b, b_end)
+}
+
+/// `for...of` in a coroutine whose body suspends or returns: same shape as `lower_for_of_stmt` with
+/// a coroutine region in place of the native handlers.
+priv fn lower_for_of_region(mut pl: ProgramLowerer, mut st: FnLowerState, head: ForOfHead, r_iterable: RegId, in_async: bool) {
+    let cur = emit_iter_open(mut pl, mut st, r_iterable, true)
+    let lb = new_loop_labels(mut pl, st)
+    let r_in_body = mb_const_bool(mut pl.prog, mut st.b, false)
+    mb_emit(mut pl.prog, st.b, .PushLabel { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    st.active_ctrl.push(.Label { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    let rg = open_region(mut pl, mut st)
+    let b_head = mb_new_block(mut pl.prog, st.b)
+    let b_exhausted = mb_new_block(mut pl.prog, st.b)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+    mb_switch_block(mut st.b, b_head)
+    let r_val = emit_iter_step(mut pl, mut st, cur, b_exhausted)
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, true)
+    lower_iteration(mut pl, mut st, head, lb, r_val, in_async)
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, false)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+    mb_switch_block(mut st.b, b_exhausted)
+    close_region(mut pl, mut st, rg)
+
+    let b_dispatch = mb_new_block(mut pl.prog, st.b)
+    let b_idle = mb_if(mut pl.prog, mut st.b, r_in_body)
+    emit_iter_unless_fast(mut pl, mut st, cur, b_dispatch)
+    emit_region_iterator_close(mut pl, mut st, rg, cur.it)
+    mb_jump(mut pl.prog, mut st.b, b_dispatch)
+    mb_switch_block(mut st.b, b_idle)
+    emit_iter_finish_thrown(mut pl, mut st, cur)
+    mb_jump(mut pl.prog, mut st.b, b_dispatch)
+    mb_switch_block(mut st.b, b_dispatch)
+    dispatch_region(mut pl, mut st, rg)
+    leave_loop(mut pl, mut st, lb)
+}
+
+priv fn leave_loop(mut pl: ProgramLowerer, mut st: FnLowerState, lb: LoopLabels) {
+    if !st.b.terminated { mb_jump(mut pl.prog, mut st.b, lb.b_after) }
+    st.active_ctrl.truncate(st.active_ctrl.len() - 1)
+    mb_switch_block(mut st.b, lb.b_after)
+    mb_emit(mut pl.prog, st.b, .PopLabel { label: lb.break_lid })
+}
+
+/// `for await (... of iterable)`.
+priv fn lower_for_await_stmt(mut pl: ProgramLowerer, mut st: FnLowerState, head: ForOfHead, iterable: vein.fe.ExprId, in_async: bool) {
+    let r_iterable = lower_expr(mut pl, mut st, iterable)
+    let r_it = emit_open_delegate(mut pl, mut st, r_iterable, true)
+    let r_next = mb_get_named(mut pl.prog, mut st.b, r_it, "next")
+    if st.b.terminated { return }
+    let lb = new_loop_labels(mut pl, st)
+    let r_in_body = mb_const_bool(mut pl.prog, mut st.b, false)
+    mb_emit(mut pl.prog, st.b, .PushLabel { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    st.active_ctrl.push(.Label { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    let rg = open_region(mut pl, mut st)
+    let b_head = mb_new_block(mut pl.prog, st.b)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+    mb_switch_block(mut st.b, b_head)
+    let r_res = mb_call(mut pl.prog, mut st.b, r_next, r_it, move [])
+    let r_step = emit_await(mut pl, mut st, r_res)
+    mb_require_object(mut pl.prog, mut st.b, r_step, "Iterator result is not an object")
+    let r_done = mb_get_named(mut pl.prog, mut st.b, r_step, "done")
+    let b_item = mb_new_block(mut pl.prog, st.b)
+    let b_exhausted = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_exhausted, else_block: b_item })
+    mb_switch_block(mut st.b, b_item)
+    let r_val = mb_get_named(mut pl.prog, mut st.b, r_step, "value")
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, true)
+    lower_iteration(mut pl, mut st, head, lb, r_val, in_async)
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, false)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+    mb_switch_block(mut st.b, b_exhausted)
+    close_region(mut pl, mut st, rg)
+
+    let b_dispatch = mb_if(mut pl.prog, mut st.b, r_in_body)
+    let r_threw = mb_binop_f64(mut pl.prog, mut st.b, .StrictEq, rg.kind, REGION_THROW)
+    let b_plain = mb_if(mut pl.prog, mut st.b, r_threw)
+    let r_ignored = mb_alloc_reg(mut pl.prog, mut st.b)
+    let b_swallow = mb_new_block(mut pl.prog, st.b)
+    let info = ActiveTryInfo { catch_block: .Some(b_swallow), catch_reg: r_ignored, finally_block: .None, after_block: b_dispatch }
+    mb_emit(mut pl.prog, st.b, .PushTry { catch_block: info.catch_block, catch_reg: r_ignored, finally_block: .None, after_block: b_dispatch })
+    st.active_ctrl.push(.Try { info })
+    emit_async_iterator_close(mut pl, mut st, r_it)
+    st.active_ctrl.truncate(st.active_ctrl.len() - 1)
+    mb_term(mut pl.prog, mut st.b, .LeaveTry)
+    mb_switch_block(mut st.b, b_swallow)
+    mb_term(mut pl.prog, mut st.b, .LeaveCatch)
+    mb_switch_block(mut st.b, b_plain)
+    emit_async_iterator_close(mut pl, mut st, r_it)
+    mb_jump(mut pl.prog, mut st.b, b_dispatch)
+    mb_switch_block(mut st.b, b_dispatch)
+    dispatch_region(mut pl, mut st, rg)
+    leave_loop(mut pl, mut st, lb)
+}
+
+/// `try` in a coroutine whose parts suspend or return. Handler bodies run as ordinary code after the
+/// native handler has been left, so they can suspend.
+priv fn lower_try_region(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    try_body: Vec<vein.fe.StmtId>,
+    catch_binding: Option<str>,
+    catch_pattern: Option<vein.fe.PatternId>,
+    catch_body: Option<Vec<vein.fe.StmtId>>,
+    finally_body: Option<Vec<vein.fe.StmtId>>,
+    in_async: bool,
+) {
+    let Option.Some(fb) = finally_body else {
+        lower_catch_region(mut pl, mut st, try_body, catch_binding, catch_pattern, catch_body, in_async)
+        return
+    }
+    let rg = open_region(mut pl, mut st)
+    lower_catch_region(mut pl, mut st, try_body, catch_binding, catch_pattern, catch_body, in_async)
+    close_region(mut pl, mut st, rg)
+    lower_block_stmts(mut pl, mut st, fb, in_async)
+    dispatch_region(mut pl, mut st, rg)
+    if st.b.terminated {
+        let b_dead = mb_new_block(mut pl.prog, st.b)
+        mb_switch_block(mut st.b, b_dead)
+    }
+}
+
+priv fn lower_catch_region(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    try_body: Vec<vein.fe.StmtId>,
+    catch_binding: Option<str>,
+    catch_pattern: Option<vein.fe.PatternId>,
+    catch_body: Option<Vec<vein.fe.StmtId>>,
+    in_async: bool,
+) {
+    let Option.Some(cb) = catch_body else {
+        lower_block_stmts(mut pl, mut st, try_body, in_async)
+        return
+    }
+    let r_err = mb_alloc_reg(mut pl.prog, mut st.b)
+    let r_caught = mb_const_undef(mut pl.prog, mut st.b)
+    let r_threw = mb_const_bool(mut pl.prog, mut st.b, false)
+    let b_landing = mb_new_block(mut pl.prog, st.b)
+    let b_left = mb_new_block(mut pl.prog, st.b)
+    let info = ActiveTryInfo { catch_block: .Some(b_landing), catch_reg: r_err, finally_block: .None, after_block: b_left }
+    mb_emit(mut pl.prog, st.b, .PushTry { catch_block: info.catch_block, catch_reg: r_err, finally_block: .None, after_block: b_left })
+    st.active_ctrl.push(.Try { info })
+    lower_block_stmts(mut pl, mut st, try_body, in_async)
+    st.active_ctrl.truncate(st.active_ctrl.len() - 1)
+    if !st.b.terminated { mb_term(mut pl.prog, mut st.b, .LeaveTry) }
+
+    mb_switch_block(mut st.b, b_landing)
+    mb_set_bool(mut pl.prog, mut st.b, r_threw, true)
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_caught, src: r_err })
+    mb_term(mut pl.prog, mut st.b, .LeaveCatch)
+
+    mb_switch_block(mut st.b, b_left)
+    let b_done = mb_if(mut pl.prog, mut st.b, r_threw)
+    lower_catch_body(mut pl, mut st, cb, catch_binding, catch_pattern, r_caught, in_async)
+    if !st.b.terminated { mb_jump(mut pl.prog, mut st.b, b_done) }
+    mb_switch_block(mut st.b, b_done)
+}
+
+/// Generator functions are not constructors: `new` on one throws.
+priv fn emit_reject_generator_ctor(mut pl: ProgramLowerer, mut st: FnLowerState, r_ctor: RegId) {
+    let names: Vec<str> = []
+    for name in [SLOT_GEN_FN_PROTO, SLOT_ASYNC_GEN_FN_PROTO] {
+        if pl.prelude.global_slots.lookup_str(name) is .Some(_) { names.push(name.clone()) }
+    }
+    if names.len() == 0 { return }
+    let r_own = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetPrototypeOf { dst: r_own, obj: r_ctor })
+    for name in names {
+        let r_fp = intrinsic_reg(mut pl, mut st.b, name)
+        let r_eq = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: r_eq, op: .StrictEq, lhs: r_own, rhs: r_fp })
+        let b_ok = mb_if(mut pl.prog, mut st.b, r_eq)
+        mb_throw_err(mut pl.prog, mut st.b, .TypeError, "Generator function is not a constructor")
+        mb_switch_block(mut st.b, b_ok)
+    }
+}

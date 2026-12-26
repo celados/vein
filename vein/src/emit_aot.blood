@@ -42,6 +42,7 @@ priv struct AotFeatures {
     pub uses_calls: bool
     pub uses_cjs: bool
     pub uses_iter_close: bool
+    pub uses_generators: bool
     pub uses_promises: bool
     pub uses_json_parse: bool
     pub uses_json_stringify: bool
@@ -97,6 +98,7 @@ priv fn default_features(l2_mode: bool, gc_stress: bool) -> AotFeatures {
         uses_calls: false,
         uses_cjs: false,
         uses_iter_close: false,
+        uses_generators: false,
         uses_promises: false,
         uses_json_parse: false,
         uses_json_stringify: false,
@@ -209,6 +211,7 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                     .LoadParamCount { .. } => f.uses_arrays = true,
                     .LoadRestParams { .. } => f.uses_arrays = true,
                     .LoadCalleeEnv { .. } => f.uses_env = true,
+                    .LoadCallee { .. } => f.uses_calls = true,
                     .MakeEnv { .. } => f.uses_env = true,
                     .EnvLoad { .. } => f.uses_env = true,
                     .EnvStore { .. } => f.uses_env = true,
@@ -357,7 +360,11 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                         f.uses_arrays = true
                         f.uses_type_checks = true
                     }
-                    .PromiseThen { .. } => {
+                    .NewGenerator { .. } | .GeneratorFrame { .. } | .IsPristineGenerator { .. } => {
+                        f.uses_generators = true
+                        f.uses_objects = true
+                    }
+                    .AwaitThen { .. } | .PromiseThen { .. } => {
                         f.uses_promises = true
                         f.uses_calls = true
                         f.uses_arrays = true
@@ -643,7 +650,6 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     }
     if f.uses_realm_proto {
         out.push("declare void @vein_rt_aot_set_realm_proto(ptr, i32, i32)\n")
-        out.push("declare i64 @vein_rt_aot_get_realm_proto(ptr, i32)\n")
     }
     if f.uses_binop {
         out.push("declare i64 @vein_rt_aot_binop(ptr, i32, i32, i32)\n")
@@ -675,6 +681,10 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     if f.uses_iter_close {
         out.push("declare %PropDesc @vein_rt_aot_iter_close_lookup(ptr, i32)\n")
     }
+    if f.uses_generators {
+        out.push("declare i64 @vein_rt_aot_new_generator(ptr, i32, i32, i32)\n")
+        out.push("declare i32 @vein_rt_aot_is_pristine_generator(ptr, i64)\n")
+    }
     if f.uses_promises {
         out.push("declare i64 @vein_rt_aot_promise_new(ptr)\n")
         out.push("declare i64 @vein_rt_aot_promise_reject_new(ptr, i32)\n")
@@ -685,6 +695,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
         out.push("declare i32 @vein_rt_aot_promise_make_resolvers(ptr, i32, i32, i32)\n")
         out.push("declare void @vein_rt_aot_promise_reject_guarded(ptr, i32, i32, i32)\n")
         out.push("declare %PropDesc @vein_rt_aot_builtin_cb_step(ptr, i32, i32, i32)\n")
+        out.push("declare void @vein_rt_aot_await_then(ptr, i32, i32)\n")
         out.push("declare i64 @vein_rt_aot_promise_then(ptr, i32, i32, i32, i32, i32)\n")
         out.push("declare i32 @vein_rt_aot_enqueue_job(ptr, i32, i32, i32)\n")
         out.push("declare i32 @vein_rt_aot_microtask_pop(ptr, i32, i32, i32, i32)\n")
@@ -927,7 +938,7 @@ priv fn emit_microtask_pump_fn(pfx: str, link: str, single_step: bool) -> str {
     b_dm.push_line("  br label %mt_loop")
     b_dm.push_line("mt_loop:")
     b_dm.emit_rt_call(.Some("%mk"), "call i32 @vein_rt_aot_microtask_pop(ptr %ctx, i32 %sc0, i32 %sc1, i32 %sc2, i32 %sc3)", .None)
-    b_dm.push_line("  switch i32 %mk, label %mt_done [ i32 1, label %mt_call i32 2, label %mt_thenable i32 3, label %mt_react ]")
+    b_dm.push_line("  switch i32 %mk, label %mt_done [ i32 1, label %mt_call i32 2, label %mt_thenable i32 3, label %mt_react i32 4, label %mt_step ]")
     b_dm.push_line("mt_call:")
     b_dm.push_line("  %mc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %sc1, i32 %sc2)")
     b_dm.push_line("  %mck = extractvalue %Comp %mc, 0")
@@ -935,6 +946,26 @@ priv fn emit_microtask_pump_fn(pfx: str, link: str, single_step: bool) -> str {
     b_dm.push_line("  br i1 %mcth, label %mt_call_th, label $next")
     b_dm.push_line("mt_call_th:")
     emit_helper_ret_comp(mut b_dm, "%mc")
+    b_dm.push_line("mt_step:")
+    b_dm.push_line("  %sv = call i64 @vein_root_load(ptr %ctx, i32 %sc0)")
+    b_dm.push_line("  %sm = call i64 @vein_root_load(ptr %ctx, i32 %sc1)")
+    b_dm.push_line("  %sa = call i64 @vein_root_load(ptr %ctx, i32 %sc2)")
+    b_dm.push_line("  %sfp = call ptr @vein_inline_fast_entry(ptr %ctx, i64 %sv, i32 2, ptr @${pfx}fast_table)")
+    b_dm.push_line("  %sfk = icmp ne ptr %sfp, null")
+    b_dm.push_line("  br i1 %sfk, label %mt_step_fast, label %mt_step_arr, !prof !0")
+    b_dm.push_line("mt_step_fast:")
+    b_dm.push_line("  %stf = call %Comp %sfp(ptr %ctx, i64 $undef_s, i64 %sm, i64 %sa, i64 %sv)")
+    b_dm.push_line("  br label $next")
+    b_dm.push_line("mt_step_arr:")
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc3, i64 $undef_s)")
+    b_dm.emit_rt_call(.Some("%sa0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 2)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc4, i64 %sa0)")
+    b_dm.emit_rt_call(.Some("%sa1"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc4, i32 %sc1)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc4, i64 %sa1)")
+    b_dm.emit_rt_call(.Some("%sa2"), "call i64 @vein_rt_js_array_push_rooted(ptr %ctx, i32 %sc4, i32 %sc2)", .None)
+    b_dm.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc4, i64 %sa2)")
+    b_dm.push_line("  %sts = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %sc3, i32 %sc4)")
+    b_dm.push_line("  br label $next")
     b_dm.push_line("mt_thenable:")
     b_dm.emit_rt_call(.Some("%gid"), "call i32 @vein_rt_aot_promise_make_resolvers(ptr %ctx, i32 %sc0, i32 %sc3, i32 %sc4)", .None)
     b_dm.emit_rt_call(.Some("%ta0"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 2)", .None)

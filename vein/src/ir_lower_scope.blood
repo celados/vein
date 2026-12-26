@@ -1,0 +1,55 @@
+namespace vein.ir
+
+/// Names that functions nested in `stmts` refer to.
+priv fn collect_captured_by_nested(pm: vein.fe.ParsedModule, stmts: Vec<vein.fe.StmtId>) -> std.Set<str> {
+    collect_captured(pm, stmts, [])
+}
+
+/// Names that functions nested in the parameters or the body of `fd`, or in the instance fields its
+/// constructor initializes, refer to.
+priv fn collect_captured_in_fn(pm: vein.fe.ParsedModule, fd: vein.fe.HirFnDecl, field_inits: Vec<vein.fe.ExprId>) -> std.Set<str> {
+    let exprs = field_inits.clone()
+    parameter_exprs(pm, fd, mut exprs)
+    collect_captured(pm, fd.body, exprs)
+}
+
+/// Names that functions nested in a loop or `catch` body, or in its binding pattern, refer to.
+priv fn collect_captured_with_pattern(
+    pm: vein.fe.ParsedModule,
+    stmts: Vec<vein.fe.StmtId>,
+    pattern: Option<vein.fe.PatternId>,
+) -> std.Set<str> {
+    let exprs: Vec<vein.fe.ExprId> = []
+    pattern_exprs(pm, pattern, mut exprs)
+    collect_captured(pm, stmts, exprs)
+}
+
+priv fn collect_pattern_idents(pm: vein.fe.ParsedModule, pattern: Option<vein.fe.PatternId>, mut names: std.Set<str>) {
+    let exprs: Vec<vein.fe.ExprId> = []
+    pattern_exprs(pm, pattern, mut exprs)
+    for e in exprs { collect_idents_in_expr_tree(pm, e, mut names) }
+}
+
+/// Lowers a function expression. One declared with a name it refers to gets a scope that binds the name to
+/// the new closure, as `InstantiateOrdinaryFunctionExpression` does.
+priv fn lower_fn_expr(mut pl: ProgramLowerer, mut st: FnLowerState, decl_id: vein.fe.DeclId, named: bool) -> RegId {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let .Func { decl: fd } = pm.decls[decl_id.idx.to_u64()] else { return mb_const_undef(mut pl.prog, mut st.b) }
+    let names_self = named && {
+        let refs = std.Set.new<str>()
+        collect_parameter_refs(pm, fd, mut refs)
+        for nm in collect_idents_in_stmts(pm, fd.body) { let _ = refs.insert(nm.clone()) }
+        refs.contains_str(fd.name)
+    }
+    if !names_self { return lower_fn_decl_to_closure(mut pl, mut st, decl_id, .None) }
+    let env_id = st.next_env_id
+    st.next_env_id += 1
+    let r_env = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .MakeEnv { dst: r_env, parent: fn_cur_env_reg(st), slot_count: 1 })
+    st.scopes.push(ScopeFrame { env_id: .Some(env_id), env_reg: .Some(r_env), vars: std.Map.new<str, VarStorage>() })
+    let _ = fn_bind_local_in_top_scope(mut pl, mut st, fd.name, true, false, true, 0)
+    let r_cls = lower_fn_decl_to_closure(mut pl, mut st, decl_id, .None)
+    fn_write_var(mut pl, mut st, fd.name, r_cls, true)
+    st.scopes.truncate(st.scopes.len() - 1)
+    r_cls
+}

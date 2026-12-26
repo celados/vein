@@ -1,0 +1,150 @@
+namespace vein.ir
+
+/// Well-known symbol ids; runtime-created symbols start at 16.
+priv const SYM_ITERATOR: u32 = 1
+priv const SYM_ASYNC_ITERATOR: u32 = 3
+
+priv fn mb_get_named(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, name: str) -> RegId {
+    let rk = mb_const_str(mut prog, mut b, name)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetProp { dst, obj, key: rk })
+    dst
+}
+
+priv fn mb_get_symbol(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, sym_id: u32) -> RegId {
+    let rk = mb_const_sym(mut prog, mut b, sym_id)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetProp { dst, obj, key: rk })
+    dst
+}
+
+priv fn mb_call(mut prog: MirProgram, mut b: MirBuilder, callee: RegId, this_arg: RegId, move args: Vec<RegId>) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .Call { dst, callee, this_arg, args: move args })
+    dst
+}
+
+priv fn mb_copy(mut prog: MirProgram, mut b: MirBuilder, src: RegId) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .Copy { dst, src })
+    dst
+}
+
+priv fn mb_set_bool(mut prog: MirProgram, mut b: MirBuilder, dst: RegId, val: bool) {
+    let r = mb_const_bool(mut prog, mut b, val)
+    mb_emit(mut prog, b, .Copy { dst, src: r })
+}
+
+priv fn mb_set_f64(mut prog: MirProgram, mut b: MirBuilder, dst: RegId, val: f64) {
+    let r = mb_const_f64(mut prog, mut b, val)
+    mb_emit(mut prog, b, .Copy { dst, src: r })
+}
+
+priv fn mb_env_get(mut prog: MirProgram, mut b: MirBuilder, env: RegId, slot: u32) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .EnvLoad { dst, env, depth: 0, slot })
+    dst
+}
+
+priv fn mb_env_set(mut prog: MirProgram, b: MirBuilder, env: RegId, slot: u32, val: RegId) {
+    mb_emit(mut prog, b, .EnvStore { env, depth: 0, slot, val })
+}
+
+priv fn mb_env_set_f64(mut prog: MirProgram, mut b: MirBuilder, env: RegId, slot: u32, val: f64) {
+    let r = mb_const_f64(mut prog, mut b, val)
+    mb_env_set(mut prog, b, env, slot, r)
+}
+
+priv fn mb_binop_f64(mut prog: MirProgram, mut b: MirBuilder, op: MirBinOp, lhs: RegId, rhs: f64) -> RegId {
+    let r = mb_const_f64(mut prog, mut b, rhs)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst, op, lhs, rhs: r })
+    dst
+}
+
+priv fn mb_is_nullish(mut prog: MirProgram, mut b: MirBuilder, val: RegId) -> RegId {
+    let rn = mb_const_null(mut prog, mut b)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst, op: .LooseEq, lhs: val, rhs: rn })
+    dst
+}
+
+priv fn mb_is_object(mut prog: MirProgram, mut b: MirBuilder, val: RegId) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .IsObject { dst, val })
+    dst
+}
+
+priv fn mb_jump(mut prog: MirProgram, mut b: MirBuilder, target: BlockId) {
+    mb_term(mut prog, mut b, .Jump { target })
+}
+
+/// Ends the block with a branch on `cond` and continues in the taken block; returns the other one.
+priv fn mb_if(mut prog: MirProgram, mut b: MirBuilder, cond: RegId) -> BlockId {
+    let b_then = mb_new_block(mut prog, b)
+    let b_else = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond, then_block: b_then, else_block: b_else })
+    mb_switch_block(mut b, b_then)
+    b_else
+}
+
+priv fn mb_return(mut prog: MirProgram, mut b: MirBuilder, val: RegId) {
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: val } })
+}
+
+priv fn mb_throw(mut prog: MirProgram, mut b: MirBuilder, val: RegId) {
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Throw, val_reg: val } })
+}
+
+/// Throws a `TypeError` unless `val` is an object; continues in a fresh block.
+priv fn mb_require_object(mut prog: MirProgram, mut b: MirBuilder, val: RegId, msg: str) {
+    let r_ok = mb_is_object(mut prog, mut b, val)
+    let b_ok = mb_new_block(mut prog, b)
+    let b_bad = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_ok, then_block: b_ok, else_block: b_bad })
+    mb_switch_block(mut b, b_bad)
+    mb_throw_err(mut prog, mut b, .TypeError, msg)
+    mb_switch_block(mut b, b_ok)
+}
+
+/// Class of the records `CreateIterResultObject` makes: an open layout with fixed `value` and `done`
+/// slots, so results are bump-allocated and read by offset like any class instance.
+priv const ITER_RESULT_CLASS: str = "%IteratorResult"
+
+priv fn iter_result_class(mut prog: MirProgram) -> ClassId {
+    for c in prog.classes {
+        if prog.strings[c.name.raw.to_u64()] == ITER_RESULT_CLASS { return c.id }
+    }
+    prog.add_class(ITER_RESULT_CLASS, .None, false, ["value", "done"])
+}
+
+/// `CreateIterResultObject(val, done)`.
+priv fn mb_iter_result(mut prog: MirProgram, mut b: MirBuilder, val: RegId, done: bool) -> RegId {
+    let class_id = iter_result_class(mut prog)
+    let r_op = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetRealmProto { dst: r_op, kind: .Object })
+    let r_obj = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewClassInstance { dst: r_obj, class_id, sealed: false, slot_count: 2, proto: .Some(r_op) })
+    let r_done = mb_const_bool(mut prog, mut b, done)
+    mb_emit(mut prog, b, .SetSlot { obj: r_obj, slot: 0, val })
+    mb_emit(mut prog, b, .SetSlot { obj: r_obj, slot: 1, val: r_done })
+    mb_emit(mut prog, b, .MarkInitDone { obj: r_obj })
+    r_obj
+}
+
+/// `GetIterator(iterable, sync)`: the iterator object.
+priv fn mb_get_iterator(mut prog: MirProgram, mut b: MirBuilder, iterable: RegId) -> RegId {
+    let r_fn = mb_get_symbol(mut prog, mut b, iterable, SYM_ITERATOR)
+    let r_it = mb_call(mut prog, mut b, r_fn, iterable, move [])
+    mb_require_object(mut prog, mut b, r_it, "Result of the Symbol.iterator method is not an object")
+    r_it
+}
+
+priv fn mb_iterator_close(mut prog: MirProgram, mut b: MirBuilder, iter: RegId, err: Option<RegId>) {
+    let comp = if err is .Some(e) {
+        CompletionVal { kind: .Throw, val_reg: e }
+    } else {
+        CompletionVal { kind: .Normal, val_reg: mb_const_undef(mut prog, mut b) }
+    }
+    mb_emit(mut prog, b, .IteratorClose { iter, active_comp: comp })
+}

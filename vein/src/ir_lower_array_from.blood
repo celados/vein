@@ -1,0 +1,114 @@
+namespace vein.ir
+
+/// `Array.from(items, mapFn)`. The mapped loop runs under a handler that closes the iterator when
+/// `mapFn` throws; errors of the iterator itself pass through without closing it.
+priv fn emit_arr_from_fn(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "Array.from", 2)
+    let p0 = mb_alloc_reg(mut prog, mut b)
+    let p1 = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_plain = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_plain, op: .StrictEq, lhs: p1, rhs: ru })
+    let r_can = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .IsCallable { dst: r_can, val: p1 })
+    let b_start = mb_new_block(mut prog, b)
+    let b_check = mb_new_block(mut prog, b)
+    let b_bad = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_plain, then_block: b_start, else_block: b_check })
+    mb_switch_block(mut b, b_check)
+    mb_term(mut prog, mut b, .Branch { cond: r_can, then_block: b_start, else_block: b_bad })
+    mb_switch_block(mut b, b_bad)
+    mb_throw_err(mut prog, mut b, .TypeError, "Array.from: when provided, the second argument must be a function")
+    mb_switch_block(mut b, b_start)
+    let r_out = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewArray { dst: r_out, elems: [] })
+    let r_idx = mb_const_f64(mut prog, mut b, 0.0)
+    let b_done = mb_new_block(mut prog, b)
+    let r_it_fn = mb_get_symbol(mut prog, mut b, p0, SYM_ITERATOR)
+    let r_none = mb_is_nullish(mut prog, mut b, r_it_fn)
+    let b_iter = mb_if(mut prog, mut b, r_none)
+
+    let r_len = mb_alloc_reg(mut prog, mut b)
+    let r_raw_len = mb_get_named(mut prog, mut b, p0, "length")
+    mb_emit(mut prog, b, .MathOp { dst: r_len, op: .ToNumber, args: [r_raw_len] })
+    let b_acond = mb_new_block(mut prog, b)
+    mb_jump(mut prog, mut b, b_acond)
+    mb_switch_block(mut b, b_acond)
+    let r_lt = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_lt, op: .Lt, lhs: r_idx, rhs: r_len })
+    let b_abody = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_lt, then_block: b_abody, else_block: b_done })
+    mb_switch_block(mut b, b_abody)
+    let r_av = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetProp { dst: r_av, obj: p0, key: r_idx })
+    emit_from_append(mut prog, mut b, r_out, r_idx, r_av, r_can, p1, .None)
+    mb_jump(mut prog, mut b, b_acond)
+
+    mb_switch_block(mut b, b_iter)
+    let r_it = mb_call(mut prog, mut b, r_it_fn, p0, move [])
+    mb_require_object(mut prog, mut b, r_it, "Result of the Symbol.iterator method is not an object")
+    let r_next = mb_get_named(mut prog, mut b, r_it, "next")
+    let r_in_map = mb_const_bool(mut prog, mut b, false)
+    let r_err = mb_alloc_reg(mut prog, mut b)
+    let b_icond = mb_new_block(mut prog, b)
+    let b_catch = mb_new_block(mut prog, b)
+    let b_ibody = mb_new_block(mut prog, b)
+    let b_left = mb_new_block(mut prog, b)
+    let b_leave = mb_if(mut prog, mut b, r_can)
+    mb_emit(mut prog, b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_done })
+    mb_jump(mut prog, mut b, b_icond)
+    mb_switch_block(mut b, b_leave)
+    mb_jump(mut prog, mut b, b_icond)
+    mb_switch_block(mut b, b_icond)
+    let r_step = mb_call(mut prog, mut b, r_next, r_it, move [])
+    mb_require_object(mut prog, mut b, r_step, "Iterator result is not an object")
+    let r_done = mb_get_named(mut prog, mut b, r_step, "done")
+    mb_term(mut prog, mut b, .Branch { cond: r_done, then_block: b_left, else_block: b_ibody })
+    mb_switch_block(mut b, b_ibody)
+    let r_v = mb_get_named(mut prog, mut b, r_step, "value")
+    emit_from_append(mut prog, mut b, r_out, r_idx, r_v, r_can, p1, .Some(r_in_map))
+    mb_jump(mut prog, mut b, b_icond)
+
+    mb_switch_block(mut b, b_left)
+    let b_plain_end = mb_if(mut prog, mut b, r_can)
+    mb_term(mut prog, mut b, .LeaveTry)
+    mb_switch_block(mut b, b_plain_end)
+    mb_jump(mut prog, mut b, b_done)
+
+    mb_switch_block(mut b, b_catch)
+    let b_rethrow = mb_if(mut prog, mut b, r_in_map)
+    mb_iterator_close(mut prog, mut b, r_it, .Some(r_err))
+    mb_jump(mut prog, mut b, b_rethrow)
+    mb_switch_block(mut b, b_rethrow)
+    mb_throw(mut prog, mut b, r_err)
+
+    mb_switch_block(mut b, b_done)
+    mb_return(mut prog, mut b, r_out)
+    b.fn_id
+}
+
+/// Appends `r_val`, mapped when `r_has_map` holds, and advances `r_idx`. `r_in_map` is true exactly
+/// while `mapFn` runs.
+priv fn emit_from_append(
+    mut prog: MirProgram,
+    mut b: MirBuilder,
+    r_out: RegId,
+    r_idx: RegId,
+    r_val: RegId,
+    r_has_map: RegId,
+    r_map: RegId,
+    r_in_map: Option<RegId>,
+) {
+    let b_push = mb_if(mut prog, mut b, r_has_map)
+    if r_in_map is .Some(f) { mb_set_bool(mut prog, mut b, f, true) }
+    let ru = mb_const_undef(mut prog, mut b)
+    mb_emit(mut prog, b, .Call { dst: r_val, callee: r_map, this_arg: ru, args: [r_val, r_idx] })
+    if r_in_map is .Some(f) { mb_set_bool(mut prog, mut b, f, false) }
+    mb_jump(mut prog, mut b, b_push)
+    mb_switch_block(mut b, b_push)
+    mb_emit(mut prog, b, .ArrayPush { arr: r_out, val: r_val })
+    let r_next = mb_binop_f64(mut prog, mut b, .Add, r_idx, 1.0)
+    mb_emit(mut prog, b, .Copy { dst: r_idx, src: r_next })
+}

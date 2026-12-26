@@ -404,7 +404,12 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     out.push("load_h:\n")
     out.push("  %op = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid)\n")
     out.push("  %tw = load i64, ptr %op, align 8\n")
-    out.push("  switch i64 %mode, label %miss [ i64 1, label %m_sealed i64 2, label %m_dyn i64 3, label %m_epoch i64 4, label %m_epoch ]\n")
+    out.push("  switch i64 %mode, label %miss [ i64 1, label %m_sealed i64 2, label %m_dyn i64 3, label %m_epoch i64 4, label %m_epoch i64 5, label %m_open ]\n")
+    out.push("m_open:\n")
+    out.push("  %omp = getelementptr inbounds i8, ptr %op, i64 8\n")
+    out.push("  %omw = load i64, ptr %omp, align 8\n")
+    out.push("  %o_bare = icmp ult i64 %omw, 4294967296\n")
+    out.push("  br i1 %o_bare, label %m_sealed, label %miss\n")
     out.push("m_sealed:\n")
     out.push("  %exp_t = lshr i64 %w0, 8\n")
     out.push("  %act_t = and i64 %tw, 4294903807\n")
@@ -550,6 +555,7 @@ pub fn emit_m2_preamble_helpers(f: AotFeatures, pfx: str, opts: M2EmitOpts) -> s
     out.push("  ret %IcHit { i32 0, i64 0 }\n")
     out.push("}\n\n")
     out.push(emit_alloc_helpers(f))
+    if f.uses_generators { out.push(emit_generator_helpers()) }
     out.push("!0 = !{!\"branch_weights\", i32 2000, i32 1}\n")
     out.push("!1 = !{!\"vein_tbaa\"}\n")
     out.push("!2 = !{!\"ctx\", !1, i64 0}\n")
@@ -1326,6 +1332,10 @@ priv fn inst_def_reg_emit(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
         .LoadRestParams { dst, .. } => .Some(dst),
         .LoadThis { dst } => .Some(dst),
         .LoadCalleeEnv { dst } => .Some(dst),
+        .LoadCallee { dst } => .Some(dst),
+        .NewGenerator { dst, .. } => .Some(dst),
+        .GeneratorFrame { dst, .. } => .Some(dst),
+        .IsPristineGenerator { dst, .. } => .Some(dst),
         .BinOp { dst, .. } => .Some(dst),
         .UnaryOp { dst, .. } => .Some(dst),
         .MakeEnv { dst, .. } => .Some(dst),
@@ -1979,26 +1989,7 @@ pub fn emit_mir_fn_m2(
         let pre_tdz_at: Vec<vein.ir.RegMask> = Vec.with_capacity<vein.ir.RegMask>(b_len)
         for pi in 0u64..b_len {
             pre_tdz_at.push(pre_tdz)
-            if has_tdz_info {
-                match blk.insts[pi] {
-                    .ConstTdzUninit { dst } | .EnvLoad { dst, .. } => {
-                        pre_tdz = vein.ir.reg_mask_or(pre_tdz, vein.ir.reg_mask_bit(dst))
-                    }
-                    .Copy { dst, src } => {
-                        if vein.ir.reg_mask_has(pre_tdz, src.raw) {
-                            pre_tdz = vein.ir.reg_mask_or(pre_tdz, vein.ir.reg_mask_bit(dst))
-                        } else {
-                            pre_tdz = vein.ir.reg_mask_and_not(pre_tdz, vein.ir.reg_mask_bit(dst))
-                        }
-                    }
-                    _ => {
-                        let dm = inst_def_mask_emit(blk.insts[pi])
-                        if !vein.ir.reg_mask_is_zero(dm) {
-                            pre_tdz = vein.ir.reg_mask_and_not(pre_tdz, dm)
-                        }
-                    }
-                }
-            }
+            if has_tdz_info { pre_tdz = vein.ir.tdz_after(pre_tdz, blk.insts, pi) }
         }
 
         let scan_i: u64 = 0
@@ -3277,6 +3268,14 @@ pub fn emit_mir_fn_m2(
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
                 }
+                .LoadCallee { dst } => {
+                    let callee_sl = if env_slot { "%sl_callee" } else { "%callee_root" }
+                    fb.push_line("  %cv_$iid = call i64 @vein_root_load(ptr %ctx, i32 $callee_sl)")
+                    emit_m2_store_reg(mut fb, rctx, dst, "%cv_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
                 .MakeEnv { dst, parent, slot_count } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     let (hp, pr_str) = if parent is .Some(pr) {
@@ -3323,10 +3322,12 @@ pub fn emit_mir_fn_m2(
                     fb.push_line("  %evo_$iid = icmp eq i64 %evt_$iid, $tag_obj_s")
                     fb.push_line("  %evc_$iid = call ptr @vein_inline_env_cell(ptr %ctx, i32 $env_id, i64 $slot)")
                     fb.push_line("  %evn_$iid = icmp eq ptr %evc_$iid, null")
-                    fb.push_line("  %evs_$iid = or i1 %evo_$iid, %evn_$iid")
-                    fb.push_line("  br i1 %evs_$iid, label %es_rt_$iid, label %es_st_$iid")
+                    fb.push_line("  br i1 %evn_$iid, label %es_rt_$iid, label %es_st_$iid")
                     fb.push_line("es_st_$iid:")
                     fb.push_line("  store i64 %vb_$iid, ptr %evc_$iid, align 8, !tbaa !9")
+                    fb.push_line("  br i1 %evo_$iid, label %es_wb_$iid, label %es_done_$iid")
+                    fb.push_line("es_wb_$iid:")
+                    fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 $env_id, i32 ${slot + 2}, i64 %vb_$iid)")
                     fb.push_line("  br label %es_done_$iid")
                     fb.push_line("es_rt_$iid:")
                     fb.emit_rt_call(.Some("%es_$iid"), "call i32 @vein_rt_js_env_store(ptr %ctx, i32 %eoid_$iid, i32 $depth, i32 $slot, i64 %vb_$iid)", .None)
@@ -3432,7 +3433,15 @@ pub fn emit_mir_fn_m2(
                     emit_m2_load_reg(mut fb, rctx, obj, "%ob_$iid")
                     fb.push_line("  %oid_$iid = trunc i64 %ob_$iid to i32")
                     emit_m2_load_reg(mut fb, rctx, val, "%vb_$iid")
-                    fb.emit_rt_call(.Some("%sr_$iid"), "call i32 @vein_rt_record_set_slot(ptr %ctx, i32 %oid_$iid, i32 $slot, i64 %vb_$iid)", .None)
+                    if inline_hot {
+                        let word = 2 + slot
+                        fb.push_line("  %ssp_$iid = call ptr @vein_obj_ptr(ptr %ctx, i32 %oid_$iid)")
+                        fb.push_line("  %ssf_$iid = getelementptr inbounds i64, ptr %ssp_$iid, i64 $word")
+                        fb.push_line("  store i64 %vb_$iid, ptr %ssf_$iid, align 8, !tbaa !9")
+                        fb.push_line("  call void @vein_slot_barrier(ptr %ctx, i32 0, i32 %oid_$iid, i32 $word, i64 %vb_$iid)")
+                    } else {
+                        fb.emit_rt_call(.Some("%sr_$iid"), "call i32 @vein_rt_record_set_slot(ptr %ctx, i32 %oid_$iid, i32 $slot, i64 %vb_$iid)", .None)
+                    }
                 }
                 .GetProp { dst, obj, key } => {
                     let key_sid_opt = const_str_regs.lookup(key.raw)
@@ -3966,7 +3975,13 @@ pub fn emit_mir_fn_m2(
                 }
                 .GetRealmProto { dst, kind } => {
                     let k_ord = realm_proto_ordinal(kind)
-                    fb.emit_rt_call(.Some("%rp_$iid"), "call i64 @vein_rt_aot_get_realm_proto(ptr %ctx, i32 $k_ord)", .None)
+                    let protos_w = 2 + vein.abi.REALM_SLOT_PROTOS
+                    fb.push_line("  %rpt_$iid = call ptr @vein_realm_table(ptr %ctx, i64 $protos_w)")
+                    fb.push_line("  %rpp_$iid = getelementptr inbounds i64, ptr %rpt_$iid, i64 ${2 + k_ord}")
+                    fb.push_line("  %rpv_$iid = load i64, ptr %rpp_$iid, align 8, !tbaa !9")
+                    fb.push_line("  %rpg_$iid = lshr i64 %rpv_$iid, 48")
+                    fb.push_line("  %rpo_$iid = icmp eq i64 %rpg_$iid, $tag_obj_s")
+                    fb.push_line("  %rp_$iid = select i1 %rpo_$iid, i64 %rpv_$iid, i64 ${u64_llvm_i64(vein.abi.VAL_NULL_BITS)}")
                     emit_m2_store_reg(mut fb, rctx, dst, "%rp_$iid")
                     let _ = const_str_regs.remove(dst.raw)
                     let _ = direct_fn_regs.remove(dst.raw)
@@ -4639,6 +4654,46 @@ pub fn emit_mir_fn_m2(
                     let _ = known_is_bool.remove(dst_reject.raw)
                     let _ = known_not_tdz.insert(dst_resolve.raw)
                     let _ = known_not_tdz.insert(dst_reject.raw)
+                }
+                .AwaitThen { step, val } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    fb.push_line("  %asr_$iid = add i32 %frame_base, ${step.raw}")
+                    fb.push_line("  %avr_$iid = add i32 %frame_base, ${val.raw}")
+                    fb.emit_rt_call(.None, "call void @vein_rt_aot_await_then(ptr %ctx, i32 %asr_$iid, i32 %avr_$iid)", .None)
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                }
+                .NewGenerator { dst, proto, frame, is_async } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    let ia = if is_async { 1i32 } else { 0i32 }
+                    fb.push_line("  %gpr_$iid = add i32 %frame_base, ${proto.raw}")
+                    fb.push_line("  %gfr_$iid = add i32 %frame_base, ${frame.raw}")
+                    fb.emit_rt_call(.Some("%gv_$iid"), "call i64 @vein_rt_aot_new_generator(ptr %ctx, i32 %gpr_$iid, i32 %gfr_$iid, i32 $ia)", .None)
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%gv_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .GeneratorFrame { dst, val, is_async } => {
+                    let shape = if is_async { vein.abi.SHAPE_ASYNC_GENERATOR } else { vein.abi.SHAPE_GENERATOR }
+                    emit_m2_load_reg(mut fb, rctx, val, "%vb_$iid")
+                    fb.push_line("  %gf_$iid = call i64 @vein_inline_generator_frame(ptr %ctx, i64 %vb_$iid, i64 $shape)")
+                    emit_m2_store_reg(mut fb, rctx, dst, "%gf_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .IsPristineGenerator { dst, val } => {
+                    emit_m2_load_reg(mut fb, rctx, val, "%vb_$iid")
+                    fb.emit_rt_call(.Some("%pg_$iid"), "call i32 @vein_rt_aot_is_pristine_generator(ptr %ctx, i64 %vb_$iid)", .None)
+                    fb.push_line("  %pgb_$iid = icmp ne i32 %pg_$iid, 0")
+                    fb.push_line("  %pgv_$iid = select i1 %pgb_$iid, i64 $true_s, i64 $false_s")
+                    emit_m2_store_reg(mut fb, rctx, dst, "%pgv_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
                 }
                 .PromiseThen { dst, promise, on_fulfilled, on_rejected } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)

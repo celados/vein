@@ -1,0 +1,495 @@
+namespace vein.ir
+
+/// Registers of one iteration in progress. `fast` holds the `IsPristineArray` verdict taken once at
+/// loop entry: later patches cannot reach a running built-in iterator, which owns its `next`.
+@derive(Copy)
+priv struct IterCursor {
+    priv src: RegId
+    priv fast: RegId
+    priv idx: RegId
+    priv it: RegId
+    priv next_fn: RegId
+    priv gen: Option<GenCursor>
+}
+
+/// Direct-resume path over a pristine sync generator. `resuming` is true only while its body runs, so
+/// a throw caught with the flag set came from the generator itself, which is then finished.
+@derive(Copy)
+priv struct GenCursor {
+    priv is_gen: RegId
+    priv frame: RegId
+    priv resume: RegId
+    priv resuming: RegId
+}
+
+/// Opens an iteration over `iterable`. The direct-resume path needs a caller that finishes the
+/// generator when its body throws, so only loops ask for it.
+priv fn emit_iter_open(mut pl: ProgramLowerer, mut st: FnLowerState, iterable: RegId, is_loop: bool) -> IterCursor {
+    let src = mb_copy(mut pl.prog, mut st.b, iterable)
+    let r_it = mb_const_undef(mut pl.prog, mut st.b)
+    let r_next = mb_const_undef(mut pl.prog, mut st.b)
+    let r_idx = mb_const_f64(mut pl.prog, mut st.b, 0.0)
+    let gen: Option<GenCursor> = if is_loop && pl.uses_generators {
+        .Some(GenCursor {
+            is_gen: mb_const_bool(mut pl.prog, mut st.b, false),
+            frame: mb_const_undef(mut pl.prog, mut st.b),
+            resume: mb_const_undef(mut pl.prog, mut st.b),
+            resuming: mb_const_bool(mut pl.prog, mut st.b, false),
+        })
+    } else {
+        .None
+    }
+    let b_ready = mb_new_block(mut pl.prog, st.b)
+    let r_fast = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .IsPristineArray { dst: r_fast, val: src })
+    let b_open = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_fast, then_block: b_ready, else_block: b_open })
+    mb_switch_block(mut st.b, b_open)
+    if gen is .Some(g) {
+        mb_emit(mut pl.prog, st.b, .IsPristineGenerator { dst: g.is_gen, val: src })
+        let b_other = mb_if(mut pl.prog, mut st.b, g.is_gen)
+        mb_emit(mut pl.prog, st.b, .GeneratorFrame { dst: g.frame, val: src, is_async: false })
+        mb_emit(mut pl.prog, st.b, .EnvLoad { dst: g.resume, env: g.frame, depth: 0, slot: CORO_SLOT_RESUME })
+        mb_jump(mut pl.prog, mut st.b, b_other)
+        mb_switch_block(mut st.b, b_other)
+    }
+    let r_opened = mb_get_iterator(mut pl.prog, mut st.b, src)
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_it, src: r_opened })
+    let r_nfn = mb_get_named(mut pl.prog, mut st.b, r_it, "next")
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_next, src: r_nfn })
+    mb_jump(mut pl.prog, mut st.b, b_ready)
+    mb_switch_block(mut st.b, b_ready)
+    IterCursor { src, fast: r_fast, idx: r_idx, it: r_it, next_fn: r_next, gen }
+}
+
+/// Advances `cur`: continues in a fresh block with the next value in the returned register, or jumps
+/// to `b_done` when the iteration is exhausted.
+priv fn emit_iter_step(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor, b_done: BlockId) -> RegId {
+    let r_val = mb_alloc_reg(mut pl.prog, mut st.b)
+    let r_step = mb_alloc_reg(mut pl.prog, mut st.b)
+    let b_got = mb_new_block(mut pl.prog, st.b)
+    let b_index = mb_new_block(mut pl.prog, st.b)
+    let b_item = mb_new_block(mut pl.prog, st.b)
+    let b_next = mb_new_block(mut pl.prog, st.b)
+    let b_result = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: cur.fast, then_block: b_index, else_block: b_next })
+
+    mb_switch_block(mut st.b, b_index)
+    let r_len = mb_get_named(mut pl.prog, mut st.b, cur.src, "length")
+    let r_lt = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_lt, op: .Lt, lhs: cur.idx, rhs: r_len })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_lt, then_block: b_item, else_block: b_done })
+    mb_switch_block(mut st.b, b_item)
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_val, obj: cur.src, key: cur.idx })
+    let r_one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: cur.idx, op: .Add, lhs: cur.idx, rhs: r_one })
+    mb_jump(mut pl.prog, mut st.b, b_got)
+
+    mb_switch_block(mut st.b, b_next)
+    if cur.gen is .Some(g) {
+        let b_proto = mb_if(mut pl.prog, mut st.b, g.is_gen)
+        let r_pc = mb_env_get(mut pl.prog, mut st.b, g.frame, CORO_SLOT_PC)
+        let r_dead = mb_binop_f64(mut pl.prog, mut st.b, .Lt, r_pc, 0.0)
+        let b_run = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_dead, then_block: b_proto, else_block: b_run })
+        mb_switch_block(mut st.b, b_run)
+        mb_set_bool(mut pl.prog, mut st.b, g.resuming, true)
+        let ru = mb_const_undef(mut pl.prog, mut st.b)
+        let r_mode = mb_const_f64(mut pl.prog, mut st.b, RESUME_NEXT)
+        mb_emit(mut pl.prog, st.b, .Call { dst: r_val, callee: g.resume, this_arg: ru, args: [r_mode, ru] })
+        mb_set_bool(mut pl.prog, mut st.b, g.resuming, false)
+        let r_after = mb_env_get(mut pl.prog, mut st.b, g.frame, CORO_SLOT_PC)
+        let r_ended = mb_binop_f64(mut pl.prog, mut st.b, .Lt, r_after, 0.0)
+        let b_live = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_ended, then_block: b_done, else_block: b_live })
+        mb_switch_block(mut st.b, b_live)
+        let r_raw = mb_binop_f64(mut pl.prog, mut st.b, .BitAnd, r_after, 3.0)
+        let b_inner = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_raw, then_block: b_inner, else_block: b_got })
+        mb_switch_block(mut st.b, b_inner)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_step, src: r_val })
+        mb_jump(mut pl.prog, mut st.b, b_result)
+        mb_switch_block(mut st.b, b_proto)
+    }
+    mb_emit(mut pl.prog, st.b, .Call { dst: r_step, callee: cur.next_fn, this_arg: cur.it, args: [] })
+    mb_require_object(mut pl.prog, mut st.b, r_step, "Iterator result is not an object")
+    mb_jump(mut pl.prog, mut st.b, b_result)
+    mb_switch_block(mut st.b, b_result)
+    let r_done = mb_get_named(mut pl.prog, mut st.b, r_step, "done")
+    let b_value = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_done, else_block: b_value })
+    mb_switch_block(mut st.b, b_value)
+    let k_val = mb_const_str(mut pl.prog, mut st.b, "value")
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_val, obj: r_step, key: k_val })
+    mb_jump(mut pl.prog, mut st.b, b_got)
+    mb_switch_block(mut st.b, b_got)
+    r_val
+}
+
+/// Branches to `b_index` on the index path; continues in a fresh block on the protocol path.
+priv fn emit_iter_unless_fast(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor, b_index: BlockId) {
+    let b_proto = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: cur.fast, then_block: b_index, else_block: b_proto })
+    mb_switch_block(mut st.b, b_proto)
+}
+
+/// Marks a directly resumed generator finished when the throw being handled came out of its body.
+priv fn emit_iter_finish_thrown(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor) {
+    let Option.Some(g) = cur.gen else { return }
+    let b_go = mb_if(mut pl.prog, mut st.b, g.resuming)
+    mb_env_set_f64(mut pl.prog, mut st.b, g.frame, CORO_SLOT_PC, CORO_PC_DONE)
+    mb_jump(mut pl.prog, mut st.b, b_go)
+    mb_switch_block(mut st.b, b_go)
+}
+
+priv fn lower_spread_into_arr(mut pl: ProgramLowerer, mut st: FnLowerState, dst_arr: RegId, iter_val: RegId) {
+    let cur = emit_iter_open(mut pl, mut st, iter_val, false)
+    let b_cond = mb_new_block(mut pl.prog, st.b)
+    let b_done = mb_new_block(mut pl.prog, st.b)
+    mb_jump(mut pl.prog, mut st.b, b_cond)
+    mb_switch_block(mut st.b, b_cond)
+    let r_v = emit_iter_step(mut pl, mut st, cur, b_done)
+    mb_emit(mut pl.prog, st.b, .ArrayPush { arr: dst_arr, val: r_v })
+    mb_jump(mut pl.prog, mut st.b, b_cond)
+    mb_switch_block(mut st.b, b_done)
+}
+
+/// Binding part of a `for...of` head.
+priv struct ForOfHead {
+    priv label_name: Option<str>
+    priv kind: vein.fe.VarKind
+    priv binding: str
+    priv pattern: Option<vein.fe.PatternId>
+    priv target: Option<vein.fe.ExprId>
+    priv body: vein.fe.StmtId
+}
+
+@derive(Copy)
+priv struct LoopLabels {
+    priv break_lid: u32
+    priv cont_lid: u32
+    priv b_after: BlockId
+    priv b_cont: BlockId
+}
+
+priv fn new_loop_labels(mut pl: ProgramLowerer, st: FnLowerState) -> LoopLabels {
+    let break_lid = pl.next_label_id
+    pl.next_label_id += 2
+    LoopLabels {
+        break_lid,
+        cont_lid: break_lid + 1,
+        b_after: mb_new_block(mut pl.prog, st.b),
+        b_cont: mb_new_block(mut pl.prog, st.b),
+    }
+}
+
+/// Lowers one iteration: binds `r_val`, runs the body, and jumps to `lb.b_cont`.
+priv fn lower_iteration(mut pl: ProgramLowerer, mut st: FnLowerState, head: ForOfHead, lb: LoopLabels, r_val: RegId, in_async: bool) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let bnames: Vec<str> = []
+    collect_var_decl_names(pm, head.binding, head.pattern, mut bnames)
+    let is_lex = head.kind == .Let || head.kind == .Const
+    let body_cap = collect_captured_with_pattern(pm, [head.body], head.pattern)
+    let cap_iter = is_lex && (for bn in bnames { if body_cap.contains_str(bn) { break true } } else { false })
+    mb_emit(mut pl.prog, st.b, .PushLabel { label: lb.cont_lid, break_block: lb.b_after, continue_block: .Some(lb.b_cont) })
+    st.labels.push(LabelTarget { name: head.label_name.clone(), label_id: lb.break_lid, is_loop: true, can_break: true, break_block: lb.b_after, continue_block: .None })
+    st.labels.push(LabelTarget { name: head.label_name.clone(), label_id: lb.cont_lid, is_loop: true, can_break: false, break_block: lb.b_after, continue_block: .Some(lb.b_cont) })
+    st.active_ctrl.push(.Label { label: lb.cont_lid, break_block: lb.b_after, continue_block: .Some(lb.b_cont) })
+    if is_lex {
+        let e_id_opt: Option<u32> = .None
+        let e_reg_opt: Option<RegId> = .None
+        if cap_iter {
+            let eid = st.next_env_id
+            st.next_env_id += 1
+            let re = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .MakeEnv { dst: re, parent: fn_cur_env_reg(st), slot_count: bnames.len().to_u32() })
+            e_id_opt = .Some(eid)
+            e_reg_opt = .Some(re)
+        }
+        st.scopes.push(ScopeFrame { env_id: e_id_opt, env_reg: e_reg_opt, vars: std.Map.new<str, VarStorage>() })
+        let nsl: u32 = 0
+        for bn in bnames {
+            nsl = fn_bind_local_in_top_scope(mut pl, mut st, bn, head.kind == .Const, head.pattern is .Some(_), cap_iter, nsl)
+        }
+    }
+    if head.target is .Some(te) {
+        lower_destructure_assign_expr(mut pl, mut st, te, r_val)
+    } else if head.pattern is .Some(pid) {
+        lower_pattern_bind(mut pl, mut st, pid, r_val, true)
+        if is_lex { for bn in bnames { settle_binding(mut st, bn) } }
+    } else if head.binding.len() > 0 && head.binding != "_destructured" {
+        fn_write_var(mut pl, mut st, head.binding, r_val, true)
+    }
+    lower_stmt(mut pl, mut st, head.body, in_async)
+    if is_lex { st.scopes.truncate(st.scopes.len() - 1) }
+    st.labels.truncate(st.labels.len() - 2)
+    st.active_ctrl.truncate(st.active_ctrl.len() - 1)
+    if !st.b.terminated { mb_jump(mut pl.prog, mut st.b, lb.b_cont) }
+    mb_switch_block(mut st.b, lb.b_cont)
+    mb_emit(mut pl.prog, st.b, .PopLabel { label: lb.cont_lid })
+}
+
+/// Lowers `for (... of iterable)`. One `try` region spans the loop; `r_in_body` tells its handlers
+/// whether the completion left the body, which closes the iterator, or the iterator itself, which
+/// does not. The index path over a pristine array never enters the region.
+priv fn lower_for_of_stmt(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    head: ForOfHead,
+    iterable: vein.fe.ExprId,
+    in_async: bool,
+) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let r_iterable = lower_for_of_iterable(mut pl, mut st, head, iterable)
+    if st.b.terminated { return }
+    if st.coro is .Some(_) && loop_body_escapes(pm, head) {
+        lower_for_of_region(mut pl, mut st, head, r_iterable, in_async)
+        return
+    }
+    let cur = emit_iter_open(mut pl, mut st, r_iterable, true)
+    let lb = new_loop_labels(mut pl, st)
+    let b_head = mb_new_block(mut pl.prog, st.b)
+    let b_body = mb_new_block(mut pl.prog, st.b)
+    let b_exhausted = mb_new_block(mut pl.prog, st.b)
+    let b_catch = mb_new_block(mut pl.prog, st.b)
+    let b_fin = mb_new_block(mut pl.prog, st.b)
+    let b_left = mb_new_block(mut pl.prog, st.b)
+    let r_in_body = mb_const_bool(mut pl.prog, mut st.b, false)
+    let r_err = mb_alloc_reg(mut pl.prog, mut st.b)
+
+    mb_emit(mut pl.prog, st.b, .PushLabel { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    emit_iter_unless_fast(mut pl, mut st, cur, b_head)
+    mb_emit(mut pl.prog, st.b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .Some(b_fin), after_block: b_left })
+    mb_jump(mut pl.prog, mut st.b, b_head)
+
+    mb_switch_block(mut st.b, b_head)
+    let r_val = emit_iter_step(mut pl, mut st, cur, b_exhausted)
+    emit_iter_unless_fast(mut pl, mut st, cur, b_body)
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, true)
+    mb_jump(mut pl.prog, mut st.b, b_body)
+
+    mb_switch_block(mut st.b, b_body)
+    lower_iteration(mut pl, mut st, head, lb, r_val, in_async)
+    emit_iter_unless_fast(mut pl, mut st, cur, b_head)
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, false)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+
+    mb_switch_block(mut st.b, b_exhausted)
+    emit_iter_unless_fast(mut pl, mut st, cur, lb.b_after)
+    mb_term(mut pl.prog, mut st.b, .LeaveTry)
+
+    mb_switch_block(mut st.b, b_catch)
+    let b_idle = mb_if(mut pl.prog, mut st.b, r_in_body)
+    mb_set_bool(mut pl.prog, mut st.b, r_in_body, false)
+    mb_iterator_close(mut pl.prog, mut st.b, cur.it, .Some(r_err))
+    mb_throw(mut pl.prog, mut st.b, r_err)
+    mb_switch_block(mut st.b, b_idle)
+    emit_iter_finish_thrown(mut pl, mut st, cur)
+    mb_throw(mut pl.prog, mut st.b, r_err)
+
+    mb_switch_block(mut st.b, b_fin)
+    let b_end = mb_if(mut pl.prog, mut st.b, r_in_body)
+    mb_iterator_close(mut pl.prog, mut st.b, cur.it, .None)
+    mb_jump(mut pl.prog, mut st.b, b_end)
+    mb_switch_block(mut st.b, b_end)
+    mb_term(mut pl.prog, mut st.b, .FinallyEnd)
+
+    mb_switch_block(mut st.b, b_left)
+    mb_jump(mut pl.prog, mut st.b, lb.b_after)
+    mb_switch_block(mut st.b, lb.b_after)
+    mb_emit(mut pl.prog, st.b, .PopLabel { label: lb.break_lid })
+}
+
+/// Lowers `for (... in object)`. The keys are collected before the first iteration; one that has been
+/// deleted by the time its turn comes is skipped.
+priv fn lower_for_in_stmt(mut pl: ProgramLowerer, mut st: FnLowerState, head: ForOfHead, object: vein.fe.ExprId, in_async: bool) {
+    let r_src = lower_for_of_iterable(mut pl, mut st, head, object)
+    if st.b.terminated { return }
+    let r_obj = mb_copy(mut pl.prog, mut st.b, r_src)
+    let r_keys = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .OwnKeys { dst: r_keys, obj: r_obj, inherited: true })
+    let r_len = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayLen { dst: r_len, arr: r_keys })
+    let r_is_obj = mb_is_object(mut pl.prog, mut st.b, r_obj)
+    let r_idx = mb_const_f64(mut pl.prog, mut st.b, 0.0)
+    let r_one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
+    let lb = new_loop_labels(mut pl, st)
+    mb_emit(mut pl.prog, st.b, .PushLabel { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    st.active_ctrl.push(.Label { label: lb.break_lid, break_block: lb.b_after, continue_block: .None })
+    let b_head = mb_new_block(mut pl.prog, st.b)
+    let b_item = mb_new_block(mut pl.prog, st.b)
+    let b_check = mb_new_block(mut pl.prog, st.b)
+    let b_body = mb_new_block(mut pl.prog, st.b)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+    mb_switch_block(mut st.b, b_head)
+    let r_more = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_more, op: .Lt, lhs: r_idx, rhs: r_len })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_more, then_block: b_item, else_block: lb.b_after })
+    mb_switch_block(mut st.b, b_item)
+    let r_key = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayGet { dst: r_key, arr: r_keys, idx: r_idx })
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_idx, op: .Add, lhs: r_idx, rhs: r_one })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_is_obj, then_block: b_check, else_block: b_body })
+    mb_switch_block(mut st.b, b_check)
+    let r_live = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_live, op: .In, lhs: r_key, rhs: r_obj })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_live, then_block: b_body, else_block: b_head })
+    mb_switch_block(mut st.b, b_body)
+    lower_iteration(mut pl, mut st, head, lb, r_key, in_async)
+    mb_jump(mut pl.prog, mut st.b, b_head)
+    leave_loop(mut pl, mut st, lb)
+}
+
+/// One position of an array destructuring pattern.
+@derive(Copy)
+priv enum ElemTarget {
+    Hole
+    Bind { pattern: vein.fe.PatternId }
+    Assign { target: vein.fe.ExprId }
+}
+
+/// Assignment target evaluated before the value it receives exists.
+@derive(Copy)
+priv enum TargetRef {
+    Hole
+    Bind { pattern: vein.fe.PatternId }
+    Prop { obj: RegId, key: RegId }
+    Expr { target: vein.fe.ExprId }
+}
+
+@derive(Copy)
+priv struct TargetPlan {
+    priv dest: TargetRef
+    priv default_expr: Option<vein.fe.ExprId>
+}
+
+priv fn plan_target(mut pl: ProgramLowerer, mut st: FnLowerState, el: ElemTarget) -> TargetPlan {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let eid = match el {
+        .Hole => return TargetPlan { dest: .Hole, default_expr: .None },
+        .Bind { pattern } => return TargetPlan { dest: .Bind { pattern }, default_expr: .None },
+        .Assign { target } => target,
+    }
+    let default_expr: Option<vein.fe.ExprId> = .None
+    if pm.exprs[eid.idx.to_u64()] is .Assign { op: .Assign, target, value } {
+        eid = target
+        default_expr = .Some(value)
+    }
+    let dest: TargetRef = match pm.exprs[eid.idx.to_u64()] {
+        .Member { object, prop, .. } => {
+            let obj = lower_expr(mut pl, mut st, object)
+            .Prop { obj, key: checked_key(mut pl, mut st, obj, prop) }
+        }
+        .Index { object, index, .. } => {
+            let obj = lower_expr(mut pl, mut st, object)
+            .Prop { obj, key: lower_expr(mut pl, mut st, index) }
+        }
+        _ => .Expr { target: eid },
+    }
+    TargetPlan { dest, default_expr }
+}
+
+/// Stores `r_val`, replaced by the target's default when it is `undefined`.
+priv fn store_target(mut pl: ProgramLowerer, mut st: FnLowerState, plan: TargetPlan, r_val: RegId, is_init: bool) {
+    if plan.default_expr is .Some(def_e) { emit_default(mut pl, mut st, r_val, def_e) }
+    match plan.dest {
+        .Hole => {}
+        .Bind { pattern } => lower_pattern_bind(mut pl, mut st, pattern, r_val, is_init),
+        .Prop { obj, key } => mb_emit(mut pl.prog, st.b, .SetProp { obj, key, val: r_val }),
+        .Expr { target } => lower_destructure_assign_expr(mut pl, mut st, target, r_val),
+    }
+}
+
+/// Destructures `val_reg` through the iterator protocol, for declarations and assignments alike.
+/// `r_done` is true while the iterator must not be closed: exhausted, or running its own code.
+priv fn lower_array_destructure(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    val_reg: RegId,
+    elems: Vec<ElemTarget>,
+    rest: Option<ElemTarget>,
+    is_init: bool,
+) {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    let suspends = st.coro is .Some(_) && targets_suspend(pm, elems, rest)
+    let cur = emit_iter_open(mut pl, mut st, val_reg, false)
+    let r_done = mb_const_bool(mut pl.prog, mut st.b, false)
+    let r_err = mb_alloc_reg(mut pl.prog, mut st.b)
+    let b_try = mb_new_block(mut pl.prog, st.b)
+    let b_catch = mb_new_block(mut pl.prog, st.b)
+    let b_after = mb_new_block(mut pl.prog, st.b)
+    let guarded: Option<CoroRegion> = if suspends { .Some(open_region(mut pl, mut st)) } else { .None }
+    if guarded is .None {
+        emit_iter_unless_fast(mut pl, mut st, cur, b_try)
+        mb_emit(mut pl.prog, st.b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_after })
+    }
+    mb_jump(mut pl.prog, mut st.b, b_try)
+    mb_switch_block(mut st.b, b_try)
+    for el in elems {
+        let plan = plan_target(mut pl, mut st, el)
+        let r_el = mb_const_undef(mut pl.prog, mut st.b)
+        let b_step = mb_new_block(mut pl.prog, st.b)
+        let b_bind = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_bind, else_block: b_step })
+        mb_switch_block(mut st.b, b_step)
+        mb_set_bool(mut pl.prog, mut st.b, r_done, true)
+        let r_v = emit_iter_step(mut pl, mut st, cur, b_bind)
+        mb_set_bool(mut pl.prog, mut st.b, r_done, false)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_el, src: r_v })
+        mb_jump(mut pl.prog, mut st.b, b_bind)
+        mb_switch_block(mut st.b, b_bind)
+        store_target(mut pl, mut st, plan, r_el, is_init)
+    }
+    if rest is .Some(rt) {
+        let plan = plan_target(mut pl, mut st, rt)
+        let r_arr = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .NewArray { dst: r_arr, elems: [] })
+        let b_rc = mb_new_block(mut pl.prog, st.b)
+        let b_rs = mb_new_block(mut pl.prog, st.b)
+        let b_rd = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rd, else_block: b_rs })
+        mb_switch_block(mut st.b, b_rs)
+        mb_set_bool(mut pl.prog, mut st.b, r_done, true)
+        mb_jump(mut pl.prog, mut st.b, b_rc)
+        mb_switch_block(mut st.b, b_rc)
+        let r_rv = emit_iter_step(mut pl, mut st, cur, b_rd)
+        mb_emit(mut pl.prog, st.b, .ArrayPush { arr: r_arr, val: r_rv })
+        mb_jump(mut pl.prog, mut st.b, b_rc)
+        mb_switch_block(mut st.b, b_rd)
+        store_target(mut pl, mut st, plan, r_arr, is_init)
+    }
+    if guarded is .Some(rg) {
+        close_region(mut pl, mut st, rg)
+        let b_exit = mb_new_block(mut pl.prog, st.b)
+        emit_iter_unless_fast(mut pl, mut st, cur, b_exit)
+        let b_open = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_exit, else_block: b_open })
+        mb_switch_block(mut st.b, b_open)
+        emit_region_iterator_close(mut pl, mut st, rg, cur.it)
+        mb_jump(mut pl.prog, mut st.b, b_exit)
+        mb_switch_block(mut st.b, b_exit)
+        dispatch_region(mut pl, mut st, rg)
+        return
+    }
+    emit_iter_unless_fast(mut pl, mut st, cur, b_after)
+    let b_open = mb_new_block(mut pl.prog, st.b)
+    let b_leave = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_leave, else_block: b_open })
+    mb_switch_block(mut st.b, b_open)
+    mb_set_bool(mut pl.prog, mut st.b, r_done, true)
+    mb_iterator_close(mut pl.prog, mut st.b, cur.it, .None)
+    mb_jump(mut pl.prog, mut st.b, b_leave)
+    mb_switch_block(mut st.b, b_leave)
+    mb_term(mut pl.prog, mut st.b, .LeaveTry)
+
+    mb_switch_block(mut st.b, b_catch)
+    let b_close = mb_new_block(mut pl.prog, st.b)
+    let b_rethrow = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rethrow, else_block: b_close })
+    mb_switch_block(mut st.b, b_close)
+    mb_iterator_close(mut pl.prog, mut st.b, cur.it, .Some(r_err))
+    mb_jump(mut pl.prog, mut st.b, b_rethrow)
+    mb_switch_block(mut st.b, b_rethrow)
+    mb_throw(mut pl.prog, mut st.b, r_err)
+    mb_switch_block(mut st.b, b_after)
+}

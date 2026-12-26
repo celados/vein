@@ -16,7 +16,7 @@ pub const SHAPE_CLASS_INST_BASE: u16 = vein.abi.SHAPE_CLASS_INST_BASE
 priv const REALM_ESM_TABLES: u32 = vein.abi.REALM_SLOT_ESM_TABLES
 priv const REALM_CJS_STATES: u32 = 1
 priv const REALM_CLASS_META: u32 = 2
-priv const REALM_PROTOS: u32 = 3
+priv const REALM_PROTOS: u32 = vein.abi.REALM_SLOT_PROTOS
 priv const REALM_MICROTASKS: u32 = 4
 priv const REALM_MICROTASK_HEAD: u32 = 5
 priv const REALM_LOGS: u32 = 6
@@ -94,7 +94,8 @@ priv fn aot_realm_push_arr(
     let .Some(new_id) = js_array_push_rooted(mut ctx, r_arr, val_root) else {
         return false
     }
-    aot_realm_set(mut ctx, realm_slot, vein.abi.Val.from_obj(new_id))
+    let now = vein.abi.Val.from_obj(new_id)
+    if aot_realm_get(ctx, realm_slot).bits != now.bits { aot_realm_set(mut ctx, realm_slot, now) }
     true
 }
 
@@ -841,23 +842,6 @@ pub fn core_aot_set_realm_proto(mut ctx: vein.abi.VmCtx, kind: u32, proto_root_r
         let pv = root_get(ctx, vein.abi.RootIdx { raw: proto_root_raw })
         if aot_realm_get(ctx, REALM_PROTOS).as_obj() is .Some(pid) && kind < array_len(ctx, pid) {
             let _ = array_set(mut ctx, pid, kind, pv)
-        }
-    }
-
-/// Reads a built-in Realm prototype slot (`NoGC`).
-@export("vein_rt_aot_get_realm_proto")
-pub fn rt_aot_get_realm_proto(ctx: vein.abi.VmCtx, kind: u32) -> u64 {
-    provide { std.Unsafe } {
-        core_aot_get_realm_proto(ctx, kind)
-    }
-}
-
-/// Pure Blood implementation backing `@export("vein_rt_aot_get_realm_proto")`.
-pub fn core_aot_get_realm_proto(ctx: vein.abi.VmCtx, kind: u32) -> u64 needs { std.Unsafe } {
-        if aot_realm_proto(ctx, kind) is .Some(pid) {
-            vein.abi.Val.from_obj(pid).bits
-        } else {
-            vein.abi.VAL_NULL_BITS
         }
     }
 
@@ -3847,44 +3831,7 @@ pub fn core_aot_promise_resolve_step(
         if vv.as_obj() is .Some(vid) {
             let vhdr = raw_read_header(ctx.heap_base, vid)
             if vhdr.kind() == vein.abi.KIND_RECORD && vhdr.shape_id() == SHAPE_PROMISE {
-                let .Some((base, _)) = frame_enter(mut ctx, 3) else {
-                    return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_UNDEFINED_BITS }
-                }
-                defer frame_leave(mut ctx, base)
-                let r_re = vein.abi.RootIdx { raw: base }
-                let r_flag = vein.abi.RootIdx { raw: base + 1 }
-                let r_val2 = vein.abi.RootIdx { raw: base + 2 }
-                let .Some(rid) = alloc_record(mut ctx, SHAPE_REACTION, vein.abi.OBJ_FLAG_INIT_DONE, 3, .None) else {
-                    return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_UNDEFINED_BITS }
-                }
-                let _ = record_set_slot(mut ctx, rid, 0, vein.abi.Val.undefined())
-                let _ = record_set_slot(mut ctx, rid, 1, vein.abi.Val.undefined())
-                let _ = record_set_slot(mut ctx, rid, 2, root_get(ctx, r_p))
-                root_set(ctx, r_re, vein.abi.Val.from_obj(rid))
-                if root_get(ctx, r_v).as_obj() is .Some(live_v) {
-                    let _ = record_set_slot(mut ctx, live_v, 3, vein.abi.Val.bool_val(true))
-                    aot_untrack_rejected_promise(mut ctx, live_v)
-                    let st = (record_get_slot(ctx, live_v, 0).as_f64() ?? 0.0).to_u32()
-                    if st == 0 {
-                        let r_arr = r_flag
-                        root_set(ctx, r_arr, record_get_slot(ctx, live_v, 2))
-                        if js_array_push_rooted(mut ctx, r_arr, r_re) is .Some(na) {
-                            if root_get(ctx, r_v).as_obj() is .Some(lv2) {
-                                let _ = record_set_slot(mut ctx, lv2, 2, vein.abi.Val.from_obj(na))
-                            }
-                        }
-                    } else {
-                        root_set(ctx, r_flag, vein.abi.Val.bool_val(st == 1))
-                        root_set(ctx, r_val2, record_get_slot(ctx, live_v, 1))
-                        let .Some((b2, _)) = frame_enter(mut ctx, 1) else {
-                            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_UNDEFINED_BITS }
-                        }
-                        defer frame_leave(mut ctx, b2)
-                        let r_u = vein.abi.RootIdx { raw: b2 }
-                        root_set(ctx, r_u, vein.abi.Val.undefined())
-                        let _ = aot_enqueue_job_rec_rooted(mut ctx, 2, r_re, r_flag, r_val2, r_u)
-                    }
-                }
+                aot_adopt_promise_rooted(mut ctx, r_p, r_v)
                 return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_UNDEFINED_BITS }
             }
         }
@@ -4117,13 +4064,11 @@ pub fn core_aot_promise_then(
             aot_throw_err(mut ctx, AOT_ERR_TYPE, "PromiseThen requires a Promise")
             return vein.abi.VAL_UNDEFINED_BITS
         }
-        let .Some((base, _)) = frame_enter(mut ctx, 5) else { return vein.abi.VAL_UNDEFINED_BITS }
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else { return vein.abi.VAL_UNDEFINED_BITS }
         defer frame_leave(mut ctx, base)
         let r_derived = vein.abi.RootIdx { raw: base }
         let r_react = vein.abi.RootIdx { raw: base + 1 }
-        let r_tmp0 = vein.abi.RootIdx { raw: base + 2 }
-        let r_tmp1 = vein.abi.RootIdx { raw: base + 3 }
-        let r_u = vein.abi.RootIdx { raw: base + 4 }
+        let r_u = vein.abi.RootIdx { raw: base + 2 }
         root_set(ctx, r_u, vein.abi.Val.undefined())
         let .Some(dpid) = aot_alloc_promise_rooted(mut ctx, 0, r_u) else { return vein.abi.VAL_UNDEFINED_BITS }
         root_set(ctx, r_derived, vein.abi.Val.from_obj(dpid))
@@ -4136,23 +4081,7 @@ pub fn core_aot_promise_then(
         let _ = record_set_slot(mut ctx, rid, 1, or_val)
         let _ = record_set_slot(mut ctx, rid, 2, root_get(ctx, r_derived))
         root_set(ctx, r_react, vein.abi.Val.from_obj(rid))
-        if root_get(ctx, r_p).as_obj() is .Some(live_p) {
-            let _ = record_set_slot(mut ctx, live_p, 3, vein.abi.Val.bool_val(true))
-            aot_untrack_rejected_promise(mut ctx, live_p)
-            let st = (record_get_slot(ctx, live_p, 0).as_f64() ?? 0.0).to_u32()
-            if st == 0 {
-                root_set(ctx, r_tmp0, record_get_slot(ctx, live_p, 2))
-                if js_array_push_rooted(mut ctx, r_tmp0, r_react) is .Some(na) {
-                    if root_get(ctx, r_p).as_obj() is .Some(lp2) {
-                        let _ = record_set_slot(mut ctx, lp2, 2, vein.abi.Val.from_obj(na))
-                    }
-                }
-            } else {
-                root_set(ctx, r_tmp0, vein.abi.Val.bool_val(st == 1))
-                root_set(ctx, r_tmp1, record_get_slot(ctx, live_p, 1))
-                let _ = aot_enqueue_job_rec_rooted(mut ctx, 2, r_react, r_tmp0, r_tmp1, r_u)
-            }
-        }
+        aot_subscribe_rooted(mut ctx, r_p, r_react)
         root_get(ctx, r_derived).bits
     }
 
@@ -4214,10 +4143,11 @@ priv fn aot_microtask_advance_head(
     aot_realm_set(mut ctx, REALM_MICROTASK_HEAD, vein.abi.box_f64(0.0))
 }
 
-/// Pops the next pending microtask in FIFO order (`NoGC`).
+/// Pops the next pending microtask in FIFO order (`MayGC`).
 /// Returns `0` (empty), `1` (`CallJob`: a=callee, b=this, c=args_arr),
 /// `2` (`ResolveThenable`: a=promise, b=thenable, c=then_fn), or
-/// `3` (`PromiseReaction`: a=handler_or_undef, b=arg, c=derived_promise, d=is_fulfill_bool).
+/// `3` (`PromiseReaction`: a=handler_or_undef, b=arg, c=derived_promise, d=is_fulfill_bool), or
+/// `4` (coroutine step: a=driver, b=mode, c=value).
 @export("vein_rt_aot_microtask_pop")
 pub fn rt_aot_microtask_pop(
     mut ctx: vein.abi.VmCtx,
@@ -4226,7 +4156,7 @@ pub fn rt_aot_microtask_pop(
     out_c_raw: u32,
     out_d_raw: u32,
 ) -> i32 {
-    provide { std.Unsafe } {
+    provide { std.Unsafe, SysMem } {
         core_aot_microtask_pop(mut ctx, out_a_raw, out_b_raw, out_c_raw, out_d_raw)
     }
 }
@@ -4238,7 +4168,8 @@ pub fn core_aot_microtask_pop(
     out_b_raw: u32,
     out_c_raw: u32,
     out_d_raw: u32,
-) -> i32 needs { std.Unsafe } {
+) -> i32 needs { std.Unsafe, SysMem } {
+    while true {
         let .Some(mt_arr) = aot_realm_get(ctx, REALM_MICROTASKS).as_obj() else { return 0 }
         let head = (aot_realm_get(ctx, REALM_MICROTASK_HEAD).as_f64() ?? 0.0).to_u32()
         let len = array_len(ctx, mt_arr)
@@ -4249,6 +4180,12 @@ pub fn core_aot_microtask_pop(
         let _ = array_set(mut ctx, mt_arr, head, vein.abi.Val.undefined())
         aot_microtask_advance_head(mut ctx, mt_arr, head + 1, len)
         let .Some(jid) = job_val.as_obj() else { return 0 }
+        if (record_get_slot(ctx, jid, 0).as_f64() ?? 0.0).to_u32() == JOB_KIND_ADOPT {
+            root_set(ctx, vein.abi.RootIdx { raw: out_a_raw }, record_get_slot(ctx, jid, 1))
+            root_set(ctx, vein.abi.RootIdx { raw: out_b_raw }, record_get_slot(ctx, jid, 2))
+            aot_subscribe_rooted(mut ctx, vein.abi.RootIdx { raw: out_b_raw }, vein.abi.RootIdx { raw: out_a_raw })
+            continue
+        }
         let kind = (record_get_slot(ctx, jid, 0).as_f64() ?? 0.0).to_u32()
         let ra = vein.abi.RootIdx { raw: out_a_raw }
         let rb = vein.abi.RootIdx { raw: out_b_raw }
@@ -4268,6 +4205,14 @@ pub fn core_aot_microtask_pop(
             root_set(ctx, rd, vein.abi.Val.undefined())
             return 2
         }
+        if kind == JOB_KIND_STEP {
+            let is_fulfill = record_get_slot(ctx, jid, 3).bits == vein.abi.VAL_TRUE_BITS
+            root_set(ctx, ra, record_get_slot(ctx, jid, 1))
+            root_set(ctx, rb, vein.abi.box_f64(if is_fulfill { 0.0 } else { 1.0 }))
+            root_set(ctx, rc, record_get_slot(ctx, jid, 2))
+            root_set(ctx, rd, vein.abi.Val.undefined())
+            return 4
+        }
         if kind == 2 {
             let react_val = record_get_slot(ctx, jid, 1)
             let is_fulfill = record_get_slot(ctx, jid, 2).bits == vein.abi.VAL_TRUE_BITS
@@ -4276,14 +4221,21 @@ pub fn core_aot_microtask_pop(
                 let handler = if is_fulfill { record_get_slot(ctx, rid, 0) } else { record_get_slot(ctx, rid, 1) }
                 let derived = record_get_slot(ctx, rid, 2)
                 root_set(ctx, ra, handler)
+                if derived.bits == vein.abi.VAL_NULL_BITS {
+                    root_set(ctx, rb, vein.abi.box_f64(if is_fulfill { 0.0 } else { 1.0 }))
+                    root_set(ctx, rc, arg_val)
+                    return 4
+                }
                 root_set(ctx, rb, arg_val)
                 root_set(ctx, rc, derived)
                 root_set(ctx, rd, vein.abi.Val.bool_val(is_fulfill))
                 return 3
             }
         }
-        0
+        return 0
     }
+    0
+}
 
 /// Looks up `"return"` on `iter_root` for `IteratorClose` (`R10`, `T1`, `MayGC`).
 @export("vein_rt_aot_iter_close_lookup")

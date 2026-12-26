@@ -1,0 +1,589 @@
+namespace vein.ir
+
+/// States of an async generator object (ECMA-262 `[[AsyncGeneratorState]]`).
+priv const AG_START: f64 = 0.0
+priv const AG_YIELDED: f64 = 1.0
+priv const AG_EXECUTING: f64 = 2.0
+priv const AG_DRAINING: f64 = 3.0
+priv const AG_COMPLETED: f64 = 4.0
+
+/// Slots of a queued async generator request.
+priv const REQ_MODE: u32 = 0
+priv const REQ_VALUE: u32 = 1
+priv const REQ_PROMISE: u32 = 2
+priv const REQ_NEXT: u32 = 3
+priv const REQ_SLOTS: u32 = 4
+
+priv fn mb_param(mut prog: MirProgram, mut b: MirBuilder, index: u32) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst, index })
+    dst
+}
+
+priv fn mb_closure(mut prog: MirProgram, mut b: MirBuilder, fn_id: FnId, env: Option<RegId>) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst, fn_id, env })
+    dst
+}
+
+/// `PromiseResolve(%Promise%, val)` when `val` can have a `then`; other values are awaited directly.
+priv fn mb_await_then(mut prog: MirProgram, mut b: MirBuilder, r_step: RegId, r_val: RegId) {
+    let r_target = mb_copy(mut prog, mut b, r_val)
+    let r_obj = mb_is_object(mut prog, mut b, r_val)
+    let b_go = mb_if(mut prog, mut b, r_obj)
+    mb_emit(mut prog, b, .PromiseResolve { dst: r_target, val: r_val })
+    mb_jump(mut prog, mut b, b_go)
+    mb_switch_block(mut b, b_go)
+    mb_emit(mut prog, b, .AwaitThen { step: r_step, val: r_target })
+}
+
+/// Calls the coroutine body of `r_frame` and continues with its result; `b_threw` receives the
+/// thrown value in the second register, outside the handler.
+priv fn mb_resume_body(mut prog: MirProgram, mut b: MirBuilder, r_frame: RegId, r_mode: RegId, r_val: RegId) -> (RegId, RegId, BlockId) {
+    let r_err = mb_alloc_reg(mut prog, mut b)
+    let r_threw = mb_const_bool(mut prog, mut b, false)
+    let b_catch = mb_new_block(mut prog, b)
+    let b_left = mb_new_block(mut prog, b)
+    let b_ok = mb_new_block(mut prog, b)
+    let b_threw = mb_new_block(mut prog, b)
+    let r_resume = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_RESUME)
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_res = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_left })
+    mb_emit(mut prog, b, .Call { dst: r_res, callee: r_resume, this_arg: ru, args: [r_mode, r_val] })
+    mb_term(mut prog, mut b, .LeaveTry)
+    mb_switch_block(mut b, b_catch)
+    mb_set_bool(mut prog, mut b, r_threw, true)
+    mb_term(mut prog, mut b, .LeaveCatch)
+    mb_switch_block(mut b, b_left)
+    mb_term(mut prog, mut b, .Branch { cond: r_threw, then_block: b_threw, else_block: b_ok })
+    mb_switch_block(mut b, b_ok)
+    (r_res, r_err, b_threw)
+}
+
+/// Driver of async functions: `step(mode, value)` runs the body to its next `await` and subscribes
+/// itself to the awaited value, or settles the function's promise.
+priv fn emit_async_step_fn(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "async.step", 2)
+    let r_frame = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadCalleeEnv { dst: r_frame })
+    let r_mode = mb_param(mut prog, mut b, 0)
+    let r_val = mb_param(mut prog, mut b, 1)
+    let (r_res, r_err, b_threw) = mb_resume_body(mut prog, mut b, r_frame, r_mode, r_val)
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_pc = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_PC)
+    let r_ended = mb_binop_f64(mut prog, mut b, .Lt, r_pc, 0.0)
+    let b_wait = mb_if(mut prog, mut b, r_ended)
+    let r_prom = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_PROMISE)
+    mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_prom, val: r_res })
+    mb_return(mut prog, mut b, ru)
+    mb_switch_block(mut b, b_wait)
+    let r_step = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_STEP)
+    mb_await_then(mut prog, mut b, r_step, r_res)
+    mb_return(mut prog, mut b, ru)
+    mb_switch_block(mut b, b_threw)
+    let r_prom2 = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_PROMISE)
+    mb_emit(mut prog, b, .PromiseRejectExisting { promise: r_prom2, reason: r_err })
+    let ru2 = mb_const_undef(mut prog, mut b)
+    mb_return(mut prog, mut b, ru2)
+    b.fn_id
+}
+
+/// `%GeneratorPrototype%.next`, `.throw`, and `.return`, selected by `mode`.
+priv fn emit_generator_method_fn(mut prog: MirProgram, name: str, mode: f64) -> FnId {
+    let b = mb_new(mut prog, name, 1)
+    let r_this = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadThis { dst: r_this })
+    let r_val = mb_param(mut prog, mut b, 0)
+    let r_frame = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GeneratorFrame { dst: r_frame, val: r_this, is_async: false })
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_foreign = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_foreign, op: .StrictEq, lhs: r_frame, rhs: ru })
+    let b_brand = mb_if(mut prog, mut b, r_foreign)
+    mb_throw_err(mut prog, mut b, .TypeError, "$name method called on incompatible receiver")
+    mb_switch_block(mut b, b_brand)
+    let r_pc = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_PC)
+    let b_run = mb_new_block(mut prog, b)
+    let b_idle = mb_new_block(mut prog, b)
+    let r_idle = mb_binop_f64(mut prog, mut b, if mode == RESUME_NEXT { .Lt } else { .Le }, r_pc, 0.0)
+    mb_term(mut prog, mut b, .Branch { cond: r_idle, then_block: b_idle, else_block: b_run })
+
+    mb_switch_block(mut b, b_idle)
+    let r_running = mb_binop_f64(mut prog, mut b, .StrictEq, r_pc, CORO_PC_RUNNING)
+    let b_finished = mb_if(mut prog, mut b, r_running)
+    mb_throw_err(mut prog, mut b, .TypeError, "Generator is already running")
+    mb_switch_block(mut b, b_finished)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_PC, CORO_PC_DONE)
+    if mode == RESUME_THROW {
+        mb_throw(mut prog, mut b, r_val)
+    } else {
+        let r_out = mb_iter_result(mut prog, mut b, if mode == RESUME_NEXT { ru } else { r_val }, true)
+        mb_return(mut prog, mut b, r_out)
+    }
+
+    mb_switch_block(mut b, b_run)
+    let r_mode = mb_const_f64(mut prog, mut b, mode)
+    let (r_res, r_err, b_threw) = mb_resume_body(mut prog, mut b, r_frame, r_mode, r_val)
+    let r_after = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_PC)
+    let r_ended = mb_binop_f64(mut prog, mut b, .Lt, r_after, 0.0)
+    let b_live = mb_if(mut prog, mut b, r_ended)
+    let r_last = mb_iter_result(mut prog, mut b, r_res, true)
+    mb_return(mut prog, mut b, r_last)
+    mb_switch_block(mut b, b_live)
+    let r_raw = mb_binop_f64(mut prog, mut b, .BitAnd, r_after, 3.0)
+    let b_wrap = mb_if(mut prog, mut b, r_raw)
+    mb_return(mut prog, mut b, r_res)
+    mb_switch_block(mut b, b_wrap)
+    let r_item = mb_iter_result(mut prog, mut b, r_res, false)
+    mb_return(mut prog, mut b, r_item)
+    mb_switch_block(mut b, b_threw)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_PC, CORO_PC_DONE)
+    mb_throw(mut prog, mut b, r_err)
+    b.fn_id
+}
+
+/// Removes the oldest request and returns its promise.
+priv fn mb_take_request(mut prog: MirProgram, mut b: MirBuilder, r_frame: RegId) -> RegId {
+    let r_head = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_QUEUE_HEAD)
+    let r_rest = mb_env_get(mut prog, mut b, r_head, REQ_NEXT)
+    mb_env_set(mut prog, b, r_frame, CORO_SLOT_QUEUE_HEAD, r_rest)
+    mb_env_get(mut prog, mut b, r_head, REQ_PROMISE)
+}
+
+priv fn mb_call_frame_fn(mut prog: MirProgram, mut b: MirBuilder, fn_id: FnId, r_frame: RegId) {
+    let r_fn = mb_closure(mut prog, mut b, fn_id, .Some(r_frame))
+    let ru = mb_const_undef(mut prog, mut b)
+    let _ = mb_call(mut prog, mut b, r_fn, ru, move [ru, ru])
+}
+
+/// `AsyncGeneratorDrainQueue`: answers requests queued on a finished generator until one asks to
+/// return, whose value is awaited first. The settle callback re-enters here with `(mode, value)`;
+/// a first parameter of `undefined` starts a fresh drain.
+priv fn emit_async_gen_drain_fn(mut prog: MirProgram) -> FnId {
+    let b = mb_new(mut prog, "asyncGenerator.drain", 2)
+    let r_frame = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadCalleeEnv { dst: r_frame })
+    let r_mode = mb_param(mut prog, mut b, 0)
+    let r_val = mb_param(mut prog, mut b, 1)
+    let ru = mb_const_undef(mut prog, mut b)
+    let b_loop = mb_new_block(mut prog, b)
+    let r_fresh = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_fresh, op: .StrictEq, lhs: r_mode, rhs: ru })
+    let b_settled = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_fresh, then_block: b_loop, else_block: b_settled })
+
+    mb_switch_block(mut b, b_settled)
+    let r_sp = mb_take_request(mut prog, mut b, r_frame)
+    let b_fulfilled = mb_if(mut prog, mut b, r_mode)
+    mb_emit(mut prog, b, .PromiseRejectExisting { promise: r_sp, reason: r_val })
+    mb_jump(mut prog, mut b, b_loop)
+    mb_switch_block(mut b, b_fulfilled)
+    let r_sr = mb_iter_result(mut prog, mut b, r_val, true)
+    mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_sp, val: r_sr })
+    mb_jump(mut prog, mut b, b_loop)
+
+    mb_switch_block(mut b, b_loop)
+    let r_head = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_QUEUE_HEAD)
+    let r_empty = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_empty, op: .StrictEq, lhs: r_head, rhs: ru })
+    let b_some = mb_if(mut prog, mut b, r_empty)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_STATE, AG_COMPLETED)
+    mb_return(mut prog, mut b, ru)
+    mb_switch_block(mut b, b_some)
+    let r_hm = mb_env_get(mut prog, mut b, r_head, REQ_MODE)
+    let r_hv = mb_env_get(mut prog, mut b, r_head, REQ_VALUE)
+    let r_is_ret = mb_binop_f64(mut prog, mut b, .StrictEq, r_hm, RESUME_RETURN)
+    let b_other = mb_if(mut prog, mut b, r_is_ret)
+    let r_callee = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadCallee { dst: r_callee })
+    mb_await_then(mut prog, mut b, r_callee, r_hv)
+    mb_return(mut prog, mut b, ru)
+    mb_switch_block(mut b, b_other)
+    let r_p = mb_take_request(mut prog, mut b, r_frame)
+    let b_next = mb_if(mut prog, mut b, r_hm)
+    mb_emit(mut prog, b, .PromiseRejectExisting { promise: r_p, reason: r_hv })
+    mb_jump(mut prog, mut b, b_loop)
+    mb_switch_block(mut b, b_next)
+    let r_done = mb_iter_result(mut prog, mut b, ru, true)
+    mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_p, val: r_done })
+    mb_jump(mut prog, mut b, b_loop)
+    b.fn_id
+}
+
+/// Driver of async generators: resumes the body and answers the request at the head of the queue
+/// when it yields, returns, or throws. A yield with more requests waiting resumes at once.
+priv fn emit_async_gen_step_fn(mut prog: MirProgram, drain_fn: FnId) -> FnId {
+    let b = mb_new(mut prog, "asyncGenerator.step", 2)
+    let r_frame = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadCalleeEnv { dst: r_frame })
+    let r_mode = mb_param(mut prog, mut b, 0)
+    let r_val = mb_param(mut prog, mut b, 1)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_STATE, AG_EXECUTING)
+    let b_loop = mb_new_block(mut prog, b)
+    mb_jump(mut prog, mut b, b_loop)
+    mb_switch_block(mut b, b_loop)
+    let (r_res, r_err, b_threw) = mb_resume_body(mut prog, mut b, r_frame, r_mode, r_val)
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_pc = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_PC)
+    let r_ended = mb_binop_f64(mut prog, mut b, .Lt, r_pc, 0.0)
+    let b_live = mb_if(mut prog, mut b, r_ended)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_STATE, AG_DRAINING)
+    let r_ep = mb_take_request(mut prog, mut b, r_frame)
+    let r_last = mb_iter_result(mut prog, mut b, r_res, true)
+    mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_ep, val: r_last })
+    mb_call_frame_fn(mut prog, mut b, drain_fn, r_frame)
+    mb_return(mut prog, mut b, ru)
+
+    mb_switch_block(mut b, b_live)
+    let r_await = mb_binop_f64(mut prog, mut b, .BitAnd, r_pc, 2.0)
+    let b_yielded = mb_if(mut prog, mut b, r_await)
+    let r_step = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_STEP)
+    mb_await_then(mut prog, mut b, r_step, r_res)
+    mb_return(mut prog, mut b, ru)
+
+    mb_switch_block(mut b, b_yielded)
+    let r_yp = mb_take_request(mut prog, mut b, r_frame)
+    let r_item = mb_iter_result(mut prog, mut b, r_res, false)
+    mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_yp, val: r_item })
+    let r_head = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_QUEUE_HEAD)
+    let r_empty = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_empty, op: .StrictEq, lhs: r_head, rhs: ru })
+    let b_more = mb_if(mut prog, mut b, r_empty)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_STATE, AG_YIELDED)
+    mb_return(mut prog, mut b, ru)
+    mb_switch_block(mut b, b_more)
+    mb_emit(mut prog, b, .EnvLoad { dst: r_mode, env: r_head, depth: 0, slot: REQ_MODE })
+    mb_emit(mut prog, b, .EnvLoad { dst: r_val, env: r_head, depth: 0, slot: REQ_VALUE })
+    mb_jump(mut prog, mut b, b_loop)
+
+    mb_switch_block(mut b, b_threw)
+    let ru2 = mb_const_undef(mut prog, mut b)
+    mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_STATE, AG_DRAINING)
+    let r_tp = mb_take_request(mut prog, mut b, r_frame)
+    mb_emit(mut prog, b, .PromiseRejectExisting { promise: r_tp, reason: r_err })
+    mb_call_frame_fn(mut prog, mut b, drain_fn, r_frame)
+    mb_return(mut prog, mut b, ru2)
+    b.fn_id
+}
+
+/// `%AsyncGeneratorPrototype%.next`, `.throw`, and `.return`, selected by `mode`.
+priv fn emit_async_gen_method_fn(mut prog: MirProgram, name: str, mode: f64, drain_fn: FnId) -> FnId {
+    let b = mb_new(mut prog, name, 1)
+    let r_this = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadThis { dst: r_this })
+    let r_val = mb_param(mut prog, mut b, 0)
+    let r_prom = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .PromiseNew { dst: r_prom })
+    let r_frame = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GeneratorFrame { dst: r_frame, val: r_this, is_async: true })
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_foreign = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_foreign, op: .StrictEq, lhs: r_frame, rhs: ru })
+    let b_brand = mb_if(mut prog, mut b, r_foreign)
+    let r_msg = mb_const_str(mut prog, mut b, "$name method called on incompatible receiver")
+    let r_err = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeError { dst: r_err, kind: .TypeError, msg: r_msg })
+    mb_emit(mut prog, b, .PromiseRejectExisting { promise: r_prom, reason: r_err })
+    mb_return(mut prog, mut b, r_prom)
+
+    mb_switch_block(mut b, b_brand)
+    let r_state = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_STATE)
+    if mode == RESUME_THROW {
+        let r_start = mb_binop_f64(mut prog, mut b, .StrictEq, r_state, AG_START)
+        let b_go = mb_if(mut prog, mut b, r_start)
+        mb_set_f64(mut prog, mut b, r_state, AG_COMPLETED)
+        mb_env_set(mut prog, b, r_frame, CORO_SLOT_STATE, r_state)
+        mb_jump(mut prog, mut b, b_go)
+        mb_switch_block(mut b, b_go)
+    }
+    if mode != RESUME_RETURN {
+        let r_completed = mb_binop_f64(mut prog, mut b, .StrictEq, r_state, AG_COMPLETED)
+        let b_enqueue = mb_if(mut prog, mut b, r_completed)
+        if mode == RESUME_THROW {
+            mb_emit(mut prog, b, .PromiseRejectExisting { promise: r_prom, reason: r_val })
+        } else {
+            let r_done = mb_iter_result(mut prog, mut b, ru, true)
+            mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_prom, val: r_done })
+        }
+        mb_return(mut prog, mut b, r_prom)
+        mb_switch_block(mut b, b_enqueue)
+    }
+
+    let r_mode = mb_const_f64(mut prog, mut b, mode)
+    let r_req = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeEnv { dst: r_req, parent: .None, slot_count: REQ_SLOTS })
+    mb_env_set(mut prog, b, r_req, REQ_MODE, r_mode)
+    mb_env_set(mut prog, b, r_req, REQ_VALUE, r_val)
+    mb_env_set(mut prog, b, r_req, REQ_PROMISE, r_prom)
+    mb_env_set(mut prog, b, r_req, REQ_NEXT, ru)
+    let r_head = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_QUEUE_HEAD)
+    let r_empty = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_empty, op: .StrictEq, lhs: r_head, rhs: ru })
+    let b_append = mb_if(mut prog, mut b, r_empty)
+    let b_queued = mb_new_block(mut prog, b)
+    mb_env_set(mut prog, b, r_frame, CORO_SLOT_QUEUE_HEAD, r_req)
+    mb_jump(mut prog, mut b, b_queued)
+    mb_switch_block(mut b, b_append)
+    let r_tail = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_QUEUE_TAIL)
+    mb_env_set(mut prog, b, r_tail, REQ_NEXT, r_req)
+    mb_jump(mut prog, mut b, b_queued)
+    mb_switch_block(mut b, b_queued)
+    mb_env_set(mut prog, b, r_frame, CORO_SLOT_QUEUE_TAIL, r_req)
+
+    if mode == RESUME_RETURN {
+        let r_start = mb_binop_f64(mut prog, mut b, .StrictEq, r_state, AG_START)
+        let b_not_start = mb_new_block(mut prog, b)
+        let b_finished = mb_new_block(mut prog, b)
+        let b_live = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: r_start, then_block: b_finished, else_block: b_not_start })
+        mb_switch_block(mut b, b_not_start)
+        let r_completed = mb_binop_f64(mut prog, mut b, .StrictEq, r_state, AG_COMPLETED)
+        mb_term(mut prog, mut b, .Branch { cond: r_completed, then_block: b_finished, else_block: b_live })
+        mb_switch_block(mut b, b_finished)
+        mb_env_set_f64(mut prog, mut b, r_frame, CORO_SLOT_STATE, AG_DRAINING)
+        mb_call_frame_fn(mut prog, mut b, drain_fn, r_frame)
+        mb_return(mut prog, mut b, r_prom)
+        mb_switch_block(mut b, b_live)
+    }
+    let r_suspended = mb_binop_f64(mut prog, mut b, .Le, r_state, AG_YIELDED)
+    let b_busy = mb_if(mut prog, mut b, r_suspended)
+    let r_step = mb_env_get(mut prog, mut b, r_frame, CORO_SLOT_STEP)
+    let _ = mb_call(mut prog, mut b, r_step, ru, move [r_mode, r_val])
+    mb_jump(mut prog, mut b, b_busy)
+    mb_switch_block(mut b, b_busy)
+    mb_return(mut prog, mut b, r_prom)
+    b.fn_id
+}
+
+/// Slots of the environment behind an async-from-sync iterator object.
+priv const AFS_ITER: u32 = 0
+priv const AFS_NEXT: u32 = 1
+
+/// Slots of the environment behind one pending async-from-sync result.
+priv const AFSV_DONE: u32 = 0
+priv const AFSV_ITER: u32 = 1
+
+/// Settles one async-from-sync result: wraps the unwrapped value, or closes the sync iterator when
+/// its value rejected before completion.
+priv fn emit_async_from_sync_settle_fn(mut prog: MirProgram, is_reject: bool) -> FnId {
+    let b = mb_new(mut prog, if is_reject { "asyncFromSync.reject" } else { "asyncFromSync.unwrap" }, 1)
+    let r_env = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadCalleeEnv { dst: r_env })
+    let r_val = mb_param(mut prog, mut b, 0)
+    if is_reject {
+        let r_it = mb_env_get(mut prog, mut b, r_env, AFSV_ITER)
+        mb_iterator_close(mut prog, mut b, r_it, .Some(r_val))
+        mb_throw(mut prog, mut b, r_val)
+        return b.fn_id
+    }
+    let r_done = mb_env_get(mut prog, mut b, r_env, AFSV_DONE)
+    let b_more = mb_if(mut prog, mut b, r_done)
+    let r_last = mb_iter_result(mut prog, mut b, r_val, true)
+    mb_return(mut prog, mut b, r_last)
+    mb_switch_block(mut b, b_more)
+    let r_item = mb_iter_result(mut prog, mut b, r_val, false)
+    mb_return(mut prog, mut b, r_item)
+    b.fn_id
+}
+
+/// `%AsyncFromSyncIteratorPrototype%.next`, `.throw`, and `.return`. Errors thrown anywhere inside
+/// reject the returned promise.
+priv fn emit_async_from_sync_method_fn(mut prog: MirProgram, mode: f64, unwrap_fn: FnId, reject_fn: FnId) -> FnId {
+    let b = mb_new(mut prog, "asyncFromSync.step", 1)
+    let r_env = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadCalleeEnv { dst: r_env })
+    let r_val = mb_param(mut prog, mut b, 0)
+    let r_argc = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParamCount { dst: r_argc })
+    let r_err = mb_alloc_reg(mut prog, mut b)
+    let b_catch = mb_new_block(mut prog, b)
+    let b_left = mb_new_block(mut prog, b)
+    let r_out = mb_const_undef(mut prog, mut b)
+    mb_emit(mut prog, b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_left })
+    let r_it = mb_env_get(mut prog, mut b, r_env, AFS_ITER)
+    let r_res = mb_alloc_reg(mut prog, mut b)
+    let r_fn = if mode == RESUME_NEXT {
+        mb_env_get(mut prog, mut b, r_env, AFS_NEXT)
+    } else {
+        mb_get_named(mut prog, mut b, r_it, if mode == RESUME_THROW { "throw" } else { "return" })
+    }
+    if mode != RESUME_NEXT {
+        let r_none = mb_is_nullish(mut prog, mut b, r_fn)
+        let b_have = mb_if(mut prog, mut b, r_none)
+        if mode == RESUME_THROW {
+            mb_iterator_close(mut prog, mut b, r_it, .None)
+            mb_throw_err(mut prog, mut b, .TypeError, "The iterator does not provide a 'throw' method")
+        } else {
+            let r_done = mb_iter_result(mut prog, mut b, r_val, true)
+            mb_emit(mut prog, b, .PromiseNew { dst: r_out })
+            mb_emit(mut prog, b, .PromiseResolveExisting { promise: r_out, val: r_done })
+            mb_term(mut prog, mut b, .LeaveTry)
+        }
+        mb_switch_block(mut b, b_have)
+    }
+    let b_call = mb_new_block(mut prog, b)
+    let b_bare = mb_if(mut prog, mut b, r_argc)
+    mb_emit(mut prog, b, .Call { dst: r_res, callee: r_fn, this_arg: r_it, args: [r_val] })
+    mb_jump(mut prog, mut b, b_call)
+    mb_switch_block(mut b, b_bare)
+    mb_emit(mut prog, b, .Call { dst: r_res, callee: r_fn, this_arg: r_it, args: [] })
+    mb_jump(mut prog, mut b, b_call)
+    mb_switch_block(mut b, b_call)
+    mb_require_object(mut prog, mut b, r_res, "Iterator result is not an object")
+    let r_raw_done = mb_get_named(mut prog, mut b, r_res, "done")
+    let r_done = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MathOp { dst: r_done, op: .ToBoolean, args: [r_raw_done] })
+    let r_item = mb_get_named(mut prog, mut b, r_res, "value")
+    let r_wrap = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .PromiseResolve { dst: r_wrap, val: r_item })
+    let r_venv = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeEnv { dst: r_venv, parent: .None, slot_count: 2 })
+    mb_env_set(mut prog, b, r_venv, AFSV_DONE, r_done)
+    mb_env_set(mut prog, b, r_venv, AFSV_ITER, r_it)
+    let r_unwrap = mb_closure(mut prog, mut b, unwrap_fn, .Some(r_venv))
+    let b_plain = mb_new_block(mut prog, b)
+    if mode != RESUME_RETURN {
+        let b_closing = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: r_done, then_block: b_plain, else_block: b_closing })
+        mb_switch_block(mut b, b_closing)
+        let r_reject = mb_closure(mut prog, mut b, reject_fn, .Some(r_venv))
+        mb_emit(mut prog, b, .PromiseThen { dst: r_out, promise: r_wrap, on_fulfilled: .Some(r_unwrap), on_rejected: .Some(r_reject) })
+        mb_term(mut prog, mut b, .LeaveTry)
+    } else {
+        mb_jump(mut prog, mut b, b_plain)
+    }
+    mb_switch_block(mut b, b_plain)
+    mb_emit(mut prog, b, .PromiseThen { dst: r_out, promise: r_wrap, on_fulfilled: .Some(r_unwrap), on_rejected: .None })
+    mb_term(mut prog, mut b, .LeaveTry)
+
+    mb_switch_block(mut b, b_catch)
+    mb_emit(mut prog, b, .PromiseReject { dst: r_out, reason: r_err })
+    mb_term(mut prog, mut b, .LeaveCatch)
+    mb_switch_block(mut b, b_left)
+    mb_return(mut prog, mut b, r_out)
+    b.fn_id
+}
+
+/// `GetIterator(value, async)`.
+priv fn emit_get_async_iterator_fn(mut prog: MirProgram) -> FnId {
+    let unwrap_fn = emit_async_from_sync_settle_fn(mut prog, false)
+    let reject_fn = emit_async_from_sync_settle_fn(mut prog, true)
+    let next_fn = emit_async_from_sync_method_fn(mut prog, RESUME_NEXT, unwrap_fn, reject_fn)
+    let throw_fn = emit_async_from_sync_method_fn(mut prog, RESUME_THROW, unwrap_fn, reject_fn)
+    let return_fn = emit_async_from_sync_method_fn(mut prog, RESUME_RETURN, unwrap_fn, reject_fn)
+    let b = mb_new(mut prog, "getAsyncIterator", 1)
+    let r_val = mb_param(mut prog, mut b, 0)
+    let r_am = mb_get_symbol(mut prog, mut b, r_val, SYM_ASYNC_ITERATOR)
+    let r_none = mb_is_nullish(mut prog, mut b, r_am)
+    let b_async = mb_if(mut prog, mut b, r_none)
+    let r_it = mb_get_iterator(mut prog, mut b, r_val)
+    let r_env = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeEnv { dst: r_env, parent: .None, slot_count: 2 })
+    mb_env_set(mut prog, b, r_env, AFS_ITER, r_it)
+    let r_next = mb_get_named(mut prog, mut b, r_it, "next")
+    mb_env_set(mut prog, b, r_env, AFS_NEXT, r_next)
+    let r_wrap = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewObject { dst: r_wrap, proto: .None, sealed_builtin: false })
+    let methods: Vec<(str, FnId)> = [("next", next_fn), ("throw", throw_fn), ("return", return_fn)]
+    for (name, fn_id) in methods {
+        let r_m = mb_closure(mut prog, mut b, fn_id, .Some(r_env))
+        mb_def_const_prop(mut prog, mut b, r_wrap, name, r_m, true)
+    }
+    mb_return(mut prog, mut b, r_wrap)
+    mb_switch_block(mut b, b_async)
+    let r_ait = mb_call(mut prog, mut b, r_am, r_val, move [])
+    mb_require_object(mut prog, mut b, r_ait, "Result of the Symbol.asyncIterator method is not an object")
+    mb_return(mut prog, mut b, r_ait)
+    b.fn_id
+}
+
+/// Intrinsics an async or generator function needs, created only for programs that contain one.
+@derive(Copy)
+priv struct CoroPrelude {
+    priv async_step_fn: Option<FnId>
+    priv async_gen_step_fn: Option<FnId>
+}
+
+priv fn define_hidden_global(
+    mut prog: MirProgram,
+    b: MirBuilder,
+    mut names: Vec<str>,
+    mut slot_map: std.Map<str, u32>,
+    name: str,
+    val: RegId,
+) {
+    let slot = add_prelude_slot(mut names, mut slot_map, name)
+    mb_emit(mut prog, b, .EsmSetBinding { mod_id: ModId { raw: 0 }, slot, val })
+}
+
+priv fn seal_builtin(mut prog: MirProgram, b: MirBuilder, obj: RegId) {
+    mb_emit(mut prog, b, .SealObject { obj, sealed_builtin: true, sealed_class: false })
+}
+
+/// Creates one `%Iterator(Prototype)%` → `%GeneratorPrototype%` → function-prototype family.
+priv fn emit_generator_family(
+    mut prog: MirProgram,
+    mut b: MirBuilder,
+    r_obj_proto: Option<RegId>,
+    r_fn_proto: Option<RegId>,
+    is_async: bool,
+    methods: Vec<(str, FnId)>,
+) -> (RegId, RegId) {
+    let r_iter_proto = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewObject { dst: r_iter_proto, proto: r_obj_proto, sealed_builtin: false })
+    let self_fn = emit_iter_self_fn(mut prog)
+    mb_def_sym_method(mut prog, mut b, r_iter_proto, if is_async { SYM_ASYNC_ITERATOR } else { SYM_ITERATOR }, self_fn)
+    seal_builtin(mut prog, b, r_iter_proto)
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_proto = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewGenerator { dst: r_proto, proto: r_iter_proto, frame: ru, is_async })
+    for (name, fn_id) in methods { mb_def_method(mut prog, mut b, r_proto, name, fn_id) }
+    let r_fp = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewObject { dst: r_fp, proto: r_fn_proto, sealed_builtin: false })
+    mb_def_const_prop(mut prog, mut b, r_fp, "prototype", r_proto, false)
+    mb_def_const_prop(mut prog, mut b, r_proto, "constructor", r_fp, false)
+    seal_builtin(mut prog, b, r_proto)
+    seal_builtin(mut prog, b, r_fp)
+    (r_proto, r_fp)
+}
+
+priv fn emit_coroutine_prelude(
+    mut prog: MirProgram,
+    mut b: MirBuilder,
+    u: PreludeUsage,
+    r_obj_proto: Option<RegId>,
+    r_fn_proto: Option<RegId>,
+    mut names: Vec<str>,
+    mut slot_map: std.Map<str, u32>,
+) -> CoroPrelude {
+    let out = CoroPrelude { async_step_fn: .None, async_gen_step_fn: .None }
+    if u.needs_async_step { out.async_step_fn = .Some(emit_async_step_fn(mut prog)) }
+    if u.needs_generators {
+        let methods: Vec<(str, FnId)> = [
+            ("next", emit_generator_method_fn(mut prog, "next", RESUME_NEXT)),
+            ("return", emit_generator_method_fn(mut prog, "return", RESUME_RETURN)),
+            ("throw", emit_generator_method_fn(mut prog, "throw", RESUME_THROW)),
+        ]
+        let (r_proto, r_fp) = emit_generator_family(mut prog, mut b, r_obj_proto, r_fn_proto, false, methods)
+        define_hidden_global(mut prog, b, mut names, mut slot_map, SLOT_GEN_PROTO, r_proto)
+        define_hidden_global(mut prog, b, mut names, mut slot_map, SLOT_GEN_FN_PROTO, r_fp)
+    }
+    if u.needs_async_generators {
+        let drain_fn = emit_async_gen_drain_fn(mut prog)
+        out.async_gen_step_fn = .Some(emit_async_gen_step_fn(mut prog, drain_fn))
+        let methods: Vec<(str, FnId)> = [
+            ("next", emit_async_gen_method_fn(mut prog, "next", RESUME_NEXT, drain_fn)),
+            ("return", emit_async_gen_method_fn(mut prog, "return", RESUME_RETURN, drain_fn)),
+            ("throw", emit_async_gen_method_fn(mut prog, "throw", RESUME_THROW, drain_fn)),
+        ]
+        let (r_proto, r_fp) = emit_generator_family(mut prog, mut b, r_obj_proto, r_fn_proto, true, methods)
+        define_hidden_global(mut prog, b, mut names, mut slot_map, SLOT_ASYNC_GEN_PROTO, r_proto)
+        define_hidden_global(mut prog, b, mut names, mut slot_map, SLOT_ASYNC_GEN_FN_PROTO, r_fp)
+    }
+    if u.needs_async_iteration {
+        let r_open = mb_closure(mut prog, mut b, emit_get_async_iterator_fn(mut prog), .None)
+        define_hidden_global(mut prog, b, mut names, mut slot_map, SLOT_GET_ASYNC_ITER, r_open)
+    }
+    out
+}
