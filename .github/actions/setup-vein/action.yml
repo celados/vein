@@ -1,0 +1,157 @@
+name: Setup Vein Toolchain
+description: Prepare workspace, install platform dependencies, and install the pinned Blood toolchain.
+
+inputs:
+  platform:
+    description: Target platform archive suffix (linux-x86_64 or macos-arm64)
+    required: true
+  token:
+    description: GitHub token used to download Blood releases
+    required: true
+  install-node:
+    description: Install Node 26 via actions/setup-node
+    required: false
+    default: 'false'
+  install-bun:
+    description: Install Bun via oven-sh/setup-bun
+    required: false
+    default: 'false'
+  install-rust:
+    description: Ensure rustc and cargo are installed on Linux
+    required: false
+    default: 'false'
+  install-time:
+    description: Ensure /usr/bin/time is installed on Linux
+    required: false
+    default: 'false'
+  fetch-packages:
+    description: Run `blood pkg fetch` after installing Blood
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare persistent macOS workspace
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo /opt/homebrew/bin >> "$GITHUB_PATH"
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        # A killed build can leave tracked files modified and old archives behind.
+        git reset --hard --quiet
+        rm -rf dist target .vein-cache
+        # Bound Blood's user cache without deleting a store another job may be using.
+        echo BLOOD_CACHE_MAX_GB=10 >> "$GITHUB_ENV"
+
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        INSTALL_RUST: ${{ inputs.install-rust }}
+        INSTALL_TIME: ${{ inputs.install-time }}
+      run: |
+        set -euo pipefail
+        missing=""
+        command -v clang >/dev/null 2>&1 || missing="$missing clang"
+        command -v lld >/dev/null 2>&1 || missing="$missing lld"
+        if [ "$INSTALL_TIME" = "true" ] && [ ! -x /usr/bin/time ]; then
+          missing="$missing time"
+        fi
+        if [ "$INSTALL_RUST" = "true" ]; then
+          command -v cargo >/dev/null 2>&1 || missing="$missing cargo"
+          command -v rustc >/dev/null 2>&1 || missing="$missing rustc"
+        fi
+        if [ -n "$missing" ]; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends $missing
+        fi
+        if [ "$INSTALL_RUST" = "true" ]; then
+          rustc --version
+          cargo --version
+        fi
+        # Bound Blood concurrency and in-memory caches on ephemeral Linux pods
+        # (14 GiB pod RAM with 20 visible host CPUs) so parallel test builds do not OOM the runner.
+        {
+          echo BLOOD_JOBS=4
+          echo BLOOD_WORKERS=4
+          echo BLOOD_THREADS=4
+          echo BLOOD_DAEMON_MAX_MB=2048
+          echo BLOOD_QUERY_CACHE_MB=1024
+          echo BLOOD_CACHE_MAX_GB=4
+          echo CARGO_BUILD_JOBS=2
+        } >> "$GITHUB_ENV"
+
+    - name: Setup Node 26
+      if: inputs.install-node == 'true'
+      uses: actions/setup-node@v7
+      with:
+        node-version: '26'
+
+    - name: Setup Bun
+      if: inputs.install-bun == 'true'
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: latest
+
+    - name: Install Blood
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PLATFORM: ${{ inputs.platform }}
+      run: |
+        set -euo pipefail
+        # package.lock pins the packages of one Blood release; build with that same release.
+        version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
+        if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "package.lock does not pin exactly one Blood release: $version" >&2
+          exit 1
+        fi
+        toolchain="$HOME/.blood/toolchains/v$version"
+        if [ ! -x "$toolchain/blood" ]; then
+          asset="blood-$version-$PLATFORM.tar.gz"
+          download="$(mktemp -d)"
+          gh release download "v$version" --repo anomalyco/blood --dir "$download" \
+            --pattern "$asset" --pattern SHA256SUMS.txt
+          expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
+          else
+            actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
+          fi
+          if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+            echo "Checksum mismatch for $asset: expected ${expected:-<missing>}, got $actual" >&2
+            exit 1
+          fi
+          # Unpack next to the target and rename, so an interrupted job leaves no half toolchain.
+          mkdir -p "$HOME/.blood/toolchains"
+          unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
+          tar -xzf "$download/$asset" -C "$unpacked"
+          chmod 755 "$unpacked"
+          rm -rf "$toolchain"
+          mv "$unpacked" "$toolchain"
+          rm -rf "$download"
+        fi
+        # The versioned directory, not ~/.blood/bin: that follows whatever default the host has.
+        echo "$toolchain" >> "$GITHUB_PATH"
+        "$toolchain/blood" --version
+        if [ "${RUNNER_OS:-}" = "macOS" ]; then
+          "$toolchain/blood" cache prune --max-gb 10
+        fi
+
+    - name: Fetch Blood packages
+      if: inputs.fetch-packages == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        for attempt in 1 2 3 4; do
+          if blood pkg fetch; then
+            exit 0
+          fi
+          if [ "$attempt" -eq 4 ]; then
+            exit 1
+          fi
+          echo "blood pkg fetch attempt $attempt failed; retrying in $((attempt * 3))s..." >&2
+          sleep $((attempt * 3))
+        done

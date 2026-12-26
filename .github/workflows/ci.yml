@@ -1,0 +1,179 @@
+# Continuous integration on pull requests and pushes to main.
+#
+# - `build-and-test`: check, lint, doctor, and the full non-timing Blood suite per package
+#   on Linux x86-64 and macOS arm64. (No Linux arm64 runner is currently provisioned.)
+# - `test262`: runs the pinned test262 VM + batched AOT ratchet (PR mode: fails on unlisted
+#   failures or unlisted AOT miscompiles; newly passing counts are reported without failing
+#   so parallel branches do not conflict on the list).
+# - `timing`: runs `@tag("timing")` gates sequentially after the main jobs finish (no retries).
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Supersede stale commits on PRs, but never cancel a regression run on main.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build & test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: linux
+            runner: celados-linux
+          - platform: macos-arm64
+            os: macos
+            runner: [self-hosted, macOS, ARM64, macmini]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          clean: ${{ matrix.os != 'macos' }}
+
+      - uses: ./.github/actions/setup-vein
+        with:
+          platform: ${{ matrix.platform }}
+          token: ${{ github.token }}
+          install-node: 'true'
+          install-rust: 'true'
+          install-time: 'true'
+
+      - name: Check and lint all packages
+        run: |
+          set -euo pipefail
+          scripts/ci-run-suite.sh "blood check" blood check abi/ rt/ regex_rt/ io_rt/ vein/
+          scripts/ci-run-suite.sh "blood lint" blood lint abi/ rt/ regex_rt/ io_rt/ vein/
+
+      - name: Build CLI and run doctor
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          scripts/ci-run-suite.sh "blood build vein" blood build vein -o target/vein
+          scripts/ci-run-suite.sh "vein doctor" ./target/vein doctor
+
+      - name: Run runtime & core package test suites
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          scripts/ci-run-suite.sh "blood test abi" blood test abi --show-output --timeout 600
+          scripts/ci-run-suite.sh "blood test rt" blood test rt --show-output --timeout 900
+          scripts/ci-run-suite.sh "blood test regex_rt" blood test regex_rt --show-output --timeout 600
+          scripts/ci-run-suite.sh "blood test io_rt" blood test io_rt --show-output --timeout 600
+
+      - name: Run vein compiler & verification suite (non-timing)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          scripts/ci-run-suite.sh "blood test vein" blood test vein --skip-tag timing --skip-tag heavy --show-output --timeout 900
+
+      - name: Run vein heavy differential & fuzz suite
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+          BLOOD_JOBS: '2'
+          BLOOD_WORKERS: '2'
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS:-}" = "Linux" ]; then
+            blood cache prune --max-gb 4 || true
+          fi
+          scripts/ci-run-suite.sh "blood test vein (heavy)" blood test vein --tag heavy --show-output --timeout 1800
+
+  test262:
+    name: test262 ratchet (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: linux
+            runner: celados-linux
+          - platform: macos-arm64
+            os: macos
+            runner: [self-hosted, macOS, ARM64, macmini]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          clean: ${{ matrix.os != 'macos' }}
+
+      - uses: ./.github/actions/setup-vein
+        with:
+          platform: ${{ matrix.platform }}
+          token: ${{ github.token }}
+          install-bun: 'true'
+
+      - name: Build vein CLI
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build vein -o target/vein
+
+      - name: Run test262 conformance ratchet
+        run: |
+          set -euo pipefail
+          mkdir -p .test262-cache
+          scripts/ci-run-suite.sh "test262 ratchet" bun scripts/test262.ts --vein target/vein --jobs 8
+          {
+            echo "### test262 (${PLATFORM})"
+            echo '```'
+            grep -E '^(TOTAL |AOT sample|  VM pass|  \[fail\]|RATCHET )' "${RUNNER_TEMP:-/tmp}/vein-ci-logs/test262_ratchet.log" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  timing:
+    name: Timing-sensitive gates (${{ matrix.platform }})
+    needs: [build-and-test, test262]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: linux
+            runner: celados-linux
+          - platform: macos-arm64
+            os: macos
+            runner: [self-hosted, macOS, ARM64, macmini]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          clean: ${{ matrix.os != 'macos' }}
+
+      - uses: ./.github/actions/setup-vein
+        with:
+          platform: ${{ matrix.platform }}
+          token: ${{ github.token }}
+          install-node: 'true'
+          install-time: 'true'
+
+      - name: Run timing-sensitive tests sequentially
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          # Run each timing-sensitive test in isolation with zero self-contention and zero retries.
+          scripts/ci-run-suite.sh "timing: suite_d" blood test vein -k l2_diff_suite_d_size_unwind_and_cold_start --show-output --timeout 600
+          scripts/ci-run-suite.sh "timing: m2_spec_suite_2" blood test vein -k m2_spec_suite_2_paired_throughput_and_rss_gate --show-output --timeout 600
+          scripts/ci-run-suite.sh "timing: embedded_soak" blood test vein -k embedded_soak_100k_frames_hold_memory_and_tail_latency --show-output --timeout 600
