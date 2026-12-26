@@ -56,7 +56,7 @@ Vein refuses to pay a permanent 10x runtime tax across 100% of code just to pres
 These ten invariants govern the compiler/runtime boundary and are enforced by L0–L2 verification suites:
 
 - **`R01` · Two-Watermark Exact Root Stack & Native Stack Moat**: Each `MayGC` frame reserves `[frame_base .. frame_end)` once on entry. When an in-frame `catch` or `finally` intercepts a thrown exception, `roots_top` rewinds only to `frame_end` (preserving live frame locals across allocations inside `catch`/`finally`) and resets to `frame_base` only on function exit. Local LLVM `alloca`s are capped at `<= 1 KiB`, and non-leaf prologues enforce a `64 KiB` stack headroom check that converts deep recursion into a catchable JS `RangeError`.
-- **`R02` · Unified 4 GiB Pointer-Compressed Cage & Dual Remembered Sets**: The cage partitions virtual address space into `[PROT_READ Static Snapshot | Copying Nursery | 32 KiB-Block Immix Old-Space (< 8 KiB) | Non-Moving In-Cage LOS (>= 8 KiB)]`. Every `ObjId(u32)` decodes via `heap_base + (zext(id) << 3)`. Cross-generational edges use a 512 B card table + 128 B Immix line-start header for `< 8 KiB` objects and a per-object `los_dirty_set` for `>= 8 KiB` objects.
+- **`R02` · Unified 4 GiB Pointer-Compressed Cage & Dual Remembered Sets**: The cage partitions virtual address space into `[PROT_READ Static Snapshot | Copying Nursery | 32 KiB-Block Immix Old-Space (< 8 KiB) | Non-Moving In-Cage LOS (>= 8 KiB)]`. The LOS is the last region: it starts small and doubles, up to the end of the cage, when a collection does not free enough. Every `ObjId(u32)` decodes via `heap_base + (zext(id) << 3)`. Cross-generational edges use a 512 B card table + 128 B Immix line-start header for `< 8 KiB` objects and a per-object `los_dirty_set` for `>= 8 KiB` objects.
 - **`R03` · Off-Cage `SlabTable` & Per-Request I/O Pinning**: Raw `ArrayBuffer` bytes live outside the movable cage in `SlabTable` records. `TypedArray`, `DataView`, and `subarray` headers hold a strong `buffer_id: ObjId` edge to their parent `ArrayBuffer`. Async I/O operations pin `(req_idx, gen)` and increment `active_io_reqs`, rejecting `detach`/`transfer` until completion or confirmed cancellation.
 - **`R04` · Three-Way Sealed Class Proof (`Cohen Display × INIT_DONE × Target`)**: Subclasses reuse inherited public field slots and pre-fill uninitialized slots with `VAL_TDZ_UNINIT` (`INIT_DONE = 0`). Specialized fast entries check both class membership (via O(1) Cohen Display / subclass bitset) and `INIT_DONE == 1` in a single header load, falling back to slow paths during partial base construction while isolating dynamic undeclared tail properties in `ext_shape_id + overflow_vec`.
 - **`R05` · Target-Precise Write Authority & `proto_epoch`**: Property writes distinguish lookup `Holder` from target `Receiver`. Open objects `{}` freely shadow inherited prototype methods via `CreateDataProperty`. Sealed checks trigger only when the final mutation target itself carries `OBJ_FLAG_SEALED_BUILTIN` or `OBJ_FLAG_SEALED_CLASS` (or `CLS_PROTO_TAINT_BIT` when a subclass prototype shadows an inherited method). Monomorphic prototype/negative ICs guard against a monotonic Realm `proto_epoch`.
@@ -75,6 +75,12 @@ These ten invariants govern the compiler/runtime boundary and are enforced by L0
 A JS string header always reports its own byte and UTF-16 lengths. Short and balanced pairs stay flat. Appending a suffix at most half the size of a flat left operand of at least 96 bytes starts a growable backing. Further appends to a prefix keep using this representation. A two-word immutable prefix header describes each result. Its high metadata word is a traced id for contiguous, geometrically grown storage. Only the prefix ending at the current write frontier can extend that storage. Appending to an older prefix forks the bytes. Static literals remain read-only. Large storage goes directly to LOS and growth can retry with an exact flat allocation under memory pressure.
 
 Readers borrow `string_payload` until the next safepoint. They never flatten or allocate to resolve a prefix. Dynamic non-ASCII strings carry 64-byte checkpoints after their payload, and prefix lookups bound the shared index to their own length. The first non-ASCII append indexes the preceding ASCII text once. Later appends index only new boundaries. The GC traces and rewrites the prefix edge, including on promotion. No byte or checkpoint in a published non-ASCII prefix changes.
+
+### Hash tables and object identity
+
+`Map` and `Set` share one insertion-ordered table (`rt/src/hash_table.blood`, layout in `abi/src/hash_table.blood`). Entries sit in a flat `[key, value, ...]` array. An open-addressed index holds `(hash << 32) | (entry + 1)`. Up to 8 entries are scanned without an index. A full table is never resized in place: growing compacts into a successor and links it, and an iterator on the old table finds its new position by counting live entries before it. Lookup, insertion without growth, and iteration run inline in generated code (`emit_aot_table.blood`). The runtime handles growth, removal, first-time identity hashes and old-to-young edges.
+
+Objects are hashed by identity, and the collector moves them, so the hash is stored in the object. Two alternatives were rejected: a side table keyed by address needs a rehash after every minor collection, and a dedicated header word costs 8 bytes per object. Instead the hash uses a header half that is usually free: the extension-table id of a record, or the custom-prototype id of an array. `IDENTITY_HASH_TAG` (bit 31, never set in an id) tells them apart. When a record gains an extension table, the hash moves into the header of that table. `object_identity_hash` is `NoGC` and independent of the table, so weak collections can use it as it is; they only need weak edges from the collector.
 
 ## 3. Closed-World AOT Optimizations
 
@@ -100,6 +106,30 @@ Empty arrays `[]` and all-number literals `[1, 2, 3]` start in `ARRAY_SHAPE_PACK
 - **Frameless Leaf Entries** (`emit_aot_leaf.blood`): Allocation-free, loop-free functions get an auxiliary entry point that skips `frame_enter`/`frame_leave` root-stack traffic altogether, runs all guards upfront, and commits deferred writes at the exit block (shrinking 4×4 matrix multiplication `Mat4.multiplyMatrices` from ~20,000 lines of generic IR assembly to ~460 lines of straight-line scalar/SIMD code).
 - **Bounded Short-Call Inlining** (`ir_inline.blood`): Module functions and monomorphic sealed class methods (`<= 28` work instructions, `<= 4` basic blocks, depth `<= 2`, caller delta `<= 40` work instructions) inline directly in MIR behind an `IsClassDirect` receiver guard placed at the original method-lookup site.
 - **Pristine Array Iteration & Fast Allocation** (`emit_aot_alloc.blood`): `for..of`, array destructuring, and array spread test `IsPristineArray` once at loop entry and iterate by index without allocating iterator/result objects. Sealed class `new C(...)` and multi-argument `arr.push(a, b, ...)` bump-allocate and write slots inline.
+
+### Adding a built-in
+
+Most built-ins are TypeScript in `vein/builtins/`. They go through the normal parser, lowering, optimizer and both backends, so there is one implementation for the VM, native code and `--staticlib`.
+
+1. Edit or add `vein/builtins/<topic>.ts`. An `export class` or `export function` becomes a global. Members of existing objects go into an `$extend` block, one member per entry at two spaces of indent:
+
+   ```ts
+   $extend("Array.prototype", {
+     at(index: any): any { ... },
+   });
+   ```
+2. Use the `$` intrinsics from `vein/builtins/intrinsics.d.ts` instead of user-visible methods, which user code could have replaced. Validate the receiver, then coerce arguments in the order the specification lists them.
+3. Run `node scripts/embed-builtins.ts`. It regenerates `vein/src/fe_builtin_sources.blood`; a test fails when that file is stale.
+4. Add cases to `vein/src/verify_builtin_tests.blood`. Each runs in Node, the VM, and native code under three collector modes.
+
+Rules of these files:
+
+- **Selection is by name.** A global is kept when the program names it, a class member or `$extend` entry when its name is read anywhere (`ir_builtins.blood`). A computed method call, or a computed read next to a mention of `prototype`, keeps every member except the string methods that need the regular expression engine, which must be named. A computed read alone keeps members whose name appears as a string in the program. A key assembled at run time from parts (`x["po" + "p"]`) is not seen unless it is called directly.
+- **Functions look native.** `name` and `length` come from the source, where a default value ends the count as in the specification. Members are non-enumerable. Methods are not constructors.
+- **Iterators** also define `$step()`, which returns the next value or `$hole()`. Loops and spreads use it and allocate no result object. A loop looks for the iterator's `return` once, when it starts; built-in iterators have none, so the body runs without a `try` region.
+- **New runtime primitives** are one row in `ir_rt_ops.blood`, an `@export` in `rt/`, its re-exports in `regex_rt/` and `io_rt/`, and an implementation in `ir_mir_vm_rt.blood`.
+
+Hand-emitted MIR (`emit_prelude_module`) remains for the functions the optimizer matches on, such as `push`, `map` and `charCodeAt`. `prelude_usage` derives its flags from the same reference scan.
 
 ---
 

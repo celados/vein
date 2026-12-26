@@ -1,0 +1,156 @@
+namespace vein.ir
+
+/// Reference `Map`/`Set` storage: insertion-ordered entries plus a host map from a canonical key text.
+/// The runtime uses open addressing over identity hashes, so the two share no algorithm.
+priv struct VmTable {
+    pub keys: Vec<vein.abi.Val>
+    pub vals: Vec<vein.abi.Val>
+    pub live: Vec<bool>
+    pub index: std.Map<str, u64>
+    pub cap: u64
+    pub next: vein.abi.Val
+    pub cleared: bool
+}
+
+const VM_TABLE_START_CAP: u64 = 4
+
+priv fn vm_new_table(mut vm: MirVm, cap: u64) -> vein.abi.Val {
+    let idx = vm.tables.len()
+    vm.tables.push(VmTable {
+        keys: [],
+        vals: [],
+        live: [],
+        index: std.Map.new<str, u64>(),
+        cap,
+        next: vein.abi.Val.undefined(),
+        cleared: false,
+    })
+    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Table(idx)))
+}
+
+/// `SameValueZero` as text equality: numbers by bits with `-0` folded into `0`, strings by content,
+/// everything else by its value bits (heap ids are never reused in the VM).
+priv fn vm_table_key_text(vm: MirVm, key: vein.abi.Val) -> str {
+    if key.as_f64() is .Some(n) {
+        if n == 0.0 { return "n0" }
+        if n != n { return "nan" }
+        return "n${n.to_bits()}"
+    }
+    if key.as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Str(si)) {
+        let out = "s"
+        out.push(vm.strs[si])
+        return out
+    }
+    "b${key.bits}"
+}
+
+priv fn vm_table_index(vm: MirVm, v: vein.abi.Val) -> Option<u64> {
+    if v.as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Table(ti)) { .Some(ti) } else { .None }
+}
+
+priv fn vm_table_pos(v: vein.abi.Val) -> u64 {
+    if v.as_f64() is .Some(n) && n >= 0.0 { n.to_u64() } else { 0 }
+}
+
+priv fn vm_exec_rt_op(mut vm: MirVm, dst: RegId, op: MirRtOp, args: Vec<RegId>) -> Option<vein.abi.Val> {
+    let av: Vec<vein.abi.Val> = []
+    for r in args { av.push(frame_read_reg(vm, r)) }
+    while av.len() < 3 { av.push(vein.abi.Val.undefined()) }
+    if op == .TableNew {
+        let t = vm_new_table(mut vm, VM_TABLE_START_CAP)
+        frame_write_reg(mut vm, dst, t)
+        return .None
+    }
+    if op == .IsConstructor {
+        let is_ctor = av[0].as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Closure(ci)) && !vm.closures[ci].js.not_ctor
+        frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(is_ctor))
+        return .None
+    }
+    let .Some(ti) = vm_table_index(vm, av[0]) else {
+        return vm_ta_err(mut vm, .TypeError, "Receiver is not an initialized collection")
+    }
+    let miss = vein.abi.box_f64(-1.0)
+    let out: vein.abi.Val = match op {
+        .TableNew | .IsConstructor => miss,
+        .TableFind => {
+            let k = vm_table_key_text(vm, av[1])
+            if vm.tables[ti].index.lookup_str(k) is .Some(e) { vein.abi.box_f64(e.to_f64()) } else { miss }
+        }
+        .TablePut => {
+            let k = vm_table_key_text(vm, av[1])
+            if vm.tables[ti].index.lookup_str(k) is .Some(e) {
+                vm.tables[ti].vals[e] = av[2]
+                vein.abi.box_f64(e.to_f64())
+            } else if vm.tables[ti].keys.len() >= vm.tables[ti].cap {
+                miss
+            } else {
+                let e = vm.tables[ti].keys.len()
+                let zero = av[1].as_f64() is .Some(n) && n == 0.0
+                vm.tables[ti].keys.push(if zero { vein.abi.box_f64(0.0) } else { av[1] })
+                vm.tables[ti].vals.push(av[2])
+                vm.tables[ti].live.push(true)
+                vm.tables[ti].index.insert(k, e)
+                vein.abi.box_f64(e.to_f64())
+            }
+        }
+        .TableGrow => {
+            let live_n = vm.tables[ti].index.len()
+            let nt = vm_new_table(mut vm, live_n * 2 + VM_TABLE_START_CAP)
+            let ni = vm_table_index(vm, nt) ?? 0
+            for e in 0u64..vm.tables[ti].keys.len() {
+                if !vm.tables[ti].live[e] { continue }
+                let kv = vm.tables[ti].keys[e]
+                let vv = vm.tables[ti].vals[e]
+                let k = vm_table_key_text(vm, kv)
+                let at = vm.tables[ni].keys.len()
+                vm.tables[ni].keys.push(kv)
+                vm.tables[ni].vals.push(vv)
+                vm.tables[ni].live.push(true)
+                vm.tables[ni].index.insert(k, at)
+            }
+            vm.tables[ti].next = nt
+            nt
+        }
+        .TableRemove => {
+            let k = vm_table_key_text(vm, av[1])
+            if vm.tables[ti].index.remove(k) is .Some(e) {
+                vm.tables[ti].live[e] = false
+                vm.tables[ti].vals[e] = vein.abi.Val.undefined()
+                vein.abi.Val.bool_val(true)
+            } else {
+                vein.abi.Val.bool_val(false)
+            }
+        }
+        .TableClear => {
+            let nt = vm_new_table(mut vm, VM_TABLE_START_CAP)
+            vm.tables[ti].next = nt
+            vm.tables[ti].cleared = true
+            nt
+        }
+        .TableSize => vein.abi.box_f64(vm.tables[ti].index.len().to_f64()),
+        .TableSeek => {
+            if vm.tables[ti].next.bits != vein.abi.VAL_UNDEFINED_BITS {
+                frame_write_reg(mut vm, dst, vein.abi.box_f64(-2.0))
+                return .None
+            }
+            let e = vm_table_pos(av[1])
+            while e < vm.tables[ti].live.len() && !vm.tables[ti].live[e] { e += 1 }
+            if e < vm.tables[ti].live.len() { vein.abi.box_f64(e.to_f64()) } else { miss }
+        }
+        .TableKey => vm.tables[ti].keys[vm_table_pos(av[1])],
+        .TableValue => vm.tables[ti].vals[vm_table_pos(av[1])],
+        .TableNext => vm.tables[ti].next,
+        .TableShift => {
+            let kept: u64 = 0
+            if !vm.tables[ti].cleared {
+                let upto = vm_table_pos(av[1])
+                for e in 0u64..vm.tables[ti].live.len() {
+                    if e < upto && vm.tables[ti].live[e] { kept += 1 }
+                }
+            }
+            vein.abi.box_f64(kept.to_f64())
+        }
+    }
+    frame_write_reg(mut vm, dst, out)
+    .None
+}

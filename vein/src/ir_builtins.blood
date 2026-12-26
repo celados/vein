@@ -1,0 +1,801 @@
+namespace vein.ir
+
+/// Path prefix of every module compiled from an embedded built-in source. Only these modules may use
+/// `$` intrinsics; the linker never produces such a path for user code.
+pub const BUILTIN_MODULE_PREFIX: str = "vein:builtin/"
+
+/// Everything a set of HIR nodes can reach by name, collected without resolving scopes.
+priv struct HirRefs {
+    /// Free or bound identifiers in expression position, including `extends` names.
+    pub idents: std.Set<str>
+    /// Property names that are read: member accesses, constant indexes and pattern keys.
+    pub names: std.Set<str>
+    /// Every other string constant. One of these can become a key only through a dynamic read.
+    pub strings: std.Set<str>
+    pub console_reads: u32
+    pub console_direct_logs: u32
+    pub has_regex: bool
+    pub has_index: bool
+    pub has_iteration: bool
+    pub has_object: bool
+    pub has_array: bool
+    pub has_class: bool
+    pub has_await: bool
+    pub has_throw: bool
+    /// A property is read under a key that is neither a constant nor a number.
+    pub has_dynamic_read: bool
+    /// A method is called under such a key, or a built-in object is indexed with one.
+    pub has_computed_call: bool
+}
+
+priv fn new_hir_refs() -> HirRefs {
+    HirRefs {
+        idents: std.Set.new<str>(),
+        names: std.Set.new<str>(),
+        strings: std.Set.new<str>(),
+        console_reads: 0,
+        console_direct_logs: 0,
+        has_regex: false,
+        has_index: false,
+        has_iteration: false,
+        has_object: false,
+        has_array: false,
+        has_class: false,
+        has_await: false,
+        has_throw: false,
+        has_dynamic_read: false,
+        has_computed_call: false,
+    }
+}
+
+priv fn refs_merge(mut into: HirRefs, from: HirRefs) {
+    for s in from.idents.items_view() { let _ = into.idents.insert(s.clone()) }
+    for s in from.names.items_view() { let _ = into.names.insert(s.clone()) }
+    for s in from.strings.items_view() { let _ = into.strings.insert(s.clone()) }
+    into.console_reads += from.console_reads
+    into.console_direct_logs += from.console_direct_logs
+    into.has_regex = into.has_regex || from.has_regex
+    into.has_index = into.has_index || from.has_index
+    into.has_iteration = into.has_iteration || from.has_iteration
+    into.has_object = into.has_object || from.has_object
+    into.has_array = into.has_array || from.has_array
+    into.has_class = into.has_class || from.has_class
+    into.has_await = into.has_await || from.has_await
+    into.has_throw = into.has_throw || from.has_throw
+    into.has_dynamic_read = into.has_dynamic_read || from.has_dynamic_read
+    into.has_computed_call = into.has_computed_call || from.has_computed_call
+}
+
+/// Whether the program can read a property called `name` of a built-in.
+priv fn refs_want(refs: HirRefs, name: str) -> bool {
+    refs.has_computed_call || refs.names.contains_str(name)
+        || (refs.has_dynamic_read && refs.strings.contains_str(name))
+}
+
+/// Like `refs_want` for the methods that bring in the regular expression engine. A call under a key
+/// computed at run time does not select them: every dispatch table would pay for the engine.
+priv fn refs_want_regexp(refs: HirRefs) -> bool {
+    if refs.has_regex { return true }
+    for n in ["match", "matchAll", "replace", "replaceAll", "search"] {
+        if refs.names.contains_str(n) || ((refs.has_dynamic_read || refs.has_computed_call) && refs.strings.contains_str(n)) { return true }
+    }
+    false
+}
+
+priv fn refs_want_any(refs: HirRefs, names: Vec<str>) -> bool {
+    for n in names { if refs_want(refs, n) { return true } }
+    false
+}
+
+/// Whether evaluating `eid` always yields a number, judged from syntax and from the module's own
+/// bindings (`numeric` holds the names that are only ever bound to numbers).
+priv fn expr_is_numeric(pm: vein.fe.ParsedModule, numeric: std.Set<str>, eid: vein.fe.ExprId) -> bool {
+    let work: Vec<vein.fe.ExprId> = [eid]
+    while work.len() > 0 {
+        let cur = try { work.pop()? } catch { std.NotFound { .. } => break }
+        match pm.exprs[cur.idx.to_u64()] {
+            .NumberLit { .. } => {}
+            .Ident { name } => { if !numeric.contains_str(name) { return false } }
+            .Member { prop, .. } => { if prop != "length" { return false } }
+            .Unary { op, .. } => {
+                if op != .Plus && op != .Minus && op != .BitNot && op != .PreInc && op != .PreDec
+                    && op != .PostInc && op != .PostDec
+                {
+                    return false
+                }
+            }
+            .Binary { op, left, right } => match op {
+                .Add => { work.push(left); work.push(right) }
+                .Sub | .Mul | .Div | .Mod | .Pow | .Shl | .Shr | .UShr | .BitAnd | .BitXor | .BitOr => {}
+                _ => return false,
+            },
+            .Ternary { then_expr, else_expr, .. } => { work.push(then_expr); work.push(else_expr) }
+            .Assign { op, value, .. } => {
+                if op == .Assign || op == .AddAssign { work.push(value) }
+                else if op == .LogicalAndAssign || op == .LogicalOrAssign || op == .NullishAssign { return false }
+            }
+            .Sequence { exprs } => { if exprs.len() > 0 { work.push(exprs[exprs.len() - 1]) } }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Names of `pm` whose every binding and assignment is numeric. Scopes are ignored: one
+/// non-numeric binding of a name disqualifies it everywhere.
+priv fn collect_numeric_names(pm: vein.fe.ParsedModule) -> std.Set<str> {
+    let numeric = std.Set.new<str>()
+    let bad = std.Set.new<str>()
+    let deps: Vec<(str, vein.fe.ExprId)> = []
+    for s in pm.stmts {
+        match s {
+            .VarDecl { name, pattern, type_hint, init, .. } => {
+                if pattern is .Some(_) { continue }
+                if init is .Some(e) {
+                    if type_hint is .Number { let _ = numeric.insert(name.clone()) } else { deps.push((name.clone(), e)) }
+                } else if type_hint is .Number {
+                    let _ = numeric.insert(name.clone())
+                } else {
+                    let _ = bad.insert(name.clone())
+                }
+            }
+            .ForOfStmt { binding, pattern, .. } => { if pattern is .None { let _ = bad.insert(binding.clone()) } }
+            .TryStmt { catch_binding: .Some(cb), .. } => { let _ = bad.insert(cb.clone()) }
+            _ => {}
+        }
+    }
+    for p in pm.patterns { if p is .Ident { name } { let _ = bad.insert(name.clone()) } }
+    for d in pm.decls {
+        match d {
+            .Func { decl } => {
+                let _ = bad.insert(decl.name.clone())
+                for p in decl.params {
+                    if p.is_rest || !(p.type_hint is .Number) { let _ = bad.insert(p.name.clone()) }
+                    else { let _ = numeric.insert(p.name.clone()) }
+                }
+            }
+            .Class { decl } => { let _ = bad.insert(decl.name.clone()) }
+        }
+    }
+    for i in pm.manifest.value_imports { let _ = bad.insert(i.local_name.clone()) }
+    for e in pm.exprs {
+        if e is .Assign { op, target, value } && pm.exprs[target.idx.to_u64()] is .Ident { name } {
+            if op == .Assign || op == .AddAssign { deps.push((name.clone(), value)) }
+            else if op == .LogicalAndAssign || op == .LogicalOrAssign || op == .NullishAssign { let _ = bad.insert(name.clone()) }
+        }
+    }
+    for (n, _) in deps { let _ = numeric.insert(n.clone()) }
+    for b in bad.items_view() { let _ = numeric.remove(b) }
+    let changed = true
+    while changed {
+        changed = false
+        for (n, e) in deps {
+            if numeric.contains_str(n) && !expr_is_numeric(pm, numeric, e) {
+                let _ = numeric.remove(n)
+                changed = true
+            }
+        }
+    }
+    numeric
+}
+
+/// Records what one expression node reaches by itself; its children are visited separately.
+priv fn refs_visit_expr(pm: vein.fe.ParsedModule, numeric: std.Set<str>, eid: vein.fe.ExprId, mut refs: HirRefs) {
+    match pm.exprs[eid.idx.to_u64()] {
+        .Ident { name } => {
+            if name == "console" { refs.console_reads += 1 }
+            if name == "arguments" { refs.has_array = true; refs.has_object = true }
+            let _ = refs.idents.insert(name.clone())
+        }
+        .StringLit { value } => { let _ = refs.strings.insert(value.clone()) }
+        .TemplateLit { quasis, exprs } => {
+            if exprs.len() == 0 && quasis.len() == 1 { let _ = refs.strings.insert(quasis[0].clone()) }
+        }
+        .RegexLit { .. } => refs.has_regex = true,
+        .Member { prop, .. } => { let _ = refs.names.insert(prop.clone()) }
+        .Index { object, index, .. } => {
+            refs.has_index = true
+            if constant_key(pm, index) is .Some(k) {
+                let _ = refs.names.insert(k)
+            } else if !expr_is_numeric(pm, numeric, index) {
+                refs.has_dynamic_read = true
+                if is_builtin_object_expr(pm, object) { refs.has_computed_call = true }
+            }
+        }
+        .Call { callee, args, optional } => {
+            match pm.exprs[callee.idx.to_u64()] {
+                .Member { object, prop, optional: m_opt } => {
+                    if prop == "log" && !optional && !m_opt && !has_spread_arg(pm, args)
+                        && pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "console"
+                    {
+                        refs.console_direct_logs += 1
+                    }
+                }
+                .Index { index, .. } => {
+                    if constant_key(pm, index) is .None && !expr_is_numeric(pm, numeric, index) { refs.has_computed_call = true }
+                }
+                _ => {}
+            }
+        }
+        .Spread { .. } => refs.has_iteration = true,
+        .ObjectLit { .. } | .NewExpr { .. } => refs.has_object = true,
+        .ArrayLit { spreads, .. } => {
+            refs.has_array = true
+            for sp in spreads { if sp { refs.has_iteration = true } }
+        }
+        .TemplateObject { .. } => refs.has_array = true,
+        .AwaitExpr { .. } | .DynamicImport { .. } => refs.has_await = true,
+        .Assign { target, .. } => refs_visit_assign_target(pm, target, mut refs),
+        _ => {}
+    }
+}
+
+/// The property name of a constant index such as `x["size"]` or `x[Symbol.iterator]`.
+priv fn constant_key(pm: vein.fe.ParsedModule, index: vein.fe.ExprId) -> Option<str> {
+    match pm.exprs[index.idx.to_u64()] {
+        .StringLit { value } => .Some(value.clone()),
+        .TemplateLit { quasis, exprs } => if exprs.len() == 0 && quasis.len() == 1 { .Some(quasis[0].clone()) } else { .None },
+        .Member { object, prop, .. } => if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "Symbol" { .Some(prop.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `Math`, `Array`, ... or `X.prototype`: indexing one of these reads a built-in member.
+priv fn is_builtin_object_expr(pm: vein.fe.ParsedModule, eid: vein.fe.ExprId) -> bool {
+    match pm.exprs[eid.idx.to_u64()] {
+        .Ident { name } => is_builtin_global(name),
+        .Member { prop, .. } => prop == "prototype",
+        _ => false,
+    }
+}
+
+priv fn is_builtin_global(name: str) -> bool {
+    let probe = new_prelude_usage()
+    scan_ident_usage(mut probe, name)
+    if probe != new_prelude_usage() { return true }
+    for src in vein.fe.builtin_index() {
+        for g in src.globals { if g == name { return true } }
+    }
+    false
+}
+
+/// A literal on the left of `=` is a pattern: its keys are read and its lists are iterated.
+priv fn refs_visit_assign_target(pm: vein.fe.ParsedModule, target: vein.fe.ExprId, mut refs: HirRefs) {
+    let work: Vec<vein.fe.ExprId> = [target]
+    while work.len() > 0 {
+        let cur = try { work.pop()? } catch { std.NotFound { .. } => break }
+        match pm.exprs[cur.idx.to_u64()] {
+            .ArrayLit { elems, .. } => {
+                refs.has_iteration = true
+                for el in elems { if el is .Some(e) { work.push(e) } }
+            }
+            .ObjectLit { props } => {
+                for pr in props {
+                    if pr.key is .Ident { name } { let _ = refs.names.insert(name.clone()) } else { refs.has_dynamic_read = true }
+                    work.push(pr.value)
+                }
+            }
+            .Assign { target: inner, .. } | .Spread { arg: inner } => work.push(inner),
+            _ => {}
+        }
+    }
+}
+
+priv fn refs_visit_stmt(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId, mut refs: HirRefs) {
+    match pm.stmts[sid.idx.to_u64()] {
+        .ForOfStmt { .. } => refs.has_iteration = true,
+        .TryStmt { .. } | .ThrowStmt { .. } => refs.has_throw = true,
+        _ => {}
+    }
+}
+
+priv fn refs_visit_pattern(pm: vein.fe.ParsedModule, pid: vein.fe.PatternId, mut refs: HirRefs) {
+    match pm.patterns[pid.idx.to_u64()] {
+        .Array { .. } => refs.has_iteration = true,
+        .Object { props } => {
+            for p in props {
+                if p.key is .Ident { name } { let _ = refs.names.insert(name.clone()) } else { refs.has_dynamic_read = true }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn refs_visit_decl(pm: vein.fe.ParsedModule, did: vein.fe.DeclId, mut refs: HirRefs) {
+    match pm.decls[did.idx.to_u64()] {
+        .Func { decl } => {
+            if decl.is_async { refs.has_await = true }
+            for p in decl.params { if p.is_rest { refs.has_array = true } }
+        }
+        .Class { decl } => {
+            refs.has_class = true
+            if decl.super_name is .Some(sn) { let _ = refs.idents.insert(sn.clone()) }
+        }
+    }
+}
+
+/// Collects the references of a whole module. The arenas are walked flat, so a node kind the parser adds
+/// later is still seen.
+priv fn collect_module_refs(pm: vein.fe.ParsedModule) -> HirRefs {
+    let refs = new_hir_refs()
+    let numeric = collect_numeric_names(pm)
+    for i in 0u64..pm.exprs.len() { refs_visit_expr(pm, numeric, vein.fe.ExprId { idx: i.to_u32() }, mut refs) }
+    for i in 0u64..pm.stmts.len() { refs_visit_stmt(pm, vein.fe.StmtId { idx: i.to_u32() }, mut refs) }
+    for i in 0u64..pm.patterns.len() { refs_visit_pattern(pm, vein.fe.PatternId { idx: i.to_u32() }, mut refs) }
+    for i in 0u64..pm.decls.len() { refs_visit_decl(pm, vein.fe.DeclId { idx: i.to_u32() }, mut refs) }
+    refs
+}
+
+/// Roots of a partial HIR walk.
+priv struct RefRoots {
+    pub exprs: Vec<vein.fe.ExprId>
+    pub stmts: Vec<vein.fe.StmtId>
+    pub decls: Vec<vein.fe.DeclId>
+    pub patterns: Vec<vein.fe.PatternId>
+}
+
+priv fn no_roots() -> RefRoots {
+    RefRoots { exprs: [], stmts: [], decls: [], patterns: [] }
+}
+
+/// Collects the references of the subtrees under `work`, for one built-in at a time.
+priv fn collect_tree_refs(pm: vein.fe.ParsedModule, numeric: std.Set<str>, move work: RefRoots) -> HirRefs {
+    let refs = new_hir_refs()
+    loop {
+        if work.exprs.len() > 0 {
+            let e = try { work.exprs.pop()? } catch { std.NotFound { .. } => break }
+            refs_visit_expr(pm, numeric, e, mut refs)
+            push_expr_children(pm, e, mut work)
+        } else if work.stmts.len() > 0 {
+            let s = try { work.stmts.pop()? } catch { std.NotFound { .. } => break }
+            refs_visit_stmt(pm, s, mut refs)
+            push_stmt_children(pm, s, mut work)
+        } else if work.decls.len() > 0 {
+            let d = try { work.decls.pop()? } catch { std.NotFound { .. } => break }
+            refs_visit_decl(pm, d, mut refs)
+            match pm.decls[d.idx.to_u64()] {
+                .Func { decl } => {
+                    for p in decl.params {
+                        if p.pattern is .Some(pp) { work.patterns.push(pp) }
+                        if p.default_val is .Some(dv) { work.exprs.push(dv) }
+                    }
+                    for s in decl.body { work.stmts.push(s) }
+                }
+                .Class { decl } => { for m in decl.members { push_member_roots(m, mut work) } }
+            }
+        } else if work.patterns.len() > 0 {
+            let p = try { work.patterns.pop()? } catch { std.NotFound { .. } => break }
+            refs_visit_pattern(pm, p, mut refs)
+            match pm.patterns[p.idx.to_u64()] {
+                .Ident { .. } => {}
+                .Object { props } => {
+                    for pr in props {
+                        if pr.key is .Computed { expr } { work.exprs.push(expr) }
+                        work.patterns.push(pr.value)
+                    }
+                }
+                .Array { elems, rest } => {
+                    for el in elems { if el is .Some(ep) { work.patterns.push(ep) } }
+                    if rest is .Some(rp) { work.patterns.push(rp) }
+                }
+                .Assign { target, default_expr } => {
+                    work.patterns.push(target)
+                    work.exprs.push(default_expr)
+                }
+            }
+        } else {
+            break
+        }
+    }
+    refs
+}
+
+priv fn push_member_roots(m: vein.fe.HirClassMember, mut work: RefRoots) {
+    if m.computed is .Some(ke) { work.exprs.push(ke) }
+    if m.init_expr is .Some(ie) { work.exprs.push(ie) }
+    if m.func_decl is .Some(fd) { work.decls.push(fd) }
+}
+
+priv fn push_expr_children(pm: vein.fe.ParsedModule, eid: vein.fe.ExprId, mut work: RefRoots) {
+    match pm.exprs[eid.idx.to_u64()] {
+        .TemplateLit { exprs, .. } | .Sequence { exprs } => { for e in exprs { work.exprs.push(e) } }
+        .ArrayLit { elems, .. } => { for eo in elems { if eo is .Some(e) { work.exprs.push(e) } } }
+        .ObjectLit { props } => {
+            for pr in props {
+                if pr.key is .Computed { expr } { work.exprs.push(expr) }
+                work.exprs.push(pr.value)
+            }
+        }
+        .Member { object, .. } => work.exprs.push(object),
+        .Index { object, index, .. } => { work.exprs.push(object); work.exprs.push(index) }
+        .Call { callee, args, .. } | .NewExpr { callee, args } => {
+            work.exprs.push(callee)
+            for a in args { work.exprs.push(a) }
+        }
+        .Unary { arg, .. } | .AwaitExpr { arg } | .Spread { arg } | .OptionalChain { expr: arg } => work.exprs.push(arg),
+        .Binary { left, right, .. } => { work.exprs.push(left); work.exprs.push(right) }
+        .Ternary { cond, then_expr, else_expr } => {
+            work.exprs.push(cond)
+            work.exprs.push(then_expr)
+            work.exprs.push(else_expr)
+        }
+        .Assign { target, value, .. } => { work.exprs.push(target); work.exprs.push(value) }
+        .ArrowFn { decl } | .FnExpr { decl, .. } | .ClassExpr { decl } => work.decls.push(decl),
+        .NumberLit { .. } | .StringLit { .. } | .RegexLit { .. } | .BoolLit { .. } | .NullLit | .UndefinedLit
+        | .Ident { .. } | .ThisExpr | .SuperExpr | .DynamicImport { .. } | .TemplateObject { .. } | .StaticRequire { .. } | .RequireCall { .. } => {}
+    }
+}
+
+priv fn push_stmt_children(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId, mut work: RefRoots) {
+    match pm.stmts[sid.idx.to_u64()] {
+        .Block { stmts } => { for s in stmts { work.stmts.push(s) } }
+        .DeclList { decls } => { for s in decls { work.stmts.push(s) } }
+        .ExprStmt { expr } | .ExportDefaultExpr { expr } => work.exprs.push(expr),
+        .VarDecl { pattern, init, .. } => {
+            if pattern is .Some(p) { work.patterns.push(p) }
+            if init is .Some(e) { work.exprs.push(e) }
+        }
+        .IfStmt { cond, then_branch, else_branch } => {
+            work.exprs.push(cond)
+            work.stmts.push(then_branch)
+            if else_branch is .Some(eb) { work.stmts.push(eb) }
+        }
+        .WhileStmt { cond, body } | .DoWhileStmt { body, cond } => { work.exprs.push(cond); work.stmts.push(body) }
+        .ForStmt { init, cond, update, body } => {
+            if init is .Some(i) { work.stmts.push(i) }
+            if cond is .Some(c) { work.exprs.push(c) }
+            if update is .Some(u) { work.exprs.push(u) }
+            work.stmts.push(body)
+        }
+        .ForOfStmt { pattern, iterable, body, .. } => {
+            if pattern is .Some(p) { work.patterns.push(p) }
+            work.exprs.push(iterable)
+            work.stmts.push(body)
+        }
+        .SwitchStmt { disc, cases } => {
+            work.exprs.push(disc)
+            for c in cases {
+                if c.case_expr is .Some(ce) { work.exprs.push(ce) }
+                for cs in c.body { work.stmts.push(cs) }
+            }
+        }
+        .ReturnStmt { value } => { if value is .Some(v) { work.exprs.push(v) } }
+        .LabeledStmt { body, .. } => work.stmts.push(body),
+        .ThrowStmt { value } => work.exprs.push(value),
+        .TryStmt { try_body, catch_pattern, catch_body, finally_body, .. } => {
+            for s in try_body { work.stmts.push(s) }
+            if catch_pattern is .Some(cp) { work.patterns.push(cp) }
+            if catch_body is .Some(cb) { for s in cb { work.stmts.push(s) } }
+            if finally_body is .Some(fb) { for s in fb { work.stmts.push(s) } }
+        }
+        .DeclStmt { decl } => work.decls.push(decl),
+        .Empty | .BreakStmt { .. } | .ContinueStmt { .. } => {}
+    }
+}
+
+/// Unit of selection inside a built-in source.
+@derive(Copy, Eq)
+priv enum BuiltinItemKind {
+    /// Top-level declaration: a global when exported, otherwise a helper of its file.
+    Binding { exported: bool }
+    /// Public method or accessor `member` of the class declared by the statement.
+    ClassMember { decl: vein.fe.DeclId, member: u64 }
+    /// Entry `prop` of the object literal passed to `$extend`.
+    ExtendMember { literal: vein.fe.ExprId, prop: u64 }
+    /// Any other top-level statement; it runs when the binding named by `owner` is selected.
+    Effect
+}
+
+priv struct BuiltinItem {
+    pub kind: BuiltinItemKind
+    /// Index into `ParsedModule.top_stmts`.
+    pub stmt: u64
+    /// Binding the item declares, member name, or empty.
+    pub name: str
+    /// Class, `$extend` target, or first argument the item hangs on.
+    pub owner: str
+    pub refs: HirRefs
+    pub kept: bool
+}
+
+priv struct BuiltinUnit {
+    pub name: str
+    pub module: vein.fe.ParsedModule
+    pub items: Vec<BuiltinItem>
+    /// Identifiers read by the unit's kept items, which select its private helpers.
+    pub local_idents: std.Set<str>
+}
+
+/// Built-in sources a program needs, down to single members, plus the references that led there.
+priv struct BuiltinPlan {
+    pub refs: HirRefs
+    pub units: Vec<BuiltinUnit>
+}
+
+priv fn single_binding_name(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId) -> Option<str> {
+    match pm.stmts[sid.idx.to_u64()] {
+        .DeclStmt { decl } => match pm.decls[decl.idx.to_u64()] {
+            .Func { decl: fd } => .Some(fd.name.clone()),
+            .Class { decl: cd } => .Some(cd.name.clone()),
+        },
+        .VarDecl { name, .. } => .Some(name.clone()),
+        .DeclList { decls } => if decls.len() == 1 && pm.stmts[decls[0].idx.to_u64()] is .VarDecl { name, .. } { .Some(name.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn is_prunable_member(m: vein.fe.HirClassMember) -> bool {
+    m.func_decl is .Some(_) && (m.kind == .Method || m.kind == .Getter || m.kind == .Setter)
+        && !m.name.starts_with("#") && !m.name.starts_with("[") && !m.name.starts_with("$$")
+}
+
+/// The target and member literal of a top-level `$extend("Target", { ... })`.
+priv fn extend_call_parts(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId) -> Option<(str, vein.fe.ExprId)> {
+    let .ExprStmt { expr } = pm.stmts[sid.idx.to_u64()] else { return .None }
+    let .Call { callee, args, .. } = pm.exprs[expr.idx.to_u64()] else { return .None }
+    if args.len() != 2 { return .None }
+    let .Ident { name } = pm.exprs[callee.idx.to_u64()] else { return .None }
+    if name != "$$extend" { return .None }
+    let .StringLit { value } = pm.exprs[args[0].idx.to_u64()] else { return .None }
+    if pm.exprs[args[1].idx.to_u64()] is .ObjectLit { .. } { .Some((value.clone(), args[1])) } else { .None }
+}
+
+/// The identifier a top-level effect statement starts from: `X` in `$define(X.prototype, ...)`.
+priv fn effect_owner(pm: vein.fe.ParsedModule, sid: vein.fe.StmtId) -> str {
+    let .ExprStmt { expr } = pm.stmts[sid.idx.to_u64()] else { return "" }
+    let .Call { args, .. } = pm.exprs[expr.idx.to_u64()] else { return "" }
+    if args.len() == 0 { return "" }
+    let cur = args[0]
+    loop {
+        match pm.exprs[cur.idx.to_u64()] {
+            .Member { object, .. } => { cur = object }
+            .Ident { name } => return name.clone(),
+            _ => return "",
+        }
+    }
+}
+
+priv fn load_builtin_unit(name: str) -> Result<BuiltinUnit, str> {
+    let path = "$BUILTIN_MODULE_PREFIX$name.ts"
+    let pm = match vein.fe.parse_module(path, vein.fe.builtin_source_text(name)) {
+        .Ok(m) => m,
+        .Err(d) => return .Err(vein.fe.format_diag(d)),
+    }
+    let numeric = collect_numeric_names(pm)
+    let items: Vec<BuiltinItem> = []
+    for si in 0u64..pm.top_stmts.len() {
+        let sid = pm.top_stmts[si]
+        if pm.stmts[sid.idx.to_u64()] is .Empty { continue }
+        if extend_call_parts(pm, sid) is .Some((target, literal)) {
+            if pm.exprs[literal.idx.to_u64()] is .ObjectLit { props } {
+                for pi in 0u64..props.len() {
+                    let roots = no_roots()
+                    roots.exprs.push(props[pi].value)
+                    let pname = if props[pi].key is .Ident { name: kn } { kn.clone() } else { "" }
+                    items.push(BuiltinItem {
+                        kind: .ExtendMember { literal, prop: pi },
+                        stmt: si,
+                        name: pname,
+                        owner: target.clone(),
+                        refs: collect_tree_refs(pm, numeric, move roots),
+                        kept: false,
+                    })
+                }
+            }
+            continue
+        }
+        let .Some(bname) = single_binding_name(pm, sid) else {
+            let roots = no_roots()
+            roots.stmts.push(sid)
+            items.push(BuiltinItem {
+                kind: .Effect,
+                stmt: si,
+                name: "",
+                owner: effect_owner(pm, sid),
+                refs: collect_tree_refs(pm, numeric, move roots),
+                kept: false,
+            })
+            continue
+        }
+        let exported = for ve in pm.manifest.value_exports { if ve == bname { break true } } else { false }
+        let roots = no_roots()
+        let class_super: Option<str> = .None
+        if pm.stmts[sid.idx.to_u64()] is .DeclStmt { decl } && pm.decls[decl.idx.to_u64()] is .Class { decl: cd } {
+            class_super = cd.super_name.clone()
+            for mi in 0u64..cd.members.len() {
+                let m = cd.members[mi]
+                if !is_prunable_member(m) {
+                    push_member_roots(m, mut roots)
+                    continue
+                }
+                let mroots = no_roots()
+                push_member_roots(m, mut mroots)
+                items.push(BuiltinItem {
+                    kind: .ClassMember { decl, member: mi },
+                    stmt: si,
+                    name: m.name.clone(),
+                    owner: bname.clone(),
+                    refs: collect_tree_refs(pm, numeric, move mroots),
+                    kept: false,
+                })
+            }
+        } else {
+            roots.stmts.push(sid)
+        }
+        let refs = collect_tree_refs(pm, numeric, move roots)
+        if class_super is .Some(sn) { let _ = refs.idents.insert(sn) }
+        items.push(BuiltinItem { kind: .Binding { exported }, stmt: si, name: bname, owner: "", refs: move refs, kept: false })
+    }
+    .Ok(BuiltinUnit { name: name.clone(), module: move pm, items, local_idents: std.Set.new<str>() })
+}
+
+/// Members of `target` can only be reached once the target itself exists. Prototypes are reachable from
+/// any value of their type.
+priv fn extend_target_live(target: str, refs: HirRefs) -> bool {
+    target.ends_with(".prototype") || refs.idents.contains_str(target)
+}
+
+priv fn unit_binding_kept(u: BuiltinUnit, name: str) -> bool {
+    for it in u.items {
+        if it.kept && it.kind is .Binding { .. } && it.name == name { return true }
+    }
+    false
+}
+
+priv fn builtin_item_wanted(u: BuiltinUnit, it: BuiltinItem, refs: HirRefs) -> bool {
+    match it.kind {
+        .Binding { exported } => u.local_idents.contains_str(it.name) || (exported && refs.idents.contains_str(it.name)),
+        .ClassMember { .. } => unit_binding_kept(u, it.owner)
+            && refs_want(refs, it.name),
+        .ExtendMember { .. } => extend_target_live(it.owner, refs)
+            && refs_want(refs, it.name),
+        .Effect => unit_binding_kept(u, it.owner),
+    }
+}
+
+/// Widens the references by what reflection makes reachable.
+priv fn refs_settle(mut refs: HirRefs) {
+    if refs.has_iteration {
+        let _ = refs.names.insert("next")
+        let _ = refs.names.insert("return")
+    }
+    if refs.has_await { let _ = refs.names.insert("then") }
+    if refs.idents.contains_str("Reflect")
+        || refs_want_any(refs, ["getOwnPropertyDescriptor", "getOwnPropertyDescriptors", "getOwnPropertyNames", "defineProperty", "hasOwn", "hasOwnProperty"])
+    {
+        refs.has_dynamic_read = true
+    }
+    let sees_builtin_protos = refs.names.contains_str("prototype") || refs.names.contains_str("getPrototypeOf")
+        || refs.names.contains_str("__proto__")
+    if refs.has_dynamic_read && sees_builtin_protos { refs.has_computed_call = true }
+    if !refs.idents.contains_str("globalThis") { return }
+    let globals: Vec<str> = []
+    for src in vein.fe.builtin_index() {
+        for g in src.globals { if refs.has_dynamic_read || refs.names.contains_str(g) { globals.push(g.clone()) } }
+    }
+    for g in globals { let _ = refs.idents.insert(g.clone()) }
+}
+
+/// Selects built-in items until no kept item reaches a new one.
+priv fn plan_resolve(mut plan: BuiltinPlan) -> Result<(), str> {
+    let index = vein.fe.builtin_index()
+    let changed = true
+    while changed {
+        changed = false
+        refs_settle(mut plan.refs)
+        for src in index {
+            let loaded = for u in plan.units { if u.name == src.name { break true } } else { false }
+            if loaded { continue }
+            let wanted = for g in src.globals { if plan.refs.idents.contains_str(g) { break true } } else { false }
+            if !wanted {
+                wanted = for (t, m) in src.members {
+                    if extend_target_live(t, plan.refs) && refs_want(plan.refs, m) { break true }
+                } else {
+                    false
+                }
+            }
+            if !wanted { continue }
+            match load_builtin_unit(src.name) {
+                .Ok(u) => plan.units.push(move u),
+                .Err(e) => return .Err(e),
+            }
+            changed = true
+        }
+        for ui in 0u64..plan.units.len() {
+            for ii in 0u64..plan.units[ui].items.len() {
+                if plan.units[ui].items[ii].kept || !builtin_item_wanted(plan.units[ui], plan.units[ui].items[ii], plan.refs) { continue }
+                plan.units[ui].items[ii].kept = true
+                changed = true
+                for id in plan.units[ui].items[ii].refs.idents.items_view() { let _ = plan.units[ui].local_idents.insert(id.clone()) }
+                // A built-in names its own prototype to fill it, not to enumerate or index it.
+                let _ = plan.units[ui].items[ii].refs.names.remove("prototype")
+                refs_merge(mut plan.refs, plan.units[ui].items[ii].refs)
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Plans the built-ins of a linked program from what its modules can name.
+priv fn plan_builtins(linked: vein.fe.LinkedProgram) -> Result<BuiltinPlan, str> {
+    let plan = BuiltinPlan { refs: new_hir_refs(), units: [] }
+    for lm in linked.modules {
+        let pm = lm.module
+        let refs = collect_module_refs(pm)
+        if lm.kind == .Esm {
+            let (vars, fns) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
+            for v in vars { let _ = refs.idents.remove(v) }
+            for f in fns { if pm.decls[f.idx.to_u64()] is .Func { decl } { let _ = refs.idents.remove(decl.name) } }
+            for (n, _) in collect_block_lexicals(pm, pm.top_stmts) { let _ = refs.idents.remove(n) }
+            for i in pm.manifest.value_imports { let _ = refs.idents.remove(i.local_name) }
+        }
+        refs_merge(mut plan.refs, refs)
+    }
+    match plan_resolve(mut plan) {
+        .Ok(_) => .Ok(plan),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// The unit's module reduced to its kept items.
+priv fn pruned_builtin_module(u: BuiltinUnit) -> vein.fe.ParsedModule {
+    let pm = u.module.clone()
+    let keep_stmt = std.Set.new<u64>()
+    for it in u.items { if it.kept { let _ = keep_stmt.insert(it.stmt) } }
+    for di in 0u64..pm.decls.len() {
+        if !(u.module.decls[di] is .Class { .. }) { continue }
+        let dropped = std.Set.new<u64>()
+        for it in u.items {
+            if it.kept { continue }
+            if it.kind is .ClassMember { decl, member } && decl.idx.to_u64() == di { let _ = dropped.insert(member) }
+        }
+        if dropped.len() == 0 { continue }
+        if pm.decls[di] is .Class { decl: cd } {
+            let nd = cd.clone()
+            nd.members = []
+            for mi in 0u64..cd.members.len() { if !dropped.contains(mi) { nd.members.push(cd.members[mi].clone()) } }
+            pm.decls[di] = .Class { decl: move nd }
+        }
+    }
+    let tops: Vec<vein.fe.StmtId> = []
+    for si in 0u64..u.module.top_stmts.len() {
+        if !keep_stmt.contains(si) { continue }
+        let sid = u.module.top_stmts[si]
+        tops.push(sid)
+        if extend_call_parts(u.module, sid) is .Some((_, literal)) {
+            let kept: Vec<vein.fe.HirObjProp> = []
+            if u.module.exprs[literal.idx.to_u64()] is .ObjectLit { props } {
+                for it in u.items {
+                    if it.kept && it.stmt == si && it.kind is .ExtendMember { prop, .. } { kept.push(props[prop].clone()) }
+                }
+            }
+            pm.exprs[literal.idx.to_u64()] = .ObjectLit { props: move kept }
+        }
+    }
+    pm.top_stmts = move tops
+    pm
+}
+
+/// Whether a kept built-in class has a `$$step` method.
+priv fn plan_has_step_iterators(plan: BuiltinPlan) -> bool {
+    for u in plan.units {
+        for it in u.items {
+            if !it.kept || !(it.kind is .Binding { .. }) { continue }
+            if u.module.stmts[u.module.top_stmts[it.stmt].idx.to_u64()] is .DeclStmt { decl }
+                && u.module.decls[decl.idx.to_u64()] is .Class { decl: cd }
+            {
+                for m in cd.members { if m.name == "$$step" { return true } }
+            }
+        }
+    }
+    false
+}
+
+/// Objects that kept `$$extend` members are added to.
+priv fn plan_extended_targets(plan: BuiltinPlan) -> std.Set<str> {
+    let out = std.Set.new<str>()
+    for u in plan.units {
+        for it in u.items { if it.kept && it.kind is .ExtendMember { .. } { let _ = out.insert(it.owner.clone()) } }
+    }
+    out
+}

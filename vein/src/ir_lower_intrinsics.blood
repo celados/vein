@@ -1,0 +1,232 @@
+namespace vein.ir
+
+/// Whether module `mod_idx` was compiled from an embedded built-in source.
+priv fn is_builtin_module(pl: ProgramLowerer, mod_idx: u32) -> bool {
+    pl.linked.modules[mod_idx.to_u64()].path.starts_with(BUILTIN_MODULE_PREFIX)
+}
+
+priv fn builtin_error(mut pl: ProgramLowerer, st: FnLowerState, msg: str) {
+    if pl.builtin_err is .None {
+        pl.builtin_err = .Some("${pl.linked.modules[st.mod_idx.to_u64()].path}: $msg")
+    }
+}
+
+priv fn str_intrinsic(name: str) -> Option<(MirStrOp, u64)> {
+    match name {
+        "$$toString" => .Some((.ToStr, 1)),
+        "$$strLength" => .Some((.Utf16Len, 1)),
+        "$$charCodeAt" => .Some((.CharCodeAt, 2)),
+        "$$codePointAt" => .Some((.CodePointAt, 2)),
+        "$$charAt" => .Some((.CharAt, 2)),
+        "$$strSlice" => .Some((.Slice, 3)),
+        "$$strIndexOf" => .Some((.IndexOf, 3)),
+        "$$strTrim" => .Some((.Trim, 1)),
+        "$$strRepeat" => .Some((.Repeat, 2)),
+        "$$fromCharCode" => .Some((.FromCharCode, 1)),
+        "$$fromCodePoint" => .Some((.FromCodePoint, 1)),
+        _ => .None,
+    }
+}
+
+priv fn math_intrinsic(name: str) -> Option<(MirMathOp, u64)> {
+    match name {
+        "$$toNumber" => .Some((.ToNumber, 1)),
+        "$$floor" => .Some((.Floor, 1)),
+        "$$trunc" => .Some((.Trunc, 1)),
+        "$$abs" => .Some((.Abs, 1)),
+        "$$sqrt" => .Some((.Sqrt, 1)),
+        "$$pow" => .Some((.Pow, 2)),
+        "$$exp" => .Some((.Exp, 1)),
+        "$$log" => .Some((.Log, 1)),
+        "$$min" => .Some((.Min, 2)),
+        "$$max" => .Some((.Max, 2)),
+        "$$fround" => .Some((.Fround, 1)),
+        _ => .None,
+    }
+}
+
+priv fn error_intrinsic(name: str) -> Option<MirErrorKind> {
+    match name {
+        "$$error" => .Some(.Error),
+        "$$typeError" => .Some(.TypeError),
+        "$$rangeError" => .Some(.RangeError),
+        "$$syntaxError" => .Some(.SyntaxError),
+        _ => .None,
+    }
+}
+
+priv fn realm_proto_of_name(name: str) -> Option<RealmProtoKind> {
+    match name {
+        "Object" => .Some(.Object),
+        "Array" => .Some(.Array),
+        "String" => .Some(.String),
+        "Function" => .Some(.Function),
+        "Promise" => .Some(.Promise),
+        "Error" => .Some(.Error),
+        "RegExp" => .Some(.RegExp),
+        _ => .None,
+    }
+}
+
+/// The object a `$$extend` target names: a prototype (`"Array.prototype"`) or a global (`"Object"`).
+priv fn builtin_target_reg(mut pl: ProgramLowerer, mut st: FnLowerState, target: str) -> Option<RegId> {
+    if target.ends_with(".prototype") {
+        let .Some(kind) = realm_proto_of_name(target[0..target.len() - 10]) else { return .None }
+        let r = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .GetRealmProto { dst: r, kind })
+        return .Some(r)
+    }
+    let .Some(sl) = pl.prelude.global_slots.lookup_str(target) else { return .None }
+    let r = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .EsmGetBinding { dst: r, mod_id: pl.prelude.mod_id, slot: sl })
+    .Some(r)
+}
+
+priv fn lower_builtin_extend(mut pl: ProgramLowerer, mut st: FnLowerState, target: str, props: Vec<vein.fe.HirObjProp>) {
+    let .Some(r_obj) = builtin_target_reg(mut pl, mut st, target) else {
+        builtin_error(mut pl, st, "$$extend target $target does not exist")
+        return
+    }
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    for pr in props {
+        let .Ident { name } = pr.key else {
+            builtin_error(mut pl, st, "$$extend(\"$target\") accepts plain names only")
+            return
+        }
+        let rk = mb_const_str(mut pl.prog, mut st.b, name)
+        let fns_before = pl.prog.functions.len()
+        let rv = lower_expr(mut pl, mut st, pr.value)
+        if pm.exprs[pr.value.idx.to_u64()] is .FnExpr { .. } && fns_before < pl.prog.functions.len() {
+            pl.prog.functions[fns_before].name = pl.prog.intern_str("$target.$name")
+            name_method(mut pl, mut st, rv, name, rk, if pr.kind == .Getter { "get " } else if pr.kind == .Setter { "set " } else { "" })
+        }
+        match pr.kind {
+            .Getter => mb_emit(mut pl.prog, st.b, .DefineAccessor { obj: r_obj, key: rk, getter: .Some(rv), setter: .None, setup: .Hidden }),
+            .Setter => mb_emit(mut pl.prog, st.b, .DefineAccessor { obj: r_obj, key: rk, getter: .None, setter: .Some(rv), setup: .Hidden }),
+            _ => {
+                let is_fn = pr.kind == .Method || pm.exprs[pr.value.idx.to_u64()] is .FnExpr { .. }
+                mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_obj, key: rk, val: rv, writable: is_fn, setup: .Hidden })
+            }
+        }
+    }
+}
+
+/// `{ value, done }` with fixed slots instead of a property table.
+priv fn lower_iter_result(mut pl: ProgramLowerer, mut st: FnLowerState, value: RegId, done: RegId) -> RegId {
+    let class_id = if pl.iter_result_class is .Some(c) { c } else { pl.prog.add_class("Object", .None, false, ["value", "done"]) }
+    pl.iter_result_class = .Some(class_id)
+    let r_proto = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetRealmProto { dst: r_proto, kind: .Object })
+    let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .NewClassInstance { dst, class_id, sealed: false, slot_count: 2, proto: .Some(r_proto) })
+    for (key, val) in [("value", value), ("done", done)] {
+        let rk = mb_const_str(mut pl.prog, mut st.b, key)
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: dst, key: rk, val, writable: true, setup: .Field })
+    }
+    mb_emit(mut pl.prog, st.b, .MarkInitDone { obj: dst })
+    dst
+}
+
+/// Lowers a `$$name(...)` call of a built-in source. Returns `None` when `name` is an ordinary function
+/// of that source.
+priv fn lower_intrinsic_call(
+    mut pl: ProgramLowerer,
+    mut st: FnLowerState,
+    name: str,
+    args: Vec<vein.fe.ExprId>,
+) -> Option<RegId> {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    if name == "$$extend" {
+        if args.len() == 2 && pm.exprs[args[0].idx.to_u64()] is .StringLit { value }
+            && pm.exprs[args[1].idx.to_u64()] is .ObjectLit { props }
+        {
+            lower_builtin_extend(mut pl, mut st, value, props)
+        } else {
+            builtin_error(mut pl, st, "$$extend takes a target name and an object literal")
+        }
+        return .Some(mb_const_undef(mut pl.prog, mut st.b))
+    }
+    if name == "$$protoOf" && args.len() == 1 && pm.exprs[args[0].idx.to_u64()] is .StringLit { value } {
+        if realm_proto_of_name(value) is .Some(kind) {
+            let r = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .GetRealmProto { dst: r, kind })
+            return .Some(r)
+        }
+    }
+    let a: Vec<RegId> = []
+    for e in args { a.push(lower_expr(mut pl, mut st, e)) }
+    let n = a.len()
+    if rt_op_by_intrinsic(name) is .Some(op) {
+        if n != rt_op_spec(op).argc.to_u64() {
+            builtin_error(mut pl, st, "$name takes ${rt_op_spec(op).argc} arguments")
+            return .Some(mb_const_undef(mut pl.prog, mut st.b))
+        }
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .RtOp { dst, op, args: move a })
+        return .Some(dst)
+    }
+    if str_intrinsic(name) is .Some((op, argc)) && n == argc {
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .StrOp { dst, op, args: move a })
+        return .Some(dst)
+    }
+    if math_intrinsic(name) is .Some((op, argc)) && n == argc {
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .MathOp { dst, op, args: move a })
+        return .Some(dst)
+    }
+    if error_intrinsic(name) is .Some(kind) && n == 1 {
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .MakeError { dst, kind, msg: a[0] })
+        return .Some(dst)
+    }
+    if name == "$$step" && n == 1 {
+        let r_k = mb_const_str(mut pl.prog, mut st.b, ITER_STEP_KEY)
+        let r_fn = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .GetProp { dst: r_fn, obj: a[0], key: r_k })
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .Call { dst, callee: r_fn, this_arg: a[0], args: [] })
+        return .Some(dst)
+    }
+    if name == "$$iterResult" && n == 2 { return .Some(lower_iter_result(mut pl, mut st, a[0], a[1])) }
+    let known = true
+    let dst = mb_const_undef(mut pl.prog, mut st.b)
+    if name == "$$isCallable" && n == 1 { mb_emit(mut pl.prog, st.b, .IsCallable { dst, val: a[0] }) }
+    else if name == "$$isObject" && n == 1 { mb_emit(mut pl.prog, st.b, .IsObject { dst, val: a[0] }) }
+    else if name == "$$isArray" && n == 1 { mb_emit(mut pl.prog, st.b, .IsArray { dst, val: a[0] }) }
+    else if name == "$$argCount" && n == 0 { mb_emit(mut pl.prog, st.b, .LoadParamCount { dst }) }
+    else if name == "$$push" && n == 2 { mb_emit(mut pl.prog, st.b, .ArrayPush { arr: a[0], val: a[1] }) }
+    else if name == "$$arrayLength" && n == 1 { mb_emit(mut pl.prog, st.b, .ArrayLen { dst, arr: a[0] }) }
+    else if name == "$$setArrayLength" && n == 2 { mb_emit(mut pl.prog, st.b, .ArraySetLen { arr: a[0], new_len: a[1] }) }
+    else if name == "$$arrayGet" && n == 2 { mb_emit(mut pl.prog, st.b, .ArrayGet { dst, arr: a[0], idx: a[1] }) }
+    else if name == "$$arraySet" && n == 3 { mb_emit(mut pl.prog, st.b, .ArraySet { arr: a[0], idx: a[1], val: a[2] }) }
+    else if name == "$$hole" && n == 0 { mb_emit(mut pl.prog, st.b, .ConstArrayHole { dst }) }
+    else if name == "$$hasOwn" && n == 2 { mb_emit(mut pl.prog, st.b, .HasOwn { dst, obj: a[0], key: a[1] }) }
+    else if name == "$$ownKeys" && n == 1 { mb_emit(mut pl.prog, st.b, .OwnKeys { dst, obj: a[0], inherited: false }) }
+    else if name == "$$getPrototypeOf" && n == 1 { mb_emit(mut pl.prog, st.b, .GetPrototypeOf { dst, obj: a[0] }) }
+    else if name == "$$setPrototypeOf" && n == 2 { mb_emit(mut pl.prog, st.b, .SetPrototypeOf { obj: a[0], proto: a[1] }) }
+    else if name == "$$createObject" && n == 1 { mb_emit(mut pl.prog, st.b, .NewObject { dst, proto: .Some(a[0]), sealed_builtin: false }) }
+    else if name == "$$defineMethod" && n == 3 {
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: a[0], key: a[1], val: a[2], writable: true, setup: .Hidden })
+    }
+    else if name == "$$defineConstant" && n == 3 {
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: a[0], key: a[1], val: a[2], writable: false, setup: .Hidden })
+    }
+    else if name == "$$defineField" && n == 3 {
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: a[0], key: a[1], val: a[2], writable: true, setup: .Ordinary })
+    }
+    else if name == "$$iteratorSymbol" && n == 0 { mb_emit(mut pl.prog, st.b, .ConstSymbol { dst, sym_id: 1 }) }
+    else if name == "$$call" && n >= 2 {
+        let rest: Vec<RegId> = []
+        for i in 2u64..n { rest.push(a[i]) }
+        mb_emit(mut pl.prog, st.b, .Call { dst, callee: a[0], this_arg: a[1], args: move rest })
+    }
+    else if name == "$$apply" && n == 3 { mb_emit(mut pl.prog, st.b, .CallSpread { dst, callee: a[0], this_arg: a[1], args_arr: a[2] }) }
+    else if name == "$$enqueueJob" && n == 2 {
+        let u = mb_const_undef(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .EnqueueJob { callee: a[0], this_arg: u, args: [a[1]] })
+    }
+    else { known = false }
+    if !known { builtin_error(mut pl, st, "unknown intrinsic $name with $n arguments") }
+    .Some(dst)
+}

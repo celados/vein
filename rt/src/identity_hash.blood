@@ -1,0 +1,57 @@
+namespace vein.rt
+
+/// Identity hashes for heap objects, stable across a moving collection. The hash is assigned on first use
+/// and lives in the header half that holds the extension-table id of a record or the unused proto id of an
+/// array, marked by `HASH_TAG`; ids stay below it. A record that later gains an extension table keeps the
+/// hash in that table's own header. Weak collections can use the same function unchanged.
+pub const HASH_TAG: u32 = vein.abi.IDENTITY_HASH_TAG
+
+@overflow(wrap)
+pub fn mix_bits(x: u64) -> u32 {
+    let h = (x ^ (x >> 32)) * vein.abi.HASH_MUL_A
+    let g = (h ^ (h >> 29)) * vein.abi.HASH_MUL_B
+    (g >> 32).to_u32()
+}
+
+/// Object ids are reused after a collection, so the collection count takes part in a new hash.
+priv fn fresh_identity_hash(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u32 {
+    mix_bits(id.raw.to_u64() | (ctx.gc_count << 32)) | HASH_TAG
+}
+
+/// Returns the identity hash of a non-string heap object, assigning one if needed (`NoGC`).
+pub fn object_identity_hash(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, id)
+    let kind = hdr.kind()
+    let lo = vein.abi.unpack_lo_u32(hdr.meta_word)
+    let hi = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if kind == vein.abi.KIND_RECORD {
+        if (hi & HASH_TAG) != 0 { return hi }
+        if hi != 0 { return object_identity_hash(ctx, vein.abi.ObjId { raw: hi }) }
+        let h = fresh_identity_hash(ctx, id)
+        raw_write_header(ctx.heap_base, id, vein.abi.HeapHeader { tag_word: hdr.tag_word, meta_word: vein.abi.pack_u32_pair(lo, h) })
+        return h
+    }
+    if kind == vein.abi.KIND_ARRAY {
+        if (lo & HASH_TAG) != 0 { return lo }
+        let h = fresh_identity_hash(ctx, id)
+        raw_write_header(ctx.heap_base, id, vein.abi.HeapHeader { tag_word: hdr.tag_word, meta_word: vein.abi.pack_u32_pair(h, hi) })
+        return h
+    }
+    if kind == vein.abi.KIND_TYPED_VIEW {
+        let addr = vein.abi.cage_addr(ctx.heap_base, id)
+        let word = raw_read_u64(addr, 3)
+        if (word >> VIEW_HASH_SHIFT) != 0 { return (word >> VIEW_HASH_SHIFT).to_u32() }
+        let h = (fresh_identity_hash(ctx, id) >> 8) | 1
+        raw_write_u64(addr, 3, word | (h.to_u64() << VIEW_HASH_SHIFT))
+        return h
+    }
+    mix_bits(hdr.aux_len().to_u64())
+}
+
+/// The last payload word of a typed view holds `(byte_len, elem_kind: 8 bits, identity hash: 24 bits)`.
+const VIEW_HASH_SHIFT: u64 = 40
+
+/// Reads the element kind out of the last payload word of a typed view.
+pub fn view_word_elem_kind(word: u64) -> u32 {
+    vein.abi.unpack_hi_u32(word) & 0xff
+}
