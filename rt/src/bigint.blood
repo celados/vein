@@ -1,8 +1,7 @@
 namespace vein.rt
 
-/// The magnitude of a small integer lives entirely in meta_word. Larger
-/// values store canonical decimal digits and cache their low magnitude word.
-/// Neither shape contains references. A normalized zero has length zero.
+/// Canonical sign and little-endian magnitude limbs. The low limb occupies
+/// meta_word, zero has no significant limbs and the payload contains no edges.
 priv fn is_bigint(ctx: vein.abi.VmCtx, value: vein.abi.Val) -> bool needs { std.Unsafe } {
     if value.as_obj() is .Some(id) && id.raw != 0 {
         return raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_BIGINT
@@ -18,35 +17,97 @@ priv fn big_small(mut ctx: vein.abi.VmCtx, neg: bool, mag: u64) -> u64 needs { s
     vein.abi.Val.from_obj(id).bits
 }
 
+priv fn big_alloc(mut ctx: vein.abi.VmCtx, neg: bool, len: u64) -> Option<vein.abi.ObjId> needs { std.Unsafe, SysMem } {
+    let .Some(id) = alloc_cage_words(mut ctx, 1 + len, false) else { return .None }
+    raw_write_header(ctx.heap_base, id, vein.abi.HeapHeader.make(vein.abi.KIND_BIGINT, vein.abi.OBJ_FLAG_INIT_DONE,
+        if neg { 1 } else { 0 }, len.to_u32(), 0))
+    .Some(id)
+}
+
+/// Install precompiled limb constants after the string entries of the realm literal pool.
+pub fn core_big_literal(mut ctx: vein.abi.VmCtx, slot: u32, ptr: u64, len: u64) -> u64 needs { std.Unsafe, SysMem } {
+    let bits = if len == 0 { big_small(mut ctx, false, 0) } else {
+        let .Some(id) = big_alloc(mut ctx, false, len) else { return vein.abi.VAL_UNDEFINED_BITS }
+        let dst = vein.abi.cage_addr(ctx.heap_base, id)
+        for i in 0u64..len { raw_write_u64(dst, i + 1, raw_read_u64(ptr, i)) }
+        vein.abi.Val.from_obj(id).bits
+    }
+    if aot_realm_get(ctx, REALM_STRINGS).as_obj() is .Some(pool) {
+        let _ = array_set(mut ctx, pool, slot, vein.abi.Val { bits })
+    }
+    bits
+}
+
 priv fn big_pack(mut ctx: vein.abi.VmCtx, n: std.bigint.BigInt) -> u64 needs { std.Unsafe, SysMem } {
+    let len = (n.bit_len() + 63) >> 6
     let mag = n.abs()
-    let word = mag.to_u64_wrapping()
-    if mag.bit_len() <= 64 { return big_small(mut ctx, n.is_neg(), word) }
-    let text = mag.to_str()
-    let bytes: [u8] = text
-    let words = 2 + ((bytes.len() + 7) >> 3)
-    let .Some(id) = alloc_cage_words(mut ctx, words, false) else { return vein.abi.VAL_UNDEFINED_BITS }
-    let h = vein.abi.HeapHeader.make(vein.abi.KIND_BIGINT, vein.abi.OBJ_FLAG_INIT_DONE,
-        if n.is_neg() { 1 } else { 0 }, bytes.len().to_u32(), word)
-    raw_write_header(ctx.heap_base, id, h)
+    if len <= 1 { return big_small(mut ctx, n.is_neg(), mag.to_u64_wrapping()) }
+    let .Some(id) = big_alloc(mut ctx, n.is_neg(), len) else { return vein.abi.VAL_UNDEFINED_BITS }
     let ptr = vein.abi.cage_addr(ctx.heap_base, id)
-    raw_write_u64(ptr, words - 1, 0)
-    let _ = SysMem.copy_bytes(ptr + 16, bytes, std.ffi.CSize.from_u64(bytes.len()))
+    for i in 1u64..(len + 1) {
+        raw_write_u64(ptr, i, mag.to_u64_wrapping())
+        if i != len { mag = mag.shr(64) }
+    }
     vein.abi.Val.from_obj(id).bits
 }
 
-priv fn big_digits(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, h: vein.abi.HeapHeader) -> str needs { std.Unsafe } {
-    if h.aux_len() <= 1 { return "${h.meta_word}" }
-    let ptr = vein.abi.cage_addr(ctx.heap_base, id) + 16
-    let bytes = std.bytes.Bytes.new()
-    for i in 0u64..h.aux_len().to_u64() { bytes.push_byte(raw_read_u8(ptr, i)) }
-    std.text.from_utf8_lossy(bytes.view_of())
+priv fn big_unpack(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, h: vein.abi.HeapHeader) -> std.bigint.BigInt needs { std.Unsafe } {
+    let ptr = vein.abi.cage_addr(ctx.heap_base, id)
+    let i = h.aux_len().to_u64()
+    if i <= 1 { return std.bigint.BigInt.from_u64(h.meta_word) }
+    let mag = std.bigint.BigInt.from_u64(raw_read_u64(ptr, i))
+    while i > 1 {
+        i -= 1
+        mag = mag.shl(64).add(std.bigint.BigInt.from_u64(raw_read_u64(ptr, i)))
+    }
+    mag
+}
+
+/// Divide by 10^18 in normalized form using a precomputed reciprocal
+/// (Granlund–Möller, algorithm 4). Each pass emits eighteen digits.
+@overflow(wrap)
+priv fn big_decimal_chunk(mut words: Vec<u64>, len: u64) -> u64 {
+    let divisor = 0xde0b_6b3a_7640_0000u64
+    let rem = 0u64
+    let i = len
+    while i > 0 {
+        i -= 1
+        let hi = rem | (words[i] >> 60)
+        let lo = words[i] << 4
+        let estimate = std.u64.mul_wide(hi, 0x2725_dd1d_243a_ba0e)
+        let (lower, carry) = std.u64.add_carry(estimate.lo, lo, 0)
+        let q = estimate.hi + hi + carry + 1
+        rem = lo - q * divisor
+        if rem > lower { q -= 1; rem += divisor }
+        if rem >= divisor { q += 1; rem -= divisor }
+        words[i] = q
+    }
+    rem >> 4
 }
 
 priv fn big_text(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> str needs { std.Unsafe } {
     let h = raw_read_header(ctx.heap_base, id)
-    let digits = big_digits(ctx, id, h)
-    if h.shape_id() == 0 { move digits } else { "-$digits" }
+    let len = h.aux_len().to_u64()
+    if len <= 1 { return if h.shape_id() == 0 { "${h.meta_word}" } else { "-${h.meta_word}" } }
+    let ptr = vein.abi.cage_addr(ctx.heap_base, id)
+    let words = Vec.with_capacity<u64>(len)
+    for i in 0u64..len { words.push(raw_read_u64(ptr, i + 1)) }
+    let parts = Vec.with_capacity<u64>(len + (len >> 3) + 1)
+    while len != 0 {
+        parts.push(big_decimal_chunk(mut words, len))
+        if words[len - 1] == 0 { len -= 1 }
+    }
+    let out = if h.shape_id() == 0 { "" } else { "-" }
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let digits = "${parts[i]}"
+        if i + 1 != parts.len() {
+            for _ in digits.len()..18u64 { out.push("0") }
+        }
+        out.push(digits)
+    }
+    out
 }
 
 /// Content equality and hash use only normalized storage, never addresses.
@@ -86,9 +147,7 @@ priv fn big_operand(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> vein.abi.BigOperand
             let h = raw_read_header(ctx.heap_base, id)
             if h.kind() == vein.abi.KIND_STRING { return .Text(aot_val_to_str(ctx, v)) }
             if h.kind() != vein.abi.KIND_BIGINT { return .Other }
-            let n = if h.aux_len() <= 1 { std.bigint.BigInt.from_u64(h.meta_word) } else {
-                try { std.bigint.BigInt.parse(big_digits(ctx, id, h))? } catch { std.Malformed { .. } => return .Other }
-            }
+            let n = big_unpack(ctx, id, h)
             .Integer(if h.shape_id() == 0 { move n } else { n.neg() })
         }
         _ => .Other,
@@ -108,6 +167,81 @@ priv fn big_finish(mut ctx: vein.abi.VmCtx, res: Result<vein.abi.BigResult, vein
         .Err(.Range) => aot_throw_err(mut ctx, AOT_ERR_RANGE, "BigInt out of range"),
     }
     vein.abi.VAL_UNDEFINED_BITS
+}
+
+/// The top product determines the allocation size unless the carry from
+/// lower limbs could change its width. Only that boundary needs a prepass.
+@overflow(wrap)
+priv fn big_scale(
+    mut ctx: vein.abi.VmCtx, root: u32, h: vein.abi.HeapHeader, factor: u64, neg: bool,
+) -> u64 needs { std.Unsafe, SysMem } {
+    if factor == 0 || h.aux_len() == 0 { return big_small(mut ctx, false, 0) }
+    let slot = vein.abi.RootIdx { raw: root }
+    let value = root_get(ctx, slot)
+    if factor == 1 && neg == (h.shape_id() != 0) { return value.bits }
+    let n = h.aux_len().to_u64()
+    let before = vein.abi.cage_addr(ctx.heap_base, value.as_obj() ?? vein.abi.ObjId.null())
+    let top = std.u64.mul_wide(raw_read_u64(before, n), factor)
+    let extra = top.hi != 0
+    if !extra && n > 1 && top.lo > 0u64 - factor {
+        let c = 0u64
+        for i in 1u64..n {
+            let x = std.u64.mul_wide(raw_read_u64(before, i), factor)
+            c = x.hi + (if x.lo + c < c { 1u64 } else { 0u64 })
+        }
+        extra = top.lo + c < c
+    }
+    if extra && n == vein.abi.BIGINT_BITS / 64 {
+        aot_throw_err(mut ctx, AOT_ERR_RANGE, "BigInt out of range")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let len = if extra { n + 1 } else { n }
+    let .Some(id) = big_alloc(mut ctx, neg, len) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let src = vein.abi.cage_addr(ctx.heap_base, root_get(ctx, slot).as_obj() ?? vein.abi.ObjId.null())
+    let dst = vein.abi.cage_addr(ctx.heap_base, id)
+    let carry = 0u64
+    for i in 1u64..(n+1) {
+        let x = std.u64.mul_wide(raw_read_u64(src, i), factor)
+        let low = x.lo + carry
+        raw_write_u64(dst, i, low)
+        carry = x.hi + (if low < carry { 1u64 } else { 0u64 })
+    }
+    if extra { raw_write_u64(dst, len, carry) }
+    vein.abi.Val.from_obj(id).bits
+}
+
+/// Schoolbook multiplication for short operands. Skip zero rows, then
+/// normalize before allocating the immutable result. Larger dense products
+/// use the standard library's Karatsuba implementation.
+@overflow(wrap)
+priv fn big_product(
+    mut ctx: vein.abi.VmCtx, a: vein.abi.ObjId, b: vein.abi.ObjId, n: u64, m: u64, neg: bool,
+) -> u64 needs { std.Unsafe, SysMem } {
+    let pa = vein.abi.cage_addr(ctx.heap_base, a)
+    let pb = vein.abi.cage_addr(ctx.heap_base, b)
+    let words = Vec.filled<u64>(n + m, 0)
+    for i in 0u64..n {
+        let x = raw_read_u64(pa, i + 1)
+        if x == 0 { continue }
+        let carry = 0u64
+        for j in 0u64..m {
+            let p = std.u64.mul_wide(x, raw_read_u64(pb, j + 1))
+            let (w, c0) = std.u64.add_carry(p.lo, words[i+j], 0)
+            let (v, c1) = std.u64.add_carry(w, carry, 0)
+            words[i+j] = v
+            carry = p.hi + c0 + c1
+        }
+        words[i+m] = carry
+    }
+    let len = if words[n+m-1] == 0 { n+m-1 } else { n+m }
+    if len > vein.abi.BIGINT_BITS / 64 {
+        aot_throw_err(mut ctx, AOT_ERR_RANGE, "BigInt out of range")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let .Some(id) = big_alloc(mut ctx, neg, len) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let dst = vein.abi.cage_addr(ctx.heap_base, id)
+    for i in 0u64..len { raw_write_u64(dst, i + 1, words[i]) }
+    vein.abi.Val.from_obj(id).bits
 }
 
 /// Keep single-word operations out of the arbitrary-precision allocator.
@@ -170,6 +304,15 @@ pub fn core_big_binop(mut ctx: vein.abi.VmCtx, op: u32, l: u32, r: u32) -> u64 n
         let left = raw_read_header(ctx.heap_base, i)
         let right = raw_read_header(ctx.heap_base, j)
         if big_word_op(mut ctx, op, left, right) is .Some(v) { return v }
+        if op == 2 {
+            let neg = left.shape_id() != right.shape_id()
+            let n = left.aux_len().to_u64()
+            let m = right.aux_len().to_u64()
+            if m <= 1 { return big_scale(mut ctx, l, left, right.meta_word, neg) }
+            if n <= 1 { return big_scale(mut ctx, r, right, left.meta_word, neg) }
+            if m <= 96 && m <= n { return big_product(mut ctx, j, i, m, n, neg) }
+            if n <= 96 { return big_product(mut ctx, i, j, n, m, neg) }
+        }
     }
     if (op == 22 || op == 23) && bb && b.as_obj() is .Some(id) && a.as_f64() is .Some(width) && width >= 0.0 && width <= 64.0 {
         let h = raw_read_header(ctx.heap_base, id)
@@ -180,6 +323,10 @@ pub fn core_big_binop(mut ctx: vein.abi.VmCtx, op: u32, l: u32, r: u32) -> u64 n
         return big_wrapped_word(mut ctx, 64, op == 28, (hi.to_u64() << 32) | lo.to_u64())
     }
     if op == 25 && ab { return a.bits }
+    if op == 24 && ab && b.as_f64() is .Some(radix) && radix.trunc() == 10.0 && a.as_obj() is .Some(id) {
+        let text = big_text(ctx, id)
+        return big_finish(mut ctx, .Ok(.Text(text)))
+    }
     if op == 0 {
         let other = if ab { b } else { a }
         if other.as_obj() is .Some(id) && id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING {
@@ -223,4 +370,9 @@ pub fn core_big_unaryop(mut ctx: vein.abi.VmCtx, op: u32, src: u32) -> u64 needs
     }
     let result = vein.abi.big_unary(op, big_operand(ctx, v))
     big_finish(mut ctx, result)
+}
+
+@export("vein_rt_big_literal")
+pub fn rt_big_literal(mut ctx: vein.abi.VmCtx, slot: u32, ptr: u64, len: u64) -> u64 {
+    provide { std.Unsafe, SysMem } { core_big_literal(mut ctx, slot, ptr, len) }
 }

@@ -105,16 +105,18 @@ Sampled on a running native `examples/http_sqlite_service` binary after executin
 
 ---
 
-### BigInt (Apple M6, Node 26.14)
+### BigInt (Apple M1 Pro, Node 26)
 
-Run [`node bench/bigint.mjs`](../bench/bigint.mjs) after building `target/vein`. Seven interleaved fresh processes per engine check the full digest and every factorial digit. The median intervals exclude startup, input generation, final formatting and output. The host was shared. 450! has 1,001 digits, the first factorial exceeding 1,000 digits (449! has 998).
+Run [`node bench/bigint.mjs`](../bench/bigint.mjs) after building `target/vein`. Seven interleaved fresh processes per engine check the full digest, both products, and the rendered decimal string. The median intervals exclude startup, input generation, verification and output. 450! has 1,001 digits, the first factorial exceeding 1,000 digits (449! has 998).
 
 | Workload | Vein | Node |
 |---|---:|---:|
-| FNV-1a 64, 64 KiB | 0.367 ms | 0.776 ms |
-| 450! | 0.993 ms | 0.026 ms |
+| FNV-1a 64, 64 KiB | 0.7231 ms | 1.5290 ms |
+| 450! | 0.1583 ms | 0.0588 ms |
+| Multiply by 2⁴⁰⁹⁶ fifteen times starting at 1 | 0.0510 ms | 0.0430 ms |
+| Decimal toString of 2⁴⁰⁹⁶ × 1,000 | 12.9396 ms | 17.5236 ms |
 
-The hash loop runs on unboxed words. The wide product loop converts between canonical decimal heap storage and binary limbs on every iteration. This remains a bottleneck even though the final decimal formatting is outside the timer.
+The hash loop runs on unboxed words. Factorial takes the single-limb multiplication path with one result allocation per product. Its final formatting is outside the timer. The last row measures formatting of a 1,234-digit value separately.
 
 ## 4. Ecosystem Workloads & Honest Bottleneck Analysis
 
