@@ -2893,6 +2893,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         if !linked.esm_eval_order.contains(mi.to_u32()) && linked.modules[mi].kind == .Esm {
             let slot = add_prelude_slot(mut names, mut slot_map, "*evaluation:$mi")
             let _ = add_prelude_slot(mut names, mut slot_map, "*body:$mi")
+            let _ = add_prelude_slot(mut names, mut slot_map, "*error:$mi")
             let val = mb_const_undef(mut prog, mut b)
             mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot, val })
         }
@@ -3054,7 +3055,6 @@ priv struct ProgramLowerer {
     pub prelude: PreludeTable
     pub mod_metas: Vec<ModMeta>
     pub next_label_id: u32
-    pub reassigned: std.Set<u64>
     pub uses_new_target: bool
     pub function_metadata: bool
     pub private_scopes: Vec<std.Map<str, ClassId>>
@@ -3776,7 +3776,6 @@ priv fn fn_write_var(
         mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "Cannot assign to undeclared variable $name")
         return
     }
-    if !is_init { invalidate_binding(mut pl, st, name, vs) }
     match vs {
         .LocalReg { reg, is_const, is_tdz } => {
             if !is_init {
@@ -4515,6 +4514,13 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     let b_sr = mb_new_block(mut pl.prog, st.b)
                     mb_term(mut pl.prog, mut st.b, .Branch { cond: r_iso_t, then_block: b_su, else_block: b_sa })
                     mb_switch_block(mut st.b, b_su)
+                    // A repeated super() must run the parent on a fresh receiver.
+                    let first = mb_new_block(mut pl.prog, st.b)
+                    let uninit = mb_alloc_reg(mut pl.prog, mut st.b)
+                    mb_emit(mut pl.prog, st.b, .ConstTdzUninit { dst: uninit })
+                    mb_emit(mut pl.prog, st.b, .BinOp { dst: uninit, op: .StrictEq, lhs: cc.this_slot_reg, rhs: uninit })
+                    mb_term(mut pl.prog, mut st.b, .Branch { cond: uninit, then_block: first, else_block: b_sa })
+                    mb_switch_block(mut st.b, first)
                     mb_emit(mut pl.prog, st.b, .Copy { dst: r_inst, src: r_raw_t })
                     mb_term(mut pl.prog, mut st.b, .Jump { target: b_sr })
                     mb_switch_block(mut st.b, b_sa)
@@ -5401,6 +5407,11 @@ priv fn lower_async_state_machine_fn(
     if !fd.is_arrow {
         let _ = fn_bind_local_in_top_scope(mut pl, mut f_st, "*this*", true, false, false, 0)
         fn_write_var(mut pl, mut f_st, "*this*", r_saved_this, true)
+        if pl.uses_new_target && uses_implicit(pm, fd, "*new.target*") {
+            let undef = mb_const_undef(mut pl.prog, mut f_st.b)
+            let _ = fn_bind_local_in_top_scope(mut pl, mut f_st, "*new.target*", true, false, false, 0)
+            fn_write_var(mut pl, mut f_st, "*new.target*", undef, true)
+        }
         if uses_implicit(pm, fd, "arguments") { let _ = bind_arguments(mut pl, mut f_st, r_args_arr, false, 0) }
     }
     f_st.is_arrow = true
@@ -6112,7 +6123,7 @@ priv fn lower_hir_fn_with_builder(
         }
     }
 
-    if (is_base_ctor || is_derived_ctor) && (for stmt in pm.stmts { if stmt is .TryStmt { .. } { break true } } else { false }) {
+    if (is_base_ctor || is_derived_ctor) && (for stmt in pm.stmts { if stmt is .TryStmt { .. } || stmt is .ForOfStmt { .. } { break true } } else { false }) {
         let label = pl.next_label_id
         pl.next_label_id += 1
         let result = mb_const_undef(mut pl.prog, mut f_st.b)
@@ -7411,7 +7422,6 @@ priv fn lower_program(
         prelude,
         mod_metas,
         next_label_id: 1,
-        reassigned: std.Set.new<u64>(),
         private_scopes: [],
         host_slots,
     }

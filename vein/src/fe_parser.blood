@@ -24,11 +24,13 @@ priv struct FullCheckpoint {
 }
 
 priv struct ScopeNode {
+    classes: Vec<str>
     parent: Option<u32>
     bindings: std.Set<str>
 }
 
 priv enum PendingScopeCheckKind {
+    Write { name: str, line: u32, col: u32 }
     RequireCall { expr_id: ExprId, static_spec: Option<str>, line: u32, col: u32 }
     NewFunction { line: u32, col: u32 }
     CjsRef { ident_name: str }
@@ -149,6 +151,7 @@ priv fn restore_full_cp(mut p: Parser, fcp: FullCheckpoint) {
 priv fn push_scope(mut p: Parser) {
     let sid = p.scope_nodes.len().to_u32()
     p.scope_nodes.push(ScopeNode {
+        classes: [],
         parent: .Some(p.cur_scope),
         bindings: std.Set.new<str>(),
     })
@@ -180,6 +183,19 @@ priv fn bind_lexical(mut p: Parser, name: str) {
     if name.len() > 0 {
         p.binding_events.push((p.cur_scope, name.clone()))
     }
+}
+
+priv fn bind_class(mut p: Parser, name: str) {
+    bind_lexical(mut p, name)
+    p.scope_nodes[p.cur_scope.to_u64()].classes.push(name.clone())
+}
+
+priv fn check_write(mut p: Parser, name: str, line: u32, col: u32) -> Result<(), FeDiagnostic> {
+    p.pending_scope_checks.push(PendingScopeCheck {
+        scope_id: p.cur_scope,
+        kind: .Write { name: name.clone(), line, col },
+    })
+    check_strict_binding(p, name, line, col)
 }
 
 priv fn bind_var(mut p: Parser, name: str) {
@@ -1257,7 +1273,7 @@ priv fn validate_assign_target(
         return .Err(parse_err(p, "maximum nesting depth ($MAX_PARSE_DEPTH) exceeded", "simplify deeply nested assignment target"))
     }
     match p.mod_out.exprs[target.idx.to_u64()] {
-        .Ident { name } => check_strict_binding(p, name, line, col),
+        .Ident { name } => check_write(mut p, name.clone(), line, col),
         .Member { optional, .. } => {
             if optional {
                 return .Err(make_diag(
@@ -1830,7 +1846,7 @@ priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             if item.op == .PreInc || item.op == .PreDec {
                 if validate_update(p, expr) is .Err(e) { return .Err(e) }
                 if p.mod_out.exprs[expr.idx.to_u64()] is .Ident { name } {
-                    if check_strict_binding(p, name, item.line, item.col) is .Err(e) {
+                    if check_write(mut p, name.clone(), item.line, item.col) is .Err(e) {
                         return .Err(e)
                     }
                 }
@@ -2044,7 +2060,7 @@ priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             let op_col = peek_col(p)
             let _ = advance(mut p)
             if p.mod_out.exprs[expr.idx.to_u64()] is .Ident { name } {
-                if check_strict_binding(p, name, op_line, op_col) is .Err(e) {
+                if check_write(mut p, name.clone(), op_line, op_col) is .Err(e) {
                     return .Err(e)
                 }
             }
@@ -3034,7 +3050,7 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
         ""
     }
     if require_name && name.len() > 0 {
-        bind_var(mut p, name)
+        bind_class(mut p, name)
     }
     if p.is_ts && peek_kind(p) == .Lt {
         let _ = try_skip_type_params(mut p)
@@ -3072,7 +3088,7 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
     let has_expr_name_scope = !require_name && name.len() > 0
     if has_expr_name_scope {
         push_scope(mut p)
-        bind_lexical(mut p, name)
+        bind_class(mut p, name)
     }
     let first_ref = p.private_refs.len()
     p.class_depth += 1
@@ -3219,7 +3235,7 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                 let _ = try_skip_type_params(mut p)
             }
             let enclosing_target = p.allow_new_target
-            p.allow_new_target = !is_static && mname == "constructor" && accessor_kind is .None
+            p.allow_new_target = true
             push_fn_scope(mut p)
             let params = match parse_param_list(mut p) {
                 .Ok(ps) => ps,
@@ -3752,7 +3768,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
             }
             let def_origin = "*default*"
             if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } && decl.name.len() > 0 {
-                bind_lexical(mut p, decl.name)
+                bind_class(mut p, decl.name)
                 let _ = p.local_value_names.insert(decl.name.clone())
                 def_origin = decl.name.clone()
             }
@@ -3766,7 +3782,7 @@ priv fn parse_export_stmt(mut p: Parser) -> Result<Option<StmtId>, FeDiagnostic>
             }
             let def_origin = "*default*"
             if p.mod_out.decls[d.idx.to_u64()] is .Class { decl } && decl.name.len() > 0 {
-                bind_lexical(mut p, decl.name)
+                bind_class(mut p, decl.name)
                 let _ = p.local_value_names.insert(decl.name.clone())
                 def_origin = decl.name.clone()
             }
@@ -4253,7 +4269,7 @@ priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
     }
     if k == .Ident && (peek_kind_at(p, 1) == .KwIn || of_loop) {
         let tok = advance(mut p)
-        if check_strict_binding(p, tok.text, tok.line, tok.col) is .Err(e) { return .Err(e) }
+        if check_write(mut p, tok.text, tok.line, tok.col) is .Err(e) { return .Err(e) }
         let enumerate = advance(mut p).kind == .KwIn
         let iterable = match parse_expr(mut p) {
             .Ok(e) => e,
@@ -4887,6 +4903,21 @@ priv fn finalize_scope_checks(mut p: Parser) -> Result<(), FeDiagnostic> {
     }
     for chk in p.pending_scope_checks {
         match chk.kind {
+            .Write { name, line, col } => {
+                let scope = chk.scope_id
+                loop {
+                    let node = p.scope_nodes[scope.to_u64()]
+                    if node.bindings.contains_str(name) {
+                        if node.classes.contains(name) {
+                            return .Err(make_diag(.ParseError, p.file, line, col,
+                                "cannot assign to class declaration `$name`", "use `let $name = class { … }` for a replaceable class"))
+                        }
+                        break
+                    }
+                    let .Some(parent) = node.parent else { break }
+                    scope = parent
+                }
+            }
             .RequireCall { expr_id, static_spec, line, col } => {
                 if !is_bound_in_scope_at(p, chk.scope_id, "require") {
                     match static_spec {
@@ -4959,7 +4990,7 @@ pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic
         local_value_names: std.Set.new<str>(),
         pending_local_exports: [],
         pending_default_ident_export: .None,
-        scope_nodes: [ScopeNode { parent: .None, bindings: std.Set.new<str>() }],
+        scope_nodes: [ScopeNode { classes: [], parent: .None, bindings: std.Set.new<str>() }],
         cur_scope: 0u32,
         fn_scope_stack: [0u32],
         static_block_depth: 0,

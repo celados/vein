@@ -34,6 +34,7 @@ Node is the reference for behavior. Basic operations should stay within twice th
 | Sloppy mode, `with`, `eval`, `new Function` | Strict modules |
 | CommonJS: `require`, `module.exports` | `import`, `export` |
 | Constructor functions, assignments to `prototype`, `new` on anything but a class | `class` |
+| Reassigning a class declaration | `let Base = class { … }` |
 | A constructor that returns another object | A static or plain factory function |
 | `arguments`, `function.caller` | Rest parameters |
 | `Object.setPrototypeOf`, `Object.create(proto)`, `{ __proto__: x }`, reading or writing `obj.__proto__` | `class`, composition |
