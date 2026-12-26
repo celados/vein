@@ -1,0 +1,309 @@
+namespace vein.rt
+
+/// This walk cannot enter the cage allocator or JS. Its ids are valid until
+/// either completion or the explicit rooting boundary in resume_plain_json.
+@derive(Copy)
+priv struct PlainFrame {
+    pub receiver: vein.abi.ObjId
+    pub values: u64
+    pub kinds: u64
+    pub array: bool
+    pub plan: u64
+    pub index: u32
+    pub length: u32
+    pub emitted: bool
+}
+
+priv struct PlainLayout {
+    pub keys: Vec<vein.abi.ObjId>
+    pub labels: Vec<str>
+    pub excess: Vec<u32>
+}
+
+priv struct PlainWalk {
+    pub stack: Vec<PlainFrame>
+    pub layouts: Vec<PlainLayout>
+    pub text: std.bytes.Bytes
+    pub excess: u64
+    pub to_json: vein.abi.ObjId
+    pub checked_proto: u32
+    pub epoch: u64
+}
+
+/// Open records share a shape tag. Only an exact ordered key vector proves
+/// absence of an own toJSON and allows reuse of the quoted property names.
+priv fn plain_layout(ctx: vein.abi.VmCtx, mut walk: PlainWalk, keys: u64, count: u32) -> Option<u64> needs { std.Unsafe } {
+    for pi in 0u64..walk.layouts.len() {
+        let plan = walk.layouts[pi]
+        if plan.keys.len() != count.to_u64() { continue }
+        let same = for j in 0u32..count {
+            if plain_slot(keys, j).as_obj() != .Some(plan.keys[j.to_u64()]) { break false }
+        } else { true }
+        if same { return .Some(pi) }
+    }
+    // Bound polymorphic lookup work. Unusual key order and representations
+    // are handled by the regular enumeration path.
+    if walk.layouts.len() >= 16 { return .None }
+    let plan = PlainLayout { keys: [], labels: [], excess: [] }
+    for j in 0u32..count {
+        let .Some(k) = plain_slot(keys, j).as_obj() else { return .None }
+        if aot_is_hidden_key_str(ctx, k) || string_equals_bytes(ctx, k, b"toJSON") { return .None }
+        let name = std.text.from_utf8_lossy(string_copy_utf8(ctx, k))
+        if aot_parse_array_index(name) is .Some(_) { return .None }
+        let label = aot_escape_json_str(name)
+        label.push(":")
+        plan.excess.push(string_byte_len(ctx, k) - string_utf16_len(ctx, k))
+        plan.keys.push(k)
+        plan.labels.push(move label)
+    }
+    walk.layouts.push(move plan)
+    .Some(walk.layouts.len() - 1)
+}
+
+priv fn plain_prototype(ctx: vein.abi.VmCtx, mut walk: PlainWalk, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    let .Some(first) = aot_get_proto_of(ctx, id) else { return true }
+    if first.raw == walk.checked_proto && ctx.proto_epoch == walk.epoch { return true }
+    let cur = first
+    for _ in 0u32..32 {
+        let h = raw_read_header(ctx.heap_base, cur)
+        if h.kind() != vein.abi.KIND_RECORD || h.shape_id() >= SHAPE_CLASS_INST_BASE { return false }
+        if (aot_lookup_realm_patch(ctx, cur, walk.to_json).kind_and_flags & 0xff) != vein.abi.PROP_ABSENT
+            || (aot_lookup_record_own_dyn(ctx, cur, walk.to_json, false).kind_and_flags & 0xff) != vein.abi.PROP_ABSENT {
+            return false
+        }
+        let .Some(next) = aot_get_proto_of(ctx, cur) else {
+            walk.checked_proto = first.raw
+            return true
+        }
+        cur = next
+    }
+    false
+}
+
+// Check the length once per span. No stores or collections can invalidate
+// the backing until the walk exits, including for indirect arrays.
+priv fn plain_span(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, count: u32) -> u64 needs { std.Unsafe } {
+    let data = id
+    if raw_read_header(ctx.heap_base, id).shape_id() == ARRAY_SHAPE_INDIRECT {
+        let .Some(backing) = array_backing_id(ctx, id) else { return 0 }
+        data = backing
+    }
+    let h = raw_read_header(ctx.heap_base, data)
+    if h.kind() != vein.abi.KIND_ARRAY || h.aux_len() < count { return 0 }
+    vein.abi.cage_addr(ctx.heap_base, data) + 16
+}
+
+priv fn plain_slot(span: u64, index: u32) -> vein.abi.Val needs { std.Unsafe } {
+    vein.abi.Val { bits: raw_read_u64(span, index.to_u64()) }
+}
+
+priv fn plain_open(ctx: vein.abi.VmCtx, mut walk: PlainWalk, id: vein.abi.ObjId) -> Option<PlainFrame> needs { std.Unsafe } {
+    let h = raw_read_header(ctx.heap_base, id)
+    let array = h.kind() == vein.abi.KIND_ARRAY
+    if !array && (h.kind() != vein.abi.KIND_RECORD || (h.shape_id() != SHAPE_DYN_OBJECT && h.shape_id() != SHAPE_JSON_OBJECT)) {
+        return .None
+    }
+    if (h.flags() & (vein.abi.OBJ_FLAG_SEALED_BUILTIN | vein.abi.OBJ_FLAG_ARR_HAS_NAMED)) != 0 { return .None }
+    if walk.stack.len() >= 128 || !plain_prototype(ctx, mut walk, id) { return .None }
+    for parent in walk.stack { if parent.receiver == id { return .None } }
+    let f = PlainFrame { receiver: id, values: 0, kinds: 0, array, plan: 0, index: 0, length: 0, emitted: false }
+    if array {
+        f.length = array_len(ctx, id)
+        f.values = plain_span(ctx, id, f.length)
+        if f.values == 0 { return .None }
+        return .Some(f)
+    }
+    let keys = vein.abi.ObjId.null()
+    if h.shape_id() == SHAPE_JSON_OBJECT {
+        if vein.abi.unpack_hi_u32(h.meta_word) != 0 { return .None }
+        let .Some(k) = record_get_slot(ctx, id, 0).as_obj() else { return .None }
+        let .Some(v) = record_get_slot(ctx, id, 1).as_obj() else { return .None }
+        keys = k
+        f.length = array_len(ctx, keys)
+        f.values = plain_span(ctx, v, f.length)
+    } else if dyn_table_of(ctx, id) is .Some(tbl) {
+        let .Some(k) = record_get_slot(ctx, tbl, DYN_TBL_KEYS).as_obj() else { return .None }
+        let .Some(v) = record_get_slot(ctx, tbl, DYN_TBL_VALS).as_obj() else { return .None }
+        let .Some(d) = record_get_slot(ctx, tbl, DYN_TBL_KINDS).as_obj() else { return .None }
+        keys = k
+        f.length = array_len(ctx, keys)
+        f.values = plain_span(ctx, v, f.length)
+        f.kinds = plain_span(ctx, d, f.length)
+        if f.kinds == 0 { return .None }
+    } else { return .Some(f) }
+    let names = plain_span(ctx, keys, f.length)
+    if names == 0 || f.values == 0 { return .None }
+    let .Some(pi) = plain_layout(ctx, mut walk, names, f.length) else { return .None }
+    f.plan = pi
+    .Some(f)
+}
+
+priv fn plain_quote(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, mut text: std.bytes.Bytes) needs { std.Unsafe } {
+    let src = string_payload(ctx, id)
+    let n = string_byte_len(ctx, id).to_u64()
+    let hex: [u8] = "0123456789abcdef"
+    text.push_byte(34)
+    for i in 0u64..n {
+        let b = raw_read_u8(src, i)
+        if b == 34 || b == 92 { text.push_byte(92); text.push_byte(b) }
+        else if b >= 32 { text.push_byte(b) }
+        else if b == 8 { text.push_str("\\b") }
+        else if b == 9 { text.push_str("\\t") }
+        else if b == 10 { text.push_str("\\n") }
+        else if b == 12 { text.push_str("\\f") }
+        else if b == 13 { text.push_str("\\r") }
+        else {
+            text.push_str("\\u00")
+            text.push_byte(hex[(b >> 4).to_u64()])
+            text.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+    text.push_byte(34)
+}
+
+/// Commit punctuation and the parent's next index only after the value is
+/// known to be safe. On bailout every open frame points at its next unread key.
+priv fn plain_walk(ctx: vein.abi.VmCtx, mut walk: PlainWalk, root: vein.abi.Val) -> bool needs { std.Unsafe } {
+    let value = root
+    loop {
+        if walk.text.len() > MAX_STRING_BYTES { return false }
+        let depth = walk.stack.len()
+        let array = false
+        if depth > 0 {
+            let top = walk.stack[depth - 1]
+            array = top.array
+            if top.index >= top.length {
+                walk.text.push_byte(if array { 93 } else { 125 })
+                let _ = walk.stack.pop() ?? top
+                if depth == 1 { return true }
+                continue
+            }
+            if top.kinds != 0 {
+                let kind = (plain_slot(top.kinds, top.index).as_f64() ?? 0.0).to_u64() & 0xff
+                if kind != vein.abi.PROP_DATA { return false }
+            }
+            value = plain_slot(top.values, top.index)
+            if value.bits == vein.abi.VAL_ARRAY_HOLE_BITS || value.bits == vein.abi.VAL_TDZ_UNINIT_BITS { return false }
+        }
+        let child: Option<PlainFrame> = .None
+        if aot_is_object(ctx, value) {
+            let .Some(id) = value.as_obj() else { return false }
+            child = plain_open(ctx, mut walk, id)
+            if child is .None { return false }
+        }
+        let omit = !array && (value.bits == vein.abi.VAL_UNDEFINED_BITS || value.as_symbol() is .Some(_))
+        if depth > 0 {
+            let top = walk.stack[depth - 1]
+            walk.stack[depth - 1].index += 1
+            if omit { continue }
+            if top.emitted { walk.text.push_byte(44) }
+            if !array {
+                walk.text.push_str(walk.layouts[top.plan].labels[top.index.to_u64()])
+                walk.excess += walk.layouts[top.plan].excess[top.index.to_u64()].to_u64()
+            }
+            walk.stack[depth - 1].emitted = true
+        } else if omit { return false }
+        if child is .Some(f) {
+            walk.text.push_byte(if f.array { 91 } else { 123 })
+            walk.stack.push(f)
+            continue
+        }
+        if value.as_f64() is .Some(x) {
+            if x.trunc() == x && x.abs() <= 9_007_199_254_740_991.0 { walk.text.push_i64(x.to_i64()) }
+            else if x.is_finite() { walk.text.push_str(aot_num_to_str(x)) }
+            else { walk.text.push_str("null") }
+        } else if value.as_obj() is .Some(id) && id.raw != 0 {
+            walk.excess += (string_byte_len(ctx, id) - string_utf16_len(ctx, id)).to_u64()
+            plain_quote(ctx, id, mut walk.text)
+        } else if value.bits == vein.abi.VAL_TRUE_BITS { walk.text.push_str("true") }
+        else if value.bits == vein.abi.VAL_FALSE_BITS { walk.text.push_str("false") }
+        else { walk.text.push_str("null") }
+        if depth == 0 { return true }
+    }
+}
+
+/// Collectors may run after this point. Pin receivers in the root stack first,
+/// then rebuild the key snapshots and continuations from outermost to innermost.
+priv fn resume_plain_json(mut ctx: vein.abi.VmCtx, input: vein.abi.RootIdx, walk: PlainWalk) -> u64 needs { std.Unsafe, SysMem } {
+    let depth = walk.stack.len().to_u32()
+    let .Some((base, _)) = frame_enter(mut ctx, depth + 7) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    for i in 0u32..depth {
+        root_set(ctx, vein.abi.RootIdx { raw: base + i }, vein.abi.Val.from_obj(walk.stack[i.to_u64()].receiver))
+    }
+    let task = vein.abi.RootIdx { raw: base + depth }
+    let anc = vein.abi.RootIdx { raw: task.raw + 1 }
+    let keys = vein.abi.RootIdx { raw: task.raw + 2 }
+    let idx = vein.abi.RootIdx { raw: task.raw + 3 }
+    let count = vein.abi.RootIdx { raw: task.raw + 4 }
+    let emitted = vein.abi.RootIdx { raw: task.raw + 5 }
+    let tmp = vein.abi.RootIdx { raw: task.raw + 6 }
+    let bits = init_stringify_task(mut ctx, input.raw, 0, 0, 0, 0)
+    root_set(ctx, task, vein.abi.Val { bits })
+    let .Some(tid) = root_get(ctx, task).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+    let _ = aot_pop_task_frame(ctx, task, 4)
+    root_set(ctx, anc, record_get_slot(ctx, tid, 3))
+    for i in 0u32..depth {
+        let f = walk.stack[i.to_u64()]
+        let obj = vein.abi.RootIdx { raw: base + i }
+        let .Some(next) = js_array_push_rooted(mut ctx, anc, obj) else { return vein.abi.VAL_UNDEFINED_BITS }
+        root_set(ctx, anc, vein.abi.Val.from_obj(next))
+        root_set(ctx, idx, vein.abi.box_f64(f.index.to_f64()))
+        root_set(ctx, tmp, vein.abi.Val.undefined())
+        if f.array {
+            root_set(ctx, count, vein.abi.box_f64(f.length.to_f64()))
+            if !aot_push_task_frame(mut ctx, task, 4, 6, obj, idx, count, tmp, tmp, tmp) { return vein.abi.VAL_UNDEFINED_BITS }
+        } else {
+            let .Some(live) = root_get(ctx, obj).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+            let names = aot_collect_own_keys_vec(ctx, live)
+            let .Some(arr) = js_alloc_array_cap(mut ctx, names.len().to_u32()) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, keys, vein.abi.Val.from_obj(arr))
+            for name in names {
+                let .Some(key) = alloc_usv_string(mut ctx, name) else { return vein.abi.VAL_UNDEFINED_BITS }
+                root_set(ctx, tmp, vein.abi.Val.from_obj(key))
+                let .Some(next_keys) = js_array_push_rooted(mut ctx, keys, tmp) else { return vein.abi.VAL_UNDEFINED_BITS }
+                root_set(ctx, keys, vein.abi.Val.from_obj(next_keys))
+            }
+            root_set(ctx, emitted, vein.abi.Val.bool_val(f.emitted))
+            if !aot_push_task_frame(mut ctx, task, 4, 4, obj, keys, idx, emitted, tmp, tmp) { return vein.abi.VAL_UNDEFINED_BITS }
+        }
+    }
+    let len = walk.text.len()
+    let units = len - walk.excess
+    let .Some(buffer) = alloc_array_buffer(mut ctx, std.num.max(256u64, len)) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let ptr = raw_read_u64(vein.abi.cage_addr(ctx.heap_base, buffer), 2)
+    let _ = SysMem.copy_bytes(ptr, walk.text.view_of(), std.ffi.CSize.from_u64(len))
+    let .Some(live_task) = root_get(ctx, task).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+    let _ = record_set_slot(mut ctx, live_task, 3, root_get(ctx, anc))
+    let _ = record_set_slot(mut ctx, live_task, 5, vein.abi.box_f64(len.to_f64()))
+    let _ = record_set_slot(mut ctx, live_task, 6, vein.abi.box_f64(units.to_f64()))
+    let _ = record_set_slot(mut ctx, live_task, 7, vein.abi.Val.from_obj(buffer))
+    root_get(ctx, task).bits
+}
+
+priv fn try_plain_json(mut ctx: vein.abi.VmCtx, input: vein.abi.RootIdx) -> Option<u64> needs { std.Unsafe, SysMem } {
+    let .Some(key) = alloc_string(mut ctx, b"toJSON", 6) else { return .Some(vein.abi.VAL_UNDEFINED_BITS) }
+    let walk = PlainWalk {
+        stack: [], layouts: [], text: std.bytes.Bytes.new(), excess: 0, to_json: key,
+        checked_proto: 0, epoch: ctx.proto_epoch,
+    }
+    if plain_walk(ctx, mut walk, root_get(ctx, input)) {
+        // Escaping changes only ASCII, so summing each input's byte/unit delta
+        // gives the exact UTF-16 length without validating the output again.
+        let bytes = walk.text.len()
+        if bytes > MAX_STRING_BYTES {
+            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+            return .Some(vein.abi.VAL_UNDEFINED_BITS)
+        }
+        let .Some(result) = alloc_flat_string(mut ctx, bytes, (bytes - walk.excess).to_u32()) else { return .Some(vein.abi.VAL_UNDEFINED_BITS) }
+        let _ = SysMem.copy_bytes(vein.abi.cage_addr(ctx.heap_base, result) + 16, walk.text.view_of(), std.ffi.CSize.from_u64(bytes))
+        finish_flat_string(ctx, result)
+        return .Some(vein.abi.Val.from_obj(result).bits)
+    }
+    if walk.text.len() > MAX_STRING_BYTES {
+        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+        return .Some(vein.abi.VAL_UNDEFINED_BITS)
+    }
+    if walk.stack.is_empty() { return .None }
+    .Some(resume_plain_json(mut ctx, input, walk))
+}

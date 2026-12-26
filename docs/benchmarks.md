@@ -113,9 +113,9 @@ Measured across 7 interleaved rounds on Apple M1 Pro:
 |---|---:|---:|---:|---:|---|
 | **`sqlite_query`** (2,000 WAL inserts + 200 parameterized aggregate queries) | **19.10 ms** | 31.70 ms | 52.93 ms | **6.16 MB** | **1.66× faster than Bun, 2.77× faster than Node** at 1/8th Node's memory; statically linked pure Blood `pkg/bsqlite` with zero VM cold-start tax. |
 | **`regexp_extract`** (4,000 lines × dual `/u` regexes including `\1` backreference) | 2,374.08 ms | 22.15 ms | 63.27 ms | **11.61 MB** | **Known bottleneck**: backreference `\1` routes to the interpreted pure Blood `PcreMatcher` (no JIT regex compiler like V8 Irregexp / JSC YARR), and each `exec` currently copies input UTF-8 across the C ABI and allocates a fresh JS match array + named-prop metadata. |
-| [`json_roundtrip`](../bench/json-roundtrip.ts) (2,000 six-field objects × 5 stringify + parse rounds) | **135.81 ms** | 21.76 ms | 66.37 ms | **17.74 MB** | Repeated concatenation used to copy the entire prefix at each token. The task now grows a private byte buffer and publishes one string. The callback protocol and property lookups are unchanged. |
+| [`json_roundtrip`](../bench/json-roundtrip.ts) (2,000 six-field objects × 5 stringify + parse rounds) | **46.18 ms** | 31.42 ms | 86.98 ms | **16.63 MB** | Repeated concatenation used to copy the entire prefix at each token. Plain data now writes directly into a growable buffer. A getter or toJSON transfers the partial output and traversal state to the callback task. |
 
-Build with `target/vein build bench/json-roundtrip.ts -o target/round`. Compare `target/round`, `bun bench/json-roundtrip.ts` and `node bench/json-roundtrip.ts` including startup. All print `1076130`. For stringify alone change the last line to `run(n, false)` for each size and rebuild. Five calls at 500, 1,000 and 2,000 rows took 30.79, 58.13 and 112.12 ms (seven-run medians). The last case writes 213,226 bytes per call. The previous 2,910 ms row had no checked-in fixture, so use the linked workload for comparisons going forward.
+Build with `target/vein build bench/json-roundtrip.ts -o target/round`. Compare `target/round`, `bun bench/json-roundtrip.ts` and `node bench/json-roundtrip.ts` including startup. All print `1076130`. For stringify alone change the last line to `run(n, false)` for each size and rebuild. Before the plain-data fast path, five buffered calls at 500, 1,000 and 2,000 rows took 30.79, 58.13 and 112.12 ms (seven-run medians). The last case writes 213,226 bytes per call. The previous 2,910 ms row had no checked-in fixture, so use the linked workload for comparisons going forward.
 
 ### Strings and JSON (Apple M6, Node 26.14)
 
@@ -138,9 +138,10 @@ Run `node bench/strings.mjs` after building `target/vein`. The driver emits the 
 | indexed read, ASCII | 2 | 0.546 / 1.092 | 0.093 / 0.160 |
 | charCodeAt, mixed UTF-8 | 2 | 1.595 / 3.190 | 0.101 / 0.130 |
 | indexed read, mixed UTF-8 | 2 | 1.403 / 2.888 | 0.101 / 0.197 |
-| stringify nested rows | 3 | 6.690 / 13.489 | 0.083 / 0.137 |
-| stringify numbers | 5 | 2.029 / 3.677 | 0.015 / 0.029 |
-| stringify escaped string, 100 / 200 kB | 5 | 1.167 / 2.273 | 0.411 / 0.743 |
+| stringify nested rows | 3 | 0.251 / 0.440 | 0.083 / 0.140 |
+| stringify numbers | 5 | 0.039 / 0.085 | 0.015 / 0.032 |
+| stringify escaped string, 100 / 200 kB | 5 | 0.731 / 1.404 | 0.432 / 0.782 |
+| stringify 2,000 six-field rows | 100 | 31.453 | 10.608 |
 | parse string array, 1 / 10 MB | 1 | 2.112 / 22.127 | 0.298 / 3.393 |
 
 The separate short-only control (15 interleaved runs, 100,000 iterations) took 17.312 ms before prefix sharing and 17.315 ms after. Concatenation, join and templates share the append implementation. Repeated literal replacement also needed a search starting at the supplied cursor instead of rebuilding a UTF-16 copy of the entire input at each match. Dynamic Unicode indexing now uses the same checkpoint stride as literals. The remaining gaps include per-element calls and eager flat results. Parsing takes 7.1× and 6.5× Node's time on these documents and scales with input length.

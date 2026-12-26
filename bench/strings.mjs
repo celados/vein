@@ -33,6 +33,11 @@ for (const n of [1000, 2000]) {
   add("numbers-" + n, `const a=[]; for(let i=0;i<${n};i++) a.push(i);`, "sum += JSON.stringify(a).length;", 5);
   add("long-" + n, `const s="A\\n12345678".repeat(${n}*10);`, "sum += JSON.stringify(s).length;", 5);
 }
+add("six-fields", `
+  const rows = [];
+  for (let i = 0; i < 2000; i++) {
+    rows.push({ id: i, name: "some example name", active: true, score: i * 2, tag: "bench", group: "group number " + i });
+  }`, "sum += JSON.stringify(rows).length;", 100);
 for (const mb of [1,10]) {
   add("parse-" + mb + "MB", `const row = "a".repeat(997); const a=[]; for(let i=0;i<${mb*1000};i++) a.push(row); const s=JSON.stringify(a);`, "sum += JSON.parse(s).length;");
 }
