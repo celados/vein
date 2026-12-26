@@ -6,7 +6,7 @@ namespace vein.ir
 priv fn bound_class(pl: ProgramLowerer, st: FnLowerState, name: str) -> Option<ClassId> {
     let .Some(binding) = fn_lookup_var(pl, st, name) else { return .None }
     if binding is .EsmSlot { mod_id, slot, .. } {
-        return pl.module_classes.lookup(binding_key(mod_id, slot))
+        return pl.prog.module_classes.lookup(binding_key(mod_id, slot))
     }
     let i = st.scopes.len()
     while i > 0 {
@@ -24,7 +24,7 @@ priv fn register_class(mut pl: ProgramLowerer, mut st: FnLowerState, name: str, 
     let .Some(binding) = fn_lookup_var(pl, st, name) else { return }
     if binding is .EsmSlot { mod_id, slot, .. } {
         let key = binding_key(mod_id, slot)
-        if !pl.reassigned.contains(key) { pl.module_classes.insert(key, id) }
+        if !pl.reassigned.contains(key) { pl.prog.module_classes.insert(key, id) }
         return
     }
     let i = st.scopes.len()
@@ -44,67 +44,30 @@ priv fn invalidate_binding(mut pl: ProgramLowerer, st: FnLowerState, name: str, 
     }
     if bound_class(pl, st, name) is .Some(id) {
         pl.prog.classes[id.raw.to_u64()].has_dynamic_layout = true
+        if storage is .EsmSlot { mod_id, slot, .. } { let _ = pl.prog.module_classes.remove(binding_key(mod_id, slot)) }
     }
 }
 
-/// Only the internal [[Construct]] closure carries the class environment.
-/// A normal call enters with no capability, regardless of its receiver.
-priv fn require_construct(mut prog: MirProgram, mut b: MirBuilder, env: RegId) {
-    let entry = mb_new_block(mut prog, b)
-    let invalid = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: env, then_block: entry, else_block: invalid })
-    mb_switch_block(mut b, invalid)
+/// Public class values all use the same throwing [[Call]] function. Their
+/// GC-traced closure environment holds the actual [[Construct]] closure.
+priv fn class_call_fn(mut prog: MirProgram) -> FnId {
+    if prog.class_call_fn is .Some(fid) { return fid }
+    let b = mb_new(mut prog, "class:call", 0)
     mb_throw_err(mut prog, mut b, .TypeError, "Class constructor cannot be invoked without new")
-    mb_switch_block(mut b, entry)
-}
-
-priv const ORIGINAL_TARGET: str = "\u{2}#newTarget"
-priv const SUPER_ENTRY: str = "\u{2}#superEntry"
-
-/// The super-call entry of an ordinary function builds a fresh lexical
-/// new.target binding for that invocation, shared by any escaping arrows.
-priv fn emit_super_entry(mut prog: MirProgram, mut b: MirBuilder, fn_id: FnId, parent: Option<RegId>, ctor: RegId) {
-    let cb = mb_new(mut prog, "function:super", 0)
-    let outer = mb_alloc_reg(mut prog, mut cb)
-    let this_arg = mb_alloc_reg(mut prog, mut cb)
-    let proto = mb_alloc_reg(mut prog, mut cb)
-    let target = mb_alloc_reg(mut prog, mut cb)
-    let env = mb_alloc_reg(mut prog, mut cb)
-    let callee = mb_alloc_reg(mut prog, mut cb)
-    let args_arr = mb_alloc_reg(mut prog, mut cb)
-    let dst = mb_alloc_reg(mut prog, mut cb)
-    mb_emit(mut prog, cb, .LoadCalleeEnv { dst: outer })
-    mb_emit(mut prog, cb, .LoadThis { dst: this_arg })
-    mb_emit(mut prog, cb, .GetPrototypeOf { dst: proto, obj: this_arg })
-    let key = mb_const_str(mut prog, mut cb, ORIGINAL_TARGET)
-    mb_emit(mut prog, cb, .GetProp { dst: target, obj: proto, key })
-    mb_emit(mut prog, cb, .MakeEnv { dst: env, parent: .Some(outer), slot_count: 1 })
-    mb_emit(mut prog, cb, .EnvStore { env, depth: 0, slot: 0, val: target })
-    mb_emit(mut prog, cb, .MakeClosure { dst: callee, fn_id, env: .Some(env) })
-    mb_emit(mut prog, cb, .LoadRestParams { dst: args_arr, start_idx: 0 })
-    mb_emit(mut prog, cb, .CallSpread { dst, callee, this_arg, args_arr })
-    mb_term(mut prog, mut cb, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
-    let entry = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .MakeClosure { dst: entry, fn_id: cb.fn_id, env: parent })
-    mb_def_const_prop(mut prog, mut b, ctor, SUPER_ENTRY, entry, false)
+    prog.class_call_fn = .Some(b.fn_id)
+    b.fn_id
 }
 
 priv fn super_entry(mut pl: ProgramLowerer, mut st: FnLowerState, ctor: RegId) -> RegId {
     let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ClassEntry { dst, val: ctor })
+    let ordinary = mb_new_block(mut pl.prog, st.b)
+    let done = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: dst, then_block: done, else_block: ordinary })
+    mb_switch_block(mut st.b, ordinary)
     mb_emit(mut pl.prog, st.b, .Copy { dst, src: ctor })
-    for name in [CLASS_MARKER_KEY, SUPER_ENTRY] {
-        if name == SUPER_ENTRY && !pl.uses_new_target { continue }
-        let key = mb_const_str(mut pl.prog, mut st.b, name)
-        let cond = mb_alloc_reg(mut pl.prog, mut st.b)
-        mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj: ctor, key })
-        let load = mb_new_block(mut pl.prog, st.b)
-        let done = mb_new_block(mut pl.prog, st.b)
-        mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: load, else_block: done })
-        mb_switch_block(mut st.b, load)
-        mb_emit(mut pl.prog, st.b, .GetProp { dst, obj: ctor, key })
-        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
-        mb_switch_block(mut st.b, done)
-    }
+    mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+    mb_switch_block(mut st.b, done)
     dst
 }
 
