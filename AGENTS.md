@@ -5,7 +5,7 @@ Architecture boundaries, Blood coding rules, and verification gates for working 
 ## Architecture & Semantic Boundaries
 
 - Authoritative specifications:
-  - [docs/language.md](docs/language.md) — Which language features are supported, tolerated or refused. Vein compiles modern strict TypeScript. Do not implement legacy features, and do not chase test262 for them.
+  - [docs/language.md](docs/language.md) — Which language features are supported or refused. Vein is a small and fast compiler for modern strict TypeScript, and programs adapt to it. Do not add legacy features for test262 or for old packages.
   - [docs/architecture.md](docs/architecture.md) — Semantic contract (`T1–T6`), runtime safety invariants (`R01–R10`), memory model, and AOT specialization pipeline.
   - [docs/embedding.md](docs/embedding.md) — `vein build --staticlib` C11/Rust host ABI, lifecycle state machine, and adaptive nursery budget.
   - [docs/verification.md](docs/verification.md) — Build, smoke check, differential test, and cleanup runbook.
