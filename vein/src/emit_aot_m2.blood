@@ -864,11 +864,14 @@ pub fn emit_pure_num_fn(
     pfx: str,
     external_linkage: bool,
     counters: FastPathProbe,
+    mut dbg: DebugMeta,
 ) -> Result<str, EmitError> {
     let func = prog.functions[fn_idx]
-    let link = if external_linkage { "define" } else { "define internal" }
+    let link = fn_linkage(external_linkage, dbg)
     let pc = func.param_count
     let fb = IrFnBuilder.new("${pfx}num_$fn_idx", 0)
+    begin_fn_debug(mut dbg, mut fb, pfx, true)
+    fb.set_site(prog.traces[fn_idx].entry)
     fb.push_line("entry:")
     for r in 0u32..func.reg_count {
         match fb.emit_checked_alloca("%nr_$r", "double", 8, 8) {
@@ -890,6 +893,7 @@ pub fn emit_pure_num_fn(
     fb.push_line("on_stack_ovf:")
     emit_fast_path_bump(mut fb, counters, pfx, .NumFallback)
     fb.emit_rt_call(.None, "call void @vein_rt_throw_stack_overflow(ptr %ctx)", .None)
+    if dbg.on { fb.push_line("  call void @${pfx}trace_pending(ptr %ctx)") }
     fb.push_line("  ret %NumRes { i1 false, double 0.0 }")
 
     for bi in 0u64..func.blocks.len() {
@@ -897,7 +901,9 @@ pub fn emit_pure_num_fn(
         fb.push_line("bb_${blk.id.raw}:")
         let reg_esm_fn = std.Map.new<u32, u32>()
         let reg_is_undef = std.Set.new<u32>()
-        for inst in blk.insts {
+        for ii in 0u64..blk.insts.len() {
+            let inst = blk.insts[ii]
+            fb.set_site(blk.locs[ii])
             let iid = fb.next_id
             fb.next_id = iid + 1
             match inst {
@@ -1034,6 +1040,7 @@ pub fn emit_pure_num_fn(
         hdr.push(", double %p_$pi")
     }
     hdr.push(")")
+    dbg.end(prog, fb, fn_idx.to_u32())
     .Ok(fb.finish(hdr))
 }
 
@@ -1371,6 +1378,7 @@ priv fn inst_def_reg_emit(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
         .MathOp { dst, .. } => .Some(dst),
         .SymbolNew { dst, .. } => .Some(dst),
         .MakeError { dst, .. } => .Some(dst),
+        .TraceOp { dst, .. } => .Some(dst),
         .GetArgv { dst } => .Some(dst),
         .RegexNew { dst, .. } => .Some(dst),
         .RegexExec { dst, .. } => .Some(dst),
@@ -1616,11 +1624,13 @@ priv fn emit_m2_fn_wrapper(
     pfx: str,
     external_linkage: bool,
     needs_env: bool,
+    mut dbg: DebugMeta,
 ) -> str {
     let func = prog.functions[fn_idx]
-    let link = if external_linkage { "define" } else { "define internal" }
+    let link = fn_linkage(external_linkage, dbg)
     let pc = func.param_count
     let fb = IrFnBuilder.new("${pfx}fn_$fn_idx", 0)
+    begin_fn_debug(mut dbg, mut fb, pfx, false)
     fb.push_line("entry:")
     fb.push_line("  %tv = call i64 @vein_root_load(ptr %ctx, i32 %this_root)")
     if pc > 0 {
@@ -1640,6 +1650,7 @@ priv fn emit_m2_fn_wrapper(
     cs.push(", i64 $callee_v)")
     fb.push_line(move cs)
     fb.push_line("  ret %Comp %res")
+    dbg.end(prog, fb, fn_idx.to_u32(), true)
     fb.finish("$link %Comp @${pfx}fn_$fn_idx(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root) noinline")
 }
 
@@ -1655,13 +1666,14 @@ pub fn emit_mir_fn_m2(
     pfx: str,
     f_feat: AotFeatures,
     opts: M2EmitOpts,
+    mut dbg: DebugMeta,
 ) -> Result<str, EmitError> {
     let external_linkage = opts.external_linkage
     let inline_hot = opts.inline_hot
     let counters = FastPathProbe { on: opts.fast_path_counters }
     let func = prog.functions[fn_idx]
     let fspec = spec.fn_specs[fn_idx]
-    let link = if external_linkage { "define" } else { "define internal" }
+    let link = fn_linkage(external_linkage, dbg)
     let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
     let null_s = u64_llvm_i64(vein.abi.VAL_NULL_BITS)
     let true_s = u64_llvm_i64(vein.abi.VAL_TRUE_BITS)
@@ -1732,7 +1744,7 @@ pub fn emit_mir_fn_m2(
 
     let out_ir: str = ""
     if fspec.is_pure_num_fn {
-        let num_ir = match emit_pure_num_fn(prog, spec, fn_idx, pfx, external_linkage, counters) {
+        let num_ir = match emit_pure_num_fn(prog, spec, fn_idx, pfx, external_linkage, counters, mut dbg) {
             .Ok(s) => s,
             .Err(e) => return .Err(e),
         }
@@ -1742,6 +1754,9 @@ pub fn emit_mir_fn_m2(
 
     let fn_sym = if fast_args { "${pfx}fast_$fn_idx" } else { "${pfx}fn_$fn_idx" }
     let fb = IrFnBuilder.new(fn_sym, total_roots)
+    let is_user = prog.traces[fn_idx].kind == .User
+    begin_fn_debug(mut dbg, mut fb, pfx, is_user)
+    fb.set_site(prog.traces[fn_idx].entry)
     fb.push_line("entry:")
     match fb.emit_checked_alloca("%wb_tid", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
     match fb.emit_checked_alloca("%wb_off", "i32", 4, 4) { .Ok(_) => {}, .Err(e) => return .Err(e) }
@@ -2301,6 +2316,7 @@ pub fn emit_mir_fn_m2(
                 }
                 region_open = .Some((rid, rx))
             }
+            if ii < blk.locs.len() { fb.set_site(blk.locs[ii]) }
             let twin_attr = if region_open is .Some(_) { " noinline" } else { "" }
             if skip_inst.contains(ii) {
                 ii += 1
@@ -4852,11 +4868,29 @@ pub fn emit_mir_fn_m2(
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
                 }
+                .TraceOp { dst, op, args } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    let a0 = if args.len() > 0 { args[0].raw } else { 0u32 }
+                    let a1 = if args.len() > 1 { args[1].raw } else { 0u32 }
+                    fb.push_line("  %ta_$iid = add i32 %frame_base, $a0")
+                    fb.push_line("  %tb_$iid = add i32 %frame_base, $a1")
+                    fb.push_line("  %to_$iid = call i64 @${pfx}trace_op(ptr %ctx, i32 ${trace_op_ordinal(op)}, i32 %ta_$iid, i32 %tb_$iid)")
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%to_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
                 .MakeError { dst, kind, msg } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     let ek = err_kind_ordinal(kind)
                     fb.push_line("  %mr_$iid = add i32 %frame_base, ${msg.raw}")
-                    fb.emit_rt_call(.Some("%ev_$iid"), "call i64 @vein_rt_aot_make_error(ptr %ctx, i32 $ek, i32 %mr_$iid)", .None)
+                    if dbg.on {
+                        fb.push_line("  %ev_$iid = call i64 @${pfx}make_err(ptr %ctx, i32 $ek, i32 %mr_$iid)")
+                    } else {
+                        fb.emit_rt_call(.Some("%ev_$iid"), "call i64 @vein_rt_aot_make_error(ptr %ctx, i32 $ek, i32 %mr_$iid, i64 0)", .None)
+                    }
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                     emit_m2_store_reg(mut fb, rctx, dst, "%ev_$iid")
@@ -5378,7 +5412,7 @@ pub fn emit_mir_fn_m2(
         if leaf is .Some(text) {
             out_ir.push(text)
             out_ir.push("\n")
-            "define internal %Comp @${pfx}body_$fn_idx$params noinline"
+            "${fn_linkage(false, dbg)} %Comp @${pfx}body_$fn_idx$params noinline"
         } else {
             "$entry_sig$fn_attr"
         }
@@ -5386,6 +5420,7 @@ pub fn emit_mir_fn_m2(
         "$link %Comp @${pfx}fn_$fn_idx(ptr %ctx, i32 %callee_root, i32 %this_root, i32 %args_root) noinline"
     }
 
+    dbg.end(prog, fb, fn_idx.to_u32())
     let body_ir = fb.finish(sig)
     if dlog_globals.len() > 0 {
         out_ir.push(dlog_globals)
@@ -5393,7 +5428,7 @@ pub fn emit_mir_fn_m2(
     out_ir.push(body_ir)
     if fast_args {
         out_ir.push("\n")
-        out_ir.push(emit_m2_fn_wrapper(prog, fn_idx, pfx, external_linkage, fspec.needs_callee_env))
+        out_ir.push(emit_m2_fn_wrapper(prog, fn_idx, pfx, external_linkage, fspec.needs_callee_env, mut dbg))
     }
     .Ok(out_ir)
 }

@@ -1,0 +1,215 @@
+namespace vein.ir
+
+/// Hidden own property holding the trace of an object that is not a built-in error record.
+pub const TRACE_KEY: str = "\u{2}#trace"
+priv const MAX_TRACE_LIMIT: f64 = 200.0
+priv const MAX_CAUSE_DEPTH: u64 = 8
+
+/// Frames captured for one error, already filtered; `text` caches the string once `stack` was read.
+priv struct VmTrace {
+    pub shown: bool
+    pub frames: Vec<TraceFrame>
+    pub text: Option<vein.abi.Val>
+}
+
+/// Own-property storage of `id`: an error record keeps its properties in a plain object.
+priv fn own_ref(vm: MirVm, id: vein.abi.ObjId) -> Option<HeapRef> {
+    match get_heap_ref(vm, id) {
+        .Some(.Err(ei)) => .Some(.Obj(vm.errs[ei].props)),
+        other => other,
+    }
+}
+
+priv fn push_error(mut vm: MirVm, kind: MirErrorKind, msg: Option<str>, is_sealed_violation: bool) -> vein.abi.Val {
+    let props = vm.objs.len()
+    let _ = alloc_plain_obj(mut vm, .None, false)
+    if msg is .Some(text) {
+        let val = alloc_str_val(mut vm, text.clone())
+        vm.objs[props].props.push(VmPropEntry {
+            enumerable: false,
+            key: "message",
+            prop: .Data { val, writable: true },
+            sealed: false,
+            configurable: true,
+            order: 0,
+        })
+    }
+    let idx = vm.errs.len()
+    vm.errs.push(VmErrorObj { kind, props, is_sealed_violation, trace: .None })
+    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+}
+
+priv fn error_message(vm: MirVm, ei: u64) -> str {
+    for p in vm.objs[vm.errs[ei].props].props {
+        if p.key == "message" && p.prop is .Data { val, .. } { return val_to_str(vm, val) }
+    }
+    ""
+}
+
+/// Frames of the running program, innermost first, with compiler glue removed and each run of built-ins
+/// reduced to the one the program called. `callee` is a function that failed before it got a frame.
+priv fn vm_frames(vm: MirVm, prog: MirProgram, callee: Option<FnId>, until: Option<FnId>, strict: bool) -> Vec<TraceFrame> {
+    let raw: Vec<TraceFrame> = []
+    if callee is .Some(f) {
+        let t = prog.traces[f.raw.to_u64()]
+        let file = if t.kind == .User { prog.files[t.file.to_u64()].clone() } else { "" }
+        raw.push(TraceFrame { fn_id: f.raw, kind: t.kind, name: t.name.clone(), file, at: t.at })
+    }
+    let i = vm.frames.len()
+    while i > 0 {
+        i -= 1
+        let fr = vm.frames[i]
+        let locs = prog.functions[fr.fn_id.raw.to_u64()].blocks[fr.block_id.raw.to_u64()].locs
+        if fr.ip == 0 || fr.ip > locs.len() { continue }
+        push_site_frames(prog, locs[fr.ip - 1], mut raw)
+    }
+    let from: u64 = 0
+    if until is .Some(f) {
+        from = for k in 0u64..raw.len() {
+            if raw[k].fn_id == f.raw { break k + 1 }
+        } else { if strict { raw.len() } else { 0 } }
+    }
+    let out: Vec<TraceFrame> = []
+    for k in from..raw.len() {
+        if raw[k].kind == .Hidden { continue }
+        if raw[k].kind == .Builtin && out.len() > 0 && out[out.len() - 1].kind == .Builtin { let _ = out.pop() catch { std.NotFound {} => continue } }
+        out.push(raw[k].clone())
+    }
+    out
+}
+
+priv fn vm_push_trace(mut vm: MirVm, prog: MirProgram, callee: Option<FnId>, until: Option<FnId>, strict: bool) -> u64 {
+    let limit = vm.trace_limit.as_f64()
+    let frames: Vec<TraceFrame> = []
+    if limit is .Some(n) && n >= 1.0 {
+        frames = vm_frames(vm, prog, callee, until, strict)
+        let keep = (if n > MAX_TRACE_LIMIT { MAX_TRACE_LIMIT } else { n }).to_u64()
+        if frames.len() > keep { frames.truncate(keep) }
+    }
+    vm.traces.push(VmTrace { shown: limit is .Some(_), frames, text: .None })
+    vm.traces.len() - 1
+}
+
+/// Gives an error raised by the current instruction its trace, unless it already has one.
+priv fn vm_trace_error(mut vm: MirVm, prog: MirProgram, err: vein.abi.Val) {
+    let callee = std.mem.replace(mut vm.overflowed, .None)
+    let .Some(id) = err.as_obj() else { return }
+    let .Some(.Err(ei)) = get_heap_ref(vm, id) else { return }
+    if vm.errs[ei].trace is .Some(_) { return }
+    vm.errs[ei].trace = .Some(vm_push_trace(mut vm, prog, callee, .None, false))
+}
+
+priv fn vm_trace_of(vm: MirVm, id: vein.abi.ObjId) -> Option<u64> {
+    if get_heap_ref(vm, id) is .Some(.Err(ei)) { return vm.errs[ei].trace }
+    let .Some(.Obj(oi)) = own_ref(vm, id) else { return .None }
+    for p in vm.objs[oi].props {
+        if p.key == TRACE_KEY && p.prop is .Data { val, .. } { return .Some((val.as_f64() ?? 0.0).to_u64()) }
+    }
+    .None
+}
+
+/// Value of data property `key` on `id` or its prototypes; accessors never run.
+priv fn vm_data_prop(mut vm: MirVm, id: vein.abi.ObjId, key: str) -> vein.abi.Val {
+    match lookup_prop_chain(mut vm, id, key) {
+        .FoundData { val, .. } => val,
+        _ => vein.abi.Val.undefined(),
+    }
+}
+
+priv fn vm_error_header(mut vm: MirVm, id: vein.abi.ObjId) -> str {
+    let nv = vm_data_prop(mut vm, id, "name")
+    let mv = vm_data_prop(mut vm, id, "message")
+    let name = if nv.bits == vein.abi.VAL_UNDEFINED_BITS { "Error" } else { val_to_str(vm, nv) }
+    let msg = if mv.bits == vein.abi.VAL_UNDEFINED_BITS { "" } else { val_to_str(vm, mv) }
+    if name.is_empty() { msg } else if msg.is_empty() { name } else { "$name: $msg" }
+}
+
+/// Text of one frame as V8 prints it.
+pub fn trace_frame_line(f: TraceFrame) -> str {
+    if f.kind == .Builtin { return "\n    at ${f.name} (<anonymous>)" }
+    let at = "${f.file}:${f.at.line}:${f.at.col}"
+    if f.name.is_empty() { "\n    at $at" } else { "\n    at ${f.name} ($at)" }
+}
+
+/// `stack` of an object: its header and captured frames, or `undefined` when nothing was captured.
+priv fn vm_read_stack(mut vm: MirVm, id: vein.abi.ObjId) -> vein.abi.Val {
+    let is_error = get_heap_ref(vm, id) is .Some(.Err(_))
+    let .Some(ti) = vm_trace_of(vm, id) else {
+        if !is_error { return vein.abi.Val.undefined() }
+        let bare = vm_error_header(mut vm, id)
+        return alloc_str_val(mut vm, bare)
+    }
+    if !vm.traces[ti].shown { return vein.abi.Val.undefined() }
+    if vm.traces[ti].text is .Some(v) { return v }
+    let out = vm_error_header(mut vm, id)
+    for f in vm.traces[ti].frames { out.push(trace_frame_line(f)) }
+    let v = alloc_str_val(mut vm, out)
+    vm.traces[ti].text = .Some(v)
+    v
+}
+
+priv fn vm_exec_trace_op(mut vm: MirVm, prog: MirProgram, dst: RegId, op: MirTraceOp, args: Vec<RegId>) -> Option<vein.abi.Val> {
+    let a0 = if args.len() > 0 { frame_read_reg(vm, args[0]) } else { vein.abi.Val.undefined() }
+    let out = vein.abi.Val.undefined()
+    match op {
+        .Read => { if a0.as_obj() is .Some(id) && is_object_val(vm, a0) { out = vm_read_stack(mut vm, id) } }
+        .GetLimit => { out = vm.trace_limit }
+        .SetLimit => { vm.trace_limit = a0 }
+        .Attach | .AttachNew => {
+            if !is_object_val(vm, a0) { return .Some(alloc_error_val(mut vm, .TypeError, "Invalid object passed to captureStackTrace")) }
+            let until: Option<FnId> = if frame_read_reg(vm, args[1]).as_obj() is .Some(cid) && get_heap_ref(vm, cid) is .Some(.Closure(ci)) {
+                .Some(vm.closures[ci].fn_id)
+            } else { .None }
+            let ti = vm_push_trace(mut vm, prog, .None, until, op == .Attach)
+            let .Some(id) = a0.as_obj() else { return .None }
+            if get_heap_ref(vm, id) is .Some(.Err(ei)) {
+                vm.errs[ei].trace = .Some(ti)
+            } else if define_own_prop_inner(mut vm, id, TRACE_KEY, .Data { val: vein.abi.box_f64(ti.to_f64()), writable: true }, .Hidden) is .Err(msg) {
+                return .Some(alloc_type_or_sealed_err(mut vm, msg))
+            }
+        }
+    }
+    frame_write_reg(mut vm, dst, out)
+    .None
+}
+
+/// What to print for a value nobody caught: the stack for errors, then the chain of `cause` values,
+/// nested the way Node prints them.
+pub fn MirVm.format_uncaught(mut vm: MirVm, v: vein.abi.Val) -> str {
+    let out = ""
+    let seen: Vec<vein.abi.Val> = []
+    let cur = v
+    let pad = ""
+    loop {
+        let text = vm_uncaught_text(mut vm, cur)
+        if seen.len() > 0 && get_str_value(vm, cur) is .Some(_) { text = "'$text'" }
+        out.push(text.replace("\n", "\n$pad"))
+        seen.push(cur)
+        let .Some(id) = cur.as_obj() else { break }
+        if vm_trace_of(vm, id) is .None || !obj_has_own(vm, id, "cause") { break }
+        let cause = vm_data_prop(mut vm, id, "cause")
+        pad.push("  ")
+        out.push(" {\n$pad[cause]: ")
+        if seen.contains(cause) || seen.len() >= MAX_CAUSE_DEPTH {
+            out.push("[Circular]")
+            seen.push(cause)
+            break
+        }
+        cur = cause
+    }
+    let depth = seen.len() - 1
+    while depth > 0 {
+        depth -= 1
+        out.push("\n${"  ".repeat(depth)}}")
+    }
+    out
+}
+
+priv fn vm_uncaught_text(mut vm: MirVm, v: vein.abi.Val) -> str {
+    let .Some(id) = v.as_obj() else { return val_to_str(vm, v) }
+    if vm_trace_of(vm, id) is .None { return val_to_str(vm, v) }
+    let own = if obj_has_own(vm, id, "stack") { vm_data_prop(mut vm, id, "stack") } else { vein.abi.Val.undefined() }
+    if get_str_value(vm, own) is .Some(text) { return text }
+    let stack = vm_read_stack(mut vm, id)
+    if get_str_value(vm, stack) is .Some(text) { text } else { vm_error_header(mut vm, id) }
+}

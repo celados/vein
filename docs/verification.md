@@ -66,6 +66,9 @@ BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embed_ -k m4_ --timeout 600
 # 240 randomized multi-phase programs: Node, MIR VM, and AOT on default, compact poisoned, and StressMoveAll heaps
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k aot_gc_fuzz --show-output --timeout 900
 
+# Stack traces: Node, MIR VM and AOT frames, uncaught output, traps, Mach-O and ELF position tables
+BLOOD_NO_VERDICT_CACHE=1 blood test vein -k stack_trace_ --show-output --timeout 600
+
 # Fast-path hit rates, counter calibration, guard-by-guard deoptimization torture, codegen and footprint locks
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k deopt_ --show-output --timeout 900
 
@@ -97,6 +100,7 @@ blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32
    - Compiles user functions with production `inline_hot: true` fast paths and verifies **`Node == MIR VM == AOT Normal == AOT StressMoveAll`** across `2,000` generated programs plus targeted edge suites (`R04–R10`, async `try/catch/finally` suspension, top-level `await` sibling evaluation order, ES2018 named capture groups, timer batch slot safety, and two-level BLAKE3 incremental cache invalidation).
    - Transcendental math functions (`Math.sin`, `Math.cos`, etc.) call system `libm` in AOT and Blood's float library in MIR VM, so differential assertions allow 1-ULP boundary tolerance on transcendentals.
    - `240` multi-phase programs add a fifth engine, a compact GenImmix heap with poisoned free memory, so that optimized code runs across Minor GCs, promotions, and Major GCs. This suite compiles about 30 million lines of LLVM IR and takes about 5 minutes on an idle 12-core Apple M6.
+   - `stack_trace_*` programs print `error.stack` and compare names, files, lines and columns with Node in all engines; the position reader is checked on Mach-O and ELF objects of the same module.
    - Deoptimization torture trips the first, middle, and last guard of speculative regions, loops, and leaf methods after warmup and requires every committed side effect to appear exactly once.
 4. **L3 & Host Embedding — Real Applications, Throughput Gates & C/Rust Hosts**:
    - End-to-end verification of `examples/cli_log_analyzer.ts` (`< 1,703,936 B` stripped PIE, exact JSON match with Node) and `examples/http_sqlite_service.ts` (live TCP HTTP/1.1 + malformed-packet resilience + WAL SQLite persistence + `/u` RegExp + gzip).

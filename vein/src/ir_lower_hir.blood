@@ -28,6 +28,7 @@ priv struct PreludeUsage {
     pub needs_timers: bool
     pub ta_kinds: u32
     pub math_ext: u32
+    pub errors: ErrorUsage
 }
 
 priv fn new_prelude_usage() -> PreludeUsage {
@@ -58,6 +59,7 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_timers: false,
         ta_kinds: 0,
         math_ext: 0,
+        errors: no_error_usage(),
     }
 }
 
@@ -182,6 +184,7 @@ priv fn scan_ident_usage(mut u: PreludeUsage, name: str) {
 
 priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
     let u = new_prelude_usage()
+    u.errors = scan_error_usage(linked)
     let console_ident_count: u64 = 0
     let console_direct_log_count: u64 = 0
     let math_ident_count: u64 = 0
@@ -2242,16 +2245,6 @@ priv fn emit_error_to_string_fn(mut prog: MirProgram) -> FnId {
     b.fn_id
 }
 
-priv fn emit_error_ctor_fn(mut prog: MirProgram, name: str, kind: MirErrorKind) -> FnId {
-    let b = mb_new(mut prog, name, 1)
-    let p0 = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
-    let dst = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .MakeError { dst, kind, msg: p0 })
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
-    b.fn_id
-}
-
 priv fn emit_symbol_ctor_fn(mut prog: MirProgram) -> FnId {
     let b = mb_new(mut prog, "Symbol", 1)
     let p0 = mb_alloc_reg(mut prog, mut b)
@@ -2498,6 +2491,9 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         .None
     }
 
+    let stack_fns: Option<(FnId, FnId)> = if u.errors.stack && u.needs_error_proto {
+        .Some((emit_stack_getter_fn(mut prog), emit_stack_setter_fn(mut prog)))
+    } else { .None }
     let r_err_proto: Option<RegId> = if u.needs_error_proto {
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
@@ -2506,6 +2502,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_const_prop(mut prog, mut b, rp, "name", rs, true)
         mb_def_const_prop(mut prog, mut b, rp, "message", rm_e, true)
         mb_def_method(mut prog, mut b, rp, "toString", emit_error_to_string_fn(mut prog))
+        if stack_fns is .Some((get, set)) { define_stack_accessor(mut prog, mut b, rp, get, set) }
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .Error, proto: rp })
         .Some(rp)
@@ -2768,13 +2765,14 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
             ("ReferenceError", .ReferenceError, r_sub_err_protos[3]),
         ]
         for (ename, ekind, eproto) in err_defs {
-            let f_ec = emit_error_ctor_fn(mut prog, ename, ekind)
+            let sl = add_prelude_slot(mut names, mut slot_map, ename)
+            let f_ec = emit_error_ctor_fn(mut prog, ename, ekind, p_mod, sl, u.errors)
             let re = mb_alloc_reg(mut prog, mut b)
             mb_emit(mut prog, b, .MakeClosure { dst: re, fn_id: f_ec, env: .None })
             if eproto is .Some(ep) {
                 mb_def_const_prop(mut prog, mut b, re, "prototype", ep, false)
             }
-            let sl = add_prelude_slot(mut names, mut slot_map, ename)
+            if ekind == .Error { define_error_statics(mut prog, mut b, re, u.errors, stack_fns) }
             mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: re })
             global_regs.push((ename.clone(), re))
         }
@@ -3060,6 +3058,8 @@ priv struct ProgramLowerer {
     pub private_scopes: Vec<std.Map<str, ClassId>>
     pub class_ids: std.Map<str, ClassId>
     pub host_slots: Vec<HostSlot>
+    /// Trace name for the next function lowered, when its declaration alone does not give it.
+    pub trace_name: str
 }
 
 priv struct FnLowerState {
@@ -4223,6 +4223,7 @@ priv fn emit_class_inst_fields_init(
     class_id: ClassId,
     fields: Vec<vein.fe.HirClassMember>,
 ) {
+    let owner = pl.prog.strings[pl.prog.classes[class_id.raw.to_u64()].name.raw.to_u64()].replace("<class>", "")
     for f in fields {
         let rk = class_member_key(mut pl, mut st, f, class_id)
         if f.func_decl is .Some(did) {
@@ -4231,6 +4232,7 @@ priv fn emit_class_inst_fields_init(
             continue
         }
         let r_val = if f.init_expr is .Some(ie) {
+            name_member_fn(mut pl, st, ie, owner, f.name)
             lower_expr(mut pl, mut st, ie)
         } else {
             mb_const_undef(mut pl.prog, mut st.b)
@@ -4390,7 +4392,7 @@ priv fn lower_destructure_assign_expr(
     }
 }
 
-priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.ExprId) -> RegId {
+priv fn lower_expr_kind(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.ExprId) -> RegId {
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     match pm.exprs[eid.idx.to_u64()] {
         .NumberLit { bits } => {
@@ -4522,6 +4524,10 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                         uses_implicit(pm, fd, "*home*")
                     } else { false }
                     if method { push_capture(mut pl, mut st, "*home*", r_obj) }
+                    let key_name = if pr.key is .Ident { name } { name.clone() } else { "" }
+                    name_member_fn(mut pl, st, pr.value, "Object", key_name)
+                    if pr.kind == .Getter { pl.trace_name = "get $key_name" }
+                    if pr.kind == .Setter { pl.trace_name = "set $key_name" }
                     let rv = lower_expr(mut pl, mut st, pr.value)
                     if method { st.scopes.truncate(st.scopes.len() - 1) }
                     if pl.function_metadata && pr.kind != .Init && (pr.key is .Computed { .. } || pr.kind == .Getter || pr.kind == .Setter) {
@@ -4749,7 +4755,9 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     } else {
                         r_this = lower_expr(mut pl, mut st, object)
                         let key = lower_expr(mut pl, mut st, index)
+                        let call_pos = set_expr_pos(mut pl, st, callee)
                         mb_emit(mut pl.prog, st.b, .GetProp { dst: r_fn, obj: r_this, key })
+                        pl.prog.cur_pos = call_pos
                     }
                 }
                 .OptionalChain { expr } => { r_fn = lower_optional_chain(mut pl, mut st, expr, false, .Some(r_this)) }
@@ -5495,6 +5503,7 @@ priv fn lower_async_state_machine_fn(
     let on_ful_fn = emit_async_callback_fn(mut pl, step_fn_id, false)
     let on_rej_fn = emit_async_callback_fn(mut pl, step_fn_id, true)
 
+    let outer_pos = enter_traced_fn(mut pl, resume_fn_id, mod_idx, fd)
     let r_state_env = mb_alloc_reg(mut pl.prog, mut b_res)
     mb_emit(mut pl.prog, b_res, .LoadCalleeEnv { dst: r_state_env })
     let init_scopes = fn_snapshot_outer_scopes(outer_st, r_state_env)
@@ -5681,6 +5690,7 @@ priv fn lower_async_state_machine_fn(
     let r_ig = mb_alloc_reg(mut pl.prog, mut bw)
     mb_emit(mut pl.prog, bw, .Call { dst: r_ig, callee: r_sf, this_arg: ru, args: [] })
     mb_term(mut pl.prog, mut bw, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_prom } })
+    pl.prog.cur_pos = outer_pos
     bw.fn_id
 }
 
@@ -5694,6 +5704,7 @@ priv fn lower_class_decl(
         return mb_const_undef(mut pl.prog, mut st.b)
     }
     let cname = if cd.name.len() > 0 { cd.name.clone() } else { "<class>" }
+    let shown_name = if cd.name.is_empty() { cd.inferred_name.clone() } else { cname.clone() }
     let computed = for m in cd.members { if m.computed is .Some(_) { break true } } else { false }
     let sealed = !cd.is_dynamic
     let parent_cid: Option<ClassId> = if cd.super_name is .Some(sn) {
@@ -5854,9 +5865,11 @@ priv fn lower_class_decl(
             this_slot_reg: RegId { raw: 0 },
             is_outer_reg: .None,
         }
+        pl.trace_name = "new $shown_name"
         lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move b_ctor, r_ce, cfd, .Some(cc))
     } else {
         let b_def = mb_new(mut pl.prog, cname, 0)
+        let outer_pos = enter_traced_body(mut pl, b_def.fn_id, st.mod_idx, "new $shown_name", vein.fe.SrcPos { line: cd.line, col: cd.col })
         let r_ce = mb_alloc_reg(mut pl.prog, mut b_def)
         mb_emit(mut pl.prog, b_def, .LoadCalleeEnv { dst: r_ce })
         let r_hp = mb_alloc_reg(mut pl.prog, mut b_def)
@@ -5910,6 +5923,7 @@ priv fn lower_class_decl(
             mb_term(mut pl.prog, mut tmp_st.b, .Jump { target: b_ret })
             mb_switch_block(mut tmp_st.b, b_ret)
             mb_term(mut pl.prog, mut tmp_st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_ret } })
+            pl.prog.cur_pos = outer_pos
             tmp_st.b.fn_id
         } else {
             let tmp_st = FnLowerState {
@@ -5936,6 +5950,7 @@ priv fn lower_class_decl(
             mb_term(mut pl.prog, mut tmp_st.b, .Jump { target: b_ret })
             mb_switch_block(mut tmp_st.b, b_ret)
             mb_term(mut pl.prog, mut tmp_st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_inst } })
+            pl.prog.cur_pos = outer_pos
             tmp_st.b.fn_id
         }
     }
@@ -5967,6 +5982,7 @@ priv fn lower_class_decl(
             let .Func { decl: mfd } = pm.decls[fdid.idx.to_u64()] else { continue }
             let scope_idx = st.scopes.len() - 1
             st.scopes[scope_idx].vars.insert("*home*", .EnvSlot { env_id: class_env_id, slot: if m.is_static { 2 } else { 0 }, is_const: true, is_tdz: false })
+            pl.trace_name = member_trace_name(shown_name, m.name, m.kind)
             let m_fn_id = if mfd.is_async && fn_body_has_await(pm, mfd.body) {
                 lower_async_state_machine_fn(mut pl, st.mod_idx, st, mfd)
             } else {
@@ -6031,6 +6047,7 @@ priv fn lower_class_decl(
             mb_emit(mut pl.prog, st.b, .Call { dst: ignored, callee: block, this_arg: r_ctor, args: [] })
         } else if m.func_decl is .None {
             let key = class_member_key(mut pl, mut st, m, class_id)
+            if m.init_expr is .Some(ie) { name_member_fn(mut pl, st, ie, shown_name, m.name) }
             let val = if m.init_expr is .Some(ie) { lower_expr(mut pl, mut st, ie) } else { mb_const_undef(mut pl.prog, mut st.b) }
             mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_ctor, key, val, writable: true, setup: .Field })
         }
@@ -6059,6 +6076,7 @@ priv fn lower_hir_fn_with_builder(
 ) -> FnId {
     let pm = pl.linked.modules[mod_idx.to_u64()].module
     pl.prog.functions[b.fn_id.raw.to_u64()].param_hints = param_hints_of(fd)
+    let outer_pos = enter_traced_fn(mut pl, b.fn_id, mod_idx, fd)
     let init_scopes = fn_snapshot_outer_scopes(outer_st, r_outer_env)
     let captured = collect_captured_by_nested(pm, fd.body)
     let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, fd.body)
@@ -6314,9 +6332,11 @@ priv fn lower_hir_fn_with_builder(
         let r_res = mb_alloc_reg(mut pl.prog, mut bw)
         mb_emit(mut pl.prog, bw, .PromiseResolve { dst: r_res, val: r_ret })
         mb_term(mut pl.prog, mut bw, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_res } })
+        pl.prog.cur_pos = outer_pos
         return bw.fn_id
     }
 
+    pl.prog.cur_pos = outer_pos
     f_st.b.fn_id
 }
 
@@ -6702,6 +6722,7 @@ priv fn lower_stmt(
                 mb_const_undef(mut pl.prog, mut st.b)
             }
             if pattern is .Some(pid) {
+                if init is .Some(ie) { let _ = set_expr_pos(mut pl, st, ie) }
                 lower_pattern_bind(mut pl, mut st, pid, rv, true)
             } else if name.len() > 0 && name != "_destructured" {
                 fn_write_var(mut pl, mut st, name, rv, true)
@@ -7121,6 +7142,7 @@ priv fn lower_for_of_stmt(
 ) {
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     let r_iterable = lower_expr(mut pl, mut st, iterable)
+    let _ = set_expr_pos(mut pl, st, iterable)
     let source = if enumerate {
         let keys = mb_alloc_reg(mut pl.prog, mut st.b)
         mb_emit(mut pl.prog, st.b, .OwnKeys { dst: keys, obj: r_iterable, inherited: true })
@@ -7390,6 +7412,10 @@ priv fn lower_program(
     }
     let prelude = emit_prelude_module(mut prog, usage, is_embed, linked)
     prog.prelude_fn_end = prog.functions.len()
+    trace_builtins(mut prog, 0)
+    let paths: Vec<str> = []
+    for lm in linked.modules { paths.push(lm.path.clone()) }
+    prog.files = trace_paths(paths)
 
     let has_builtin_io_mod = false
     let mod_metas: Vec<ModMeta> = Vec.with_capacity<ModMeta>(linked.modules.len())
@@ -7530,6 +7556,7 @@ priv fn lower_program(
         private_scopes: [],
         class_ids: std.Map.new<str, ClassId>(),
         host_slots,
+        trace_name: "",
     }
 
     let hoist_fns: Vec<Option<FnId>> = []
@@ -7573,7 +7600,8 @@ priv fn lower_program(
             body_fns.push(bfid)
             is_tla_mods.push(false)
         } else if is_cjs {
-            let b_cjs = mb_new(mut pl.prog, "cjs:${lm.path}", 2)
+            let b_cjs = mb_new(mut pl.prog, "cjs:${pl.prog.files[mi]}", 2)
+            let _ = enter_traced_body(mut pl, b_cjs.fn_id, mi.to_u32(), "Object.<anonymous>", vein.fe.SrcPos { line: 1, col: 1 })
             let captured = collect_captured_by_nested(pm, pm.top_stmts)
             let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
             let top_lex = collect_block_lexicals(pm, pm.top_stmts)
@@ -7646,13 +7674,13 @@ priv fn lower_program(
                 let ru = mb_const_undef(mut pl.prog, mut st.b)
                 mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: ru } })
             }
-            let _ = pl.prog.add_module(lm.path.clone(), .Cjs, st.b.fn_id, [])
+            let _ = pl.prog.add_module(pl.prog.files[mi].clone(), .Cjs, st.b.fn_id, [])
             hoist_fns.push(.None)
             body_fns.push(st.b.fn_id)
             is_tla_mods.push(false)
         } else {
             let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
-            let b_hoist = mb_new(mut pl.prog, "esm:hoist:${lm.path}", 0)
+            let b_hoist = mb_new(mut pl.prog, "esm:hoist:${pl.prog.files[mi]}", 0)
             let h_st = FnLowerState {
                 mod_idx: mi.to_u32(),
                 b: b_hoist,
@@ -7740,8 +7768,9 @@ priv fn lower_program(
 
             let has_tla = fn_body_has_await(pm, pm.top_stmts)
             let body_fn_id: FnId = if has_tla {
-                let b_res = mb_new(mut pl.prog, "esm:tla:resume:${lm.path}", 0)
+                let b_res = mb_new(mut pl.prog, "esm:tla:resume:${pl.prog.files[mi]}", 0)
                 let resume_fn_id = b_res.fn_id
+                let _ = enter_traced_body(mut pl, resume_fn_id, mi.to_u32(), "", vein.fe.SrcPos { line: 1, col: 1 })
                 let step_fn_id = emit_async_driver_fn(mut pl, resume_fn_id)
                 let on_ful_fn = emit_async_callback_fn(mut pl, step_fn_id, false)
                 let on_rej_fn = emit_async_callback_fn(mut pl, step_fn_id, true)
@@ -7808,7 +7837,7 @@ priv fn lower_program(
                     }
                 }
                 let resume_regs = pl.prog.functions[resume_fn_id.raw.to_u64()].reg_count + 2
-                let bw = mb_new(mut pl.prog, "esm:body:${lm.path}", 0)
+                let bw = mb_new(mut pl.prog, "esm:body:${pl.prog.files[mi]}", 0)
                 let r_prom = mb_alloc_reg(mut pl.prog, mut bw)
                 mb_emit(mut pl.prog, bw, .PromiseNew { dst: r_prom })
                 let r_senv = mb_alloc_reg(mut pl.prog, mut bw)
@@ -7834,7 +7863,8 @@ priv fn lower_program(
                 mb_term(mut pl.prog, mut bw, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_prom } })
                 bw.fn_id
             } else {
-                let b_body = mb_new(mut pl.prog, "esm:body:${lm.path}", 0)
+                let b_body = mb_new(mut pl.prog, "esm:body:${pl.prog.files[mi]}", 0)
+                let _ = enter_traced_body(mut pl, b_body.fn_id, mi.to_u32(), "", vein.fe.SrcPos { line: 1, col: 1 })
                 let b_st = FnLowerState {
                     mod_idx: mi.to_u32(),
                     b: b_body,
@@ -7863,7 +7893,7 @@ priv fn lower_program(
             }
             let bnames_copy: Vec<str> = []
             for bn in pl.mod_metas[mi].esm_slot_names { bnames_copy.push(bn.clone()) }
-            let _ = pl.prog.add_module(lm.path.clone(), .Esm, body_fn_id, bnames_copy)
+            let _ = pl.prog.add_module(pl.prog.files[mi].clone(), .Esm, body_fn_id, bnames_copy)
             hoist_fns.push(.Some(h_st.b.fn_id))
             body_fns.push(body_fn_id)
             is_tla_mods.push(has_tla)

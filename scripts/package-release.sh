@@ -118,6 +118,14 @@ TS
 cat >"$smoke/io.ts" <<'TS'
 setTimeout(() => console.log("io", "tick"), 1);
 TS
+cat >"$smoke/stack.ts" <<'TS'
+class Store {
+  read(key: string): string { throw new RangeError("no " + key); }
+}
+const load = (key: string) => [key].map((k) => new Store().read(k));
+try { load("a"); } catch (e: any) { console.log(e.stack); }
+load("b");
+TS
 (
   cd "$smoke"
   unset VEIN_WORKSPACE
@@ -136,6 +144,17 @@ TS
   expect core "core 2,4,6"
   expect regex "regex 42:vein"
   expect io "io tick"
+  frames() {
+    printf '%s\n' "RangeError: no $1" "    at Store.read (stack.ts:2:37)" "    at stack.ts:4:60" \
+      "    at Array.map (<anonymous>)" "    at load (stack.ts:4:37)" "    at stack.ts:$2"
+  }
+  "$vein" build stack.ts -o ./stack >&2
+  status=0
+  got="$(./stack 2>stack.err)" || status=$?
+  [ "$status" = 1 ] || die "stack.ts exited with $status, want 1"
+  [ "$got" = "$(frames a 5:7)" ] || die "stack.ts printed '$got', want '$(frames a 5:7)'"
+  got="$(cat stack.err)"
+  [ "$got" = "Uncaught $(frames b 6:1)" ] || die "stack.ts reported '$got', want 'Uncaught $(frames b 6:1)'"
 )
 
 name="vein-$version-$platform.tar.gz"

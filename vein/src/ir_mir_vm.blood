@@ -72,10 +72,14 @@ priv enum VmBuiltinFn {
     PromiseRejectCb { promise_id: vein.abi.ObjId, guard_id: u64 }
 }
 
+@derive(Copy)
 priv struct VmErrorObj {
     pub kind: MirErrorKind
-    pub message: str
+    /// Index into `MirVm.objs` of the object holding own properties.
+    pub props: u64
     pub is_sealed_violation: bool
+    /// Index into `MirVm.traces`.
+    pub trace: Option<u64>
 }
 
 @derive(Copy, Eq)
@@ -309,6 +313,10 @@ pub struct MirVm {
     priv closures: Vec<VmClosure>
     priv builtins: Vec<VmBuiltinFn>
     priv errs: Vec<VmErrorObj>
+    priv traces: Vec<VmTrace>
+    priv trace_limit: vein.abi.Val
+    /// Function whose call was refused for lack of stack, until its error is traced.
+    priv overflowed: Option<FnId>
     priv promises: Vec<VmPromise>
     priv resolve_guards: Vec<bool>
     priv frames: Vec<VmCallFrame>
@@ -371,6 +379,9 @@ pub fn MirVm.with_max_steps(prog: MirProgram, max_steps: u64) -> MirVm {
         closures: [],
         builtins: [],
         errs: [],
+        traces: [],
+        trace_limit: vein.abi.box_f64(10.0),
+        overflowed: .None,
         promises: [],
         resolve_guards: [],
         frames: [],
@@ -413,10 +424,10 @@ pub fn MirVm.console_lines(vm: MirVm) -> Vec<str> {
 }
 
 /// Returns the first unhandled Promise rejection message, if any.
-pub fn MirVm.first_unhandled_rejection(vm: MirVm) -> Option<str> {
+pub fn MirVm.first_unhandled_rejection(mut vm: MirVm) -> Option<str> {
     for i in 0u64..vm.promises.len() {
         if vm.promises[i].state is .Rejected(rv) && !vm.promises[i].handled {
-            return .Some(val_to_str(vm, rv))
+            return .Some(vm.format_uncaught(rv))
         }
     }
     .None
@@ -469,15 +480,11 @@ pub fn MirVm.is_sealed_violation_val(vm: MirVm, v: vein.abi.Val) -> bool {
 }
 
 priv fn alloc_error_val(mut vm: MirVm, kind: MirErrorKind, move msg: str) -> vein.abi.Val {
-    let idx = vm.errs.len()
-    vm.errs.push(VmErrorObj { kind, message: move msg, is_sealed_violation: false })
-    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+    push_error(mut vm, kind, .Some(msg), false)
 }
 
 priv fn alloc_sealed_error_val(mut vm: MirVm, move msg: str) -> vein.abi.Val {
-    let idx = vm.errs.len()
-    vm.errs.push(VmErrorObj { kind: .TypeError, message: move msg, is_sealed_violation: true })
-    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+    push_error(mut vm, .TypeError, .Some(msg), true)
 }
 
 priv fn alloc_type_or_sealed_err(mut vm: MirVm, msg: str) -> vein.abi.Val {
@@ -642,11 +649,8 @@ priv fn val_to_str(vm: MirVm, v: vein.abi.Val) -> str {
                 .Str(si) => vm.strs[si].clone(),
                 .Err(ei) => {
                     let kname = error_kind_name(vm.errs[ei].kind)
-                    if vm.errs[ei].message.len() == 0 {
-                        kname
-                    } else {
-                        "$kname: ${vm.errs[ei].message}"
-                    }
+                    let text = error_message(vm, ei)
+                    if text.is_empty() { kname } else { "$kname: $text" }
                 }
                 .Closure(_) => "function () { [native code] }",
                 .BuiltinFn(_) => "function () { [native code] }",
@@ -1271,7 +1275,7 @@ priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
         .Closure(ci) => if vm.closures[ci].proto_set { vm.closures[ci].proto } else if vm.realm_protos[3] is .Some(p3) { .Some(p3) } else { vm.realm_protos[0] },
         .Str(_) => if vm.realm_protos[2] is .Some(p2) { .Some(p2) } else { vm.realm_protos[0] },
         .Promise(_) => if vm.realm_protos[4] is .Some(p4) { .Some(p4) } else { vm.realm_protos[0] },
-        .Err(ei) => vm_error_proto_of(vm, vm.errs[ei].kind),
+        .Err(ei) => if vm.objs[vm.errs[ei].props].proto is .Some(p) { .Some(p) } else { vm_error_proto_of(vm, vm.errs[ei].kind) },
         .View(vi) => vm.realm_protos[realm_proto_idx(.TypedView { elem_kind: vm.views[vi].kind })],
         .Buffer(_) => vm.realm_protos[realm_proto_idx(.ArrayBuffer)],
         _ => .None,
@@ -1291,6 +1295,16 @@ priv fn lookup_prop_chain(
             return .NotFound
         }
         let next_proto: Option<vein.abi.ObjId> = .None
+        if href is .Err(ei) {
+            for p in vm.objs[vm.errs[ei].props].props {
+                if p.key == key {
+                    return match p.prop {
+                        .Data { val, writable } => .FoundData { holder: cur, val, writable },
+                        .Accessor { getter, setter } => .FoundAccessor { holder: cur, getter, setter },
+                    }
+                }
+            }
+        }
         match href {
             .Obj(oi) => {
                 let s_len = vm.objs[oi].class_slot_names.len()
@@ -1396,17 +1410,11 @@ priv fn lookup_prop_chain(
                 next_proto = if vm.realm_protos[4] is .Some(p4) { .Some(p4) } else { vm.realm_protos[0] }
             }
             .Err(ei) => {
-                if key == "name" {
-                    let s = error_kind_name(vm.errs[ei].kind)
-                    let sv = alloc_str_val(mut vm, move s)
+                if key == "name" && vm.realm_protos[5] is .None {
+                    let sv = alloc_str_val(mut vm, error_kind_name(vm.errs[ei].kind))
                     return .FoundData { holder: cur, val: sv, writable: true }
                 }
-                if key == "message" {
-                    let s = vm.errs[ei].message.clone()
-                    let sv = alloc_str_val(mut vm, move s)
-                    return .FoundData { holder: cur, val: sv, writable: true }
-                }
-                next_proto = vm_error_proto_of(vm, vm.errs[ei].kind)
+                next_proto = get_obj_proto(vm, cur)
             }
             _ => {}
         }
@@ -1423,7 +1431,7 @@ priv fn lookup_prop_chain(
 }
 
 priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
-    let .Some(href) = get_heap_ref(vm, obj_id) else {
+    let .Some(href) = own_ref(vm, obj_id) else {
         return false
     }
     match href {
@@ -1624,7 +1632,7 @@ priv fn vm_enumerate_keys(vm: MirVm, obj: vein.abi.ObjId) -> Vec<str> {
 }
 
 priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
-    let .Some(href) = get_heap_ref(vm, obj_id) else {
+    let .Some(href) = own_ref(vm, obj_id) else {
         return []
     }
     match href {
@@ -1691,7 +1699,7 @@ priv fn define_own_prop_desc_inner(
     configurable_code: i32,
 ) -> Result<(), str> {
     let allow_sealed_setup = setup != .Ordinary
-    let .Some(href) = get_heap_ref(vm, target_id) else {
+    let .Some(href) = own_ref(vm, target_id) else {
         return .Err("Cannot define property on null")
     }
     match href {
@@ -1865,7 +1873,7 @@ priv fn set_own_data_prop(
     key: str,
     val: vein.abi.Val,
 ) -> Result<(), str> {
-    let .Some(href) = get_heap_ref(vm, target_id) else {
+    let .Some(href) = own_ref(vm, target_id) else {
         return .Err("Cannot set property on null")
     }
     match href {
@@ -1974,7 +1982,7 @@ priv fn delete_own_prop(
     target_id: vein.abi.ObjId,
     key: str,
 ) -> Result<bool, str> {
-    let .Some(href) = get_heap_ref(vm, target_id) else {
+    let .Some(href) = own_ref(vm, target_id) else {
         return .Err("Cannot delete property on null")
     }
     match href {
@@ -2065,7 +2073,7 @@ priv fn set_object_proto(
     target_id: vein.abi.ObjId,
     new_proto: Option<vein.abi.ObjId>,
 ) -> Result<(), str> {
-    let .Some(href) = get_heap_ref(vm, target_id) else {
+    let .Some(href) = own_ref(vm, target_id) else {
         return .Err("Cannot set prototype on null")
     }
     if new_proto is .Some(np) && proto_chain_contains(vm, np, target_id) {
@@ -2326,6 +2334,7 @@ priv fn push_call_val(
     on_return: FrameReturnAction,
 ) -> Option<vein.abi.Val> {
     if vm.frames.len() >= vm.max_call_depth {
+        if callee.as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Closure(ci)) { vm.overflowed = .Some(vm.closures[ci].fn_id) }
         return .Some(alloc_error_val(mut vm, .RangeError, "Maximum call stack size exceeded"))
     }
     let .Some(cid) = callee.as_obj() else {
@@ -6065,11 +6074,13 @@ priv fn exec_inst(
         }
         .MakeError { dst, kind, msg } => {
             let mval = frame_read_reg(vm, msg)
-            let mstr = if mval.bits == vein.abi.VAL_UNDEFINED_BITS { "" } else { val_to_str(vm, mval) }
-            let ev = alloc_error_val(mut vm, kind, move mstr)
+            let text: Option<str> = if mval.bits == vein.abi.VAL_UNDEFINED_BITS { .None } else { .Some(val_to_str(vm, mval)) }
+            let ev = push_error(mut vm, kind, text, false)
+            vm_trace_error(mut vm, prog, ev)
             frame_write_reg(mut vm, dst, ev)
             .None
         }
+        .TraceOp { dst, op, args } => vm_exec_trace_op(mut vm, prog, dst, op, args),
         .Log { val } => {
             let v = frame_read_reg(vm, val)
             vm.logs.push(v)
@@ -6266,6 +6277,7 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
 
         if vm.tasks.len() > 0 && top_task_target_depth(vm) == vm.frames.len() {
             if step_top_protocol_task(mut vm, prog) is .Some(err_val) {
+                vm_trace_error(mut vm, prog, err_val)
                 if vm.frames.len() > 0 {
                     if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
                         return out
@@ -6292,6 +6304,7 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
             vm.frames[fi].ip = ip + 1
             let inst = prog.functions[fn_idx].blocks[blk_idx].insts[ip]
             if exec_inst(mut vm, prog, inst) is .Some(err_val) {
+                vm_trace_error(mut vm, prog, err_val)
                 if unwind_completion(mut vm, prog, .Throw, err_val) is .Some(out) {
                     return out
                 }
@@ -6309,6 +6322,7 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
                         vm.step_count += 1
                         if vm.tasks.len() > 0 && top_task_target_depth(vm) == vm.frames.len() {
                             if step_top_protocol_task(mut vm, prog) is .Some(ev) {
+                                vm_trace_error(mut vm, prog, ev)
                                 if vm.frames.len() > 0 {
                                     let _ = unwind_completion(mut vm, prog, .Throw, ev)
                                 }
@@ -6330,6 +6344,7 @@ pub fn run_mir_fn(mut vm: MirVm, prog: MirProgram, entry_fn: FnId) -> VmRunOutco
                             vm.frames[cfi].ip = cip + 1
                             let cinst = prog.functions[cfn].blocks[cblk].insts[cip]
                             if exec_inst(mut vm, prog, cinst) is .Some(ev) {
+                                vm_trace_error(mut vm, prog, ev)
                                 if unwind_completion(mut vm, prog, .Throw, ev) is .Some(uout) {
                                     if uout is .UncaughtThrow(_) {
                                         return uout
@@ -6458,7 +6473,7 @@ priv fn format_l2_val_into(
                                 } else {
                                     let kname = error_kind_name(vm.errs[ei].kind)
                                     out.push("{\"t\":\"err\",\"id\":$aid,\"kind\":\"$kname\",\"msg\":")
-                                    out.push(escape_json_str(vm.errs[ei].message))
+                                    out.push(escape_json_str(error_message(vm, ei)))
                                     out.push("}")
                                 }
                             }

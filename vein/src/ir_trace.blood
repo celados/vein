@@ -1,0 +1,151 @@
+namespace vein.ir
+
+/// How a function shows up in stack traces.
+@derive(Copy, Eq, Show)
+pub enum TraceKind {
+    /// Compiler-made glue: never shown.
+    Hidden
+    /// Built-in: shown as `Name (<anonymous>)`, and only the outermost of a run of built-ins.
+    Builtin
+    /// Function of the program.
+    User
+}
+
+/// Stack-trace identity of the `MirFn` with the same index.
+@derive(Eq, Show)
+pub struct FnTrace {
+    pub kind: TraceKind
+    /// Name shown for a frame; empty for anonymous functions and module bodies.
+    pub name: str
+    /// Index into `MirProgram.files`.
+    pub file: u32
+    /// Where the function is declared.
+    pub at: vein.fe.SrcPos
+    /// Site of the declaration, for errors raised before the first instruction. 0 for none.
+    pub entry: u32
+}
+
+/// One position an instruction can report. Index 0 of `MirProgram.sites` means "no position".
+@derive(Copy, Eq, Show)
+pub struct TraceSite {
+    pub fn_id: u32
+    pub at: vein.fe.SrcPos
+    /// Site of the call this function body was inlined at, or 0.
+    pub parent: u32
+}
+
+priv const NO_POS: vein.fe.SrcPos = vein.fe.SrcPos { line: 0, col: 0 }
+
+priv fn no_site() -> TraceSite {
+    TraceSite { fn_id: 0, at: NO_POS, parent: 0 }
+}
+
+priv fn hidden_trace() -> FnTrace {
+    FnTrace { kind: .Hidden, name: "", file: 0, at: NO_POS, entry: 0 }
+}
+
+/// Site for an instruction of `fn_id` at the position being lowered.
+priv fn current_site(mut prog: MirProgram, fn_id: FnId) -> u32 {
+    let site = TraceSite { fn_id: fn_id.raw, at: prog.cur_pos, parent: 0 }
+    let last = prog.sites.len() - 1
+    if last > 0 && prog.sites[last] == site { return last.to_u32() }
+    prog.sites.push(site)
+    prog.sites.len().to_u32() - 1
+}
+
+/// Site of `inner` once the body holding it is inlined at `call`.
+priv fn inlined_site(mut sites: Vec<TraceSite>, inner: u32, call: u32) -> u32 {
+    if inner == 0 { return call }
+    let site = sites[inner.to_u64()]
+    sites.push(TraceSite { fn_id: site.fn_id, at: site.at, parent: call })
+    sites.len().to_u32() - 1
+}
+
+/// Shows `fn_id` in traces as a function of the program.
+priv fn trace_user_fn(mut prog: MirProgram, fn_id: FnId, name: str, file: u32, at: vein.fe.SrcPos) {
+    let entry = prog.sites.len().to_u32()
+    prog.sites.push(TraceSite { fn_id: fn_id.raw, at, parent: 0 })
+    prog.traces[fn_id.raw.to_u64()] = FnTrace { kind: .User, name: name.clone(), file, at, entry }
+}
+
+/// Name V8 shows for the built-in `Owner.prototype.method` or `Owner.method`. Empty for internal helpers.
+priv fn builtin_trace_name(raw: str) -> str {
+    if raw.starts_with("vein:") || raw.starts_with("Promise.finally.") || raw.starts_with("Iterator.")
+        || raw.contains("Iterator.next") || raw == "ThrowTypeError" || raw.contains(":") || raw == "import.completion" {
+        return ""
+    }
+    if raw == "Promise" { return "new Promise" }
+    raw.replace(".prototype", "").replace("[", ".[")
+}
+
+/// Marks functions `from..` as built-ins. Error constructors stay hidden, as V8 starts a trace at their caller.
+priv fn trace_builtins(mut prog: MirProgram, from: u64) {
+    for fi in from..prog.functions.len() {
+        let raw = prog.strings[prog.functions[fi].name.raw.to_u64()]
+        let name = builtin_trace_name(raw)
+        if name.is_empty() || (name.ends_with("Error") && !name.contains(".")) { continue }
+        prog.traces[fi] = FnTrace { kind: .Builtin, name, file: 0, at: NO_POS, entry: 0 }
+    }
+}
+
+priv fn dir_parts(path: str) -> Vec<str> {
+    let parts: Vec<str> = path.split("/")
+    parts.truncate(parts.len() - 1)
+    parts
+}
+
+/// Paths to show for `paths`: unchanged while they stay below the working directory, else relative to the
+/// deepest directory holding all of them, so no trace reveals where the program was built.
+pub fn trace_paths(paths: Vec<str>) -> Vec<str> {
+    let outside = for p in paths { if p.starts_with("/") || p.starts_with("../") { break true } } else { false }
+    let out: Vec<str> = []
+    if !outside {
+        for p in paths { out.push(p.clone()) }
+        return out
+    }
+    let root: Vec<str> = []
+    let first = true
+    for p in paths {
+        if vein.fe.is_builtin_vein_spec(p) { continue }
+        let dirs = dir_parts(p)
+        if first {
+            root = dirs
+            first = false
+            continue
+        }
+        let same: u64 = 0
+        while same < root.len() && same < dirs.len() && root[same] == dirs[same] { same += 1 }
+        root.truncate(same)
+    }
+    for p in paths {
+        if vein.fe.is_builtin_vein_spec(p) {
+            out.push(p.clone())
+            continue
+        }
+        let parts: Vec<str> = p.split("/")
+        out.push(std.text.join(parts.slice(root.len(), parts.len()), "/"))
+    }
+    out
+}
+
+/// One line of a stack trace. `name` is empty for anonymous functions; `line` is 0 for built-ins.
+@derive(Eq, Show)
+pub struct TraceFrame {
+    pub fn_id: u32
+    pub kind: TraceKind
+    pub name: str
+    pub file: str
+    pub at: vein.fe.SrcPos
+}
+
+/// Appends the frames of `site`, innermost first: its function, then the calls that body was inlined at.
+pub fn push_site_frames(prog: MirProgram, site: u32, mut out: Vec<TraceFrame>) {
+    let next = site
+    while next != 0 {
+        let s = prog.sites[next.to_u64()]
+        let t = prog.traces[s.fn_id.to_u64()]
+        let file = if t.kind == .User { prog.files[t.file.to_u64()].clone() } else { "" }
+        out.push(TraceFrame { fn_id: s.fn_id, kind: t.kind, name: t.name.clone(), file, at: s.at })
+        next = s.parent
+    }
+}

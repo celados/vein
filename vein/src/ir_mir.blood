@@ -126,6 +126,19 @@ pub enum RealmProtoKind {
     ArrayBuffer
 }
 
+/// Operations behind `error.stack`, `Error.captureStackTrace` and `Error.stackTraceLimit`.
+@derive(Copy, Eq, Show)
+pub enum MirTraceOp {
+    /// `args[0].stack`: the text, built on first use.
+    Read
+    /// Captures the stack into `args[0]`, starting at the caller of function `args[1]`.
+    Attach
+    /// Same as `Attach` for an instance under construction by `args[1]`; keeps every frame if it is not on the stack.
+    AttachNew
+    GetLimit
+    SetLimit
+}
+
 /// Pure atomic string operations lowered directly to `rt/src/utf8_str.blood` in AOT.
 @derive(Copy, Eq, Show)
 pub enum MirStrOp {
@@ -341,6 +354,7 @@ pub enum MirInst {
     HostCall { dst: RegId, host_idx: u32, args: Vec<RegId> }
     SymbolNew { dst: RegId, desc: RegId }
     MakeError { dst: RegId, kind: MirErrorKind, msg: RegId }
+    TraceOp { dst: RegId, op: MirTraceOp, args: Vec<RegId> }
     Log { val: RegId }
     LogArgs { args_arr: RegId }
     GetArgv { dst: RegId }
@@ -368,6 +382,8 @@ pub enum MirTerm {
 pub struct MirBlock {
     pub id: BlockId
     pub insts: Vec<MirInst>
+    /// Entry of `MirProgram.sites` for each instruction.
+    pub locs: Vec<u32>
     pub term: MirTerm
 }
 
@@ -419,6 +435,13 @@ pub struct MirProgram {
     pub strings: Vec<str>
     pub modules: Vec<MirModule>
     pub functions: Vec<MirFn>
+    /// Stack-trace identity of each entry of `functions`.
+    pub traces: Vec<FnTrace>
+    /// Source files as stack traces show them.
+    pub files: Vec<str>
+    pub sites: Vec<TraceSite>
+    /// Source position given to instructions while lowering.
+    pub cur_pos: vein.fe.SrcPos
     pub classes: Vec<MirClassDef>
     pub entry_module: ModId
     pub entry_script_path: str
@@ -435,6 +458,10 @@ pub fn MirProgram.new() -> MirProgram {
         strings: [],
         modules: [],
         functions: [],
+        traces: [],
+        files: [],
+        sites: [no_site()],
+        cur_pos: NO_POS,
         classes: [],
         entry_module: ModId { raw: 0 },
         entry_script_path: "",
@@ -492,6 +519,7 @@ pub fn MirProgram.add_fn(mut prog: MirProgram, name: str, param_count: u32, reg_
     let entry = MirBlock {
         id: BlockId { raw: 0 },
         insts: [],
+        locs: [],
         term: .Complete {
             comp: CompletionVal {
                 kind: .Normal,
@@ -508,6 +536,7 @@ pub fn MirProgram.add_fn(mut prog: MirProgram, name: str, param_count: u32, reg_
         entry_block: BlockId { raw: 0 },
         param_hints: [],
     })
+    prog.traces.push(hidden_trace())
     id
 }
 
@@ -518,6 +547,7 @@ pub fn MirProgram.add_block(mut prog: MirProgram, fn_id: FnId) -> BlockId {
     prog.functions[fi].blocks.push(MirBlock {
         id: bid,
         insts: [],
+        locs: [],
         term: .Complete {
             comp: CompletionVal {
                 kind: .Normal,
@@ -532,7 +562,9 @@ pub fn MirProgram.add_block(mut prog: MirProgram, fn_id: FnId) -> BlockId {
 pub fn MirProgram.push_inst(mut prog: MirProgram, fn_id: FnId, block_id: BlockId, move inst: MirInst) {
     let fi = fn_id.raw.to_u64()
     let bi = block_id.raw.to_u64()
+    let loc = current_site(mut prog, fn_id)
     prog.functions[fi].blocks[bi].insts.push(move inst)
+    prog.functions[fi].blocks[bi].locs.push(loc)
 }
 
 /// Sets the terminator of block `(fn_id, block_id)`.
@@ -683,6 +715,7 @@ priv fn format_mir_inst_short(inst: MirInst) -> str {
         .HostCall { dst, host_idx, args } => "r${dst.raw} = host_call #$host_idx argc=${args.len()}",
         .SymbolNew { dst, .. } => "r${dst.raw} = symbol_new",
         .MakeError { dst, kind, msg } => "r${dst.raw} = make_error $kind r${msg.raw}",
+        .TraceOp { dst, op, .. } => "r${dst.raw} = trace_op $op",
         .Log { val } => "log r${val.raw}",
         .LogArgs { args_arr } => "log_args r${args_arr.raw}",
         .GetArgv { dst } => "r${dst.raw} = get_argv",
