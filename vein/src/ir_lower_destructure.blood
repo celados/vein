@@ -1,0 +1,139 @@
+namespace vein.ir
+
+@derive(Copy)
+priv enum ArrayTarget {
+    Elision
+    Bind { pid: vein.fe.PatternId, is_init: bool }
+    Store { target: vein.fe.ExprId, fallback: Option<vein.fe.ExprId> }
+}
+
+priv fn check_iteration_object(mut prog: MirProgram, mut b: MirBuilder, val: RegId) {
+    let cond = mb_alloc_reg(mut prog, mut b)
+    let valid = mb_new_block(mut prog, b)
+    let bad = mb_new_block(mut prog, b)
+    mb_emit(mut prog, b, .IsObject { dst: cond, val })
+    mb_term(mut prog, mut b, .Branch { cond, then_block: valid, else_block: bad })
+    mb_switch_block(mut b, bad)
+    mb_throw_err(mut prog, mut b, .TypeError, "Iterator result must be an object")
+    mb_switch_block(mut b, valid)
+}
+
+priv fn prepare_element(mut pl: ProgramLowerer, mut st: FnLowerState, elem: ArrayTarget) -> Option<StoreReference> {
+    if elem is .Store { target, .. } { assignment_reference(mut pl, mut st, target) } else { .None }
+}
+
+priv fn write_element(mut pl: ProgramLowerer, mut st: FnLowerState, elem: ArrayTarget, dest: Option<StoreReference>, val: RegId) {
+    match elem {
+        .Bind { pid, is_init } => lower_pattern_bind(mut pl, mut st, pid, val, is_init),
+        .Store { target, fallback } => store_element(mut pl, mut st, target, fallback, dest, val),
+        .Elision => {}
+    }
+}
+
+priv fn store_element(
+    mut pl: ProgramLowerer, mut st: FnLowerState, target: vein.fe.ExprId,
+    fallback: Option<vein.fe.ExprId>, dest: Option<StoreReference>, val: RegId,
+) {
+    if fallback is .Some(expr) {
+        let undef = mb_const_undef(mut pl.prog, mut st.b)
+        let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .StrictEq, lhs: val, rhs: undef })
+        let init = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: init, else_block: done })
+        mb_switch_block(mut st.b, init)
+        let src = lower_expr(mut pl, mut st, expr)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: val, src })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
+    if dest is .Some(ref_dest) {
+        store_reference(mut pl, mut st, ref_dest, val)
+    } else { lower_destructure_assign_expr(mut pl, mut st, target, val) }
+}
+
+/// Binding and assignment patterns share the same iterator record and abrupt completion rules.
+priv fn destructure_array(
+    mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId, elems: Vec<ArrayTarget>, rest: Option<ArrayTarget>,
+) {
+    let cur = emit_iter_open(mut pl, mut st, val_reg)
+    let r_done = mb_const_bool(mut pl.prog, mut st.b, false)
+    let r_err = mb_alloc_reg(mut pl.prog, mut st.b)
+    let b_try = mb_new_block(mut pl.prog, st.b)
+    let b_catch = mb_new_block(mut pl.prog, st.b)
+    let b_after = mb_new_block(mut pl.prog, st.b)
+    emit_iter_unless_fast(mut pl, mut st, cur, b_try)
+    mb_emit(mut pl.prog, st.b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_after })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: b_try })
+    mb_switch_block(mut st.b, b_try)
+    for elem in elems {
+        let dest = prepare_element(mut pl, mut st, elem)
+        let r_el = mb_const_undef(mut pl.prog, mut st.b)
+        let b_step = mb_new_block(mut pl.prog, st.b)
+        let b_end = mb_new_block(mut pl.prog, st.b)
+        let b_bind = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_bind, else_block: b_step })
+        mb_switch_block(mut st.b, b_step)
+        // Exceptions from next(), done or value do not close this iterator.
+        let in_step = mb_const_bool(mut pl.prog, mut st.b, true)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: in_step })
+        let r_v = emit_iter_step(mut pl, mut st, cur, b_end, !(elem is .Elision))
+        let active = mb_const_bool(mut pl.prog, mut st.b, false)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: active })
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_el, src: r_v })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: b_bind })
+        mb_switch_block(mut st.b, b_end)
+        let r_exhausted = mb_const_bool(mut pl.prog, mut st.b, true)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_exhausted })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: b_bind })
+        mb_switch_block(mut st.b, b_bind)
+        write_element(mut pl, mut st, elem, dest, r_el)
+    }
+    if rest is .Some(rp) {
+        let dest = prepare_element(mut pl, mut st, rp)
+        let r_arr = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .NewArray { dst: r_arr, elems: [] })
+        let b_rc = mb_new_block(mut pl.prog, st.b)
+        let b_rs = mb_new_block(mut pl.prog, st.b)
+        let b_rd = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Jump { target: b_rc })
+        mb_switch_block(mut st.b, b_rc)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rd, else_block: b_rs })
+        mb_switch_block(mut st.b, b_rs)
+        let in_step = mb_const_bool(mut pl.prog, mut st.b, true)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: in_step })
+        let r_rv = emit_iter_step(mut pl, mut st, cur, b_rd, true)
+        let active = mb_const_bool(mut pl.prog, mut st.b, false)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: active })
+        mb_emit(mut pl.prog, st.b, .ArrayPush { arr: r_arr, val: r_rv })
+        mb_term(mut pl.prog, mut st.b, .Jump { target: b_rc })
+        mb_switch_block(mut st.b, b_rd)
+        let r_exhausted = mb_const_bool(mut pl.prog, mut st.b, true)
+        mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_exhausted })
+        write_element(mut pl, mut st, rp, dest, r_arr)
+    }
+    emit_iter_unless_fast(mut pl, mut st, cur, b_after)
+    let b_close_norm = mb_new_block(mut pl.prog, st.b)
+    let b_leave_ok = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_leave_ok, else_block: b_close_norm })
+    mb_switch_block(mut st.b, b_close_norm)
+    let closed = mb_const_bool(mut pl.prog, mut st.b, true)
+    mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: closed })
+    let ru = mb_const_undef(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .IteratorClose { iter: cur.it, active_comp: CompletionVal { kind: .Normal, val_reg: ru } })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: b_leave_ok })
+    mb_switch_block(mut st.b, b_leave_ok)
+    mb_term(mut pl.prog, mut st.b, .LeaveTry)
+
+    mb_switch_block(mut st.b, b_catch)
+    let b_close_err = mb_new_block(mut pl.prog, st.b)
+    let b_rethrow = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_rethrow, else_block: b_close_err })
+    mb_switch_block(mut st.b, b_close_err)
+    mb_emit(mut pl.prog, st.b, .IteratorClose { iter: cur.it, active_comp: CompletionVal { kind: .Throw, val_reg: r_err } })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: b_rethrow })
+    mb_switch_block(mut st.b, b_rethrow)
+    mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Throw, val_reg: r_err } })
+
+    mb_switch_block(mut st.b, b_after)
+}

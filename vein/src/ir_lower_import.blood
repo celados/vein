@@ -16,37 +16,176 @@ priv fn return_value_callback(mut prog: MirProgram, mut b: MirBuilder, val: RegI
     dst
 }
 
-/// Link literal imports eagerly but schedule evaluation only when import() executes. A module's
-/// first evaluation promise (including rejection) is shared by subsequent imports.
+/// Kosaraju's second pass over the reachable graph. The first module in
+/// reverse postorder is the last member evaluated in its component.
+priv fn import_components(modules: Vec<vein.fe.LinkedModule>, order: Vec<u32>) -> (Vec<u32>, Vec<Vec<u32>>) {
+    let reverse: Vec<Vec<u32>> = []
+    let members: Vec<Vec<u32>> = []
+    let roots: Vec<u32> = []
+    let unseen = modules.len().to_u32()
+    for _ in modules { reverse.push([]); members.push([]); roots.push(unseen) }
+    for id in order {
+        for dep in modules[id.to_u64()].esm_deps { reverse[dep.to_u64()].push(id) }
+    }
+    let i = order.len()
+    while i > 0 {
+        i -= 1
+        let root = order[i]
+        if roots[root.to_u64()] != unseen { continue }
+        let work: Vec<u32> = [root]
+        while !work.is_empty() {
+            let id = work[work.len() - 1]
+            work.truncate(work.len() - 1)
+            let idx = id.to_u64()
+            if roots[idx] != unseen { continue }
+            roots[idx] = root
+            members[root.to_u64()].push(id)
+            for dep in reverse[idx] { work.push(dep) }
+        }
+    }
+    (roots, members)
+}
+
+/// Run synchronous initializers in one job, in DFS postorder. A thrown
+/// completion aborts the traversal immediately, including later siblings.
+/// Only an asynchronous predecessor introduces a promise reaction.
+priv fn import_evaluator(mut pl: ProgramLowerer, mod_idx: u32, mid: u32) -> FnId {
+    let order = vein.fe.compute_esm_postorder(pl.linked.modules, mid)
+    let (roots, members) = import_components(pl.linked.modules, order)
+    let st = FnLowerState {
+        mod_idx, b: mb_new(mut pl.prog, "import:evaluate", 0),
+        scopes: [], env_ids: [], next_env_id: 0, labels: [], active_ctrl: [],
+        class_ctx: .None, async_ctx: .None, is_arrow: false, this_reg: .None, in_class_ctor_base: false,
+    }
+    let undef = mb_const_undef(mut pl.prog, mut st.b)
+    let failed = mb_const_null(mut pl.prog, mut st.b)
+    let completed: Vec<Option<RegId>> = []
+    for _ in pl.linked.modules { completed.push(.None) }
+    for dep in order {
+        let idx = dep.to_u64()
+        if !pl.prelude.global_slots.contains_str("*evaluation:$dep") { continue }
+        let root = roots[idx].to_u64()
+        let saved = fn_read_var(mut pl, mut st, "*evaluation:$dep", false)
+        let start = mb_new_block(mut pl.prog, st.b)
+        let done = mb_new_block(mut pl.prog, st.b)
+        let check = mb_new_block(mut pl.prog, st.b)
+        let rethrow = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: saved, then_block: done, else_block: check })
+        mb_switch_block(mut st.b, check)
+        let rejected = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: rejected, op: .StrictEq, lhs: saved, rhs: failed })
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: rejected, then_block: rethrow, else_block: start })
+        mb_switch_block(mut st.b, rethrow)
+        let reason = fn_read_var(mut pl, mut st, "*error:$dep", false)
+        mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Throw, val_reg: reason } })
+        mb_switch_block(mut st.b, start)
+        let body = fn_read_var(mut pl, mut st, "*body:$dep", false)
+        let waits: Vec<RegId> = []
+        for child in pl.linked.modules[idx].esm_deps {
+            let ci = child.to_u64()
+            let pred = if roots[ci].to_u64() == root { ci } else { roots[ci].to_u64() }
+            if completed[pred] is .Some(value) { waits.push(value) }
+        }
+        let pm = pl.linked.modules[idx].module
+        let asynchronous = !waits.is_empty() || fn_body_has_await(pm, pm.top_stmts)
+        if waits.is_empty() {
+            let caught = mb_alloc_reg(mut pl.prog, mut st.b)
+            let handler = mb_new_block(mut pl.prog, st.b)
+            let after = mb_new_block(mut pl.prog, st.b)
+            let run = mb_new_block(mut pl.prog, st.b)
+            mb_emit(mut pl.prog, st.b, .PushTry { catch_block: .Some(handler), catch_reg: caught, finally_block: .None, after_block: after })
+            mb_term(mut pl.prog, mut st.b, .Jump { target: run })
+            mb_switch_block(mut st.b, run)
+            mb_emit(mut pl.prog, st.b, .Call { dst: saved, callee: body, this_arg: undef, args: [] })
+            mb_term(mut pl.prog, mut st.b, .LeaveTry)
+            mb_switch_block(mut st.b, handler)
+            for id in members[root] {
+                fn_write_var(mut pl, mut st, "*evaluation:$id", failed, true)
+                fn_write_var(mut pl, mut st, "*error:$id", caught, true)
+            }
+            mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Throw, val_reg: caught } })
+            mb_switch_block(mut st.b, after)
+            if !asynchronous { mb_emit(mut pl.prog, st.b, .ConstBool { dst: saved, val: true }) }
+        } else {
+            let gate = import_gate(mut pl.prog, mut st.b, waits)
+            mb_emit(mut pl.prog, st.b, .PromiseThen { dst: saved, promise: gate, on_fulfilled: .Some(body), on_rejected: .None })
+        }
+        if asynchronous { completed[idx] = .Some(saved) }
+        // A synchronous throw above invalidates the whole component. Once
+        // evaluation yields to await, completed siblings keep their result.
+        fn_write_var(mut pl, mut st, "*evaluation:$dep", saved, true)
+        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
+        mb_switch_block(mut st.b, done)
+    }
+    let result = completed[mid.to_u64()] ?? undef
+    mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: result } })
+    st.b.fn_id
+}
+
 priv fn lower_import(mut pl: ProgramLowerer, mut st: FnLowerState, spec: str) -> RegId {
     let .Some(mid) = pl.mod_metas[st.mod_idx.to_u64()].spec_to_mod.lookup_str(spec) else {
         return mb_const_undef(mut pl.prog, mut st.b)
     }
-    let order = vein.fe.compute_esm_postorder(pl.linked.modules, mid)
     let undef = mb_const_undef(mut pl.prog, mut st.b)
+    let ready = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .PromiseResolve { dst: ready, val: undef })
+    let fn_id = import_evaluator(mut pl, st.mod_idx, mid)
+    let cb = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .MakeClosure { dst: cb, fn_id, env: .None })
     let promise = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .PromiseResolve { dst: promise, val: undef })
-    for dep in order {
-        if pl.linked.esm_eval_order.contains(dep) { continue }
-        let saved = fn_read_var(mut pl, mut st, "*evaluation:$dep", false)
-        let start = mb_new_block(mut pl.prog, st.b)
-        let reuse = mb_new_block(mut pl.prog, st.b)
-        let done = mb_new_block(mut pl.prog, st.b)
-        mb_term(mut pl.prog, mut st.b, .Branch { cond: saved, then_block: reuse, else_block: start })
-        mb_switch_block(mut st.b, start)
-        let body = fn_read_var(mut pl, mut st, "*body:$dep", false)
-        mb_emit(mut pl.prog, st.b, .PromiseThen { dst: promise, promise, on_fulfilled: .Some(body), on_rejected: .None })
-        fn_write_var(mut pl, mut st, "*evaluation:$dep", promise, true)
-        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
-        mb_switch_block(mut st.b, reuse)
-        let wait = return_value_callback(mut pl.prog, mut st.b, saved)
-        mb_emit(mut pl.prog, st.b, .PromiseThen { dst: promise, promise, on_fulfilled: .Some(wait), on_rejected: .None })
-        mb_term(mut pl.prog, mut st.b, .Jump { target: done })
-        mb_switch_block(mut st.b, done)
-    }
+    mb_emit(mut pl.prog, st.b, .PromiseThen { dst: promise, promise: ready, on_fulfilled: .Some(cb), on_rejected: .None })
     let ns = fn_read_var(mut pl, mut st, "*import:$spec", false)
     let finish = return_value_callback(mut pl.prog, mut st.b, ns)
     let dst = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .PromiseThen { dst, promise, on_fulfilled: .Some(finish), on_rejected: .None })
+    dst
+}
+
+priv fn import_gate(mut prog: MirProgram, mut b: MirBuilder, waits: Vec<RegId>) -> RegId {
+    if waits.len() == 1 { return waits[0] }
+    let promise = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .PromiseNew { dst: promise })
+    let env = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeEnv { dst: env, parent: .None, slot_count: 2 })
+    let n = mb_const_f64(mut prog, mut b, waits.len().to_f64())
+    mb_emit(mut prog, b, .EnvStore { env, depth: 0, slot: 0, val: promise })
+    mb_emit(mut prog, b, .EnvStore { env, depth: 0, slot: 1, val: n })
+    let ok = import_reaction(mut prog, mut b, env, false)
+    let err = import_reaction(mut prog, mut b, env, true)
+    for source in waits {
+        let dst = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .PromiseThen { dst, promise: source, on_fulfilled: .Some(ok), on_rejected: .Some(err) })
+    }
+    promise
+}
+
+priv fn import_reaction(mut prog: MirProgram, mut b: MirBuilder, env: RegId, reject: bool) -> RegId {
+    let cb = mb_new(mut prog, "import:dependency", 1)
+    let parent = mb_alloc_reg(mut prog, mut cb)
+    let promise = mb_alloc_reg(mut prog, mut cb)
+    mb_emit(mut prog, cb, .LoadCalleeEnv { dst: parent })
+    mb_emit(mut prog, cb, .EnvLoad { dst: promise, env: parent, depth: 0, slot: 0 })
+    let val = mb_const_undef(mut prog, mut cb)
+    if reject {
+        let reason = mb_alloc_reg(mut prog, mut cb)
+        mb_emit(mut prog, cb, .LoadParam { dst: reason, index: 0 })
+        mb_emit(mut prog, cb, .PromiseRejectExisting { promise, reason })
+    } else {
+        let count = mb_alloc_reg(mut prog, mut cb)
+        mb_emit(mut prog, cb, .EnvLoad { dst: count, env: parent, depth: 0, slot: 1 })
+        let one = mb_const_f64(mut prog, mut cb, 1.0)
+        mb_emit(mut prog, cb, .BinOp { dst: count, op: .Sub, lhs: count, rhs: one })
+        mb_emit(mut prog, cb, .EnvStore { env: parent, depth: 0, slot: 1, val: count })
+        let last = mb_new_block(mut prog, cb)
+        let done = mb_new_block(mut prog, cb)
+        mb_term(mut prog, mut cb, .Branch { cond: count, then_block: done, else_block: last })
+        mb_switch_block(mut cb, last)
+        mb_emit(mut prog, cb, .PromiseResolveExisting { promise, val })
+        mb_term(mut prog, mut cb, .Jump { target: done })
+        mb_switch_block(mut cb, done)
+    }
+    mb_term(mut prog, mut cb, .Complete { comp: CompletionVal { kind: .Return, val_reg: val } })
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst, fn_id: cb.fn_id, env: .Some(env) })
     dst
 }
