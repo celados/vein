@@ -13,6 +13,9 @@ pub const TA_OP_TRANSFER: u32 = 6
 pub const TA_OP_DETACHED: u32 = 7
 pub const TA_OP_BUFFER_SLICE: u32 = 8
 pub const TA_OP_IS_VIEW: u32 = 9
+priv const TA_OP_DATA_GET_I64: u32 = 10
+priv const TA_OP_DATA_GET_U64: u32 = 11
+priv const TA_OP_DATA_SET_64: u32 = 12
 
 /// Resolved, non-owning description of one `KIND_TYPED_VIEW` object.
 /// `data` is the absolute address of element 0 and becomes stale after detach or any `MayGC` call that frees the buffer.
@@ -125,6 +128,12 @@ priv fn ta_set_by_key(
     if idx_opt is .None && !ta_is_canonical_numeric(key) {
         return .NotNumeric
     }
+    if ta_resolve(ctx, view) is .Some(tv) && vein.abi.view_is_big(tv.elem_kind) {
+        let .Some(bits) = ta_big_bits(ctx, val) else { return .BadValue }
+        if idx_opt is .Some(idx) && idx.to_u64() < tv.len { raw_write_u64(tv.data, idx.to_u64(), bits) }
+        return .Done
+    }
+    if ta_resolve(ctx, view) is .Some(tv) && tv.elem_kind == vein.abi.VIEW_DATA { return .NotNumeric }
     let .Some(num) = ta_val_to_number(mut ctx, val) else {
         return .BadValue
     }
@@ -134,26 +143,27 @@ priv fn ta_set_by_key(
     .Done
 }
 
-/// True when an indexed write must first run the caller's `ToNumber` on an object value (`NoGC`).
-pub fn ta_write_needs_number(
-    ctx: vein.abi.VmCtx,
-    view: vein.abi.Val,
-    key: vein.abi.Val,
-    val: vein.abi.Val,
-) -> bool needs { std.Unsafe } {
-    if ta_val_kind(ctx, view) != vein.abi.KIND_TYPED_VIEW {
-        return false
-    }
+priv fn ta_big_bits(ctx: vein.abi.VmCtx, val: vein.abi.Val) -> Option<u64> needs { std.Unsafe } {
+    let .Some(id) = val.as_obj() else { return .None }
+    if id.raw == 0 { return .None }
+    let h = raw_read_header(ctx.heap_base, id)
+    if h.kind() != vein.abi.KIND_BIGINT { return .None }
+    .Some(if h.shape_id() == 0 { h.meta_word } else { 0u64.wrapping_sub(h.meta_word) })
+}
+
+/// A write requiring ToPrimitive is resumed by the caller. The flag selects ToBigInt.
+priv fn ta_write_conversion(
+    ctx: vein.abi.VmCtx, view: vein.abi.Val, key: vein.abi.Val, val: vein.abi.Val,
+) -> Option<bool> needs { std.Unsafe } {
+    let .Some(tv) = ta_resolve(ctx, view) else { return .None }
+    let big = vein.abi.view_is_big(tv.elem_kind)
     let vk = ta_val_kind(ctx, val)
-    if vk == 0 || vk == vein.abi.KIND_STRING {
-        return false
-    }
-    let .Some(kid) = key.as_obj() else {
-        return false
-    }
+    if vk == vein.abi.KIND_BIGINT || (!big && (vk == 0 || vk == vein.abi.KIND_STRING)) { return .None }
+    let .Some(kid) = key.as_obj() else { return .None }
     let bytes = string_copy_utf8(ctx, kid)
     let name = std.text.from_utf8_lossy(bytes.view_of())
-    aot_parse_array_index(name) is .Some(_) || ta_is_canonical_numeric(name)
+    if aot_parse_array_index(name) is .Some(_) || ta_is_canonical_numeric(name) { return .Some(big) }
+    .None
 }
 
 priv fn ta_is_canonical_numeric(key: str) -> bool {
@@ -294,6 +304,15 @@ priv fn ta_copy_elems(dst: u64, dst_kind: u32, src: u64, src_kind: u32, n: u64) 
     let dsz = vein.abi.view_elem_size(dst_kind)
     let ssz = vein.abi.view_elem_size(src_kind)
     let overlap = dst < src + n * ssz && src < dst + n * dsz
+    if vein.abi.view_is_big(dst_kind) {
+        if dst > src && overlap {
+            let i = n
+            while i > 0 { i -= 1; raw_write_u64(dst, i, raw_read_u64(src, i)) }
+        } else {
+            for i in 0u64..n { raw_write_u64(dst, i, raw_read_u64(src, i)) }
+        }
+        return
+    }
     if dst_kind == src_kind && !overlap {
         let _ = SysMem.c_memcpy(dst, src, std.ffi.CSize.from_u64(n * dsz))
         return
@@ -328,6 +347,11 @@ priv fn ta_store_array_elems(
     let n = array_len(ctx, sid)
     for i in 0u32..n {
         let raw = array_get(ctx, sid, i)
+        if vein.abi.view_is_big(tv.elem_kind) {
+            let .Some(word) = ta_big_bits(ctx, raw) else { return false }
+            raw_write_u64(tv.data, at + i.to_u64(), word)
+            continue
+        }
         let x: f64 = if raw.bits == vein.abi.VAL_ARRAY_HOLE_BITS {
             std.f64.NAN
         } else if ta_val_to_number(mut ctx, raw) is .Some(f) {
@@ -347,6 +371,10 @@ priv fn ta_view_new(mut ctx: vein.abi.VmCtx, r_args: vein.abi.RootIdx, base: u32
     let r_view = vein.abi.RootIdx { raw: base + 2 }
     root_set(ctx, r_src, ta_arg(ctx, r_args, 1))
     let src_kind = ta_val_kind(ctx, root_get(ctx, r_src))
+    if kind == vein.abi.VIEW_DATA && src_kind != vein.abi.KIND_ARRAY_BUFFER {
+        return ta_throw_type(mut ctx, "DataView expects an ArrayBuffer")
+    }
+    if src_kind == vein.abi.KIND_BIGINT { return ta_throw_type(mut ctx, "Invalid typed array length") }
     if src_kind == 0 || src_kind == vein.abi.KIND_STRING {
         if root_get(ctx, r_src).as_symbol() is .Some(_) {
             return ta_throw_type(mut ctx, "Cannot convert a Symbol value to a number")
@@ -369,6 +397,8 @@ priv fn ta_view_new(mut ctx: vein.abi.VmCtx, r_args: vein.abi.RootIdx, base: u32
         if !sv.live {
             return ta_throw_type(mut ctx, "Cannot construct a typed array from a detached ArrayBuffer")
         }
+        if sv.elem_kind == vein.abi.VIEW_DATA { return vein.abi.VAL_NULL_BITS }
+        if vein.abi.view_is_big(sv.elem_kind) != vein.abi.view_is_big(kind) { return ta_throw_type(mut ctx, "Cannot mix BigInt and Number views") }
         let .Some(vid) = ta_alloc_view(mut ctx, kind, sv.len, r_buf) else {
             return vein.abi.VAL_UNDEFINED_BITS
         }
@@ -530,6 +560,22 @@ pub fn core_aot_ta_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
     let .Some(tv) = ta_resolve(ctx, self_v) else {
         return ta_throw_type(mut ctx, "Receiver is not a typed array")
     }
+    if op >= TA_OP_DATA_GET_I64 && op <= TA_OP_DATA_SET_64 {
+        if tv.elem_kind != vein.abi.VIEW_DATA || !tv.live { return ta_throw_type(mut ctx, "Invalid DataView receiver") }
+        let off = (ta_arg(ctx, r_args, 1).as_f64() ?? 0.0).to_u64()
+        if off > tv.byte_len || tv.byte_len - off < 8 { return ta_throw_range(mut ctx, "Offset is outside the bounds of the DataView") }
+        let write = op == TA_OP_DATA_SET_64
+        let little = js_to_boolean(ctx, ta_arg(ctx, r_args, if write { 3 } else { 2 }))
+        let bits = if write { ta_big_bits(ctx, ta_arg(ctx, r_args, 2)) ?? 0u64 } else { 0u64 }
+        for i in 0u64..8 {
+            let shift = if little { i * 8 } else { (7 - i) * 8 }
+            if write { raw_write_u8(tv.data, off + i, ((bits >> shift) & 255).to_u8()) }
+            else { bits = bits | (raw_read_u8(tv.data, off + i).to_u64() << shift) }
+        }
+        if write { return vein.abi.VAL_UNDEFINED_BITS }
+        return big_wrapped_word(mut ctx, 64, op == TA_OP_DATA_GET_I64, bits)
+    }
+    if tv.elem_kind == vein.abi.VIEW_DATA { return ta_throw_type(mut ctx, "Receiver is not a typed array") }
     if op == TA_OP_SUBARRAY {
         let st = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 1), tv.len, 0)
         let en = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 2), tv.len, tv.len)
@@ -545,7 +591,11 @@ pub fn core_aot_ta_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
         return vein.abi.Val.from_obj(vid).bits
     }
     if op == TA_OP_FILL {
-        let .Some(x) = ta_val_to_number(mut ctx, ta_arg(ctx, r_args, 1)) else {
+        let value = ta_arg(ctx, r_args, 1)
+        let big = vein.abi.view_is_big(tv.elem_kind)
+        let word = ta_big_bits(ctx, value)
+        if big && word is .None { return ta_throw_type(mut ctx, "Expected a BigInt") }
+        let .Some(x) = (if big { Option.Some(0.0f64) } else { ta_val_to_number(mut ctx, value) }) else {
             return ta_throw_type(mut ctx, "Cannot convert object to a typed array element")
         }
         if !tv.live {
@@ -555,7 +605,8 @@ pub fn core_aot_ta_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
         let en = ta_relative_index(mut ctx, ta_arg(ctx, r_args, 3), tv.len, tv.len)
         let i = st
         while i < en {
-            ta_write_elem(tv.data, tv.elem_kind, i, x)
+            if word is .Some(bits) { raw_write_u64(tv.data, i, bits) }
+            else { ta_write_elem(tv.data, tv.elem_kind, i, x) }
             i += 1
         }
         return root_get(ctx, r_a).bits
@@ -590,6 +641,8 @@ pub fn core_aot_ta_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> u
             if !sv.live {
                 return ta_throw_type(mut ctx, "Cannot read a typed array over a detached ArrayBuffer")
             }
+            if sv.elem_kind == vein.abi.VIEW_DATA { return vein.abi.VAL_NULL_BITS }
+            if vein.abi.view_is_big(sv.elem_kind) != vein.abi.view_is_big(tv.elem_kind) { return ta_throw_type(mut ctx, "Cannot mix BigInt and Number views") }
             if at > tv.len || sv.len > tv.len - at {
                 return ta_throw_range(mut ctx, "offset is out of bounds")
             }

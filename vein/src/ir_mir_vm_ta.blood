@@ -44,6 +44,25 @@ priv fn vm_view_bytes(vm: MirVm, vi: u64) -> Vec<u8> {
     out
 }
 
+priv fn vm_view_word(mut vm: MirVm, vi: u64, off: u64, little: bool, write: Option<u64>) -> u64 {
+    let v = vm.views[vi]
+    let word = write ?? 0u64
+    for i in 0u64..8 {
+        let pos = v.offset + off + (if little { i } else { 7 - i })
+        if write is .Some(_) { vm.buffers[v.buf].bytes[pos] = ((word >> (8*i)) & 255).to_u8() }
+        else { word = word | (vm.buffers[v.buf].bytes[pos].to_u64() << (8*i)) }
+    }
+    word
+}
+
+priv fn vm_box_word(mut vm: MirVm, word: u64, signed: bool) -> vein.abi.Val {
+    let n = if signed && word >> 63 != 0 { std.bigint.BigInt.from_u64(0u64.wrapping_sub(word)).neg() }
+        else { std.bigint.BigInt.from_u64(word) }
+    let idx = vm.bigs.len()
+    vm.bigs.push(n)
+    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Big(idx)))
+}
+
 priv fn vm_view_get(vm: MirVm, vi: u64, idx: u64) -> f64 {
     let v = vm.views[vi]
     let width = vein.abi.view_elem_size(v.kind)
@@ -112,7 +131,7 @@ priv fn vm_is_canonical_numeric(key: str) -> bool {
 }
 
 priv fn vm_ta_prim_number(vm: MirVm, v: vein.abi.Val) -> Option<f64> {
-    if v.as_symbol() is .Some(_) || is_object_val(vm, v) {
+    if v.as_symbol() is .Some(_) || is_object_val(vm, v) || vm_is_big(vm, v) {
         return .None
     }
     .Some(val_to_number(vm, v))
@@ -130,6 +149,14 @@ priv fn vm_view_set_by_key(mut vm: MirVm, vi: u64, key: str, val: vein.abi.Val) 
     if idx_opt is .None && !vm_is_canonical_numeric(key) {
         return .Err("Cannot add a named property to a typed array")
     }
+    if vm.views[vi].kind == vein.abi.VIEW_DATA { return .Err("Invalid DataView property") }
+    if vein.abi.view_is_big(vm.views[vi].kind) {
+        let .Ok(x) = vein.abi.big_convert(vm_big_operand(vm, val), false) else { return .Err("Invalid BigInt operand") }
+        if idx_opt is .Some(idx) && idx < vm_view_live_len(vm, vi) {
+            let _ = vm_view_word(mut vm, vi, idx * 8, true, .Some(x.to_u64_wrapping()))
+        }
+        return .Ok(())
+    }
     let .Some(x) = vm_ta_prim_number(vm, val) else {
         return .Err("Cannot convert a Symbol value to a number")
     }
@@ -143,7 +170,7 @@ priv fn vm_view_own_data(vm: MirVm, vi: u64, key: str) -> Option<(vein.abi.Val, 
     let v = vm.views[vi]
     let live = !vm.buffers[v.buf].detached
     let n = vm_view_live_len(vm, vi)
-    if key == "length" {
+    if key == "length" && v.kind != vein.abi.VIEW_DATA {
         return .Some((vein.abi.box_f64(n.to_f64()), false))
     }
     if key == "byteLength" {
@@ -155,7 +182,9 @@ priv fn vm_view_own_data(vm: MirVm, vi: u64, key: str) -> Option<(vein.abi.Val, 
     if key == "buffer" {
         return .Some((vein.abi.Val.from_obj(v.buf_id), false))
     }
+    if v.kind == vein.abi.VIEW_DATA { return .None }
     if parse_array_index(key) is .Some(idx) && idx < n {
+        if vein.abi.view_is_big(v.kind) { return .Some((vein.abi.Val.undefined(), true)) }
         return .Some((vein.abi.box_f64(vm_view_get(vm, vi, idx)), true))
     }
     .None
@@ -209,21 +238,28 @@ priv fn vm_ta_fresh_view(mut vm: MirVm, kind: u32, n: u64) -> Option<vein.abi.Ob
     .Some(vm_alloc_view(mut vm, bid, kind, 0, n))
 }
 
-priv fn vm_ta_source(vm: MirVm, v: vein.abi.Val) -> Option<Vec<f64>> {
+priv fn vm_ta_source(mut vm: MirVm, v: vein.abi.Val, kind: u32) -> Option<Vec<u64>> {
+    let big = vein.abi.view_is_big(kind)
     let .Some(oid) = v.as_obj() else { return .None }
     match get_heap_ref(vm, oid) {
         .Some(.View(vi)) => {
-            let out: Vec<f64> = []
+            let out: Vec<u64> = []
             for i in 0u64..vm_view_live_len(vm, vi) {
-                out.push(vm_view_get(vm, vi, i))
+                if big { out.push(vm_view_word(mut vm, vi, i * 8, true, .None)) }
+                else { out.push(vm_view_get(vm, vi, i).to_bits()) }
             }
             .Some(out)
         }
         .Some(.Arr(ai)) => {
-            let out: Vec<f64> = []
+            let out: Vec<u64> = []
             for el in vm.arrs[ai].elems {
-                let .Some(x) = vm_ta_prim_number(vm, el) else { return .None }
-                out.push(x)
+                if big {
+                    let .Ok(n) = vein.abi.big_convert(vm_big_operand(vm, el), false) else { return .None }
+                    out.push(n.to_u64_wrapping())
+                } else {
+                    let .Some(x) = vm_ta_prim_number(vm, el) else { return .None }
+                    out.push(x.to_bits())
+                }
             }
             .Some(out)
         }
@@ -254,6 +290,20 @@ priv fn vm_exec_ta_op(mut vm: MirVm, dst: RegId, op: MirTaOp, args: Vec<RegId>) 
             .None
         }
         .ViewNew => vm_exec_view_new(mut vm, dst, av),
+        .DataGetInt64 | .DataGetUint64 | .DataSet64 => {
+            let .Some(.View(vi)) = self_ref else { return vm_ta_err(mut vm, .TypeError, "Invalid DataView receiver") }
+            let v = vm.views[vi]
+            if v.kind != vein.abi.VIEW_DATA || vm.buffers[v.buf].detached { return vm_ta_err(mut vm, .TypeError, "Invalid DataView receiver") }
+            let off = (av[1].as_f64() ?? 0.0).to_u64()
+            if off > v.len || v.len - off < 8 { return vm_ta_err(mut vm, .RangeError, "Offset is outside the bounds of the DataView") }
+            let write = op == .DataSet64
+            let little = val_to_boolean(vm, av[if write { 3u64 } else { 2u64 }])
+            let bits: Option<u64> = if write { .Some(vm_word_bits(vm, [args[2]], .None)) } else { .None }
+            let word = vm_view_word(mut vm, vi, off, little, bits)
+            let result = if write { vein.abi.Val.undefined() } else { vm_box_word(mut vm, word, op == .DataGetInt64) }
+            frame_write_reg(mut vm, dst, result)
+            .None
+        }
         .Detached => {
             let .Some(.Buffer(bi)) = self_ref else { return vm_ta_err(mut vm, .TypeError, "Receiver is not an ArrayBuffer") }
             let d = vm.buffers[bi].detached
@@ -301,6 +351,10 @@ priv fn vm_exec_view_new(mut vm: MirVm, dst: RegId, av: Vec<vein.abi.Val>) -> Op
     let src = av[1]
     let width = vein.abi.view_elem_size(kind)
     let name = vein.abi.view_elem_ctor_name(kind)
+    if kind == vein.abi.VIEW_DATA && !(get_heap_ref(vm, src.as_obj() ?? vein.abi.ObjId.null()) is .Some(.Buffer(_))) {
+        return vm_ta_err(mut vm, .TypeError, "DataView expects an ArrayBuffer")
+    }
+    if vm_is_big(vm, src) { return vm_ta_err(mut vm, .TypeError, "Invalid typed array length") }
     if !is_object_val(vm, src) {
         if src.as_symbol() is .Some(_) {
             return vm_ta_err(mut vm, .TypeError, "Cannot convert a Symbol value to a number")
@@ -344,14 +398,19 @@ priv fn vm_exec_view_new(mut vm: MirVm, dst: RegId, av: Vec<vein.abi.Val>) -> Op
     if get_heap_ref(vm, src_id) is .Some(.View(si)) && vm.buffers[vm.views[si].buf].detached {
         return vm_ta_err(mut vm, .TypeError, "Cannot construct a typed array from a detached ArrayBuffer")
     }
-    match vm_ta_source(vm, src) {
+    if get_heap_ref(vm, src_id) is .Some(.View(si)) {
+        if vm.views[si].kind == vein.abi.VIEW_DATA { frame_write_reg(mut vm, dst, vein.abi.Val.null()); return .None }
+        if vein.abi.view_is_big(vm.views[si].kind) != vein.abi.view_is_big(kind) { return vm_ta_err(mut vm, .TypeError, "Cannot mix BigInt and Number views") }
+    }
+    match vm_ta_source(mut vm, src, kind) {
         .Some(xs) => {
             let .Some(vid) = vm_ta_fresh_view(mut vm, kind, xs.len()) else {
                 return vm_ta_err(mut vm, .RangeError, "Invalid typed array length")
             }
             let vi = vm.views.len() - 1
             for i in 0u64..xs.len() {
-                vm_view_set(mut vm, vi, i, xs[i])
+                if vein.abi.view_is_big(kind) { let _ = vm_view_word(mut vm, vi, i * 8, true, .Some(xs[i])) }
+                else { vm_view_set(mut vm, vi, i, std.f64.from_bits(xs[i])) }
             }
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
             .None
@@ -384,7 +443,8 @@ priv fn vm_exec_view_method(
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
         }
         .Fill => {
-            let .Some(x) = vm_ta_prim_number(vm, av[1]) else {
+            let bits: Option<u64> = if vein.abi.view_is_big(v.kind) && vm_big_operand(vm, av[1]) is .Integer(big) { .Some(big.to_u64_wrapping()) } else { .None }
+            let .Some(x) = (if bits is .Some(_) { Option.Some(0.0f64) } else { vm_ta_prim_number(vm, av[1]) }) else {
                 return vm_ta_err(mut vm, .TypeError, "Cannot convert object to a typed array element")
             }
             if !live {
@@ -393,7 +453,8 @@ priv fn vm_exec_view_method(
             let i = vm_ta_relative(vm, av[2], n, 0)
             let en = vm_ta_relative(vm, av[3], n, n)
             while i < en {
-                vm_view_set(mut vm, vi, i, x)
+                if bits is .Some(_) { let _ = vm_view_word(mut vm, vi, i*8, true, bits) }
+                else { vm_view_set(mut vm, vi, i, x) }
                 i += 1
             }
             frame_write_reg(mut vm, dst, av[0])
@@ -409,7 +470,10 @@ priv fn vm_exec_view_method(
             let vid = vm_alloc_view(mut vm, bid, v.kind, 0, cnt)
             let ni = vm.views.len() - 1
             for i in 0u64..cnt {
-                vm_view_set(mut vm, ni, i, vm_view_get(vm, vi, st + i))
+                if vein.abi.view_is_big(v.kind) {
+                    let word = vm_view_word(mut vm, vi, (st+i)*8, true, .None)
+                    let _ = vm_view_word(mut vm, ni, i*8, true, .Some(word))
+                } else { vm_view_set(mut vm, ni, i, vm_view_get(vm, vi, st + i)) }
             }
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(vid))
         }
@@ -426,13 +490,18 @@ priv fn vm_exec_view_method(
             if av[1].as_obj() is .Some(sid) && get_heap_ref(vm, sid) is .Some(.Arr(ai)) && at + vm.arrs[ai].elems.len() > n {
                 return vm_ta_err(mut vm, .RangeError, "offset is out of bounds")
             }
-            match vm_ta_source(vm, av[1]) {
+            if av[1].as_obj() is .Some(sid) && get_heap_ref(vm, sid) is .Some(.View(si)) {
+                if vm.views[si].kind == vein.abi.VIEW_DATA { frame_write_reg(mut vm, dst, vein.abi.Val.null()); return .None }
+                if vein.abi.view_is_big(vm.views[si].kind) != vein.abi.view_is_big(v.kind) { return vm_ta_err(mut vm, .TypeError, "Cannot mix BigInt and Number views") }
+            }
+            match vm_ta_source(mut vm, av[1], v.kind) {
                 .Some(xs) => {
                     if at + xs.len() > n {
                         return vm_ta_err(mut vm, .RangeError, "offset is out of bounds")
                     }
                     for i in 0u64..xs.len() {
-                        vm_view_set(mut vm, vi, at + i, xs[i])
+                        if vein.abi.view_is_big(v.kind) { let _ = vm_view_word(mut vm, vi, (at+i)*8, true, .Some(xs[i])) }
+                        else { vm_view_set(mut vm, vi, at + i, std.f64.from_bits(xs[i])) }
                     }
                     frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
                 }

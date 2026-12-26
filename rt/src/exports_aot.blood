@@ -48,8 +48,8 @@ priv const REALM_SLOT_COUNT: u32 = 29
 pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
 
 priv const REALM_PROTO_VIEW_BASE: u32 = 10
-priv const REALM_PROTO_ARRAY_BUFFER: u32 = 20
-priv const REALM_PROTO_COUNT: u32 = 22
+priv const REALM_PROTO_ARRAY_BUFFER: u32 = 23
+priv const REALM_PROTO_COUNT: u32 = 25
 priv const AOT_ERR_ERROR: u32 = 0
 priv const AOT_ERR_TYPE: u32 = 1
 priv const AOT_ERR_RANGE: u32 = 2
@@ -1113,7 +1113,7 @@ priv fn aot_get_proto_of(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<vein
     }
     let hdr = raw_read_header(ctx.heap_base, id)
     let kind = hdr.kind()
-    if kind == vein.abi.KIND_BIGINT { return aot_realm_proto(ctx, 21) }
+    if kind == vein.abi.KIND_BIGINT { return aot_realm_proto(ctx, 24) }
     if kind == vein.abi.KIND_STRING {
         return if aot_realm_proto(ctx, 2) is .Some(p) { .Some(p) } else { aot_realm_proto(ctx, 0) }
     }
@@ -1233,7 +1233,12 @@ priv fn aot_lookup_own_prop(
         let .Some(tv) = ta_resolve(ctx, vein.abi.Val.from_obj(cur)) else {
             return absent
         }
-        let data_prop: Option<u64> = if string_equals_bytes(ctx, key_id, b"length") {
+        let data_view = tv.elem_kind == vein.abi.VIEW_DATA
+        if data_view && !tv.live && (string_equals_bytes(ctx, key_id, b"byteLength") || string_equals_bytes(ctx, key_id, b"byteOffset")) {
+            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Detached DataView")
+            return absent
+        }
+        let data_prop: Option<u64> = if !data_view && string_equals_bytes(ctx, key_id, b"length") {
             .Some(vein.abi.box_f64(tv.len.to_f64()).bits)
         } else if string_equals_bytes(ctx, key_id, b"byteLength") {
             .Some(vein.abi.box_f64(tv.byte_len.to_f64()).bits)
@@ -1253,7 +1258,12 @@ priv fn aot_lookup_own_prop(
         }
         let kbytes = string_copy_utf8(ctx, key_id)
         let kstr = std.text.from_utf8_lossy(kbytes.view_of())
-        if aot_parse_array_index(kstr) is .Some(idx) && idx.to_u64() < tv.len {
+        if !data_view && aot_parse_array_index(kstr) is .Some(idx) && idx.to_u64() < tv.len {
+            if vein.abi.view_is_big(tv.elem_kind) {
+                let bits = raw_read_u64(tv.data, idx.to_u64())
+                let value = big_wrapped_word(mut ctx, 64, tv.elem_kind == vein.abi.VIEW_ELEM_I64, bits)
+                return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE, payload_val: value }
+            }
             return vein.abi.PropDesc {
                 kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
                 payload_val: vein.abi.box_f64(ta_read_elem(tv.data, tv.elem_kind, idx.to_u64())).bits,
@@ -2278,8 +2288,8 @@ pub fn core_aot_prop_set_step(
             aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot assign to read only property")
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
         }
-        if ta_write_needs_number(ctx, root_get(ctx, r_target), root_get(ctx, r_key), root_get(ctx, r_val)) {
-            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_NEEDS_NUMBER, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+        if ta_write_conversion(ctx, root_get(ctx, r_target), root_get(ctx, r_key), root_get(ctx, r_val)) is .Some(big) {
+            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_NEEDS_NUMBER, payload_val: if big { 1 } else { 0 } }
         }
         match aot_set_own_data_rooted(mut ctx, r_target, r_key, r_val) {
             .Ok(()) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_TRUE_BITS },
@@ -2353,8 +2363,8 @@ pub fn core_aot_prop_set_recv_step(
             aot_throw_sealed_err(mut ctx, "Cannot write property on sealed builtin object")
             return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_FALSE_BITS }
         }
-        if ta_write_needs_number(ctx, recv_val, root_get(ctx, r_key), root_get(ctx, r_val)) {
-            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_NEEDS_NUMBER, payload_val: vein.abi.VAL_UNDEFINED_BITS }
+        if ta_write_conversion(ctx, recv_val, root_get(ctx, r_key), root_get(ctx, r_val)) is .Some(big) {
+            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_NEEDS_NUMBER, payload_val: if big { 1 } else { 0 } }
         }
         match aot_set_own_data_rooted(mut ctx, r_recv, r_key, r_val) {
             .Ok(()) => vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA, payload_val: vein.abi.VAL_TRUE_BITS },
@@ -2855,6 +2865,7 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
     if kind == vein.abi.KIND_TYPED_VIEW {
         let out: Vec<str> = []
         if ta_resolve(ctx, vein.abi.Val.from_obj(oid)) is .Some(tv) {
+            if tv.elem_kind == vein.abi.VIEW_DATA { return out }
             for i in 0u64..tv.len {
                 out.push("$i")
             }
