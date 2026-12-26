@@ -1,0 +1,277 @@
+namespace vein.emit
+
+/// Configuration for indexed AOT batch compilation used by the conformance harness.
+pub struct AotBatchConfig {
+    pub manifest: str
+    pub out: str
+    pub cache_dir: str
+    pub rt_lib: Option<str>
+    pub gc_stress: bool
+}
+
+priv struct CompiledBatchCase {
+    priv orig_index: u64
+    priv case_id: u64
+    priv uses_argv: bool
+    priv tier: RtTier
+    priv body_ir: str
+}
+
+priv fn batch_json_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len() + 8)
+    let hex = "0123456789abcdef"
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        if b == 34u8 {
+            out.push(92u8)
+            out.push(34u8)
+        } else if b == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else if b == 10u8 {
+            out.push(92u8)
+            out.push(110u8)
+        } else if b == 13u8 {
+            out.push(92u8)
+            out.push(114u8)
+        } else if b == 9u8 {
+            out.push(92u8)
+            out.push(116u8)
+        } else if b < 32u8 {
+            out.push(92u8)
+            out.push(117u8)
+            out.push(48u8)
+            out.push(48u8)
+            out.push(hex.byte((b >> 4).to_u64()))
+            out.push(hex.byte((b & 15u8).to_u64()))
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn batch_max_tier(a: RtTier, b: RtTier) -> RtTier {
+    if a == .Io || b == .Io {
+        .Io
+    } else if a == .Regex || b == .Regex {
+        .Regex
+    } else {
+        .Core
+    }
+}
+
+priv fn batch_tier_name(t: RtTier) -> str {
+    match t {
+        .Core => "Core",
+        .Regex => "Regex",
+        .Io => "Io",
+    }
+}
+
+priv fn emit_indexed_case_body(
+    source: vein.ir.MirProgram,
+    case_id: u64,
+    gc_stress: bool,
+    mut merged_features: AotFeatures,
+) -> Result<(str, bool), EmitError> {
+    let p = vein.ir.compact_registers(vein.ir.inline_short_calls(source.clone()))
+    let pfx = "vein_c${case_id}_"
+    let cf = default_features(false, gc_stress)
+    scan_program_features(p, mut cf)
+    cf.uses_realm = true
+    scan_program_features(p, mut merged_features)
+    merged_features.uses_realm = true
+
+    let spec = vein.ir.analyze_program_spec(p)
+    let (ic_total, ic_sites) = compute_program_ic_sites(p, spec)
+    let body: str = ""
+    body.push(emit_string_globals(p, pfx))
+    body.push(emit_m2_program_tables(p, spec, pfx, ic_total, false))
+    body.push(emit_m2_class_guard_fn(spec, pfx, false))
+    body.push(emit_aot_helpers(p, cf, pfx, false))
+    for fi in 0u64..p.functions.len() {
+        let is_user_fn = fi >= p.prelude_fn_end
+        let fn_ir = match emit_mir_fn_m2(p, spec, ic_sites, ic_total, fi, pfx, cf, M2EmitOpts {
+            external_linkage: false,
+            inline_hot: is_user_fn,
+            fast_path_counters: false,
+        }) {
+            .Ok(s) => s,
+            .Err(e) => return .Err(e),
+        }
+        body.push(fn_ir)
+        body.push("\n")
+    }
+    body.push(emit_run_program_fn(p, cf, pfx, false, false, ic_total))
+    body.push("\n")
+    .Ok((body, cf.uses_argv))
+}
+
+priv fn emit_indexed_batch_main(cases: Vec<CompiledBatchCase>, mode: AotGcMode) -> str {
+    let bm = IrFnBuilder.new("main", 0)
+    bm.push_line("entry:")
+    bm.push_line("  %has_arg = icmp sgt i32 %argc, 1")
+    bm.push_line("  br i1 %has_arg, label %parse_idx, label %bad_idx")
+    bm.push_line("parse_idx:")
+    bm.push_line("  %arg1_p = getelementptr inbounds ptr, ptr %argv, i64 1")
+    bm.push_line("  %arg1 = load ptr, ptr %arg1_p, align 8")
+    bm.push_line("  %idx = call i32 @atoi(ptr %arg1)")
+    bm.push_line("  %ctx = alloca %VmCtx, align 8")
+    let sw: str = "  switch i32 %idx, label %bad_idx ["
+    for ci in 0u64..cases.len() {
+        let cid = cases[ci].case_id
+        sw.push(" i32 $cid, label %case_$cid")
+    }
+    sw.push(" ]")
+    bm.push_line(sw)
+
+    for ci in 0u64..cases.len() {
+        let cid = cases[ci].case_id
+        bm.push_line("case_$cid:")
+        bm.emit_rt_call(.Some("%ok_$cid"), realm_init_call(mode), .None)
+        if cases[ci].uses_argv {
+            bm.push_line("  %rc_$cid = call i32 @vein_c${cid}_run_program(ptr %ctx, i32 0, ptr null)")
+        } else {
+            bm.push_line("  %rc_$cid = call i32 @vein_c${cid}_run_program(ptr %ctx)")
+        }
+        bm.emit_rt_call(.None, "call void @vein_rt_destroy(ptr %ctx)", .None)
+        bm.push_line("  ret i32 %rc_$cid")
+    }
+
+    bm.push_line("bad_idx:")
+    bm.push_line("  ret i32 2")
+    bm.finish("define i32 @main(i32 %argc, ptr %argv)")
+}
+
+/// Compiles every entry file in `args.manifest` into one `argv[1]`-dispatched AOT executable and
+/// writes one JSONL status object per manifest line to standard output.
+pub fn run_batch_compile(args: AotBatchConfig) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks
+} {
+    let manifest_text = try {
+        std.sys.Fs.read_text(args.manifest)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("vein-aot-batch: cannot read manifest ${args.manifest}")
+            return 1
+        }
+    }
+
+    let entries: Vec<str> = []
+    for raw_line in manifest_text.lines() {
+        let trimmed = raw_line.trim()
+        if trimmed.len() > 0 {
+            entries.push(trimmed)
+        }
+    }
+
+    let mode = standalone_gc_mode(args.gc_stress)
+    let merged_features = default_features(false, args.gc_stress)
+    merged_features.uses_realm = true
+    let compiled: Vec<CompiledBatchCase> = []
+    let report_lines: Vec<str> = []
+    let max_tier: RtTier = .Core
+
+    for idx in 0u64..entries.len() {
+        let entry_path = entries[idx]
+        let linked = match vein.fe.check_entry_file(entry_path) {
+            .Ok(lp) => lp,
+            .Err(diag) => {
+                let code = vein.fe.diag_code_name(diag.code)
+                let msg = batch_json_escape(vein.fe.format_diag(diag))
+                report_lines.push("{\"index\":$idx,\"status\":\"compile_refused\",\"stage\":\"fe\",\"code\":\"$code\",\"error\":\"$msg\"}")
+                continue
+            }
+        }
+        let prog = match vein.ir.lower_linked_program(move linked) {
+            .Ok(p) => p,
+            .Err(e) => {
+                let msg = batch_json_escape("lowering failed: $e")
+                report_lines.push("{\"index\":$idx,\"status\":\"compile_refused\",\"stage\":\"lower\",\"code\":\"LOWER\",\"error\":\"$msg\"}")
+                continue
+            }
+        }
+        let tier = rt_tier_of_program(prog)
+        let cid = compiled.len()
+        match emit_indexed_case_body(prog, cid, args.gc_stress, mut merged_features) {
+            .Ok((body_ir, uses_argv)) => {
+                max_tier = batch_max_tier(max_tier, tier)
+                compiled.push(CompiledBatchCase {
+                    orig_index: idx,
+                    case_id: cid,
+                    uses_argv,
+                    tier,
+                    body_ir,
+                })
+                report_lines.push("{\"index\":$idx,\"status\":\"compiled\",\"case_id\":$cid,\"tier\":\"${batch_tier_name(tier)}\"}")
+            }
+            .Err(e) => {
+                let msg = batch_json_escape("emit failed: $e")
+                report_lines.push("{\"index\":$idx,\"status\":\"compile_refused\",\"stage\":\"emit\",\"code\":\"EMIT\",\"error\":\"$msg\"}")
+            }
+        }
+    }
+
+    if compiled.len() > 0 {
+        let rt_lib = match ensure_rt_staticlib(args.cache_dir, args.rt_lib ?? "", max_tier) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("vein-aot-batch: runtime build failed: $e")
+                return 1
+            }
+        }
+        let ll = emit_aot_preamble(merged_features, [mode], true)
+        ll.push("declare i32 @atoi(ptr) nounwind readonly\n\n")
+        for c in compiled {
+            ll.push(c.body_ir)
+        }
+        ll.push(emit_indexed_batch_main(compiled, mode))
+        let ll_path = "${args.out}.ll"
+        try {
+            std.sys.write_text(ll_path, ll)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vein-aot-batch: failed to write $ll_path")
+                return 1
+            }
+        }
+        if link_native_pie([ll_path.clone()], rt_lib, "", args.out, false) is .Err(e) {
+            let _removed = try { std.sys.Fs.remove(ll_path)?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Stdio.eprintln("vein-aot-batch: $e")
+            return 1
+        }
+        let _removed = try { std.sys.Fs.remove(ll_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+
+    let out_text: str = ""
+    for ln in report_lines {
+        out_text.push(ln)
+        out_text.push("\n")
+    }
+    write_stdout(out_text)
+}
+
+/// Runs indexed AOT batch compilation configured via `VEIN_AOT_BATCH_*` environment variables.
+pub fn run_batch_compile_env(manifest: str) -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks
+} {
+    let out = match std.sys.Env.var("VEIN_AOT_BATCH_OUT") {
+        .Some(v) if v.len() > 0 => v,
+        _ => {
+            std.sys.Stdio.eprintln("vein-aot-batch: VEIN_AOT_BATCH_OUT is required")
+            return 2
+        }
+    }
+    let cache_dir = std.sys.Env.var("VEIN_AOT_BATCH_CACHE") ?? ".vein-cache"
+    let rt_lib = std.sys.Env.var("VEIN_AOT_BATCH_RT_LIB")
+    let gc_stress = (std.sys.Env.var("VEIN_AOT_BATCH_GC_STRESS") ?? "") == "1"
+    run_batch_compile(AotBatchConfig {
+        manifest: manifest.clone(),
+        out,
+        cache_dir,
+        rt_lib,
+        gc_stress,
+    })
+}

@@ -106,7 +106,28 @@ blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds 0:32
 
 ---
 
-## 4. Reproducing Failure Bundles & Cleaning Up
+## 4. Language Conformance (`test262`) & Ratchet
+
+`scripts/test262.ts` runs `tc39/test262` (`test/language` and `test/built-ins`, strict mode only) at a pinned revision, fetched automatically into `.test262-cache/test262`:
+
+```sh
+blood build vein -o target/vein
+bun scripts/test262.ts
+```
+
+- **Two engines**: executes the MIR VM (`vein run --vm`) over every in-contract test, and compiles a fixed, stratified sample across all areas in batches (`vein/src/emit_aot_batch.blood`, one `clang` link per batch) into native AOT executables. Tests that pass in the VM and fail in AOT are reported separately as **miscompiles**.
+- **Contract exclusions**: `test262/exclusions.json` lists out-of-contract rules (`T2` built-in prototype mutation, `T3` lone surrogates, `T5` sloppy mode / `eval` / `with` / `new Function` / dynamic `import()` / multi-realm), each naming its contract clause.
+- **Ratchet**: checked-in known failures live under `test262/known-failures/` split by area (one sorted path per line, plus `aot-miscompiles.txt`). In default (PR) mode, a run fails on any unlisted failure or unlisted AOT miscompile, while newly passing listed tests are reported with their count without failing the PR so parallel branches never conflict on the list. Pass `--strict-ratchet` (used on `main` / nightly) to also fail when listed entries now pass or are stale. Refresh the checked-in lists on `main` with:
+
+```sh
+bun scripts/test262.ts --update
+```
+
+- **Minimal replacement harness**: `test262/harness-minimal.js` stands in for `sta.js` and `assert.js` until plain function `.prototype`, `Error` `.constructor`/`.name`, and `Function.prototype.call` are implemented; all other `includes` (such as `propertyHelper.js`) load verbatim from upstream `test262/harness/`. Pass `--upstream-harness` to test against upstream `sta.js` + `assert.js`. Full JSONL results are written to `.test262-cache/results/latest.jsonl`.
+
+---
+
+## 5. Reproducing Failure Bundles & Cleaning Up
 
 To dump a self-contained 4-layer diagnostic bundle (source, HIR/MIR, emitted LLVM IR, and VM vs AOT observations) for any `.ts` entry:
 
@@ -122,7 +143,7 @@ rm -rf target dist .vein-cache bench/threert_circuit/target
 
 ---
 
-## 5. Releasing
+## 6. Releasing
 
 1. Set the same version in `vein/package.blood` and `VEIN_VERSION` (`vein/src/main.blood`); `blood test vein -k cli_version` checks that they agree.
 2. Push the tag `v<version>`. [`release.yml`](../.github/workflows/release.yml) builds each platform, and publishes the GitHub Release once every archive is uploaded. Dispatching the workflow without a tag builds and tests without publishing.
