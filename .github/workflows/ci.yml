@@ -15,9 +15,10 @@ on:
   push:
     branches: [main]
 
+# Supersede stale commits on PRs, but never cancel a regression run on main.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -47,109 +48,44 @@ jobs:
         with:
           clean: ${{ matrix.os != 'macos' }}
 
-      - name: Prepare persistent macOS workspace
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          echo /opt/homebrew/bin >> "$GITHUB_PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          git reset --hard --quiet
-          rm -rf dist target .vein-cache
-          cache_dir="${XDG_CACHE_HOME:-$HOME/Library/Caches}/blood"
-          size_kb="$(du -sk "$cache_dir" 2>/dev/null | cut -f1 || true)"
-          if [ "${size_kb:-0}" -gt 10485760 ]; then rm -rf "$cache_dir"; fi
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          missing=""
-          command -v clang >/dev/null 2>&1 || missing="$missing clang"
-          command -v lld >/dev/null 2>&1 || missing="$missing lld"
-          [ -x /usr/bin/time ] || missing="$missing time"
-          command -v cargo >/dev/null 2>&1 || missing="$missing cargo"
-          command -v rustc >/dev/null 2>&1 || missing="$missing rustc"
-          if [ -n "$missing" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends $missing
-          fi
-          rustc --version
-          cargo --version
-
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/setup-vein
         with:
-          node-version: '26'
-
-      - name: Install Blood
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "package.lock does not pin exactly one Blood release: $version" >&2
-            exit 1
-          fi
-          toolchain="$HOME/.blood/toolchains/v$version"
-          if [ ! -x "$toolchain/blood" ]; then
-            asset="blood-$version-$PLATFORM.tar.gz"
-            download="$(mktemp -d)"
-            gh release download "v$version" --repo anomalyco/blood --dir "$download" \
-              --pattern "$asset" --pattern SHA256SUMS.txt
-            expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
-            if command -v sha256sum >/dev/null 2>&1; then
-              actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
-            else
-              actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
-            fi
-            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-              echo "Checksum mismatch for $asset: expected ${expected:-<missing>}, got $actual" >&2
-              exit 1
-            fi
-            mkdir -p "$HOME/.blood/toolchains"
-            unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
-            tar -xzf "$download/$asset" -C "$unpacked"
-            chmod 755 "$unpacked"
-            rm -rf "$toolchain"
-            mv "$unpacked" "$toolchain"
-            rm -rf "$download"
-          fi
-          echo "$toolchain" >> "$GITHUB_PATH"
-          "$toolchain/blood" --version
-
-      - name: Fetch Blood packages
-        run: blood pkg fetch
+          platform: ${{ matrix.platform }}
+          token: ${{ github.token }}
+          install-node: 'true'
+          install-rust: 'true'
+          install-time: 'true'
 
       - name: Check and lint all packages
         run: |
           set -euo pipefail
-          blood check abi/ rt/ regex_rt/ io_rt/ vein/
-          blood lint abi/ rt/ regex_rt/ io_rt/ vein/
+          scripts/ci-run-suite.sh "blood check" blood check abi/ rt/ regex_rt/ io_rt/ vein/
+          scripts/ci-run-suite.sh "blood lint" blood lint abi/ rt/ regex_rt/ io_rt/ vein/
 
       - name: Build CLI and run doctor
         run: |
           set -euo pipefail
           mkdir -p target
-          blood build vein -o target/vein
-          ./target/vein doctor
+          scripts/ci-run-suite.sh "blood build vein" blood build vein -o target/vein
+          scripts/ci-run-suite.sh "vein doctor" ./target/vein doctor
 
       - name: Run runtime & core package test suites
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
         run: |
           set -euo pipefail
-          blood test abi --all-reaching --show-output --timeout 600
-          blood test rt --all-reaching --show-output --timeout 900
-          blood test regex_rt --all-reaching --show-output --timeout 600
-          blood test io_rt --all-reaching --show-output --timeout 600
+          scripts/ci-run-suite.sh "blood test abi" blood test abi --all-reaching --show-output --timeout 600
+          scripts/ci-run-suite.sh "blood test rt" blood test rt --all-reaching --show-output --timeout 900
+          scripts/ci-run-suite.sh "blood test regex_rt" blood test regex_rt --all-reaching --show-output --timeout 600
+          scripts/ci-run-suite.sh "blood test io_rt" blood test io_rt --all-reaching --show-output --timeout 600
 
       - name: Run vein compiler & verification suite (non-timing)
         env:
           BLOOD_NO_VERDICT_CACHE: '1'
         run: |
           set -euo pipefail
-          blood test vein --all-reaching --skip-tag timing --skip-tag heavy --show-output --timeout 900
-          blood test vein --all-reaching --tag heavy --show-output --timeout 1800
+          scripts/ci-run-suite.sh "blood test vein" blood test vein --all-reaching --skip-tag timing --skip-tag heavy --show-output --timeout 900
+          scripts/ci-run-suite.sh "blood test vein (heavy)" blood test vein --all-reaching --tag heavy --show-output --timeout 1800
 
   test262:
     name: test262 ratchet (${{ matrix.platform }})
@@ -174,67 +110,15 @@ jobs:
         with:
           clean: ${{ matrix.os != 'macos' }}
 
-      - name: Prepare persistent macOS workspace
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          echo /opt/homebrew/bin >> "$GITHUB_PATH"
-          git reset --hard --quiet
-          rm -rf dist target .vein-cache
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          missing=""
-          command -v clang >/dev/null 2>&1 || missing="$missing clang"
-          command -v lld >/dev/null 2>&1 || missing="$missing lld"
-          if [ -n "$missing" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends $missing
-          fi
-
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-vein
         with:
-          bun-version: latest
+          platform: ${{ matrix.platform }}
+          token: ${{ github.token }}
+          install-bun: 'true'
 
-      - name: Install Blood
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build vein CLI
         run: |
           set -euo pipefail
-          version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
-          toolchain="$HOME/.blood/toolchains/v$version"
-          if [ ! -x "$toolchain/blood" ]; then
-            asset="blood-$version-$PLATFORM.tar.gz"
-            download="$(mktemp -d)"
-            gh release download "v$version" --repo anomalyco/blood --dir "$download" \
-              --pattern "$asset" --pattern SHA256SUMS.txt
-            expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
-            if command -v sha256sum >/dev/null 2>&1; then
-              actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
-            else
-              actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
-            fi
-            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-              echo "Checksum mismatch for $asset: expected ${expected:-<missing>}, got $actual" >&2
-              exit 1
-            fi
-            mkdir -p "$HOME/.blood/toolchains"
-            unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
-            tar -xzf "$download/$asset" -C "$unpacked"
-            chmod 755 "$unpacked"
-            rm -rf "$toolchain"
-            mv "$unpacked" "$toolchain"
-            rm -rf "$download"
-          fi
-          echo "$toolchain" >> "$GITHUB_PATH"
-          "$toolchain/blood" --version
-
-      - name: Fetch Blood packages and build vein
-        run: |
-          set -euo pipefail
-          blood pkg fetch
           mkdir -p target
           blood build vein -o target/vein
 
@@ -242,11 +126,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p .test262-cache
-          bun scripts/test262.ts --vein target/vein --jobs 8 2>&1 | tee .test262-cache/ci-summary.txt
+          scripts/ci-run-suite.sh "test262 ratchet" bun scripts/test262.ts --vein target/vein --jobs 8
           {
             echo "### test262 (${PLATFORM})"
             echo '```'
-            grep -E '^(TOTAL |AOT sample|  VM pass|  \[fail\]|RATCHET )' .test262-cache/ci-summary.txt || true
+            grep -E '^(TOTAL |AOT sample|  VM pass|  \[fail\]|RATCHET )' "${RUNNER_TEMP:-/tmp}/vein-ci-logs/test262_ratchet.log" || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -274,67 +158,12 @@ jobs:
         with:
           clean: ${{ matrix.os != 'macos' }}
 
-      - name: Prepare persistent macOS workspace
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          echo /opt/homebrew/bin >> "$GITHUB_PATH"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          git reset --hard --quiet
-          rm -rf dist target .vein-cache
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          missing=""
-          command -v clang >/dev/null 2>&1 || missing="$missing clang"
-          command -v lld >/dev/null 2>&1 || missing="$missing lld"
-          [ -x /usr/bin/time ] || missing="$missing time"
-          if [ -n "$missing" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends $missing
-          fi
-
-      - uses: actions/setup-node@v7
+      - uses: ./.github/actions/setup-vein
         with:
-          node-version: '26'
-
-      - name: Install Blood
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
-          toolchain="$HOME/.blood/toolchains/v$version"
-          if [ ! -x "$toolchain/blood" ]; then
-            asset="blood-$version-$PLATFORM.tar.gz"
-            download="$(mktemp -d)"
-            gh release download "v$version" --repo anomalyco/blood --dir "$download" \
-              --pattern "$asset" --pattern SHA256SUMS.txt
-            expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
-            if command -v sha256sum >/dev/null 2>&1; then
-              actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
-            else
-              actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
-            fi
-            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-              echo "Checksum mismatch for $asset" >&2
-              exit 1
-            fi
-            mkdir -p "$HOME/.blood/toolchains"
-            unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
-            tar -xzf "$download/$asset" -C "$unpacked"
-            chmod 755 "$unpacked"
-            rm -rf "$toolchain"
-            mv "$unpacked" "$toolchain"
-            rm -rf "$download"
-          fi
-          echo "$toolchain" >> "$GITHUB_PATH"
-          "$toolchain/blood" --version
-
-      - name: Fetch Blood packages
-        run: blood pkg fetch
+          platform: ${{ matrix.platform }}
+          token: ${{ github.token }}
+          install-node: 'true'
+          install-time: 'true'
 
       - name: Run timing-sensitive tests sequentially
         env:
@@ -342,6 +171,6 @@ jobs:
         run: |
           set -euo pipefail
           # Run each timing-sensitive test in isolation with zero self-contention and zero retries.
-          blood test vein -k l2_diff_suite_d_size_unwind_and_cold_start --show-output --timeout 600
-          blood test vein -k m2_spec_suite_2_paired_throughput_and_rss_gate --show-output --timeout 600
-          blood test vein -k embedded_soak_100k_frames_hold_memory_and_tail_latency --show-output --timeout 600
+          scripts/ci-run-suite.sh "timing: suite_d" blood test vein -k l2_diff_suite_d_size_unwind_and_cold_start --show-output --timeout 600
+          scripts/ci-run-suite.sh "timing: m2_spec_suite_2" blood test vein -k m2_spec_suite_2_paired_throughput_and_rss_gate --show-output --timeout 600
+          scripts/ci-run-suite.sh "timing: embedded_soak" blood test vein -k embedded_soak_100k_frames_hold_memory_and_tail_latency --show-output --timeout 600
