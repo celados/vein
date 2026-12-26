@@ -447,11 +447,19 @@ priv fn push_pattern(mut p: Parser, move pat: HirPattern) -> PatternId {
     PatternId { idx }
 }
 
+priv fn strict_reserved(name: str) -> bool {
+    name == "implements" || name == "interface" || name == "package" || name == "private"
+        || name == "protected" || name == "public" || name == "static" || name == "yield" || name == "debugger"
+}
+
 priv fn is_strict_forbidden_binding(name: str) -> bool {
     name == "eval" || name == "arguments"
 }
 
 priv fn check_strict_binding(p: Parser, name: str, line: u32, col: u32) -> Result<(), FeDiagnostic> {
+    if strict_reserved(name) {
+        return .Err(make_diag(.ParseError, p.file, line, col, "reserved identifier `$name` in strict mode", "choose another binding name"))
+    }
     if is_strict_forbidden_binding(name) {
         return .Err(make_diag(
             .StrictEvalArgsAssign,
@@ -1708,6 +1716,13 @@ priv fn parse_pratt_binary(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     }
 }
 
+priv fn validate_update(p: Parser, expr: ExprId) -> Result<(), FeDiagnostic> {
+    match p.mod_out.exprs[expr.idx.to_u64()] {
+        .Ident { .. } | .Member { .. } | .Index { .. } => .Ok(()),
+        _ => .Err(parse_err(p, "invalid update target", "increment or decrement a binding or a property")),
+    }
+}
+
 priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     let ops: Vec<PrefixOp> = []
     loop {
@@ -1808,6 +1823,7 @@ priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
                 }
             }
             if item.op == .PreInc || item.op == .PreDec {
+                if validate_update(p, expr) is .Err(e) { return .Err(e) }
                 if p.mod_out.exprs[expr.idx.to_u64()] is .Ident { name } {
                     if check_strict_binding(p, name, item.line, item.col) is .Err(e) {
                         return .Err(e)
@@ -1988,7 +2004,7 @@ priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             }
             restore_cp(mut p, cp)
             if chain { return .Ok(push_expr(mut p, .OptionalChain(expr))) }
-        return .Ok(expr)
+            return .Ok(expr)
         }
         if k == .LParen {
             let call_line = peek_line(p)
@@ -2018,6 +2034,7 @@ priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
         }
         if (k == .PlusPlus || k == .MinusMinus) && !peek_line_before(p) {
             if chain { return .Err(parse_err(p, "invalid optional chain update", "remove optional chaining")) }
+            if validate_update(p, expr) is .Err(e) { return .Err(e) }
             let op_line = peek_line(p)
             let op_col = peek_col(p)
             let _ = advance(mut p)
@@ -2046,6 +2063,9 @@ priv fn parse_new_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
 
 priv fn parse_new_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     let new_tok = advance(mut p)
+    if peek_kind(p) == .KwImport {
+        return .Err(parse_err(p, "dynamic import is not a constructor", "remove new before import()"))
+    }
     if peek_kind(p) == .Dot {
         let _ = advance(mut p)
         if !is_word_or_keyword(peek_kind(p)) {
@@ -2345,7 +2365,7 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
             .Ok(e) => e,
             .Err(e) => return .Err(e),
         }
-        if key is .Ident { name } { infer_function_name(mut p, val, name) }
+        if key is .Ident { name } && name != "__proto__" { infer_function_name(mut p, val, name) }
         return .Ok(HirObjProp { key, kind: .Init, value: val, is_spread: false })
     }
 
@@ -2392,6 +2412,9 @@ priv fn parse_primary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
 
 priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
     let k = peek_kind(p)
+    if (k == .Ident && strict_reserved(peek_text(p))) || (k != .Ident && is_word_or_keyword(k) && p.tokens[p.pos.to_u64()].extra == "escaped") {
+        return .Err(parse_err(p, "reserved identifier in strict mode", "use a binding identifier instead"))
+    }
     if k == .Number {
         let t = advance(mut p)
         if is_contextual(p, "n") && !peek_line_before(p) {
@@ -4184,7 +4207,11 @@ priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
         return .Err(parse_err(p, "using declarations are not supported yet", "use try/finally for explicit cleanup"))
     }
     let k = peek_kind(p)
-    if k == .Ident && (peek_kind_at(p, 1) == .KwIn || (peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text == "of")) {
+    let of_loop = peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text == "of" && peek_kind_at(p, 2) != .Arrow
+    if of_loop && is_contextual(p, "async") {
+        return .Err(parse_err(p, "async is not a for-of assignment target", "use a different loop variable"))
+    }
+    if k == .Ident && (peek_kind_at(p, 1) == .KwIn || of_loop) {
         let tok = advance(mut p)
         if check_strict_binding(p, tok.text, tok.line, tok.col) is .Err(e) { return .Err(e) }
         let enumerate = advance(mut p).kind == .KwIn
