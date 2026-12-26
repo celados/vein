@@ -1,0 +1,403 @@
+namespace vein.rt
+
+const TBL_MISS: f64 = -1.0
+
+/// Insertion-ordered hash table behind `Map` and `Set`. Entries fill a flat `[key, value, ...]` array in
+/// insertion order and an open-addressed index of `(hash << 32) | (entry + 1)` words points into it.
+/// Removing an entry leaves a hole that the index still points to, so probing needs no tombstones.
+/// A full table is never resized in place: `table_grow` compacts into a successor and links it, which is
+/// how iterators that still hold the old table find their position in the new one.
+/// Generated code probes the same layout inline (`vein/src/emit_aot_table.blood`).
+@derive(Copy)
+struct HashTable {
+    pub addr: u64
+    pub entries_id: vein.abi.ObjId
+    pub entries: u64
+    pub index: u64
+    pub index_mask: u64
+    pub cap: u32
+    pub used: u32
+}
+
+priv fn table_u32(rec_addr: u64, slot: u32) -> u32 needs { std.Unsafe } {
+    std.f64.from_bits(raw_read_u64(rec_addr, 2 + slot.to_u64())).to_u32()
+}
+
+priv fn table_put_u32(rec_addr: u64, slot: u32, n: u32) needs { std.Unsafe } {
+    raw_write_u64(rec_addr, 2 + slot.to_u64(), n.to_f64().to_bits())
+}
+
+priv fn table_open(ctx: vein.abi.VmCtx, v: u64) -> Option<HashTable> needs { std.Unsafe } {
+    let table = vein.abi.Val { bits: v }
+    let .Some(id) = table.as_obj() else { return .None }
+    let addr = vein.abi.cage_addr(ctx.heap_base, id)
+    let hdr = raw_read_header(ctx.heap_base, id)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != vein.abi.SHAPE_HASH_TABLE { return .None }
+    let entries_id = vein.abi.ObjId { raw: (raw_read_u64(addr, 2) & 0xffff_ffff).to_u32() }
+    let index_id = vein.abi.ObjId { raw: (raw_read_u64(addr, 3) & 0xffff_ffff).to_u32() }
+    let cap = raw_read_header(ctx.heap_base, entries_id).aux_len() >> 1
+    let indexed = cap > vein.abi.TBL_SCAN_CAP
+    .Some(HashTable {
+        addr,
+        entries_id,
+        entries: vein.abi.cage_addr(ctx.heap_base, entries_id) + 16,
+        index: if indexed { vein.abi.cage_addr(ctx.heap_base, index_id) + 16 } else { 0 },
+        index_mask: if indexed { cap.to_u64() * 2 - 1 } else { 0 },
+        cap,
+        used: table_u32(addr, vein.abi.TBL_USED),
+    })
+}
+
+@overflow(wrap)
+priv fn string_content_hash(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
+    let n = raw_read_header(ctx.heap_base, id).aux_len().to_u64()
+    let p = string_payload(ctx, id)
+    let h = n * vein.abi.HASH_MUL_A
+    let words = n >> 3
+    for i in 0u64..words {
+        h = (h ^ raw_read_u64(p, i)) * vein.abi.HASH_MUL_B
+        h = h ^ (h >> 32)
+    }
+    let tail = n & 7
+    if tail != 0 {
+        let last = raw_read_u64(p, words) & ((1u64 << (tail * 8)) - 1)
+        h = (h ^ last) * vein.abi.HASH_MUL_B
+    }
+    mix_bits(h)
+}
+
+/// Folds `-0` into `0`; every other key already has one representation per `SameValueZero` class,
+/// apart from strings.
+priv fn table_key_bits(key: u64) -> u64 {
+    if key == 0x8000_0000_0000_0000 { 0 } else { key }
+}
+
+priv fn table_hash(ctx: vein.abi.VmCtx, key: u64) -> u32 needs { std.Unsafe } {
+    let v = vein.abi.Val { bits: key }
+    if v.as_obj() is .Some(id) && id.raw != 0 {
+        if raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING { return string_content_hash(ctx, id) }
+        return object_identity_hash(ctx, id)
+    }
+    mix_bits(key)
+}
+
+priv fn table_key_is_string(ctx: vein.abi.VmCtx, key: u64) -> bool needs { std.Unsafe } {
+    let v = vein.abi.Val { bits: key }
+    v.as_obj() is .Some(id) && id.raw != 0 && raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING
+}
+
+priv fn table_same_string(ctx: vein.abi.VmCtx, a: u64, b: u64) -> bool needs { std.Unsafe } {
+    let va = vein.abi.Val { bits: a }
+    let vb = vein.abi.Val { bits: b }
+    va.as_obj() is .Some(ia) && vb.as_obj() is .Some(ib) && string_equals(ctx, ia, ib)
+}
+
+/// Finds the entry of `key`, whose hash is `hash` when the table is indexed.
+@overflow(wrap)
+priv fn table_find(ctx: vein.abi.VmCtx, t: HashTable, key: u64, hash: u32) -> Option<u32> needs { std.Unsafe } {
+    let is_str = table_key_is_string(ctx, key)
+    if t.index == 0 {
+        for e in 0u32..t.used {
+            let k = raw_read_u64(t.entries, e.to_u64() * 2)
+            if k == key || (is_str && table_same_string(ctx, k, key)) { return .Some(e) }
+        }
+        return .None
+    }
+    let at = hash.to_u64() & t.index_mask
+    loop {
+        let w = raw_read_u64(t.index, at)
+        if w == 0 { return .None }
+        if (w >> 32).to_u32() == hash {
+            let e = (w & 0xffff_ffff).to_u32() - 1
+            let k = raw_read_u64(t.entries, e.to_u64() * 2)
+            if k == key || (is_str && table_same_string(ctx, k, key)) { return .Some(e) }
+        }
+        at = (at + 1) & t.index_mask
+    }
+}
+
+@overflow(wrap)
+priv fn table_index_add(index: u64, mask: u64, hash: u32, entry: u32) needs { std.Unsafe } {
+    let at = hash.to_u64() & mask
+    while raw_read_u64(index, at) != 0 { at = (at + 1) & mask }
+    raw_write_u64(index, at, (hash.to_u64() << 32) | (entry + 1).to_u64())
+}
+
+priv fn table_store(ctx: vein.abi.VmCtx, t: HashTable, word: u32, bits: u64) needs { std.Unsafe } {
+    raw_write_u64(t.entries, word.to_u64(), bits)
+    gc_write_barrier_val(ctx, t.entries_id, 2 + word, vein.abi.Val { bits })
+}
+
+priv fn table_num(n: f64) -> u64 { vein.abi.box_f64(n).bits }
+
+priv fn table_pos(v: u64) -> u32 {
+    let val = vein.abi.Val { bits: v }
+    if val.as_f64() is .Some(n) && n >= 0.0 { n.to_u32() } else { 0 }
+}
+
+/// Allocates an empty table with room for `cap` entries, a power of two.
+priv fn table_alloc(mut ctx: vein.abi.VmCtx, cap: u32) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return .None }
+    defer frame_leave(mut ctx, base)
+    let r_entries = vein.abi.RootIdx { raw: base }
+    let r_index = vein.abi.RootIdx { raw: base + 1 }
+    let .Some(entries) = alloc_array_holes(mut ctx, cap * 2) else { return .None }
+    root_set(ctx, r_entries, vein.abi.Val.from_obj(entries))
+    if cap > vein.abi.TBL_SCAN_CAP {
+        let words = cap.to_u64() * 2
+        let .Some(index) = alloc_cage_words(mut ctx, 2 + words, false) else { return .None }
+        raw_write_header(ctx.heap_base, index, vein.abi.HeapHeader.make(
+            vein.abi.KIND_STRING, vein.abi.OBJ_FLAG_INIT_DONE, 0, (words * 8).to_u32(), 0))
+        let p = vein.abi.cage_addr(ctx.heap_base, index) + 16
+        for i in 0u64..words { raw_write_u64(p, i, 0) }
+        root_set(ctx, r_index, vein.abi.Val.from_obj(index))
+    }
+    let .Some(table) = alloc_record(mut ctx, vein.abi.SHAPE_HASH_TABLE, vein.abi.OBJ_FLAG_INIT_DONE, vein.abi.TBL_SLOT_COUNT, .None) else { return .None }
+    let _ = record_set_slot(mut ctx, table, vein.abi.TBL_ENTRIES, root_get(ctx, r_entries))
+    let _ = record_set_slot(mut ctx, table, vein.abi.TBL_INDEX, root_get(ctx, r_index))
+    let _ = record_set_slot(mut ctx, table, vein.abi.TBL_USED, vein.abi.box_f64(0.0))
+    let _ = record_set_slot(mut ctx, table, vein.abi.TBL_LIVE, vein.abi.box_f64(0.0))
+    let _ = record_set_slot(mut ctx, table, vein.abi.TBL_NEXT, vein.abi.Val.undefined())
+    let _ = record_set_slot(mut ctx, table, vein.abi.TBL_CLEARED, vein.abi.Val.bool_val(false))
+    .Some(table)
+}
+
+/// Links the table in `table_root` to its successor `next` and returns the successor.
+priv fn table_supersede(mut ctx: vein.abi.VmCtx, table_root: vein.abi.RootIdx, next: vein.abi.ObjId, cleared: bool) -> u64 needs { std.Unsafe } {
+    let nv = vein.abi.Val.from_obj(next)
+    if root_get(ctx, table_root).as_obj() is .Some(old) {
+        let _ = record_set_slot(mut ctx, old, vein.abi.TBL_NEXT, nv)
+        let _ = record_set_slot(mut ctx, old, vein.abi.TBL_CLEARED, vein.abi.Val.bool_val(cleared))
+    }
+    nv.bits
+}
+
+/// Allocates an empty table (`MayGC`).
+@export("vein_rt_table_new")
+pub fn rt_table_new(mut ctx: vein.abi.VmCtx) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_table_new(mut ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_new")`.
+pub fn core_table_new(mut ctx: vein.abi.VmCtx) -> u64 needs { SysMem, std.Unsafe } {
+    if table_alloc(mut ctx, 4) is .Some(id) { vein.abi.Val.from_obj(id).bits } else { vein.abi.VAL_UNDEFINED_BITS }
+}
+
+/// Entry number of `key`, or `-1` (`NoGC`).
+@export("vein_rt_table_find")
+pub fn rt_table_find(ctx: vein.abi.VmCtx, table: u64, key: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_find(ctx, table, key)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_find")`.
+pub fn core_table_find(ctx: vein.abi.VmCtx, table: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return table_num(TBL_MISS) }
+    let k = table_key_bits(key)
+    let hash = if t.index == 0 { 0 } else { table_hash(ctx, k) }
+    if table_find(ctx, t, k, hash) is .Some(e) { table_num(e.to_f64()) } else { table_num(TBL_MISS) }
+}
+
+/// Stores `val` under `key` and returns its entry number, or `-1` when a new entry needs `table_grow`
+/// first (`NoGC`).
+@export("vein_rt_table_put")
+pub fn rt_table_put(ctx: vein.abi.VmCtx, table: u64, key: u64, val: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_put(ctx, table, key, val)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_put")`.
+pub fn core_table_put(ctx: vein.abi.VmCtx, table: u64, key: u64, val: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return table_num(TBL_MISS) }
+    let k = table_key_bits(key)
+    let hash = if t.index == 0 { 0 } else { table_hash(ctx, k) }
+    if table_find(ctx, t, k, hash) is .Some(e) {
+        table_store(ctx, t, e * 2 + 1, val)
+        return table_num(e.to_f64())
+    }
+    if t.used >= t.cap { return table_num(TBL_MISS) }
+    let e = t.used
+    table_store(ctx, t, e * 2, k)
+    table_store(ctx, t, e * 2 + 1, val)
+    if t.index != 0 { table_index_add(t.index, t.index_mask, hash, e) }
+    table_put_u32(t.addr, vein.abi.TBL_USED, e + 1)
+    table_put_u32(t.addr, vein.abi.TBL_LIVE, table_u32(t.addr, vein.abi.TBL_LIVE) + 1)
+    table_num(e.to_f64())
+}
+
+/// Copies the live entries of a full table into a successor with room for more (`MayGC`).
+@export("vein_rt_table_grow")
+pub fn rt_table_grow(mut ctx: vein.abi.VmCtx, table_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_table_grow(mut ctx, table_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_grow")`.
+pub fn core_table_grow(mut ctx: vein.abi.VmCtx, table_root_raw: u32) -> u64 needs { SysMem, std.Unsafe } {
+    let r_table = vein.abi.RootIdx { raw: table_root_raw }
+    let .Some(t0) = table_open(ctx, root_get(ctx, r_table).bits) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let live = table_u32(t0.addr, vein.abi.TBL_LIVE)
+    let cap: u32 = 4
+    while cap < live * 2 { cap = cap * 2 }
+    let .Some(next) = table_alloc(mut ctx, cap) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let .Some(from) = table_open(ctx, root_get(ctx, r_table).bits) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let .Some(to) = table_open(ctx, vein.abi.Val.from_obj(next).bits) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let n: u32 = 0
+    for e in 0u32..from.used {
+        let k = raw_read_u64(from.entries, e.to_u64() * 2)
+        if k == vein.abi.VAL_ARRAY_HOLE_BITS { continue }
+        table_store(ctx, to, n * 2, k)
+        table_store(ctx, to, n * 2 + 1, raw_read_u64(from.entries, e.to_u64() * 2 + 1))
+        if to.index != 0 && from.index == 0 { table_index_add(to.index, to.index_mask, table_hash(ctx, k), n) }
+        raw_write_u64(from.entries, e.to_u64() * 2 + 1, n.to_u64())
+        n += 1
+    }
+    if to.index != 0 && from.index != 0 { table_reindex(from, to) }
+    table_put_u32(to.addr, vein.abi.TBL_USED, n)
+    table_put_u32(to.addr, vein.abi.TBL_LIVE, n)
+    table_supersede(mut ctx, r_table, next, false)
+}
+
+/// Rebuilds the index of `to` from the stored hashes of `from`, without reading any key content again.
+/// The copy has left the new entry number of every live entry in the value slot of the old one.
+@overflow(wrap)
+priv fn table_reindex(from: HashTable, to: HashTable) needs { std.Unsafe } {
+    for i in 0u64..=from.index_mask {
+        let w = raw_read_u64(from.index, i)
+        if w == 0 { continue }
+        let e = (w & 0xffff_ffff) - 1
+        if raw_read_u64(from.entries, e * 2) == vein.abi.VAL_ARRAY_HOLE_BITS { continue }
+        table_index_add(to.index, to.index_mask, (w >> 32).to_u32(), raw_read_u64(from.entries, e * 2 + 1).to_u32())
+    }
+}
+
+/// Removes `key`; `true` when it was present (`NoGC`).
+@export("vein_rt_table_remove")
+pub fn rt_table_remove(ctx: vein.abi.VmCtx, table: u64, key: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_remove(ctx, table, key)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_remove")`.
+pub fn core_table_remove(ctx: vein.abi.VmCtx, table: u64, key: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return vein.abi.Val.bool_val(false).bits }
+    let k = table_key_bits(key)
+    let hash = if t.index == 0 { 0 } else { table_hash(ctx, k) }
+    let .Some(e) = table_find(ctx, t, k, hash) else { return vein.abi.Val.bool_val(false).bits }
+    raw_write_u64(t.entries, e.to_u64() * 2, vein.abi.VAL_ARRAY_HOLE_BITS)
+    raw_write_u64(t.entries, e.to_u64() * 2 + 1, vein.abi.VAL_UNDEFINED_BITS)
+    table_put_u32(t.addr, vein.abi.TBL_LIVE, table_u32(t.addr, vein.abi.TBL_LIVE) - 1)
+    vein.abi.Val.bool_val(true).bits
+}
+
+/// Replaces the table by an empty one and returns that (`MayGC`).
+@export("vein_rt_table_clear")
+pub fn rt_table_clear(mut ctx: vein.abi.VmCtx, table_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_table_clear(mut ctx, table_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_clear")`.
+pub fn core_table_clear(mut ctx: vein.abi.VmCtx, table_root_raw: u32) -> u64 needs { SysMem, std.Unsafe } {
+    let .Some(next) = table_alloc(mut ctx, 4) else { return vein.abi.VAL_UNDEFINED_BITS }
+    table_supersede(mut ctx, vein.abi.RootIdx { raw: table_root_raw }, next, true)
+}
+
+/// Number of live entries (`NoGC`).
+@export("vein_rt_table_size")
+pub fn rt_table_size(ctx: vein.abi.VmCtx, table: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_size(ctx, table)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_size")`.
+pub fn core_table_size(ctx: vein.abi.VmCtx, table: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return table_num(0.0) }
+    raw_read_u64(t.addr, 2 + vein.abi.TBL_LIVE.to_u64())
+}
+
+/// First live entry at or after `pos`, `-1` past the end, or `-2` when the table has a successor (`NoGC`).
+@export("vein_rt_table_seek")
+pub fn rt_table_seek(ctx: vein.abi.VmCtx, table: u64, pos: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_seek(ctx, table, pos)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_seek")`.
+pub fn core_table_seek(ctx: vein.abi.VmCtx, table: u64, pos: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return table_num(TBL_MISS) }
+    if raw_read_u64(t.addr, 2 + vein.abi.TBL_NEXT.to_u64()) != vein.abi.VAL_UNDEFINED_BITS { return table_num(-2.0) }
+    let e = table_pos(pos)
+    while e < t.used {
+        if raw_read_u64(t.entries, e.to_u64() * 2) != vein.abi.VAL_ARRAY_HOLE_BITS { return table_num(e.to_f64()) }
+        e += 1
+    }
+    table_num(TBL_MISS)
+}
+
+/// Key of the live entry `entry` (`NoGC`).
+@export("vein_rt_table_key")
+pub fn rt_table_key(ctx: vein.abi.VmCtx, table: u64, entry: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_word(ctx, table, entry, 0)
+    }
+}
+
+/// Value of the live entry `entry` (`NoGC`).
+@export("vein_rt_table_value")
+pub fn rt_table_value(ctx: vein.abi.VmCtx, table: u64, entry: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_word(ctx, table, entry, 1)
+    }
+}
+
+/// Pure Blood implementation backing `vein_rt_table_key` and `vein_rt_table_value`.
+pub fn core_table_word(ctx: vein.abi.VmCtx, table: u64, entry: u64, word: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return vein.abi.VAL_UNDEFINED_BITS }
+    let e = table_pos(entry)
+    if e >= t.used { return vein.abi.VAL_UNDEFINED_BITS }
+    raw_read_u64(t.entries, e.to_u64() * 2 + word)
+}
+
+/// The successor of a table that has been grown or cleared, else `undefined` (`NoGC`).
+@export("vein_rt_table_next")
+pub fn rt_table_next(ctx: vein.abi.VmCtx, table: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_next(ctx, table)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_next")`.
+pub fn core_table_next(ctx: vein.abi.VmCtx, table: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return vein.abi.VAL_UNDEFINED_BITS }
+    raw_read_u64(t.addr, 2 + vein.abi.TBL_NEXT.to_u64())
+}
+
+/// Where a cursor at `pos` of a superseded table continues in its successor (`NoGC`).
+@export("vein_rt_table_shift")
+pub fn rt_table_shift(ctx: vein.abi.VmCtx, table: u64, pos: u64) -> u64 {
+    provide { std.Unsafe } {
+        core_table_shift(ctx, table, pos)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_table_shift")`.
+pub fn core_table_shift(ctx: vein.abi.VmCtx, table: u64, pos: u64) -> u64 needs { std.Unsafe } {
+    let .Some(t) = table_open(ctx, table) else { return table_num(0.0) }
+    if raw_read_u64(t.addr, 2 + vein.abi.TBL_CLEARED.to_u64()) == vein.abi.Val.bool_val(true).bits { return table_num(0.0) }
+    let upto = table_pos(pos)
+    let n: u32 = 0
+    for e in 0u32..(if upto < t.used { upto } else { t.used }) {
+        if raw_read_u64(t.entries, e.to_u64() * 2) != vein.abi.VAL_ARRAY_HOLE_BITS { n += 1 }
+    }
+    table_num(n.to_f64())
+}

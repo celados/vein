@@ -338,26 +338,31 @@ priv fn emit_m2_closure_call(
     let id = fb.next_id
     fb.next_id = id + 1
     let pfx = cc.pfx
-    if !cc.inline_hot || args.len() > 8 {
+    if !cc.inline_hot || args.len() > MAX_FAST_ARGS.to_u64() {
         let aslot = emit_build_args_array(mut fb, args, cc.sc_arr_off, pfx, cc.has_ctrl, cc.sc_unwind_off)
         fb.push_line("  %kc_r_$id = call %Comp @${pfx}call_arr(ptr %ctx, i32 $callee_slot, i32 $this_slot, i32 $aslot)")
         return "%kc_r_$id"
     }
     fb.push_line("  %kc_cv_$id = call i64 @vein_root_load(ptr %ctx, i32 $callee_slot)")
     fb.push_line("  %kc_fp_$id = call ptr @vein_inline_fast_entry(ptr %ctx, i64 %kc_cv_$id, i32 ${args.len()}, ptr @${pfx}fast_table)")
-    fb.push_line("  %kc_ok_$id = icmp ne ptr %kc_fp_$id, null")
-    fb.push_line("  br i1 %kc_ok_$id, label %kc_fast_$id, label %kc_slow_$id, !prof !0")
-    fb.push_line("kc_fast_$id:")
     fb.push_line("  %kc_tv_$id = call i64 @vein_root_load(ptr %ctx, i32 $this_slot)")
-    let call: str = "  %kc_f_$id = call %Comp %kc_fp_$id(ptr %ctx, i64 %kc_tv_$id"
+    let argv: str = "ptr %ctx, i64 %kc_tv_$id"
     for ai in 0u64..args.len() {
         fb.push_line("  %kc_as_${id}_$ai = add i32 %frame_base, ${args[ai].raw}")
         fb.push_line("  %kc_av_${id}_$ai = call i64 @vein_root_load(ptr %ctx, i32 %kc_as_${id}_$ai)")
-        call.push(", i64 %kc_av_${id}_$ai")
+        argv.push(", i64 %kc_av_${id}_$ai")
     }
-    call.push(", i64 %kc_cv_$id)")
-    fb.push_line(move call)
+    argv.push(", i64 %kc_cv_$id")
+    fb.push_line("  %kc_ok_$id = icmp ne ptr %kc_fp_$id, null")
+    fb.push_line("  br i1 %kc_ok_$id, label %kc_fast_$id, label %kc_fit_$id, !prof !0")
+    fb.push_line("kc_fast_$id:")
+    fb.push_line("  %kc_f_$id = call %Comp %kc_fp_$id($argv)")
     fb.push_line("  br label %kc_join_$id")
+    fb.push_line("kc_fit_$id:")
+    fb.push_line("  %kc_x_$id = call %Comp @vein_call_fit_${args.len()}($argv, ptr @${pfx}fast_table)")
+    fb.push_line("  %kc_xk_$id = extractvalue %Comp %kc_x_$id, 0")
+    fb.push_line("  %kc_no_$id = icmp eq i32 %kc_xk_$id, -1")
+    fb.push_line("  br i1 %kc_no_$id, label %kc_slow_$id, label %kc_join_$id")
     fb.push_line("kc_slow_$id:")
     let aslot = emit_build_args_array(mut fb, args, cc.sc_arr_off, pfx, cc.has_ctrl, cc.sc_unwind_off)
     fb.push_line("  br label %kc_slow_call_$id")
@@ -365,9 +370,54 @@ priv fn emit_m2_closure_call(
     fb.push_line("  %kc_s_$id = call %Comp @${pfx}call_arr(ptr %ctx, i32 $callee_slot, i32 $this_slot, i32 $aslot)")
     fb.push_line("  br label %kc_join_$id")
     fb.push_line("kc_join_$id:")
-    fb.push_line("  %kc_r_$id = phi %Comp [ %kc_f_$id, %kc_fast_$id ], [ %kc_s_$id, %kc_slow_call_$id ]")
+    fb.push_line("  %kc_r_$id = phi %Comp [ %kc_f_$id, %kc_fast_$id ], [ %kc_x_$id, %kc_fit_$id ], [ %kc_s_$id, %kc_slow_call_$id ]")
     "%kc_r_$id"
 }
+
+/// Emits `@vein_call_fit_N`: calls a closure that declares another number of parameters than the `N`
+/// arguments at hand, dropping the surplus or passing `undefined`. Callbacks that ignore trailing
+/// arguments are the common case. Completion kind -1 means the callee needs the arguments array.
+pub fn emit_call_fit_helpers() -> str {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    let out: str = ""
+    for argc in 0u32..=MAX_FAST_ARGS {
+        let b = IrFnBuilder.new("vein_call_fit_$argc", 0)
+        let params: str = "ptr %ctx, i64 %this_v"
+        for ai in 0u32..argc { params.push(", i64 %a$ai") }
+        let cases: str = ""
+        for pc in 0u32..=MAX_FAST_ARGS {
+            if pc != argc { cases.push(" i32 $pc, label %p$pc") }
+        }
+        b.push_line("entry:")
+        b.push_line("  %fid = call i64 @vein_inline_closure_fn(ptr %ctx, i64 %callee)")
+        b.push_line("  %is_c = icmp ne i64 %fid, -1")
+        b.push_line("  br i1 %is_c, label %row_ld, label %none, !prof !0")
+        b.push_line("row_ld:")
+        b.push_line("  %rp = getelementptr inbounds { ptr, i32 }, ptr %table, i64 %fid, i32 1")
+        b.push_line("  %row = load i32, ptr %rp, align 8, !tbaa !6")
+        b.push_line("  %pc = and i32 %row, $FAST_ROW_ARGC_MASK")
+        b.push_line("  %ep = getelementptr inbounds { ptr, i32 }, ptr %table, i64 %fid, i32 0")
+        b.push_line("  %e = load ptr, ptr %ep, align 8, !tbaa !6")
+        b.push_line("  switch i32 %pc, label %none [$cases ]")
+        for pc in 0u32..=MAX_FAST_ARGS {
+            if pc == argc { continue }
+            let call: str = "  %r$pc = tail call %Comp %e(ptr %ctx, i64 %this_v"
+            for pi in 0u32..pc { call.push(if pi < argc { ", i64 %a$pi" } else { ", i64 $undef_s" }) }
+            call.push(", i64 %callee)")
+            b.push_line("p$pc:")
+            b.push_line(move call)
+            b.push_line("  ret %Comp %r$pc")
+        }
+        b.push_line("none:")
+        b.push_line("  ret %Comp { i32 -1, i32 0, i64 0 }")
+        out.push(b.finish("define internal %Comp @vein_call_fit_$argc($params, i64 %callee, ptr %table) noinline"))
+        out.push("\n")
+    }
+    out
+}
+
+/// Most parameters a function can take without going through an arguments array.
+priv const MAX_FAST_ARGS: u32 = 8
 
 priv struct ClosureCallCtx {
     priv sc_arr_off: u32

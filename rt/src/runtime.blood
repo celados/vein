@@ -664,10 +664,6 @@ pub fn collect_garbage(mut ctx: vein.abi.VmCtx) needs { SysMem, std.Unsafe } {
 
 @overflow(wrap)
 priv fn try_alloc_los_words(mut ctx: vein.abi.VmCtx, words: u64) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let max_los_words = (ctx.los_limit_id - ctx.los_start_id).to_u64()
-    if words > max_los_words || words > (std.u32.MAX.to_u64()) {
-        return .None
-    }
     let h = ctx.runtime_handle
     let blen = raw_read_u64(h, 10)
     if !raw_tbl_reserve(h, 12, 4, blen + 2)
@@ -716,10 +712,38 @@ priv fn try_alloc_los_words(mut ctx: vein.abi.VmCtx, words: u64) -> Option<vein.
     .Some(vein.abi.ObjId { raw: start_id })
 }
 
+/// Words the large-object space can ever hold: it is the last region and ends one page before the cage.
+@overflow(wrap)
+priv fn los_room_words(ctx: vein.abi.VmCtx) -> u64 {
+    ctx.cage_words - (PAGE_BYTES >> 3) - ctx.los_start_id.to_u64()
+}
+
+priv fn los_live_words(ctx: vein.abi.VmCtx) -> u64 needs { std.Unsafe } {
+    let n = raw_read_u64(ctx.runtime_handle, 10)
+    let ptr = raw_read_u64(ctx.runtime_handle, 9)
+    let live: u64 = 0
+    for i in 0u64..n {
+        if (raw_read_u64(ptr, i * 2 + 1) >> 32) != 0 { live += raw_read_u64(ptr, i * 2) >> 32 }
+    }
+    live
+}
+
+/// Doubles the large-object space, or more when `words` needs it. Does nothing at the end of the cage.
+@overflow(wrap)
+priv fn grow_los(mut ctx: vein.abi.VmCtx, words: u64) needs { SysMem, std.Unsafe } {
+    let cur = (ctx.los_limit_id - ctx.los_start_id).to_u64()
+    let want = align_up((cur + (if words > cur { words } else { cur })) << 3, PAGE_BYTES) >> 3
+    let room = los_room_words(ctx)
+    let next = if want < room { want } else { room }
+    if next <= cur { return }
+    let from = ctx.heap_base + (ctx.los_limit_id.to_u64() << 3)
+    if mprotect_region(from, (next - cur) << 3, PROT_RW) { ctx.los_limit_id = ctx.los_start_id + next.to_u32() }
+}
+
 /// Core cage word allocator routing `< 8 KiB` objects to Nursery/Immix and `>= 8 KiB` to in-cage LOS.
 @overflow(wrap)
 pub fn alloc_cage_words(mut ctx: vein.abi.VmCtx, words: u64, force_los: bool) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let max_los_words = (ctx.los_limit_id - ctx.los_start_id).to_u64()
+    let max_los_words = los_room_words(ctx)
     let is_los = force_los || words >= vein.abi.LOS_THRESHOLD_WORDS
     if words > (std.u32.MAX.to_u64()) || (is_los && words > max_los_words) {
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
@@ -738,9 +762,12 @@ pub fn alloc_cage_words(mut ctx: vein.abi.VmCtx, words: u64, force_los: bool) ->
         }
         if !stress {
             collect_gc_core(mut ctx, true)
-            if try_alloc_los_words(mut ctx, words) is .Some(id2) {
-                return .Some(id2)
-            }
+            if los_live_words(ctx) + words > (ctx.los_limit_id - ctx.los_start_id).to_u64() >> 1 { grow_los(mut ctx, words) }
+        } else {
+            grow_los(mut ctx, words)
+        }
+        if try_alloc_los_words(mut ctx, words) is .Some(id2) {
+            return .Some(id2)
         }
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
         return .None
@@ -958,9 +985,14 @@ pub fn lookup_slot_chain(ctx: vein.abi.VmCtx, start_id: vein.abi.ObjId, slot: u3
     vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
 }
 
+/// Capacity of an array created with exactly `len` elements. A growing array keeps its identity by turning
+/// into an indirect handle in place, which takes two payload words.
+priv fn exact_array_cap(len: u32) -> u32 { if len < 2 { 2 } else { len } }
+
 /// Allocates a fixed-capacity JS array filled with `VAL_ARRAY_HOLE_BITS` (`>= 8 KiB` lands in LOS).
 pub fn alloc_array_holes(mut ctx: vein.abi.VmCtx, len: u32) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let words = 2 + len.to_u64()
+    let cap = exact_array_cap(len)
+    let words = 2 + cap.to_u64()
     let .Some(id) = alloc_cage_words(mut ctx, words, false) else {
         return .None
     }
@@ -969,11 +1001,11 @@ pub fn alloc_array_holes(mut ctx: vein.abi.VmCtx, len: u32) -> Option<vein.abi.O
         vein.abi.OBJ_FLAG_INIT_DONE,
         0,
         len,
-        vein.abi.pack_u32_pair(0, len),
+        vein.abi.pack_u32_pair(0, cap),
     )
     raw_write_header(ctx.heap_base, id, hdr)
     let addr = vein.abi.cage_addr(ctx.heap_base, id)
-    for i in 0u64..(len.to_u64()) {
+    for i in 0u64..(cap.to_u64()) {
         raw_write_u64(addr, 2 + i, vein.abi.VAL_ARRAY_HOLE_BITS)
     }
     .Some(id)
@@ -986,7 +1018,8 @@ pub fn alloc_array_rooted(
     len: u32,
     fill_root: vein.abi.RootIdx,
 ) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let words = 2 + len.to_u64()
+    let cap = exact_array_cap(len)
+    let words = 2 + cap.to_u64()
     let .Some(id) = alloc_cage_words(mut ctx, words, false) else {
         return .None
     }
@@ -996,13 +1029,14 @@ pub fn alloc_array_rooted(
         vein.abi.OBJ_FLAG_INIT_DONE,
         0,
         len,
-        vein.abi.pack_u32_pair(0, len),
+        vein.abi.pack_u32_pair(0, cap),
     )
     raw_write_header(ctx.heap_base, id, hdr)
     let addr = vein.abi.cage_addr(ctx.heap_base, id)
     for i in 0u64..(len.to_u64()) {
         raw_write_u64(addr, 2 + i, fill.bits)
     }
+    for i in len..cap { raw_write_u64(addr, 2 + i.to_u64(), vein.abi.VAL_ARRAY_HOLE_BITS) }
     if len > 0 {
         if fill.as_obj() is .Some(child_id) {
             if is_in_los(ctx, id) {
@@ -1027,7 +1061,8 @@ pub fn alloc_array(mut ctx: vein.abi.VmCtx, len: u32, non_obj_fill: vein.abi.Val
         set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
         return .None
     }
-    let words = 2 + len.to_u64()
+    let cap = exact_array_cap(len)
+    let words = 2 + cap.to_u64()
     let .Some(id) = alloc_cage_words(mut ctx, words, false) else {
         return .None
     }
@@ -1036,13 +1071,14 @@ pub fn alloc_array(mut ctx: vein.abi.VmCtx, len: u32, non_obj_fill: vein.abi.Val
         vein.abi.OBJ_FLAG_INIT_DONE,
         0,
         len,
-        vein.abi.pack_u32_pair(0, len),
+        vein.abi.pack_u32_pair(0, cap),
     )
     raw_write_header(ctx.heap_base, id, hdr)
     let addr = vein.abi.cage_addr(ctx.heap_base, id)
     for i in 0u64..(len.to_u64()) {
         raw_write_u64(addr, 2 + i, non_obj_fill.bits)
     }
+    for i in len..cap { raw_write_u64(addr, 2 + i.to_u64(), vein.abi.VAL_ARRAY_HOLE_BITS) }
     .Some(id)
 }
 
@@ -1440,7 +1476,7 @@ pub fn alloc_subarray_view(
     let vaddr = vein.abi.cage_addr(ctx.heap_base, pre_view_id)
     let parent_off = raw_read_u64(vaddr, 2)
     let parent_len = vhdr.meta_word
-    let elem_kind = vein.abi.unpack_hi_u32(raw_read_u64(vaddr, 3))
+    let elem_kind = view_word_elem_kind(raw_read_u64(vaddr, 3))
     let pre_buf_id = vein.abi.ObjId { raw: vhdr.aux_len() }
     let .Some((_, rec)) = resolve_buffer_slab(ctx, pre_buf_id) else {
         set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())

@@ -23,11 +23,11 @@ priv enum VmProp {
 }
 
 priv struct VmPropEntry {
-    pub enumerable: bool
     pub key: str
     pub prop: VmProp
     pub sealed: bool
     pub configurable: bool
+    pub enumerable: bool
     pub order: u64
 }
 
@@ -64,6 +64,9 @@ priv struct VmClosure {
     pub class_id: Option<ClassId>
     pub props: Vec<VmPropEntry>
     pub next_prop_order: u64
+    pub js: FnTraits
+    pub has_name: bool
+    pub has_length: bool
 }
 
 @derive(Copy, Eq)
@@ -110,6 +113,7 @@ priv enum HeapRef {
     Promise(u64)
     View(u64)
     Buffer(u64)
+    Table(u64)
 }
 
 @derive(Copy, Eq)
@@ -333,6 +337,7 @@ pub struct MirVm {
     priv argv: Vec<str>
     priv views: Vec<VmView>
     priv buffers: Vec<VmBuffer>
+    priv tables: Vec<VmTable>
     priv regexps: Vec<vein.rt.CompiledRegExp>
     priv io_loop: u64
     priv sqlite_reg: u64
@@ -395,6 +400,7 @@ pub fn MirVm.with_max_steps(prog: MirProgram, max_steps: u64) -> MirVm {
         argv: [],
         views: [],
         buffers: [],
+        tables: [],
         regexps: [],
         io_loop: 0,
         sqlite_reg: 0,
@@ -545,7 +551,7 @@ priv fn alloc_env(mut vm: MirVm, parent: Option<vein.abi.ObjId>, move slots: Vec
     push_heap_ref(mut vm, .Env(idx))
 }
 
-priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -> vein.abi.ObjId {
+priv fn alloc_closure(mut vm: MirVm, prog: MirProgram, fn_id: FnId, env: Option<vein.abi.ObjId>) -> vein.abi.ObjId {
     let idx = vm.closures.len()
     vm.closures.push(VmClosure {
         proto_set: false,
@@ -555,8 +561,23 @@ priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -
         class_id: .None,
         props: [],
         next_prop_order: 1,
+        js: prog.functions[fn_id.raw.to_u64()].js.clone(),
+        has_name: prog.fn_names.len() > 0,
+        has_length: prog.fn_lengths,
     })
     push_heap_ref(mut vm, .Closure(idx))
+}
+
+/// `name` and `length` of a function that no `defineProperty` has replaced.
+priv fn vm_closure_trait(mut vm: MirVm, ci: u64, key: str) -> Option<vein.abi.Val> {
+    if key == "length" && vm.closures[ci].has_length {
+        return .Some(vein.abi.box_f64(vm.closures[ci].js.length.to_f64()))
+    }
+    if key == "name" && vm.closures[ci].has_name {
+        let name = vm.closures[ci].js.name.clone()
+        return .Some(alloc_str_val(mut vm, move name))
+    }
+    .None
 }
 
 priv fn alloc_builtin_fn(mut vm: MirVm, bf: VmBuiltinFn) -> vein.abi.ObjId {
@@ -667,10 +688,58 @@ priv fn val_to_str(vm: MirVm, v: vein.abi.Val) -> str {
                     }
                     out
                 }
+                .Obj(_) => vm_error_text(vm, id) ?? "[object Object]",
                 _ => "[object Object]",
             }
         }
     }
+}
+
+/// Name of the nearest built-in error type in the prototype chain of `id`.
+priv fn vm_error_kind_of(vm: MirVm, id: vein.abi.ObjId) -> Option<str> {
+    if get_heap_ref(vm, id) is .Some(.Err(ei)) { return .Some(error_kind_name(vm.errs[ei].kind)) }
+    let kinds: Vec<(MirErrorKind, RealmProtoKind)> = [
+        (.TypeError, .TypeError), (.RangeError, .RangeError), (.SyntaxError, .SyntaxError),
+        (.ReferenceError, .ReferenceError), (.Error, .Error),
+    ]
+    let cur = get_obj_proto(vm, id)
+    let steps: u32 = 0
+    while cur is .Some(p) && steps < 512 {
+        for (kind, proto) in kinds {
+            if vm.realm_protos[realm_proto_idx(proto)] is .Some(ep) && p == ep { return .Some(error_kind_name(kind)) }
+        }
+        cur = get_obj_proto(vm, p)
+        steps += 1
+    }
+    .None
+}
+
+/// Text of data property `name` along the prototype chain, read without running user code.
+priv fn vm_data_prop_text(vm: MirVm, id: vein.abi.ObjId, name: str) -> Option<str> {
+    let cur: Option<vein.abi.ObjId> = .Some(id)
+    let steps: u32 = 0
+    while cur is .Some(oid) && steps < 512 {
+        if get_heap_ref(vm, oid) is .Some(.Err(ei)) && name == "message" { return .Some(vm.errs[ei].message.clone()) }
+        let .Some(.Obj(oi)) = get_heap_ref(vm, oid) else { return .None }
+        for si in 0u64..vm.objs[oi].class_slot_names.len() {
+            let v = vm.objs[oi].class_slots[si]
+            if v.bits != vein.abi.VAL_TDZ_UNINIT_BITS && vm.objs[oi].class_slot_names[si] == name { return .Some(val_to_str(vm, v)) }
+        }
+        for pi in 0u64..vm.objs[oi].props.len() {
+            if vm.objs[oi].props[pi].key == name && vm.objs[oi].props[pi].prop is .Data { val, .. } { return .Some(val_to_str(vm, val)) }
+        }
+        cur = get_obj_proto(vm, oid)
+        steps += 1
+    }
+    .None
+}
+
+/// `name: message` of an object that inherits from `Error.prototype`.
+priv fn vm_error_text(vm: MirVm, id: vein.abi.ObjId) -> Option<str> {
+    if vm_error_kind_of(vm, id) is .None { return .None }
+    let n = vm_data_prop_text(vm, id, "name") ?? "Error"
+    let m = vm_data_prop_text(vm, id, "message") ?? ""
+    .Some(if m.len() == 0 { n } else { "$n: $m" })
 }
 
 priv fn val_to_boolean(vm: MirVm, v: vein.abi.Val) -> bool {
@@ -1372,6 +1441,9 @@ priv fn lookup_prop_chain(
                         }
                     }
                 }
+                if vm_closure_trait(mut vm, ci, key) is .Some(tv) {
+                    return .FoundData { holder: cur, val: tv, writable: false }
+                }
                 next_proto = if vm.closures[ci].proto_set { vm.closures[ci].proto } else if vm.realm_protos[3] is .Some(p3) { .Some(p3) } else { vm.realm_protos[0] }
             }
             .Str(si) => {
@@ -1462,7 +1534,7 @@ priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
                     return true
                 }
             }
-            false
+            (key == "length" && vm.closures[ci].has_length) || (key == "name" && vm.closures[ci].has_name)
         }
         _ => false,
     }
@@ -1560,7 +1632,7 @@ priv fn sort_entries_ordinary(
     (out_keys, out_vals)
 }
 
-priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.Val>) {
+priv fn collect_obj_own_entries(vm: MirVm, oi: u64, with_hidden: bool) -> (Vec<str>, Vec<vein.abi.Val>) {
     let raw_keys: Vec<str> = []
     let raw_ords: Vec<u64> = []
     let raw_vals: Vec<vein.abi.Val> = []
@@ -1580,7 +1652,7 @@ priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.V
         }
     }
     for pi in 0u64..vm.objs[oi].props.len() {
-        if !vm.objs[oi].props[pi].enumerable || is_hidden_prop_key(vm.objs[oi].props[pi].key) {
+        if is_hidden_prop_key(vm.objs[oi].props[pi].key) || !(with_hidden || vm.objs[oi].props[pi].enumerable) {
             continue
         }
         match vm.objs[oi].props[pi].prop {
@@ -1624,6 +1696,11 @@ priv fn vm_enumerate_keys(vm: MirVm, obj: vein.abi.ObjId) -> Vec<str> {
 }
 
 priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
+    obj_own_names(vm, obj_id, false)
+}
+
+/// Own string keys in specification order, with the non-enumerable ones when `with_hidden`.
+priv fn obj_own_names(vm: MirVm, obj_id: vein.abi.ObjId, with_hidden: bool) -> Vec<str> {
     let .Some(href) = get_heap_ref(vm, obj_id) else {
         return []
     }
@@ -1634,7 +1711,7 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
             keys
         }
         .Obj(oi) => {
-            let (keys, _) = collect_obj_own_entries(vm, oi)
+            let (keys, _) = collect_obj_own_entries(vm, oi, with_hidden)
             keys
         }
         .Arr(ai) => {
@@ -1658,14 +1735,30 @@ priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
             let raw_ords: Vec<u64> = []
             let raw_vals: Vec<vein.abi.Val> = []
             for pi in 0u64..vm.closures[ci].props.len() {
-                if vm.closures[ci].props[pi].enumerable && !is_hidden_prop_key(vm.closures[ci].props[pi].key) {
+                if !is_hidden_prop_key(vm.closures[ci].props[pi].key) && (with_hidden || vm.closures[ci].props[pi].enumerable) {
                     raw_keys.push(vm.closures[ci].props[pi].key.clone())
                     raw_ords.push(vm.closures[ci].props[pi].order)
                     raw_vals.push(vein.abi.Val.undefined())
                 }
             }
             let (keys, _) = sort_entries_ordinary(move raw_keys, move raw_ords, move raw_vals)
-            keys
+            let has_length = vm.closures[ci].has_length && (with_hidden || keys.contains("length"))
+            let has_name = vm.closures[ci].has_name && (with_hidden || keys.contains("name"))
+            if !has_length && !has_name { return keys }
+            // A function is created with these two, in this order, before anything else is added.
+            let all: Vec<str> = []
+            let named: Vec<str> = []
+            for k in keys {
+                if parse_array_index(k) is .Some(_) {
+                    all.push(k.clone())
+                } else if !(has_length && k == "length") && !(has_name && k == "name") {
+                    named.push(k.clone())
+                }
+            }
+            if has_length { all.push("length") }
+            if has_name { all.push("name") }
+            for k in named { all.push(k.clone()) }
+            all
         }
         _ => [],
     }
@@ -1689,6 +1782,7 @@ priv fn define_own_prop_desc_inner(
     setup: PropSetup,
     writable_code: i32,
     configurable_code: i32,
+    enumerable_code: i32,
 ) -> Result<(), str> {
     let allow_sealed_setup = setup != .Ordinary
     let .Some(href) = get_heap_ref(vm, target_id) else {
@@ -1772,6 +1866,7 @@ priv fn define_own_prop_desc_inner(
                     }
                     vm.objs[oi].props[pi].prop = next_prop
                     vm.objs[oi].props[pi].configurable = next_conf
+                    if enumerable_code >= 0 { vm.objs[oi].props[pi].enumerable = enumerable_code == 1 }
                     if was_tdz {
                         let ord = vm.objs[oi].next_prop_order
                         vm.objs[oi].next_prop_order = ord + 1
@@ -1795,11 +1890,11 @@ priv fn define_own_prop_desc_inner(
                 .Accessor { getter, setter } => VmProp.Accessor { getter, setter },
             }
             vm.objs[oi].props.push(VmPropEntry {
-                enumerable: setup != .Hidden,
                 key: key.clone(),
                 prop: init_prop,
                 sealed: mark_sealed,
                 configurable: init_conf,
+                enumerable: enumerable_code != 0,
                 order: ord,
             })
             .Ok(())
@@ -1807,14 +1902,14 @@ priv fn define_own_prop_desc_inner(
         .Closure(ci) => {
             for pi in 0u64..vm.closures[ci].props.len() {
                 if vm.closures[ci].props[pi].key == key {
-                    vm.closures[ci].props[pi].enumerable = setup != .Hidden
                     vm.closures[ci].props[pi].prop = merge_accessor(vm.closures[ci].props[pi].prop, prop)
+                    if enumerable_code >= 0 { vm.closures[ci].props[pi].enumerable = enumerable_code == 1 }
                     return .Ok(())
                 }
             }
             let ord = vm.closures[ci].next_prop_order
             vm.closures[ci].next_prop_order = ord + 1
-            vm.closures[ci].props.push(VmPropEntry { enumerable: setup != .Hidden, key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
+            vm.closures[ci].props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, enumerable: enumerable_code != 0, order: ord })
             .Ok(())
         }
         .Arr(ai) => {
@@ -1834,11 +1929,12 @@ priv fn define_own_prop_desc_inner(
             for pi in 0u64..vm.arrs[ai].extra_props.len() {
                 if vm.arrs[ai].extra_props[pi].key == key {
                     vm.arrs[ai].extra_props[pi].prop = merge_accessor(vm.arrs[ai].extra_props[pi].prop, prop)
+                    if enumerable_code >= 0 { vm.arrs[ai].extra_props[pi].enumerable = enumerable_code == 1 }
                     return .Ok(())
                 }
             }
             let ord = vm.arrs[ai].extra_props.len() + 1
-            vm.arrs[ai].extra_props.push(VmPropEntry { enumerable: setup != .Hidden, key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
+            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, enumerable: enumerable_code != 0, order: ord })
             .Ok(())
         }
         _ => .Err("Target is not an object"),
@@ -1856,7 +1952,7 @@ priv fn define_own_prop_inner(
         .Data { writable, .. } => if writable { 1 } else { 0 },
         .Accessor { .. } => -1,
     }
-    define_own_prop_desc_inner(mut vm, target_id, key, prop, setup, wcode, 1)
+    define_own_prop_desc_inner(mut vm, target_id, key, prop, setup, wcode, 1, match setup { .Ordinary => -1, .Field => 1, .Hidden => 0 })
 }
 
 priv fn set_own_data_prop(
@@ -1906,11 +2002,11 @@ priv fn set_own_data_prop(
             let ord = vm.objs[oi].next_prop_order
             vm.objs[oi].next_prop_order = ord + 1
             vm.objs[oi].props.push(VmPropEntry {
-                enumerable: true,
                 key: key.clone(),
                 prop: .Data { val, writable: true },
                 sealed: false,
                 configurable: true,
+                enumerable: true,
                 order: ord,
             })
             .Ok(())
@@ -1942,7 +2038,7 @@ priv fn set_own_data_prop(
                 }
             }
             let ord = vm.arrs[ai].extra_props.len() + 1
-            vm.arrs[ai].extra_props.push(VmPropEntry { enumerable: true, key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
+            vm.arrs[ai].extra_props.push(VmPropEntry { key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, enumerable: true, order: ord })
             .Ok(())
         }
         .View(vi) => vm_view_set_by_key(mut vm, vi, key, val),
@@ -1956,11 +2052,11 @@ priv fn set_own_data_prop(
             let ord = vm.closures[ci].next_prop_order
             vm.closures[ci].next_prop_order = ord + 1
             vm.closures[ci].props.push(VmPropEntry {
-                enumerable: true,
                 key: key.clone(),
                 prop: .Data { val, writable: true },
                 sealed: false,
                 configurable: true,
+                enumerable: true,
                 order: ord,
             })
             .Ok(())
@@ -2010,11 +2106,11 @@ priv fn delete_own_prop(
                 for i in 0u64..n {
                     if i != fi {
                         next_props.push(VmPropEntry {
-                            enumerable: vm.objs[oi].props[i].enumerable,
                             key: vm.objs[oi].props[i].key.clone(),
                             prop: vm.objs[oi].props[i].prop,
                             sealed: vm.objs[oi].props[i].sealed,
                             configurable: vm.objs[oi].props[i].configurable,
+                            enumerable: vm.objs[oi].props[i].enumerable,
                             order: vm.objs[oi].props[i].order,
                         })
                     }
@@ -3012,7 +3108,7 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
                         vm.arrs[ai].elems[arr_idx] = new_val
                     }
                 } else {
-                    let _ = define_own_prop_desc_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, .Ordinary, 1, 2)
+                    let _ = define_own_prop_desc_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, .Ordinary, 1, 2, -1)
                 }
             }
         }
@@ -3172,7 +3268,7 @@ priv fn finish_to_prim_action(
             } else {
                 VmProp.Data { val, writable: writable == 1 }
             }
-            match define_own_prop_desc_inner(mut vm, oid, prop_key_from_val(vm, prim), prop_v, .Ordinary, writable, configurable) {
+            match define_own_prop_desc_inner(mut vm, oid, prop_key_from_val(vm, prim), prop_v, .Ordinary, writable, configurable, -1) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -5159,7 +5255,7 @@ priv fn exec_inst(
             } else {
                 .None
             }
-            let cid = alloc_closure(mut vm, fn_id, env_id)
+            let cid = alloc_closure(mut vm, prog, fn_id, env_id)
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(cid))
             .None
         }
@@ -5332,7 +5428,7 @@ priv fn exec_inst(
             } else {
                 VmProp.Data { val: v, writable: writable == 1 }
             }
-            match define_own_prop_desc_inner(mut vm, oid, kstr, prop_v, .Ordinary, writable, configurable) {
+            match define_own_prop_desc_inner(mut vm, oid, kstr, prop_v, .Ordinary, writable, configurable, -1) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -6056,6 +6152,7 @@ priv fn exec_inst(
             exec_math_op(mut vm, dst, op, args)
         }
         .TaOp { dst, op, args } => vm_exec_ta_op(mut vm, dst, op, args),
+        .RtOp { dst, op, args } => vm_exec_rt_op(mut vm, dst, op, args),
         .HostCall { .. } => .Some(alloc_error_val(mut vm, .TypeError, "Host callbacks require a staticlib embedder")),
         .SymbolNew { dst, .. } => {
             let id = vm.next_symbol_id
@@ -6505,10 +6602,14 @@ priv fn format_l2_val_into(
                                 let (aid, existed) = alias_lookup_or_insert(mut seen, id)
                                 if existed {
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else if vm_error_kind_of(vm, id) is .Some(kname) {
+                                    out.push("{\"t\":\"err\",\"id\":$aid,\"kind\":\"$kname\",\"msg\":")
+                                    out.push(escape_json_str(vm_data_prop_text(vm, id, "message") ?? ""))
+                                    out.push("}")
                                 } else {
                                     out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[")
                                     stack.push(.Text("]}"))
-                                    let (keys, vals) = collect_obj_own_entries(vm, oi)
+                                    let (keys, vals) = collect_obj_own_entries(vm, oi, false)
                                     let pi = keys.len()
                                     while pi > 0 {
                                         pi -= 1
@@ -6530,7 +6631,7 @@ priv fn format_l2_val_into(
                                     out.push("{\"t\":\"env\",\"id\":$aid}")
                                 }
                             }
-                            .View(_) | .Buffer(_) => {
+                            .View(_) | .Buffer(_) | .Table(_) => {
                                 let (aid, existed) = alias_lookup_or_insert(mut seen, id)
                                 if existed {
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")
@@ -6560,9 +6661,7 @@ pub fn format_l2_observation(vm: MirVm, outcome: VmRunOutcome) -> str {
         }
         .UncaughtThrow(ev) => {
             let err_kind = "UserThrow"
-            if ev.as_obj() is .Some(eid) && get_heap_ref(vm, eid) is .Some(.Err(ei)) {
-                err_kind = error_kind_name(vm.errs[ei].kind)
-            }
+            if ev.as_obj() is .Some(eid) { err_kind = vm_error_kind_of(vm, eid) ?? err_kind }
             out.push("\"status\":\"throw\",\"error\":{\"kind\":\"$err_kind\",\"value\":")
             format_l2_val_into(vm, ev, mut seen, mut out)
             out.push("}")

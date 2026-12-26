@@ -18,6 +18,9 @@ pub const PROP_FLAG_WRITABLE: u64 = 0x100
 /// Property descriptor flag bit indicating a sealed class property that cannot be deleted or redefined.
 pub const PROP_FLAG_SEALED: u64 = 0x200
 
+/// Property descriptor flag bit indicating a non-enumerable property.
+pub const PROP_FLAG_HIDDEN: u64 = 0x800
+
 pub const TYPEOF_UNDEFINED: u32 = 0
 pub const TYPEOF_BOOLEAN: u32 = 1
 pub const TYPEOF_NUMBER: u32 = 2
@@ -95,13 +98,21 @@ pub fn js_env_store(
     record_set_slot(mut ctx, cur, slot, val)
 }
 
+/// Set in the `fn_id` argument of a closure allocation when `new` on the closure must throw.
+pub const FN_NOT_CTOR_BIT: u32 = 0x8000_0000
+
 /// Allocates a closure `KIND_RECORD` (`SHAPE_CLOSURE`) capturing `(fn_id, env_root)` (`MayGC`).
 pub fn js_alloc_closure(
     mut ctx: vein.abi.VmCtx,
     fn_id: u32,
     env_root: Option<vein.abi.RootIdx>,
 ) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let .Some(cid) = alloc_record(mut ctx, SHAPE_CLOSURE, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+    let flags = if (fn_id & FN_NOT_CTOR_BIT) != 0 {
+        vein.abi.OBJ_FLAG_INIT_DONE | vein.abi.OBJ_FLAG_FN_NOT_CTOR
+    } else {
+        vein.abi.OBJ_FLAG_INIT_DONE
+    }
+    let .Some(cid) = alloc_record(mut ctx, SHAPE_CLOSURE, flags, 2, .None) else {
         return .None
     }
     let env_val = if env_root is .Some(er) {
@@ -109,7 +120,7 @@ pub fn js_alloc_closure(
     } else {
         vein.abi.Val.null()
     }
-    let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_FN_ID, vein.abi.box_f64(fn_id.to_f64()))
+    let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_FN_ID, vein.abi.box_f64((fn_id & ~FN_NOT_CTOR_BIT).to_f64()))
     let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_ENV, env_val)
     .Some(cid)
 }
@@ -395,7 +406,7 @@ priv fn dyn_table_of(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<vein
     if hdr.kind() != vein.abi.KIND_RECORD {
         return .None
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 {
         return .None
     }
@@ -481,6 +492,11 @@ priv fn ensure_dyn_table_rooted(
     }
     raw_write_header(ctx.heap_base, live_target, next_hdr)
     gc_write_barrier_obj(ctx, live_target, live_tbl)
+    let old_hi = vein.abi.unpack_hi_u32(thdr.meta_word)
+    if (old_hi & HASH_TAG) != 0 {
+        let tag_word = raw_read_header(ctx.heap_base, live_tbl).tag_word
+        raw_write_header(ctx.heap_base, live_tbl, vein.abi.HeapHeader { tag_word, meta_word: vein.abi.pack_u32_pair(0, old_hi) })
+    }
     .Some(live_tbl)
 }
 
@@ -842,6 +858,16 @@ pub fn js_prop_set_data_rooted(
     defer frame_leave(mut ctx, base)
     let r_undef = vein.abi.RootIdx { raw: base }
     root_set(ctx, r_undef, vein.abi.Val.undefined())
+    let hidden = if root_get(ctx, target_root).as_obj() is .Some(tid)
+        && root_get(ctx, key_root).as_obj() is .Some(kid)
+        && dyn_table_of(ctx, tid) is .Some(tbl)
+        && dyn_table_find_key(ctx, tbl, kid) is .Some(at)
+        && record_get_slot(ctx, tbl, DYN_TBL_KINDS).as_obj() is .Some(kinds)
+    {
+        (array_get(ctx, kinds, at).as_f64() ?? 0.0).to_u64() & PROP_FLAG_HIDDEN
+    } else {
+        0
+    }
 
     dyn_table_upsert_rooted(
         mut ctx,
@@ -849,7 +875,7 @@ pub fn js_prop_set_data_rooted(
         key_root,
         val_root,
         r_undef,
-        vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+        vein.abi.PROP_DATA | PROP_FLAG_WRITABLE | hidden,
     )
 }
 

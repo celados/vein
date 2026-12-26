@@ -48,6 +48,7 @@ priv struct AotFeatures {
     pub uses_str_op: bool
     pub uses_math_op: bool
     pub uses_ta_op: bool
+    pub uses_rt_op: bool
     pub uses_host_call: bool
     pub uses_symbol_new: bool
     pub uses_log: bool
@@ -103,6 +104,7 @@ priv fn default_features(l2_mode: bool, gc_stress: bool) -> AotFeatures {
         uses_str_op: false,
         uses_math_op: false,
         uses_ta_op: false,
+        uses_rt_op: false,
         uses_host_call: false,
         uses_symbol_new: false,
         uses_log: false,
@@ -390,6 +392,10 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                         f.uses_prop_get = true
                         f.uses_prop_set = true
                     }
+                    .RtOp { .. } => {
+                        f.uses_rt_op = true
+                        f.uses_realm = true
+                    }
                     .HostCall { .. } => {
                         f.uses_host_call = true
                         f.uses_ta_op = true
@@ -545,6 +551,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
         out.push("declare i32 @vein_rt_aot_realm_init_esm_mod(ptr, i32, i32)\n")
         out.push("declare i64 @vein_rt_aot_realm_reg_str(ptr, i32, i64, i64)\n")
         out.push("declare i64 @vein_rt_aot_get_str(ptr, i32)\n")
+        out.push("declare void @vein_rt_aot_set_fn_table(ptr, i64)\n")
         out.push("declare i64 @vein_rt_aot_ensure_exc_obj(ptr)\n")
         out.push("declare i32 @vein_rt_aot_throw_exit_code(ptr, i32)\n")
         out.push("declare i64 @vein_rt_aot_format_uncaught_err(ptr, i32)\n")
@@ -665,6 +672,14 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     }
     if f.uses_str_op {
         out.push("declare i64 @vein_rt_aot_str_op(ptr, i32, i32)\n")
+    }
+    if f.uses_rt_op {
+        for op in vein.ir.all_rt_ops() {
+            let s = vein.ir.rt_op_spec(op)
+            out.push("declare i64 @${s.symbol}(ptr")
+            for _ in 0u32..s.argc { out.push(if s.call == .Values { ", i64" } else { ", i32" }) }
+            out.push(")\n")
+        }
     }
     if f.uses_ta_op {
         out.push("declare i64 @vein_rt_aot_ta_op(ptr, i32, i32)\n")
@@ -2192,6 +2207,18 @@ priv fn emit_fn_check_comp_throw(
     "%cv_$id"
 }
 
+/// Makes room for one more control-stack entry. Loops push one entry per iteration, so the check is
+/// inline and only growth calls out.
+pub fn emit_ctrl_ensure_cap(mut fb: IrFnBuilder, pfx: str, iid: str) {
+    fb.push_line("  %cc_$iid = load i32, ptr %ctrl_cap, align 4")
+    fb.push_line("  %cf_$iid = icmp ult i32 %sp_$iid, %cc_$iid")
+    fb.push_line("  br i1 %cf_$iid, label %croom_$iid, label %cgrow_$iid, !prof !0")
+    fb.push_line("cgrow_$iid:")
+    fb.push_line("  call void @${pfx}ctrl_ensure_cap(ptr %ctrl_ptr, ptr %ctrl_cap, ptr %ctrl_inline, i32 %sp_$iid)")
+    fb.push_line("  br label %croom_$iid")
+    fb.push_line("croom_$iid:")
+}
+
 priv fn emit_build_args_array(
     mut fb: IrFnBuilder,
     args: Vec<vein.ir.RegId>,
@@ -2260,7 +2287,23 @@ priv fn emit_string_globals(prog: vein.ir.MirProgram, pfx: str) -> str {
     if prog.strings.len() > 0 || prog.entry_script_path.len() > 0 {
         out.push("\n")
     }
+    out.push(emit_fn_trait_table(prog, pfx))
     out
+}
+
+/// One row per function answering `name` and `length`, or nothing when the program reads neither.
+/// `exports_aot.blood` documents the row layout.
+priv fn emit_fn_trait_table(prog: vein.ir.MirProgram, pfx: str) -> str {
+    let has_names = prog.fn_names.len() == prog.functions.len()
+    if !has_names && !prog.fn_lengths { return "" }
+    let rows: str = ""
+    for fi in 0u64..prog.functions.len() {
+        let row: u32 = 0
+        if prog.fn_lengths { row = 0x100 | (if prog.functions[fi].js.length > 255 { 255 } else { prog.functions[fi].js.length }) }
+        if has_names { row = row | 0x200 | (prog.fn_names[fi].raw << 10) }
+        rows.push(if fi > 0 { ", i32 $row" } else { "i32 $row" })
+    }
+    "@${pfx}fn_traits = private unnamed_addr constant [${prog.functions.len()} x i32] [$rows], align 4\n"
 }
 
 priv fn emit_realm_table_frees(mut b: IrFnBuilder, f: AotFeatures) {
@@ -2328,6 +2371,10 @@ priv fn emit_realm_boot(
             } else {
                 b.emit_rt_call(.Some("%sr_$si"), "call i64 @vein_rt_aot_realm_reg_str(ptr %ctx, i32 $si, i64 0, i64 0)", .None)
             }
+        }
+        if prog.fn_lengths || prog.fn_names.len() > 0 {
+            b.push_line("  %fnt_a = ptrtoint ptr @${pfx}fn_traits to i64")
+            b.emit_rt_call(.None, "call void @vein_rt_aot_set_fn_table(ptr %ctx, i64 %fnt_a)", .None)
         }
         b.emit_rt_call(.Some("%seal_s"), "call i32 @vein_rt_aot_seal_static(ptr %ctx)", .None)
 

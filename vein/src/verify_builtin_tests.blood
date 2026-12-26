@@ -1,0 +1,340 @@
+namespace vein.verify
+
+test "builtin_sources embedded text matches vein/builtins" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("node")
+        cmd.args = ["scripts/embed-builtins.ts", "--check"]
+        let res = std.sys.Process.run_status(cmd)?
+        let fresh = match res.status { .Code { code } => code == 0, _ => false }
+        check_ok(fresh, "run node scripts/embed-builtins.ts")
+    }
+}
+
+test "builtin_functions_five_way selection, traits, errors and subclasses" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_builtin_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (lib, runner) = match five_way_lab(dir, .Regex) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let cases: Vec<DiffCase> = [
+            single_ts("only_mention_is_extends_error", r#"class A extends Error {}
+const a = new A("m");
+console.log(a instanceof A, a.name, a.message, String(a), Object.keys(a).length);
+"#),
+            single_ts("only_iteration_is_array_spread", r#"
+const one = [1];
+console.log([0, ...one].length);
+"#),
+        single_ts("map_loops_leave_early", r#"
+const m = new Map<string, number>([["a", 1], ["b", 2], ["c", 3]]);
+const out: any[] = [];
+for (const [k, v] of m) { if (v === 2) break; out.push(k); }
+outer: for (const [k] of m) { for (const v of m.values()) { if (v === 2) continue outer; out.push(k + v); } }
+function first(): string { for (const k of m.keys()) return k; return "none"; }
+out.push(first());
+try { for (const v of m.values()) { if (v === 2) throw new Error("stop" + v); out.push(v); } } catch (e: any) { out.push(e.message); }
+const it: any = m.values();
+it.return = function () { out.push("closed"); return {}; };
+for (const v of it) { out.push(v); break; }
+const [x, y] = m.keys(); out.push(x, y);
+const jt: any = m.keys();
+jt.return = function () { out.push("closed2"); return {}; };
+const [z] = jt; out.push(z);
+const kt = m.values();
+for (const v of kt) { if (v === 1) break; }
+out.push(kt.next().value);
+for (const v of m.values()) { try { if (v === 1) continue; if (v === 3) break; out.push("t" + v); } finally { out.push("f" + v); } }
+console.log(out.join());
+"#),
+        single_ts("function_own_key_order", r#"
+const fn: any = () => {};
+fn.a = 1; fn[3] = 1;
+Object.defineProperty(fn, "name", { enumerable: true });
+Object.defineProperty(fn, "length", { enumerable: true });
+console.log(Object.keys(fn).join());
+function g(x: any) {}
+(g as any).b = 2;
+console.log(Object.keys(g).join());
+"#),
+        single_ts("booleans_merged_in_numeric_functions", r#"
+function a1(a: any, b: any): any { return a === b ? a !== 0 : a !== a; }
+function a2(a: any, b: any): any { return a === b ? a !== 0 || a === 1 : false; }
+function a3(a: any, b: any): any { return a === b ? a !== 0 || a === 1 : a !== a && b !== b; }
+function a4(a: any): any { return a !== a && a === 1; }
+function a5(a: any, b: any): any { return a === b ? false : a !== a && b !== b; }
+function a6(a: any, b: any): any { let r: any; if (a === b) r = a !== 0; else r = a !== a; return r; }
+console.log(a1(0, 0), a2(0, 0), a3(0, 0), a4(1), a5(1, 2), a6(1, 1));
+console.log(a1(1, 1), a2(1, 1), a3(1, 1), a4(1), a5(NaN, NaN), a6(1, 2));
+function u1(a: any): any { let r: any; if (a > 0) r = 1; return r; }
+function u2(a: any): any { let r: any; for (let i = 0; i < a; i++) r = i; return r; }
+function u3(a: any): any { let r: any = 5; if (a > 0) r = a > 1; return r; }
+console.log(u1(1), u1(-1), u2(0), u2(3), u3(0), u3(2));
+"#),
+        single_ts("members_added_to_prelude_objects", r#"
+console.log(Object.is(-0, 0), Object.is(NaN, NaN), Object.is("a", "a"), Object.is.length, Object.is.name);
+const o: any = Object.fromEntries(new Map<any, any>([["a", 1], [2, "b"]]));
+console.log(Object.keys(o).join(), o.a, o[2]);
+try { Object.fromEntries([1] as any); } catch (e: any) { console.log(e.name, e.message); }
+class Base {}
+class Derived extends Base {}
+console.log(Base.prototype.isPrototypeOf(new Derived()), Derived.prototype.isPrototypeOf(new Base()), Base.isPrototypeOf(Derived), Base.prototype.isPrototypeOf(1 as any));
+for (const k in o) console.log(k);
+"#),
+        single_ts("map_get_or_insert", r#"
+const m: any = new Map([["a", 1]]);
+console.log(m.getOrInsert("a", 9), m.getOrInsert("b", 2), m.size);
+console.log(m.getOrInsertComputed("a", () => 9), m.getOrInsertComputed(-0, (k: any) => 1 / k), m.get(0));
+console.log(m.getOrInsertComputed("c", (k: any) => { m.set(k, "inner"); return "outer"; }), m.get("c"), [...m.keys()].join());
+try { m.getOrInsertComputed("d", 1); } catch (e) { console.log(e instanceof TypeError, m.has("d")); }
+console.log(Set.prototype.keys === Set.prototype.values, Set.prototype.keys.name, (Set.prototype as any)[Symbol.iterator] === Set.prototype.values);
+"#),
+        single_ts("collections_with_language_features", r#"
+function make() { return class extends Map { #n = 1; bump() { return ++this.#n; } static #z = 4; static z() { return this.#z; } }; }
+const M = make(), m: any = new M([["a", 1], ["b", 2]]);
+console.log(m.size, m.bump(), M.z(), M.name, m instanceof Map, [...m].length);
+for (const k in m) console.log("in", k);
+m.extra = 1;
+for (const k in m) console.log("in", k);
+function unique() { return new Set(arguments as any).size; }
+console.log((unique as any)(1, 1, 2));
+const none: any = null;
+console.log(none?.get("a"), m?.get("a"), m?.get?.("b"), m.nope?.("b"));
+class P { #q = 3; static read(o: any) { return o.#q; } }
+try { P.read(new Map()); } catch (e) { console.log(e instanceof TypeError); }
+const { size, ...rest } = m;
+console.log(size, Object.keys(rest).join());
+class Q extends Set { constructor(x: any) { super(x); const f = () => this.size; (this as any).f = f; } }
+console.log((new Q([1, 2]) as any).f());
+const o: any = { get ["g" + 1]() { return 1; }, ["f" + 2]: function () {}, async ["h" + 3]() {} };
+console.log(o.f2.name, o.h3.name, o.g1);
+"#),
+        single_ts("only_mention_is_extends_array", r#"class L extends Array { sum() { let s = 0; for (const x of this) s += x; return s; } }
+const l: any = new L();
+l.push(1, 2, 3);
+console.log(l.length, l.sum(), l instanceof L, Array.isArray(l), l[1], new L(3).length, new (L as any)(4, 5).sum());
+"#),
+            single_ts("only_mention_is_default_value", "const pick = (f: any = Map) => typeof f; console.log(pick());\n"),
+            single_ts("only_mention_is_class_field", "class C { f = new Set([1, 1]); static s = typeof URIError; } console.log(new C().f.size, C.s);\n"),
+            single_ts("only_mention_is_pattern_or_shorthand", "const { a = encodeURI } = {} as any; const o = { decodeURI }; console.log(typeof a, typeof o.decodeURI);\n"),
+            single_ts("only_mention_is_typeof", "console.log(typeof EvalError, typeof NoSuchGlobal);\n"),
+            single_ts("user_names_shadow_builtins", r#"class Map { get(k: number) { return k * 2; } }
+function encodeURIComponent(s: string) { return "mine:" + s; }
+console.log(new Map().get(4), encodeURIComponent("a b"));
+{ const Set = 5; console.log(Set); }
+"#),
+            single_ts("error_subclasses", r#"class E1 extends TypeError { code: number; constructor(m: string, c: number) { super(m); this.name = "E1"; this.code = c; } }
+const b = new E1("q", 7);
+console.log(b instanceof E1, b instanceof TypeError, b instanceof Error, b.name, b.code, String(b));
+class F1 extends Error { constructor() { super("base", { cause: 5 }); } }
+class F2 extends Error { constructor(...o: any[]) { super(...o); } }
+class F3 extends Error {}
+const f1: any = new F1(), f2: any = new F2("x", { cause: 7 }), f3: any = new (F3 as any)("y", { cause: 8 });
+console.log(f1.cause, f2.cause, f3.cause, f1.message, f2.message, f3.message, Object.keys(f1).length);
+const plain: any = new Error("p");
+plain.code = 3;
+console.log(plain.code, Object.keys(plain).join(), new RangeError().message === "", (Error as any)("n") instanceof Error);
+for (const e of [1, 2]) { class In extends TypeError {} console.log(new In("k" + e) instanceof In); }
+"#),
+            single_ts("uri_functions", r#"console.log(encodeURIComponent("a b&c/é😀~*'()"), encodeURI("http://x.y/a b?q=é#h;,"));
+console.log(decodeURIComponent("a%20b%26c%2F%C3%A9%F0%9F%98%80"), decodeURI("%2F%20%C3%A9%23"));
+for (const bad of ["%", "%4", "%zz", "%C3%28", "%F8%80%80%80%80", "%C0%80", "%ED%A0%80"]) {
+  try { console.log(decodeURIComponent(bad)); } catch (e: any) { console.log(e instanceof URIError, e.name, e.message); }
+}
+console.log(encodeURIComponent(12 as any), encodeURIComponent({ toString() { return "x y"; } } as any));
+"#),
+            single_ts("function_name_and_length", r#"function f(a: any, b: any, c = 1, d?: any) {}
+const arrow = (a: any) => a, { d = () => 1 } = {} as any;
+class K { constructor(a: any, b: any) {} m(a: any) {} static s() {} get g() { return 1; } }
+const o: any = { p() {}, q: function () {}, ["r1"]: () => 0 };
+console.log(f.name, f.length, arrow.name, arrow.length, d.name, K.name, K.length, K.prototype.m.name, K.s.name);
+console.log(o.p.name, o.q.name, o.r1.name, ((a: any, ...r: any[]) => 0).length, (function () {}).name === "");
+console.log(encodeURIComponent.name, encodeURIComponent.length, Map.name, Map.length, Set.prototype.add.name, Set.prototype.add.length);
+console.log(Object.keys(f).length, Object.keys(Map.prototype).length, Object.keys(K.prototype).length, "name" in f, f.hasOwnProperty("length"));
+"#),
+            single_ts("not_a_constructor", r#"const arrow: any = () => 1, o: any = { m() {} };
+class K { m() {} }
+const tries: any[] = [["arrow", () => new arrow()], ["o.m", () => new o.m()], ["enc", () => new (encodeURIComponent as any)("a")],
+  ["proto", () => new (Map.prototype.get as any)()], ["num", () => new (5 as any)()], ["km", () => new (new K().m as any)()]];
+for (const [n, run] of tries) { try { run(); console.log(n, "constructed"); } catch (e: any) { console.log(n, e.name); } }
+try { new arrow(); } catch (e: any) { console.log(e.message); }
+"#),
+            single_ts("callbacks_with_other_arity", r#"const call = (f: any, ...a: any[]) => f(...a);
+function many(cb: any) { return [cb(1), cb(1, 2), cb(1, 2, 3), cb(1, 2, 3, 4, 5, 6, 7, 8), cb()].map(String).join("|"); }
+console.log(many(() => "z"), many((a: any) => a), many((a: any, b: any, c: any) => [a, b, c]), many((a: any, b = 9) => a + b));
+console.log(many((...r: any[]) => r.length), many((...r: any[]) => call((a: any, b: any) => b, ...r)));
+class P { x: any; constructor(a: any, b: any) { this.x = [a, b]; } }
+const make = (C: any) => [new C().x, new C(1).x, new C(1, 2, 3).x].join("/");
+console.log(make(P));
+"#),
+            single_ts("iterator_result_objects", r#"const it: any = new Set([3, 4, 5]).keys();
+let prev: any;
+for (let i = 0; i < 4; i++) { const s = it.next(); console.log(s === prev, s.value, s.done, Object.keys(s).join()); prev = s; }
+prev.extra = 1; prev.done = 5;
+console.log(JSON.stringify(prev), delete prev.value, "value" in prev, Object.getPrototypeOf(prev) === Object.prototype);
+"#),
+        ]
+        cases.push(DiffCase {
+            name: "required_modules_use_builtins",
+            files: [
+                ("lib.cjs", "class X extends Map {}\nmodule.exports = { f: function (a) { return new Set(a).size + new X([[1, 2]]).get(1); } };\n"),
+                ("entry.cjs", "const p = require('./lib.cjs');\nconsole.log(p.f([1, 1, 3]), typeof encodeURI, require('./lib.cjs') === p);\n"),
+            ],
+            entry_file: "entry.cjs",
+            compare_node: true,
+            expect_throw_kind: .None,
+            ignore_node_err_msg: false,
+        })
+        cases.push(single_ts("top_level_await", "const m = await Promise.resolve(new Map([[1, 2]]));\nfor (const [k, v] of m) console.log(k, v, await new Set([v]).size);\nexport {};\n"))
+        if run_five_way("builtin_fns", cases, dir, lib, runner, false) is .Err(e) { check_ok(false, e) }
+    }
+}
+
+test "builtin_map_set_five_way semantics" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_map_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (lib, runner) = match five_way_lab(dir) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let cases: Vec<DiffCase> = [
+            single_ts("keys_and_order", r#"const m = new Map<any, any>([[1, "a"], ["k", "b"]]);
+const o1 = {}, o2: any = { x: 1 }, a1 = [1, 2], f1 = () => 1, s1 = Symbol("q");
+m.set(NaN, "nan").set(-0, "zero").set(undefined, "u").set(null, "n").set(true, "t").set(o1, "o1").set(o2, "o2").set(a1, "a1").set(f1, "f1").set(s1, "s1");
+console.log(m.size, m.get(NaN), m.get(0), m.get(undefined), m.get(null), m.get(true), m.get(false), m.get(o1), m.get(o2), m.get(a1), m.get(f1), m.get(s1), m.get({}), m.get("1"));
+o2.y = 5; o2.z = 6; a1.push(3, 4); (f1 as any).tag = 1;
+console.log(m.get(o2), o2.x + o2.y + o2.z, m.get(a1), a1.join(), m.get(f1), m.get("k".slice(0)));
+console.log([...m.values()].join(), 1 / [...m.keys()][3], m.delete(1), m.delete(1), m.has(1), m.size);
+m.set(1, "again"); m.set("k", "same place");
+console.log([...m].map((e) => e[1]).join());
+m.clear();
+console.log(m.size, [...m].length, m.set(1, 2) === m, JSON.stringify(m));
+const u8 = new Uint8Array(4), buf = u8.buffer, w = new Map<any, number>([[u8, 1], [buf, 2]]);
+u8[0] = 7;
+console.log(w.get(u8), w.get(buf), w.get(new Uint8Array(4)), u8.length, u8[0]);
+"#),
+            single_ts("mutation_during_iteration", r#"const seen: any[] = [];
+const g = new Map<number, number>([[0, 0]]);
+g.forEach((v, k, self) => { seen.push(k); if (k < 40) self.set(k + 1, k); if (k % 3 === 0) self.delete(k); });
+console.log(seen.length, g.size, [...g.keys()].join());
+const st = new Set([3, 1, 2, 3]);
+for (const x of st) { if (x < 20) { st.delete(x); st.add(x + 10); } }
+console.log([...st].join(), st.size);
+const c = new Set([1, 2, 3]), log: any[] = [];
+for (const x of c) { log.push(x); if (x === 2) { c.clear(); c.add(7); c.add(8); } }
+console.log(log.join());
+const it = c.values();
+console.log(it.next().value); c.delete(7); for (let i = 0; i < 30; i++) c.add(100 + i);
+let n = 0; for (const x of it as any) n += x;
+console.log(n, it.next().done); c.add(5000);
+console.log(it.next().done, it.next().value);
+"#),
+            single_ts("parsed_objects_as_keys", r#"const rows: any[] = JSON.parse('[{"a":1,"b":[1]},{"a":2},{"z":"q"}]')
+const m = new Map<any, any>(rows.map((r, i) => [r, i] as [any, any])); for (let i = 0; i < 12; i++) m.set({ i }, i)
+console.log(rows.map((r) => m.get(r)).join(), JSON.stringify(rows))
+rows[0].c = 5; rows[0].a = 9; delete rows[1].a; m.set(rows[0].b, "arr"); rows[0].b.push(3); rows[0].b.tag = 1
+console.log(rows.map((r) => m.get(r)).join(), JSON.stringify(rows), m.get(rows[0].b), Object.keys(rows[0]).join())
+"#),
+            single_ts("short_parsed_arrays_keep_identity", r#"const a: any = JSON.parse('[1]'); a.push(3); console.log(a.length)
+const c: any = JSON.parse('{"b":[1,2,3]}'); c.b.push(3); console.log(c.b.length)
+const d: any = JSON.parse('{"b":["x"]}'); const e: any = d.b; e.push(3); console.log(e.length, d.b.length)
+const f: any = JSON.parse('{"b":[]}'); f.b.push(3); console.log(f.b.length)
+function g(x: any) { x.push(5); return x.length } console.log(g(JSON.parse('[1]')))
+const k: any = JSON.parse('[[1],[2]]'); k[0].push(9); console.log(k[0].length)
+"#),
+            single_ts("closing_and_construction", r#"function src(n: number, log: any[]) {
+  let i = 0;
+  return { [Symbol.iterator]() { return this; }, next() { return { done: i >= n, value: [i, i++] }; }, return() { log.push("closed"); return {}; } } as any;
+}
+const log: any[] = [];
+console.log(new Map(src(3, log)).size, log.length);
+class Bad extends Map<any, any> { set(k: any, v: any): any { if (k === 1) throw new Error("stop"); return super.set(k, v); } }
+try { new Bad(src(3, log)); } catch (e: any) { console.log(e.message, log.join()); }
+for (const bad of [[1], [[1, 2], 3]]) { try { console.log(new Map(bad as any).size); } catch (e: any) { console.log(e.name, e.message); } }
+for (const run of [() => (Map.prototype.get as any).call({}, 1), () => (Set.prototype.add as any).call(new Map(), 1), () => new Map().forEach(5 as any)]) {
+  try { run(); console.log("no"); } catch (e: any) { console.log(e.name); }
+}
+class Counter extends Map<string, number> { inc(k: string) { return this.set(k, (this.get(k) ?? 0) + 1); } }
+const c = new Counter([["a", 1]]);
+c.inc("a"); c.inc("b");
+console.log(c.get("a"), c.size, c instanceof Map, c instanceof Counter, [...c].join(";"));
+class Tags extends Set<string> { constructor() { super(["x", "y"]); } }
+console.log([...new Tags()].join(), new Tags().union(new Set(["z"])) instanceof Tags);
+"#),
+            single_ts("set_methods", r#"const A = new Set([1, 2, 3, 4]), B = new Set([3, 4, 5]);
+const j = (s: any) => [...s].join();
+console.log(j(A.union(B)), j(A.intersection(B)), j(B.intersection(A)), j(A.difference(B)), j(A.symmetricDifference(B)));
+console.log(A.isSubsetOf(B), A.isSupersetOf(new Set([1])), new Set([1]).isSubsetOf(A), A.isDisjointFrom(new Set([9])), A.isDisjointFrom(B));
+console.log(j(A.union(new Map([[9, 1]]) as any)), j(A.intersection({ size: 2, has: (x: any) => x > 2, keys: () => new Set([3, 4, 9]).values() } as any)));
+for (const bad of [[1], { size: NaN }, { size: -1 }, { size: 1, has: 1 }, { size: 1, has() {}, keys: 1 }]) {
+  try { A.union(bad as any); } catch (e: any) { console.log(e.name); }
+}
+const gr = Map.groupBy([1, 2, 3, 4, 5], (x, i) => (x + i) % 3 ? "odd" : "even");
+console.log([...gr].map(([k, v]) => k + ":" + v.join("/")).join());
+"#),
+        ]
+        if run_five_way("builtin_map", cases, dir, lib, runner, false) is .Err(e) { check_ok(false, e) }
+    }
+}
+
+test "builtin_map_set_fuzz_five_way object keys survive collection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("vein_mapfuzz_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        let (lib, runner) = match five_way_lab(dir) {
+            .Ok(p) => p,
+            .Err(e) => { check_ok(false, e); return }
+        }
+        let cases: Vec<DiffCase> = []
+        for seed in [11u32, 5077, 90210] {
+            cases.push(single_ts("map_fuzz_$seed", MAP_FUZZ.replace("@SEED", "$seed")))
+        }
+        match run_five_way("map_fuzz", cases, dir, lib, runner, false) {
+            .Err(e) => check_ok(false, e),
+            .Ok(reports) => for r in reports {
+                if r.mode == "CompactPoisoned" {
+                    check_ok(run_stat(r, "minor_gcs") > 0 && run_stat(r, "major_gcs") > 0, "collection missing")
+                }
+            },
+        }
+    }
+}
+
+priv const MAP_FUZZ: str = r#"
+let seed = @SEED;
+const rnd = (n: number): number => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };
+class Pt { x: number; constructor(x: number) { this.x = x; } }
+const pool: any[] = [];
+for (let i = 0; i < 60; i++) {
+  const k = i % 6;
+  pool.push(k === 0 ? { i } : k === 1 ? [i] : k === 2 ? new Pt(i) : k === 3 ? "key" + i : k === 4 ? i * 1.5 : () => i);
+}
+const name = (k: any): string => typeof k === "function" ? "f" + k() : typeof k === "object" ? "o" + (k.i ?? k.x ?? k[0]) : String(k);
+const m = new Map<any, number>(), s = new Set<any>();
+let digest = 7;
+const note = (t: string): void => { for (let i = 0; i < t.length; i++) digest = (Math.imul(digest, 31) + t.charCodeAt(i)) | 0; };
+for (let step = 0; step < 900; step++) {
+  const i = rnd(60), op = rnd(12);
+  const key = i % 6 === 3 ? "ke" + ("y" + i) : pool[i];
+  if (op < 5) m.set(key, step);
+  else if (op < 7) note(String(m.delete(key)));
+  else if (op === 7) { if (typeof key === "object") { key["p" + rnd(5)] = step; } }
+  else if (op === 8) s.add(key);
+  else if (op === 9) { const junk: any[] = []; for (let q = 0; q < 400; q++) junk.push({ q, t: "j" + q }); note(String(junk.length)); }
+  else if (op === 10 && rnd(8) === 0) { let left = 9; for (const [k, v] of m) { note(name(k) + v); if (left-- > 0) { m.delete(k); m.set(k, v + 1); } } }
+  else note(m.get(key) + "," + s.has(key));
+  if (step % 300 === 299) { m.clear(); note(String(m.size)); }
+}
+for (const k of pool) { note(name(k) + m.get(k) + s.has(k)); }
+console.log(digest, m.size, s.size, [...m].slice(0, 12).map((e) => name(e[0]) + "=" + e[1]).join());
+const fresh = new Map<any, number>(), objs: any[] = [];
+for (let i = 0; i < 260; i++) { const o = { i }; objs.push(o); fresh.set(o, i); fresh.set("s" + i, i); }
+let ok = 0;
+for (let i = 0; i < 260; i++) if (fresh.get(objs[i]) === i && fresh.get("s" + i) === i) ok++;
+console.log(ok, fresh.size);
+"#

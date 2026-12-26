@@ -42,7 +42,15 @@ priv const REALM_ARR_EXT_OBJS: u32 = 25
 priv const REALM_ARR_EXT_KEYS: u32 = 26
 priv const REALM_ARR_EXT_VALS: u32 = 27
 priv const REALM_REJECTED_PROMISES: u32 = 28
-priv const REALM_SLOT_COUNT: u32 = 29
+priv const REALM_FN_TBL_LO: u32 = 29
+priv const REALM_FN_TBL_HI: u32 = 30
+priv const REALM_SLOT_COUNT: u32 = 31
+
+/// Layout of one entry of the generated function table: `length` in the low byte, then a flag for each
+/// property the program can observe, then the string id of `name`.
+priv const FN_ROW_HAS_LENGTH: u32 = 0x100
+priv const FN_ROW_HAS_NAME: u32 = 0x200
+priv const FN_ROW_NAME_SHIFT: u32 = 10
 
 /// Sign-bit sticky marker on `ctx.proto_epoch` indicating built-in prototype or custom array prototype mutation.
 pub const ARR_PROTO_TAINT_BIT: u64 = 0x8000_0000_0000_0000
@@ -58,7 +66,9 @@ priv const AOT_ERR_REFERENCE: u32 = 4
 
 priv const AOT_NEG_ZERO_BITS: u64 = 0x8000_0000_0000_0000
 priv const PROP_FLAG_NON_CONFIGURABLE: u64 = 0x400
-priv const PROP_FLAG_NON_ENUMERABLE: u64 = 0x800
+
+/// `setup` argument of the property definition exports: 0 ordinary, 1 enumerable setup write, 2 hidden setup write.
+priv const SETUP_HIDDEN: i32 = 2
 
 priv fn aot_realm_obj(ctx: vein.abi.VmCtx) -> Option<vein.abi.ObjId> needs { std.Unsafe } {
     if ctx.roots_top == 0 {
@@ -174,7 +184,7 @@ priv fn aot_class_order_seed_if_needed(
     if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() < SHAPE_CLASS_INST_BASE {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 { return }
     let tbl_id = vein.abi.ObjId { raw: ext_raw }
     let thdr = raw_read_header(ctx.heap_base, tbl_id)
@@ -220,7 +230,7 @@ priv fn aot_class_order_seed_if_needed(
         }
     }
     let .Some(lo2) = root_get(ctx, obj_root).as_obj() else { return }
-    let ext2 = vein.abi.unpack_hi_u32(raw_read_header(ctx.heap_base, lo2).meta_word)
+    let ext2 = vein.abi.record_ext_id(raw_read_header(ctx.heap_base, lo2).meta_word)
     if ext2 != 0 {
         let _ = record_set_slot(mut ctx, vein.abi.ObjId { raw: ext2 }, 5, root_get(ctx, r_ord))
     }
@@ -239,7 +249,7 @@ priv fn aot_class_order_append_key(
     if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() < SHAPE_CLASS_INST_BASE {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 { return }
     let tbl_id = vein.abi.ObjId { raw: ext_raw }
     let thdr = raw_read_header(ctx.heap_base, tbl_id)
@@ -259,7 +269,7 @@ priv fn aot_class_order_append_key(
     root_set(ctx, r_ord, vein.abi.Val.from_obj(ord_id))
     if js_array_push_rooted(mut ctx, r_ord, key_root) is .Some(next_o) {
         if root_get(ctx, obj_root).as_obj() is .Some(lo) {
-            let ext2 = vein.abi.unpack_hi_u32(raw_read_header(ctx.heap_base, lo).meta_word)
+            let ext2 = vein.abi.record_ext_id(raw_read_header(ctx.heap_base, lo).meta_word)
             if ext2 != 0 {
                 let _ = record_set_slot(mut ctx, vein.abi.ObjId { raw: ext2 }, 5, vein.abi.Val.from_obj(next_o))
             }
@@ -277,7 +287,7 @@ priv fn aot_class_order_remove_key(
     if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() < SHAPE_CLASS_INST_BASE {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 { return }
     let tbl_id = vein.abi.ObjId { raw: ext_raw }
     let thdr = raw_read_header(ctx.heap_base, tbl_id)
@@ -463,7 +473,7 @@ priv fn aot_mark_dyn_prop_sealed(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId
     if hdr.kind() != vein.abi.KIND_RECORD {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 {
         return
     }
@@ -488,7 +498,7 @@ priv fn aot_seal_all_dyn_props(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) 
     if hdr.kind() != vein.abi.KIND_RECORD {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 {
         return
     }
@@ -528,13 +538,13 @@ priv fn aot_set_dyn_prop_attrs(
     key_id: vein.abi.ObjId,
     set_writable: i32,
     set_non_conf: i32,
-    hidden: bool,
+    set_hidden: i32,
 ) needs { std.Unsafe } {
     let hdr = raw_read_header(ctx.heap_base, obj_id)
     if hdr.kind() != vein.abi.KIND_RECORD {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 {
         return
     }
@@ -554,11 +564,15 @@ priv fn aot_set_dyn_prop_attrs(
             } else if set_writable == 0 {
                 kf = kf & (0xffff_ffff_ffff_ffffu64 ^ PROP_FLAG_WRITABLE)
             }
-            if hidden { kf = kf | PROP_FLAG_NON_ENUMERABLE }
             if set_non_conf == 1 {
                 kf = kf | PROP_FLAG_NON_CONFIGURABLE
             } else if set_non_conf == 0 {
                 kf = kf & (0xffff_ffff_ffff_ffffu64 ^ PROP_FLAG_NON_CONFIGURABLE)
+            }
+            if set_hidden == 1 {
+                kf = kf | PROP_FLAG_HIDDEN
+            } else if set_hidden == 0 {
+                kf = kf & (0xffff_ffff_ffff_ffffu64 ^ PROP_FLAG_HIDDEN)
             }
             let _ = array_set(mut ctx, kinds_id, i, vein.abi.box_f64(kf.to_f64()))
         }
@@ -570,7 +584,7 @@ priv fn aot_delete_dyn_prop_only(mut ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId
     if hdr.kind() != vein.abi.KIND_RECORD {
         return
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 {
         return
     }
@@ -708,6 +722,8 @@ pub fn core_aot_realm_init(
         aot_realm_set(mut ctx, REALM_REGEX_TBL_HI, vein.abi.box_f64(0.0))
         aot_realm_set(mut ctx, REALM_IO_CTX_LO, vein.abi.box_f64(0.0))
         aot_realm_set(mut ctx, REALM_IO_CTX_HI, vein.abi.box_f64(0.0))
+        aot_realm_set(mut ctx, REALM_FN_TBL_LO, vein.abi.box_f64(0.0))
+        aot_realm_set(mut ctx, REALM_FN_TBL_HI, vein.abi.box_f64(0.0))
 
         let .Some(ae_o) = js_alloc_array_cap(mut ctx, 4) else { return 0 }
         aot_realm_set(mut ctx, REALM_ARR_EXT_OBJS, vein.abi.Val.from_obj(ae_o))
@@ -766,6 +782,42 @@ pub fn core_aot_realm_reg_str(mut ctx: vein.abi.VmCtx, str_id: u32, ptr: u64, by
         }
         sv.bits
     }
+
+/// Stores the address of the generated function table (one `u32` per function) in the Realm (`NoGC`).
+@export("vein_rt_aot_set_fn_table")
+pub fn rt_aot_set_fn_table(mut ctx: vein.abi.VmCtx, table: u64) {
+    provide { std.Unsafe } {
+        core_aot_set_fn_table(mut ctx, table)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_aot_set_fn_table")`.
+pub fn core_aot_set_fn_table(mut ctx: vein.abi.VmCtx, table: u64) needs { std.Unsafe } {
+    aot_realm_set(mut ctx, REALM_FN_TBL_LO, vein.abi.box_f64((table & 0xffff_ffffu64).to_f64()))
+    aot_realm_set(mut ctx, REALM_FN_TBL_HI, vein.abi.box_f64((table >> 32).to_f64()))
+}
+
+/// The function-table entry of closure `cid`, or `0` when the program has no table.
+priv fn aot_fn_row(ctx: vein.abi.VmCtx, cid: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
+    let hi = (aot_realm_get(ctx, REALM_FN_TBL_HI).as_f64() ?? 0.0).to_u64()
+    let lo = (aot_realm_get(ctx, REALM_FN_TBL_LO).as_f64() ?? 0.0).to_u64()
+    let table = (hi << 32) | lo
+    if table == 0 { return 0 }
+    let .Some(fid) = js_closure_fn_id(ctx, cid) else { return 0 }
+    std.ffi.Ptr.from_raw<u32>(table + fid.to_u64() * 4).read()
+}
+
+/// `name` or `length` of a function that no `defineProperty` has replaced.
+priv fn aot_fn_trait(ctx: vein.abi.VmCtx, cid: vein.abi.ObjId, key_id: vein.abi.ObjId) -> Option<vein.abi.Val> needs { std.Unsafe } {
+    let is_name = string_equals_bytes(ctx, key_id, b"name")
+    if !is_name && !string_equals_bytes(ctx, key_id, b"length") { return .None }
+    let row = aot_fn_row(ctx, cid)
+    if is_name && (row & FN_ROW_HAS_NAME) != 0 {
+        return .Some(vein.abi.Val { bits: core_aot_get_str(ctx, row >> FN_ROW_NAME_SHIFT) })
+    }
+    if !is_name && (row & FN_ROW_HAS_LENGTH) != 0 { return .Some(vein.abi.box_f64((row & 0xff).to_f64())) }
+    .None
+}
 
 /// Loads an interned program string from the Realm string table (`NoGC`).
 @export("vein_rt_aot_get_str")
@@ -909,6 +961,66 @@ priv fn aot_raw_array_elem(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, idx: u32) ->
     vein.abi.Val { bits: raw_read_u64(taddr, 2 + idx.to_u64()) }
 }
 
+/// Name of the nearest built-in error type in the prototype chain of `id`.
+priv fn aot_error_kind_of(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<str> needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, id)
+    if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_ERROR {
+        return .Some(aot_err_kind_name((record_get_slot(ctx, id, 0).as_f64() ?? 0.0).to_u32()))
+    }
+    let cur = aot_get_proto_of(ctx, id)
+    let steps: u32 = 0
+    while cur is .Some(p) && steps < 512 {
+        for (kind, slot) in [(AOT_ERR_TYPE, 7u32), (AOT_ERR_RANGE, 8), (AOT_ERR_SYNTAX, 9), (AOT_ERR_REFERENCE, 10), (AOT_ERR_ERROR, 5)] {
+            if aot_realm_proto(ctx, slot) is .Some(ep) && p == ep { return .Some(aot_err_kind_name(kind)) }
+        }
+        cur = aot_get_proto_of(ctx, p)
+        steps += 1
+    }
+    .None
+}
+
+/// Text of data property `name` along the prototype chain, read without running user code (`NoGC`).
+priv fn aot_data_prop_text(ctx: vein.abi.VmCtx, id: vein.abi.ObjId, name: str) -> Option<str> needs { std.Unsafe } {
+    let cur: Option<vein.abi.ObjId> = .Some(id)
+    let steps: u32 = 0
+    while cur is .Some(oid) && steps < 512 {
+        let hdr = raw_read_header(ctx.heap_base, oid)
+        if hdr.kind() != vein.abi.KIND_RECORD { return .None }
+        if hdr.shape_id() >= SHAPE_CLASS_INST_BASE {
+            if aot_realm_get(ctx, REALM_CLASS_META).as_obj() is .Some(cls_arr)
+                && array_get(ctx, cls_arr, (hdr.shape_id() - SHAPE_CLASS_INST_BASE).to_u32()).as_obj() is .Some(meta_id)
+                && record_get_slot(ctx, meta_id, 0).as_obj() is .Some(names_arr)
+            {
+                for si in 0u32..array_len(ctx, names_arr) {
+                    let v = record_get_slot(ctx, oid, si)
+                    if v.bits != vein.abi.VAL_TDZ_UNINIT_BITS
+                        && array_get(ctx, names_arr, si).as_obj() is .Some(nid) && string_equals_bytes(ctx, nid, name)
+                    {
+                        return .Some(aot_val_to_str(ctx, v))
+                    }
+                }
+            }
+        }
+        if dyn_table_of(ctx, oid) is .Some(tbl)
+            && record_get_slot(ctx, tbl, DYN_TBL_KEYS).as_obj() is .Some(keys)
+            && record_get_slot(ctx, tbl, DYN_TBL_VALS).as_obj() is .Some(vals)
+            && record_get_slot(ctx, tbl, DYN_TBL_KINDS).as_obj() is .Some(kinds)
+        {
+            for i in 0u32..array_len(ctx, keys) {
+                if array_get(ctx, keys, i).as_obj() is .Some(kid) && string_equals_bytes(ctx, kid, name) {
+                    let kf = (array_get(ctx, kinds, i).as_f64() ?? 0.0).to_u64()
+                    if (kf & 0xff) != vein.abi.PROP_DATA { return .None }
+                    let v = array_get(ctx, vals, i)
+                    if v.bits != vein.abi.VAL_TDZ_UNINIT_BITS { return .Some(aot_val_to_str(ctx, v)) }
+                }
+            }
+        }
+        cur = aot_get_proto_of(ctx, oid)
+        steps += 1
+    }
+    .None
+}
+
 priv fn aot_val_to_str(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> str needs { std.Unsafe } {
     match v.classify() {
         .F64 { bits } => aot_num_to_str(std.f64.from_bits(bits)),
@@ -959,6 +1071,11 @@ priv fn aot_val_to_str(ctx: vein.abi.VmCtx, v: vein.abi.Val) -> str needs { std.
                         return kname
                     }
                     return "$kname: $mstr"
+                }
+                if aot_error_kind_of(ctx, id) is .Some(_) {
+                    let kname = aot_data_prop_text(ctx, id, "name") ?? "Error"
+                    let mstr = aot_data_prop_text(ctx, id, "message") ?? ""
+                    return if mstr.len() == 0 { kname } else { "$kname: $mstr" }
                 }
             }
             "[object Object]"
@@ -1328,6 +1445,9 @@ priv fn aot_lookup_own_prop(
             }
             return own_desc
         }
+        if sh == SHAPE_CLOSURE && aot_fn_trait(ctx, cur, key_id) is .Some(tv) {
+            return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_DATA | PROP_FLAG_HIDDEN, payload_val: tv.bits }
+        }
     }
     vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
 }
@@ -1360,7 +1480,7 @@ priv fn aot_lookup_record_own_dyn(
             }
         }
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 {
         return vein.abi.PropDesc { kind_and_flags: vein.abi.PROP_ABSENT, payload_val: vein.abi.VAL_UNDEFINED_BITS }
     }
@@ -1544,7 +1664,7 @@ priv fn aot_set_own_data_rooted(
             }
             let was_uninit = record_get_slot(ctx, tid, si).bits == vein.abi.VAL_TDZ_UNINIT_BITS
             let _ = record_set_slot(mut ctx, tid, si, root_get(ctx, val_root))
-            if was_uninit && vein.abi.unpack_hi_u32(hdr.meta_word) != 0 {
+            if was_uninit && vein.abi.record_ext_id(hdr.meta_word) != 0 {
                 aot_class_order_append_key(mut ctx, target_root, key_root)
             }
             return .Ok(())
@@ -1563,7 +1683,7 @@ priv fn aot_set_own_data_rooted(
         return .Err((false, "Cannot assign to read only property"))
     }
     let is_cls_inst = sh >= SHAPE_CLASS_INST_BASE
-    if is_cls_inst && vein.abi.unpack_hi_u32(hdr.meta_word) == 0 {
+    if is_cls_inst && vein.abi.record_ext_id(hdr.meta_word) == 0 {
         if ensure_dyn_table_rooted(mut ctx, target_root) is .Some(_) {
             aot_class_order_seed_if_needed(mut ctx, target_root)
         }
@@ -1576,10 +1696,10 @@ priv fn aot_set_own_data_rooted(
     if is_cls_inst && own_kind == vein.abi.PROP_ABSENT {
         aot_class_order_append_key(mut ctx, target_root, key_root)
     }
-    let hidden = (own.kind_and_flags & PROP_FLAG_NON_ENUMERABLE) != 0
+    let hidden = (own.kind_and_flags & PROP_FLAG_HIDDEN) != 0
     if (declared || hidden) && root_get(ctx, target_root).as_obj() is .Some(obj) && root_get(ctx, key_root).as_obj() is .Some(key) {
         if declared { aot_mark_dyn_prop_sealed(mut ctx, obj, key) }
-        if hidden { aot_set_dyn_prop_attrs(mut ctx, obj, key, -1, -1, true) }
+        if hidden { aot_set_dyn_prop_attrs(mut ctx, obj, key, -1, -1, 1) }
     }
     if root_get(ctx, target_root).as_obj() is .Some(live_t) {
         aot_bump_proto_epoch_for(mut ctx, live_t)
@@ -2370,10 +2490,10 @@ pub fn rt_aot_define_data_prop(
     val_root_raw: u32,
     writable: i32,
     configurable: i32,
-    allow_sealed_setup: i32,
+    setup: i32,
 ) -> i32 {
     provide { std.Unsafe, SysMem } {
-        core_aot_define_data_prop(mut ctx, obj_root_raw, key_root_raw, val_root_raw, writable, configurable, allow_sealed_setup)
+        core_aot_define_data_prop(mut ctx, obj_root_raw, key_root_raw, val_root_raw, writable, configurable, setup)
     }
 }
 
@@ -2385,9 +2505,13 @@ pub fn core_aot_define_data_prop(
     val_root_raw: u32,
     writable: i32,
     configurable: i32,
-    allow_sealed_setup: i32,
+    setup: i32,
 ) -> i32 needs { std.Unsafe, SysMem } {
+        let allow_sealed_setup = setup
+        let next_hidden: i32 = if setup == SETUP_HIDDEN { 1 } else if setup == 0 { -1 } else { 0 }
         let r_obj = vein.abi.RootIdx { raw: obj_root_raw }
+        let unsealed = setup != 0 && aot_suspend_builtin_seal(ctx, r_obj)
+        defer aot_restore_builtin_seal(ctx, r_obj, unsealed)
         let r_val = vein.abi.RootIdx { raw: val_root_raw }
         let .Some(oid) = root_get(ctx, r_obj).as_obj() else {
             aot_throw_err(mut ctx, AOT_ERR_TYPE, "Target is not an object")
@@ -2434,7 +2558,7 @@ pub fn core_aot_define_data_prop(
                 }
                 let was_uninit = record_get_slot(ctx, live_oid, si).bits == vein.abi.VAL_TDZ_UNINIT_BITS
                 let _ = record_set_slot(mut ctx, live_oid, si, root_get(ctx, r_val))
-                if was_uninit && vein.abi.unpack_hi_u32(hdr.meta_word) != 0 {
+                if was_uninit && vein.abi.record_ext_id(hdr.meta_word) != 0 {
                     aot_class_order_append_key(mut ctx, r_obj, r_key)
                 }
                 if writable == 0 {
@@ -2481,7 +2605,7 @@ pub fn core_aot_define_data_prop(
         }
         aot_clear_json_obj_key(mut ctx, live_oid, live_kid)
         let is_cls_inst = sh >= SHAPE_CLASS_INST_BASE
-        if is_cls_inst && vein.abi.unpack_hi_u32(hdr.meta_word) == 0 {
+        if is_cls_inst && vein.abi.record_ext_id(hdr.meta_word) == 0 {
             if ensure_dyn_table_rooted(mut ctx, r_obj) is .Some(_) {
                 aot_class_order_seed_if_needed(mut ctx, r_obj)
             }
@@ -2495,7 +2619,7 @@ pub fn core_aot_define_data_prop(
             aot_class_order_append_key(mut ctx, r_obj, r_key)
         }
         if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
-            aot_set_dyn_prop_attrs(mut ctx, o2, k2, next_writable, next_non_conf, allow_sealed_setup == 2)
+            aot_set_dyn_prop_attrs(mut ctx, o2, k2, next_writable, next_non_conf, next_hidden)
             if allow_sealed_setup != 0 && aot_is_sealed_class(ctx, o2) {
                 aot_mark_dyn_prop_sealed(mut ctx, o2, k2)
             }
@@ -2505,6 +2629,22 @@ pub fn core_aot_define_data_prop(
         }
         1
     }
+
+/// Built-in sources extend objects the prelude has already sealed. Returns whether `obj_root` was one.
+priv fn aot_suspend_builtin_seal(ctx: vein.abi.VmCtx, obj_root: vein.abi.RootIdx) -> bool needs { std.Unsafe } {
+    let .Some(id) = root_get(ctx, obj_root).as_obj() else { return false }
+    if !aot_is_sealed_builtin(ctx, id) { return false }
+    let hdr = raw_read_header(ctx.heap_base, id)
+    raw_write_header(ctx.heap_base, id, hdr.with_flags(hdr.flags() & ~vein.abi.OBJ_FLAG_SEALED_BUILTIN))
+    true
+}
+
+priv fn aot_restore_builtin_seal(ctx: vein.abi.VmCtx, obj_root: vein.abi.RootIdx, was_sealed: bool) needs { std.Unsafe } {
+    if was_sealed && root_get(ctx, obj_root).as_obj() is .Some(id) {
+        let hdr = raw_read_header(ctx.heap_base, id)
+        raw_write_header(ctx.heap_base, id, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_SEALED_BUILTIN))
+    }
+}
 
 /// Defines an own accessor property (`getter`/`setter`) on `obj_root` (`MayGC`, `R05`).
 @export("vein_rt_aot_define_accessor")
@@ -2517,10 +2657,10 @@ pub fn rt_aot_define_accessor(
     has_set: i32,
     set_root_raw: u32,
     configurable: i32,
-    allow_sealed_setup: i32,
+    setup: i32,
 ) -> i32 {
     provide { std.Unsafe, SysMem } {
-        core_aot_define_accessor(mut ctx, obj_root_raw, key_root_raw, has_get, get_root_raw, has_set, set_root_raw, configurable, allow_sealed_setup)
+        core_aot_define_accessor(mut ctx, obj_root_raw, key_root_raw, has_get, get_root_raw, has_set, set_root_raw, configurable, setup)
     }
 }
 
@@ -2534,9 +2674,13 @@ pub fn core_aot_define_accessor(
     has_set: i32,
     set_root_raw: u32,
     configurable: i32,
-    allow_sealed_setup: i32,
+    setup: i32,
 ) -> i32 needs { std.Unsafe, SysMem } {
+        let allow_sealed_setup = setup
+        let next_hidden: i32 = if setup == SETUP_HIDDEN { 1 } else if setup == 0 { -1 } else { 0 }
         let r_obj = vein.abi.RootIdx { raw: obj_root_raw }
+        let unsealed = setup != 0 && aot_suspend_builtin_seal(ctx, r_obj)
+        defer aot_restore_builtin_seal(ctx, r_obj, unsealed)
         let .Some(oid) = root_get(ctx, r_obj).as_obj() else {
             aot_throw_err(mut ctx, AOT_ERR_TYPE, "Target is not an object")
             return 0
@@ -2603,7 +2747,7 @@ pub fn core_aot_define_accessor(
         let is_cls_inst_acc = if root_get(ctx, r_obj).as_obj() is .Some(lo_a) {
             let ha = raw_read_header(ctx.heap_base, lo_a)
             let is_ci = ha.kind() == vein.abi.KIND_RECORD && ha.shape_id() >= SHAPE_CLASS_INST_BASE
-            if is_ci && vein.abi.unpack_hi_u32(ha.meta_word) == 0 {
+            if is_ci && vein.abi.record_ext_id(ha.meta_word) == 0 {
                 if ensure_dyn_table_rooted(mut ctx, r_obj) is .Some(_) {
                     aot_class_order_seed_if_needed(mut ctx, r_obj)
                 }
@@ -2621,7 +2765,7 @@ pub fn core_aot_define_accessor(
             aot_class_order_append_key(mut ctx, r_obj, r_key)
         }
         if root_get(ctx, r_obj).as_obj() is .Some(o2) && root_get(ctx, r_key).as_obj() is .Some(k2) {
-            aot_set_dyn_prop_attrs(mut ctx, o2, k2, -1, next_non_conf, allow_sealed_setup == 2)
+            aot_set_dyn_prop_attrs(mut ctx, o2, k2, -1, next_non_conf, next_hidden)
             if allow_sealed_setup != 0 && aot_is_sealed_class(ctx, o2) {
                 aot_mark_dyn_prop_sealed(mut ctx, o2, k2)
             }
@@ -2825,6 +2969,11 @@ priv fn aot_enumerate_keys(ctx: vein.abi.VmCtx, obj: vein.abi.ObjId) -> Vec<str>
 }
 
 priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Vec<str> needs { std.Unsafe } {
+    aot_collect_own_names(ctx, oid, false)
+}
+
+/// Own string keys in specification order, with the non-enumerable ones when `with_hidden`.
+priv fn aot_collect_own_names(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId, with_hidden: bool) -> Vec<str> needs { std.Unsafe } {
     if oid.raw == 0 {
         return []
     }
@@ -2875,7 +3024,7 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
             }
         }
     }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     let used_class_order = false
     if sh >= SHAPE_CLASS_INST_BASE && ext_raw != 0 {
         let tbl_id = vein.abi.ObjId { raw: ext_raw }
@@ -2895,7 +3044,8 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
                             let od = aot_lookup_record_own_dyn(ctx, oid, okid, false)
                             (od.kind_and_flags & 0xff) != vein.abi.PROP_ABSENT
                         }
-                        if is_live {
+                        let hidden = (aot_lookup_record_own_dyn(ctx, oid, okid, false).kind_and_flags & PROP_FLAG_HIDDEN) != 0
+                        if is_live && (with_hidden || !hidden) {
                             let kb = string_copy_utf8(ctx, okid)
                             let ks = std.text.from_utf8_lossy(kb.view_of())
                             let dup = for ex in raw_keys { if ex == ks { break true } } else { false }
@@ -2942,9 +3092,10 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
                 for i in 0u32..n {
                     if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && !aot_is_hidden_key_str(ctx, kid) {
                         let kf = (array_get(ctx, kinds_id, i).as_f64() ?? 0.0).to_u64()
-                        if (kf & PROP_FLAG_NON_ENUMERABLE) != 0 { continue }
                         let bk = kf & 0xff
-                        let include = if bk == vein.abi.PROP_ACCESSOR {
+                        let include = if (kf & PROP_FLAG_HIDDEN) != 0 && !with_hidden {
+                            false
+                        } else if bk == vein.abi.PROP_ACCESSOR {
                             true
                         } else if bk == vein.abi.PROP_DATA {
                             array_get(ctx, vals_id, i).bits != vein.abi.VAL_TDZ_UNINIT_BITS
@@ -2994,7 +3145,15 @@ priv fn aot_collect_own_keys_vec(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -> Ve
     }
     let out: Vec<str> = Vec.with_capacity<str>(idx_keys.len() + str_keys.len())
     for k in idx_keys { out.push(k.clone()) }
-    for k in str_keys { out.push(k.clone()) }
+    // A function is created with these two, in this order, before anything else is added.
+    let row = if sh == SHAPE_CLOSURE { aot_fn_row(ctx, oid) } else { 0 }
+    let has_length = (row & FN_ROW_HAS_LENGTH) != 0 && (with_hidden || str_keys.contains("length"))
+    let has_name = (row & FN_ROW_HAS_NAME) != 0 && (with_hidden || str_keys.contains("name"))
+    if has_length { out.push("length") }
+    if has_name { out.push("name") }
+    for k in str_keys {
+        if !(has_length && k == "length") && !(has_name && k == "name") { out.push(k.clone()) }
+    }
     out
 }
 
@@ -4648,7 +4807,7 @@ pub fn core_aot_json_revive_step(
                                 if !updated {
                                     let _ = js_prop_set_data_rooted(mut ctx, r_h, false, r_k, r_cv)
                                     if root_get(ctx, r_h).as_obj() is .Some(lh) && root_get(ctx, r_k).as_obj() is .Some(lk) {
-                                        aot_set_dyn_prop_attrs(mut ctx, lh, lk, 1, if preserve_non_conf { 1 } else { 0 }, false)
+                                        aot_set_dyn_prop_attrs(mut ctx, lh, lk, 1, if preserve_non_conf { 1 } else { 0 }, -1)
                                     }
                                 }
                             }
@@ -6101,7 +6260,7 @@ priv fn aot_collect_own_data_entries(ctx: vein.abi.VmCtx, oid: vein.abi.ObjId) -
             }
         }
         if found is .None {
-            let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+            let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
             if ext_raw != 0 {
                 let tbl_id = vein.abi.ObjId { raw: ext_raw }
                 let thdr = raw_read_header(ctx.heap_base, tbl_id)
@@ -6205,10 +6364,12 @@ priv fn aot_format_l2_val_into(
                             out.push("{\"t\":\"fn\",\"id\":$aid}")
                         } else if sh == SHAPE_ENV {
                             out.push("{\"t\":\"env\",\"id\":$aid}")
-                        } else if sh == SHAPE_ERROR {
-                            let ek = (record_get_slot(ctx, id, 0).as_f64() ?? 0.0).to_u32()
-                            let kname = aot_err_kind_name(ek)
-                            let mstr = aot_val_to_str(ctx, record_get_slot(ctx, id, 1))
+                        } else if aot_error_kind_of(ctx, id) is .Some(kname) {
+                            let mstr = if sh == SHAPE_ERROR {
+                                aot_val_to_str(ctx, record_get_slot(ctx, id, 1))
+                            } else {
+                                aot_data_prop_text(ctx, id, "message") ?? ""
+                            }
                             out.push("{\"t\":\"err\",\"id\":$aid,\"kind\":\"$kname\",\"msg\":")
                             out.push(aot_escape_json_str(mstr))
                             out.push("}")
@@ -6267,9 +6428,7 @@ pub fn core_aot_format_l2_obs(mut ctx: vein.abi.VmCtx, status_ok: i32, val_root_
             let err_kind = "UserThrow"
             if v.as_obj() is .Some(eid) && eid.raw != 0 {
                 let hdr = raw_read_header(ctx.heap_base, eid)
-                if hdr.kind() == vein.abi.KIND_RECORD && hdr.shape_id() == SHAPE_ERROR {
-                    err_kind = aot_err_kind_name((record_get_slot(ctx, eid, 0).as_f64() ?? 0.0).to_u32())
-                }
+                if hdr.kind() == vein.abi.KIND_RECORD { err_kind = aot_error_kind_of(ctx, eid) ?? err_kind }
             }
             out.push("\"status\":\"throw\",\"error\":{\"kind\":\"$err_kind\",\"value\":")
             aot_format_l2_val_into(ctx, v, mut seen, mut out)
@@ -6487,7 +6646,7 @@ pub fn aot_dyn_get_str_prop(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId, key_byt
     if obj_id.raw == 0 { return .None }
     let hdr = raw_read_header(ctx.heap_base, obj_id)
     if hdr.kind() != vein.abi.KIND_RECORD { return .None }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = vein.abi.record_ext_id(hdr.meta_word)
     if ext_raw == 0 { return .None }
     let tbl_id = vein.abi.ObjId { raw: ext_raw }
     let thdr = raw_read_header(ctx.heap_base, tbl_id)

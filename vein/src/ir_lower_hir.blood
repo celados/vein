@@ -1,6 +1,6 @@
 namespace vein.ir
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv struct PreludeUsage {
     pub needs_console: bool
     pub needs_object: bool
@@ -10,8 +10,6 @@ priv struct PreludeUsage {
     pub needs_boolean: bool
     pub needs_math: bool
     pub needs_json: bool
-    pub needs_json_parse: bool
-    pub needs_json_stringify: bool
     pub needs_reflect: bool
     pub needs_promise: bool
     pub needs_error: bool
@@ -26,8 +24,9 @@ priv struct PreludeUsage {
     pub needs_regexp: bool
     pub needs_process: bool
     pub needs_timers: bool
+    pub needs_function_proto: bool
+    pub needs_iterators: bool
     pub ta_kinds: u32
-    pub math_ext: u32
 }
 
 priv fn new_prelude_usage() -> PreludeUsage {
@@ -40,8 +39,6 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_boolean: false,
         needs_math: false,
         needs_json: false,
-        needs_json_parse: false,
-        needs_json_stringify: false,
         needs_reflect: false,
         needs_promise: false,
         needs_error: false,
@@ -56,8 +53,9 @@ priv fn new_prelude_usage() -> PreludeUsage {
         needs_regexp: false,
         needs_process: false,
         needs_timers: false,
+        needs_function_proto: false,
+        needs_iterators: false,
         ta_kinds: 0,
-        math_ext: 0,
     }
 }
 
@@ -70,8 +68,6 @@ priv fn enable_all_prelude(mut u: PreludeUsage) {
     u.needs_boolean = true
     u.needs_math = true
     u.needs_json = true
-    u.needs_json_parse = true
-    u.needs_json_stringify = true
     u.needs_reflect = true
     u.needs_promise = true
     u.needs_error = true
@@ -83,8 +79,8 @@ priv fn enable_all_prelude(mut u: PreludeUsage) {
     u.needs_promise_proto = true
     u.needs_error_proto = true
     u.needs_eval_fn = true
+    u.needs_function_proto = true
     enable_typed_arrays(mut u, TA_ALL_BITS)
-    u.math_ext = std.u32.MAX
 }
 
 priv fn enable_typed_arrays(mut u: PreludeUsage, kinds: u32) {
@@ -103,46 +99,18 @@ priv fn math_ext_table() -> Vec<(str, MirMathOp)> {
     ]
 }
 
-priv fn math_ext_bit(name: str) -> u32 {
-    let bit: u32 = 1
-    for (mname, _) in math_ext_table() {
-        if mname == name {
-            return bit
-        }
-        bit = bit << 1
-    }
-    0
+priv fn array_method_names() -> Vec<str> {
+    [
+        "push", "pop", "shift", "unshift", "slice", "concat", "join", "reverse", "indexOf", "includes",
+        "map", "filter", "reduce", "forEach", "find", "findIndex", "some", "every",
+    ]
 }
 
-priv fn is_array_method_name(name: str) -> bool {
-    name == "push" || name == "pop" || name == "shift" || name == "unshift"
-        || name == "slice" || name == "concat" || name == "join" || name == "reverse"
-        || name == "indexOf" || name == "includes" || name == "map" || name == "filter"
-        || name == "reduce" || name == "forEach" || name == "find" || name == "findIndex"
-        || name == "some" || name == "every" || name == "at" || name == "flat"
-}
-
-priv fn is_string_method_name(name: str) -> bool {
-    name == "charCodeAt" || name == "codePointAt" || name == "charAt" || name == "slice"
-        || name == "substring" || name == "indexOf" || name == "includes"
-        || name == "startsWith" || name == "endsWith" || name == "trim"
-        || name == "split" || name == "repeat" || name == "concat"
-        || name == "toLowerCase" || name == "toUpperCase" || name == "toWellFormed"
-        || name == "match" || name == "matchAll" || name == "replace"
-        || name == "replaceAll" || name == "search"
-}
-
-priv fn is_string_regexp_method_name(name: str) -> bool {
-    name == "match" || name == "matchAll" || name == "replace"
-        || name == "replaceAll" || name == "search"
-}
-
-priv fn is_object_proto_method_name(name: str) -> bool {
-    name == "hasOwnProperty" || name == "toString" || name == "valueOf" || name == "constructor"
-}
-
-priv fn is_promise_method_name(name: str) -> bool {
-    name == "then" || name == "catch" || name == "finally"
+priv fn string_method_names() -> Vec<str> {
+    [
+        "charCodeAt", "codePointAt", "charAt", "slice", "substring", "indexOf", "includes", "startsWith",
+        "endsWith", "trim", "split", "repeat", "concat", "toLowerCase", "toUpperCase", "toWellFormed",
+    ]
 }
 
 priv fn scan_ident_usage(mut u: PreludeUsage, name: str) {
@@ -174,138 +142,48 @@ priv fn scan_ident_usage(mut u: PreludeUsage, name: str) {
         u.needs_promise = true
         u.needs_promise_proto = true
     }
-    else if name == "globalThis" { enable_all_prelude(mut u) }
+    else if name == "globalThis" { u.needs_globalthis = true; u.needs_object_proto = true }
     else if name == "eval" || name == "Function" { u.needs_eval_fn = true }
     else if name == "ArrayBuffer" { enable_typed_arrays(mut u, TA_BUFFER_BIT) }
     else if vein.abi.view_elem_from_ctor_name(name) is .Some(kind) { enable_typed_arrays(mut u, ta_kind_bit(kind)) }
 }
 
-priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
+/// Which hand-emitted objects a program needs, from everything it and its built-ins can name.
+priv fn prelude_usage(plan: BuiltinPlan) -> PreludeUsage {
     let u = new_prelude_usage()
-    let console_ident_count: u64 = 0
-    let console_direct_log_count: u64 = 0
-    let math_ident_count: u64 = 0
-    let math_direct_count: u64 = 0
-    for lm in linked.modules {
-        let pm = lm.module
-        for e in pm.exprs {
-            match e {
-                .RegexLit { .. } => {
-                    u.needs_regexp = true
-                    u.needs_object_proto = true
-                    u.needs_string_proto = true
-                }
-                .Ident { name } => {
-                    if name == "console" { console_ident_count += 1 }
-                    if name == "Math" { math_ident_count += 1 }
-                    if name == "arguments" { u.needs_array_proto = true; u.needs_object_proto = true }
-                    scan_ident_usage(mut u, name)
-                }
-                .Call { callee, args, optional } => {
-                    if !optional && !has_spread_arg(pm, args) {
-                        if pm.exprs[callee.idx.to_u64()] is .Member { object, prop, optional: m_opt } {
-                            if !m_opt && prop == "log" {
-                                if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "console" {
-                                    console_direct_log_count += 1
-                                }
-                            }
-                        }
-                    }
-                }
-                .Member { object, prop, .. } => {
-                    if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "Math" {
-                        math_direct_count += 1
-                        u.math_ext = u.math_ext | math_ext_bit(prop)
-                    }
-                    if prop == "parse" { u.needs_json_parse = true }
-                    if prop == "stringify" { u.needs_json_stringify = true }
-                    if is_array_method_name(prop) { u.needs_array_proto = true }
-                    if is_string_method_name(prop) { u.needs_string_proto = true }
-                    if is_string_regexp_method_name(prop) {
-                        u.needs_regexp = true
-                        u.needs_string_proto = true
-                        u.needs_object_proto = true
-                    }
-                    if is_object_proto_method_name(prop) { u.needs_object_proto = true }
-                    if is_promise_method_name(prop) { u.needs_promise_proto = true }
-                    if prop == "constructor" { u.needs_eval_fn = true; u.needs_object_proto = true }
-                }
-                .Index { object, .. } => {
-                    if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "JSON" {
-                        u.needs_json_parse = true
-                        u.needs_json_stringify = true
-                    }
-                    u.needs_array_proto = true
-                    u.needs_string_proto = true
-                    u.needs_object_proto = true
-                    u.needs_symbol = true
-                }
-                .Spread { .. } => {
-                    u.needs_array_proto = true
-                    u.needs_string_proto = true
-                    u.needs_symbol = true
-                }
-                .ObjectLit { .. } => {
-                    u.needs_object_proto = true
-                }
-                .ArrayLit { .. } | .TemplateObject { .. } => {
-                    u.needs_array_proto = true
-                    u.needs_object_proto = true
-                }
-                .NewExpr { .. } => {
-                    u.needs_object_proto = true
-                }
-                .AwaitExpr { .. } | .DynamicImport { .. } => {
-                    u.needs_promise = true
-                    u.needs_promise_proto = true
-                }
-                _ => {}
-            }
-        }
-        for s in pm.stmts {
-            match s {
-                .ForOfStmt { .. } => {
-                    u.needs_array_proto = true
-                    u.needs_string_proto = true
-                    u.needs_symbol = true
-                }
-                .TryStmt { .. } | .ThrowStmt { .. } => {
-                    u.needs_error_proto = true
-                }
-                _ => {}
-            }
-        }
-        for d in pm.decls {
-            match d {
-                .Func { decl } => {
-                    if decl.is_async {
-                        u.needs_promise = true
-                        u.needs_promise_proto = true
-                    }
-                }
-                .Class { .. } => {
-                    u.needs_object_proto = true
-                }
-            }
-        }
-        for p in pm.patterns {
-            if p is .Array { .. } {
-                u.needs_array_proto = true
-                u.needs_string_proto = true
-                u.needs_symbol = true
-            }
-        }
+    let refs = plan.refs
+    for id in refs.idents.items_view() { scan_ident_usage(mut u, id) }
+    if u.needs_globalthis {
+        if refs.has_dynamic_read { enable_all_prelude(mut u) }
+        for n in refs.names.items_view() { scan_ident_usage(mut u, n) }
     }
-    if console_ident_count > console_direct_log_count { u.needs_console = true }
-    if math_ident_count > math_direct_count { u.math_ext = std.u32.MAX }
-    if u.needs_error { u.needs_error_proto = true }
+    for t in plan_extended_targets(plan).items_view() {
+        if t == "Object.prototype" { u.needs_object_proto = true }
+        else if t == "Array.prototype" { u.needs_array_proto = true }
+        else if t == "String.prototype" { u.needs_string_proto = true }
+        else if t == "Function.prototype" { u.needs_function_proto = true }
+        else if t == "Promise.prototype" { u.needs_promise_proto = true }
+        else if t == "Error.prototype" { u.needs_error_proto = true }
+    }
+    u.needs_console = refs.console_reads > refs.console_direct_logs
+    if refs_want_regexp(refs) { u.needs_regexp = true }
+    if refs_want_any(refs, array_method_names()) || refs.has_index || refs.has_iteration || refs.has_array { u.needs_array_proto = true }
+    if refs_want_any(refs, string_method_names()) || refs.has_index || refs.has_iteration || u.needs_regexp { u.needs_string_proto = true }
+    if refs_want_any(refs, ["then", "catch", "finally"]) { u.needs_promise_proto = true }
+    if refs.has_await { u.needs_promise = true }
+    if refs.has_throw || u.needs_error { u.needs_error_proto = true }
+    if refs.names.contains_str("constructor") { u.needs_eval_fn = true }
+    if refs.has_object || refs.has_array || refs.has_class || refs.has_index || u.needs_regexp
+        || refs_want_any(refs, ["hasOwnProperty", "toString", "valueOf", "constructor"])
+    {
+        u.needs_object_proto = true
+    }
     if u.needs_promise { u.needs_promise_proto = true }
     if u.needs_array { u.needs_array_proto = true }
     if u.needs_string { u.needs_string_proto = true }
-    if u.needs_object { u.needs_object_proto = true }
-    if u.needs_object_proto || u.needs_json || u.needs_json_parse || u.needs_json_stringify || u.needs_regexp {
-        u.needs_error_proto = true
-    }
+    if u.needs_object || u.needs_function_proto || u.needs_eval_fn { u.needs_object_proto = true }
+    if u.needs_object_proto || u.needs_json || u.needs_regexp { u.needs_error_proto = true }
+    u.needs_iterators = refs.has_iteration || u.ta_kinds != 0 || refs_want_any(refs, ["iterator", "from"])
     u
 }
 
@@ -396,6 +274,12 @@ priv fn mb_const_sym(mut prog: MirProgram, mut b: MirBuilder, sym_id: u32) -> Re
     r
 }
 
+priv fn mb_call_fn(mut prog: MirProgram, mut b: MirBuilder, fn_id: FnId, dst: RegId, this_arg: RegId) {
+    let rc = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .MakeClosure { dst: rc, fn_id, env: .None })
+    mb_emit(mut prog, b, .Call { dst, callee: rc, this_arg, args: [] })
+}
+
 priv fn mb_throw_err(mut prog: MirProgram, mut b: MirBuilder, kind: MirErrorKind, msg: str) {
     let rm = mb_const_str(mut prog, mut b, msg)
     let re = mb_alloc_reg(mut prog, mut b)
@@ -413,7 +297,7 @@ priv fn mb_def_method(
     let rk = mb_const_str(mut prog, mut b, name)
     let rc = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .MakeClosure { dst: rc, fn_id, env: .None })
-    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: rc, writable: true, setup: .Field })
+    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: rc, writable: true, setup: .Hidden })
 }
 
 priv fn mb_def_sym_method(
@@ -426,7 +310,7 @@ priv fn mb_def_sym_method(
     let rk = mb_const_sym(mut prog, mut b, sym_id)
     let rc = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .MakeClosure { dst: rc, fn_id, env: .None })
-    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: rc, writable: true, setup: .Field })
+    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: rc, writable: true, setup: .Hidden })
 }
 
 priv fn mb_def_hidden_prop(
@@ -441,18 +325,13 @@ priv fn mb_def_hidden_prop(
     mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: val_reg, writable, setup: .Hidden })
 }
 
-priv fn mb_def_const_prop(
-    mut prog: MirProgram,
-    mut b: MirBuilder,
-    obj_reg: RegId,
-    name: str,
-    val_reg: RegId,
-    writable: bool,
-) {
+/// Defines an ordinary field of a result object: writable and enumerable.
+priv fn mb_def_field(mut prog: MirProgram, mut b: MirBuilder, obj_reg: RegId, name: str, val_reg: RegId) {
     let rk = mb_const_str(mut prog, mut b, name)
-    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: val_reg, writable, setup: .Field })
+    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: val_reg, writable: true, setup: .Field })
 }
 
+/// Defines a non-enumerable property of a built-in or class object.
 priv fn emit_console_log_fn(mut prog: MirProgram) -> FnId {
     let b = mb_new(mut prog, "console.log", 0)
     let r_args = mb_alloc_reg(mut prog, mut b)
@@ -678,8 +557,8 @@ priv fn emit_str_iter_next_fn(mut prog: MirProgram) -> FnId {
     let r_res_d = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .NewObject { dst: r_res_d, proto: .None, sealed_builtin: false })
     let rt = mb_const_bool(mut prog, mut b, true)
-    mb_def_const_prop(mut prog, mut b, r_res_d, "value", r_undef, true)
-    mb_def_const_prop(mut prog, mut b, r_res_d, "done", rt, true)
+    mb_def_field(mut prog, mut b, r_res_d, "value", r_undef)
+    mb_def_field(mut prog, mut b, r_res_d, "done", rt)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_res_d } })
 
     mb_switch_block(mut b, b_item)
@@ -693,8 +572,8 @@ priv fn emit_str_iter_next_fn(mut prog: MirProgram) -> FnId {
     let r_res_i = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .NewObject { dst: r_res_i, proto: .None, sealed_builtin: false })
     let rf = mb_const_bool(mut prog, mut b, false)
-    mb_def_const_prop(mut prog, mut b, r_res_i, "value", r_ch, true)
-    mb_def_const_prop(mut prog, mut b, r_res_i, "done", rf, true)
+    mb_def_field(mut prog, mut b, r_res_i, "value", r_ch)
+    mb_def_field(mut prog, mut b, r_res_i, "done", rf)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_res_i } })
     b.fn_id
 }
@@ -722,7 +601,7 @@ priv fn emit_str_sym_iter_fn(mut prog: MirProgram, next_fn: FnId, self_fn: FnId)
     mb_emit(mut prog, b, .NewObject { dst: r_it, proto: .None, sealed_builtin: false })
     let r_next = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .MakeClosure { dst: r_next, fn_id: next_fn, env: .Some(r_env) })
-    mb_def_const_prop(mut prog, mut b, r_it, "next", r_next, true)
+    mb_def_field(mut prog, mut b, r_it, "next", r_next)
     mb_def_sym_method(mut prog, mut b, r_it, 1, self_fn)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_it } })
     b.fn_id
@@ -755,8 +634,8 @@ priv fn emit_arr_iter_next_fn(mut prog: MirProgram) -> FnId {
     let r_res_i = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .NewObject { dst: r_res_i, proto: .None, sealed_builtin: false })
     let rf = mb_const_bool(mut prog, mut b, false)
-    mb_def_const_prop(mut prog, mut b, r_res_i, "value", r_val, true)
-    mb_def_const_prop(mut prog, mut b, r_res_i, "done", rf, true)
+    mb_def_field(mut prog, mut b, r_res_i, "value", r_val)
+    mb_def_field(mut prog, mut b, r_res_i, "done", rf)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_res_i } })
 
     mb_switch_block(mut b, b_done)
@@ -764,8 +643,8 @@ priv fn emit_arr_iter_next_fn(mut prog: MirProgram) -> FnId {
     mb_emit(mut prog, b, .NewObject { dst: r_res_d, proto: .None, sealed_builtin: false })
     let ru = mb_const_undef(mut prog, mut b)
     let rt = mb_const_bool(mut prog, mut b, true)
-    mb_def_const_prop(mut prog, mut b, r_res_d, "value", ru, true)
-    mb_def_const_prop(mut prog, mut b, r_res_d, "done", rt, true)
+    mb_def_field(mut prog, mut b, r_res_d, "value", ru)
+    mb_def_field(mut prog, mut b, r_res_d, "done", rt)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_res_d } })
     b.fn_id
 }
@@ -783,7 +662,7 @@ priv fn emit_arr_sym_iter_fn(mut prog: MirProgram, next_fn: FnId, self_fn: FnId)
     mb_emit(mut prog, b, .NewObject { dst: r_it, proto: .None, sealed_builtin: false })
     let r_next = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .MakeClosure { dst: r_next, fn_id: next_fn, env: .Some(r_env) })
-    mb_def_const_prop(mut prog, mut b, r_it, "next", r_next, true)
+    mb_def_field(mut prog, mut b, r_it, "next", r_next)
     mb_def_sym_method(mut prog, mut b, r_it, 1, self_fn)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_it } })
     b.fn_id
@@ -1586,7 +1465,25 @@ priv fn emit_arr_from_fn(mut prog: MirProgram) -> FnId {
     b.fn_id
 }
 
-priv fn emit_arr_ctor_fn(mut prog: MirProgram) -> FnId {
+/// Gives the array a constructor call returns the prototype of the subclass that called `super()`.
+priv fn mb_return_array(mut prog: MirProgram, mut b: MirBuilder, r_arr: RegId, slot: u32) {
+    let (r_this, b_call) = mb_branch_construct(mut prog, mut b, slot)
+    let r_proto = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetPrototypeOf { dst: r_proto, obj: r_this })
+    let r_base = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetRealmProto { dst: r_base, kind: .Array })
+    let r_plain = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_plain, op: .StrictEq, lhs: r_proto, rhs: r_base })
+    let b_sub = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_plain, then_block: b_call, else_block: b_sub })
+    mb_switch_block(mut b, b_sub)
+    mb_emit(mut prog, b, .SetPrototypeOf { obj: r_arr, proto: r_proto })
+    mb_term(mut prog, mut b, .Jump { target: b_call })
+    mb_switch_block(mut b, b_call)
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_arr } })
+}
+
+priv fn emit_arr_ctor_fn(mut prog: MirProgram, slot: u32) -> FnId {
     let b = mb_new(mut prog, "Array", 0)
     let r_args = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadRestParams { dst: r_args, start_idx: 0 })
@@ -1613,9 +1510,9 @@ priv fn emit_arr_ctor_fn(mut prog: MirProgram) -> FnId {
     let r_arr = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .NewArray { dst: r_arr, elems: [] })
     mb_emit(mut prog, b, .ArraySetLen { arr: r_arr, new_len: r_a0 })
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_arr } })
+    mb_return_array(mut prog, mut b, r_arr, slot)
     mb_switch_block(mut b, b_many)
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_args } })
+    mb_return_array(mut prog, mut b, r_args, slot)
     b.fn_id
 }
 
@@ -2242,10 +2139,64 @@ priv fn emit_error_to_string_fn(mut prog: MirProgram) -> FnId {
     b.fn_id
 }
 
-priv fn emit_error_ctor_fn(mut prog: MirProgram, name: str, kind: MirErrorKind) -> FnId {
-    let b = mb_new(mut prog, name, 1)
+/// Branches on whether a built-in constructor runs for `new` or `super()`: only then is `this` an
+/// instance of the constructor stored in prelude slot `ctor_slot`. Continues in the positive block and
+/// returns the `this` register and the block for plain calls.
+priv fn mb_branch_construct(mut prog: MirProgram, mut b: MirBuilder, ctor_slot: u32) -> (RegId, BlockId) {
+    let r_this = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadThis { dst: r_this })
+    let r_ctor = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .EsmGetBinding { dst: r_ctor, mod_id: ModId { raw: 0 }, slot: ctor_slot })
+    let r_is = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_is, op: .InstanceOf, lhs: r_this, rhs: r_ctor })
+    let b_new = mb_new_block(mut prog, b)
+    let b_call = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_is, then_block: b_new, else_block: b_call })
+    mb_switch_block(mut b, b_new)
+    (r_this, b_call)
+}
+
+/// Continues in a block that runs only when `val` is not `undefined`; returns the block to join.
+priv fn mb_skip_undefined(mut prog: MirProgram, mut b: MirBuilder, val: RegId) -> BlockId {
+    let ru = mb_const_undef(mut prog, mut b)
+    let r_is = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: r_is, op: .StrictEq, lhs: val, rhs: ru })
+    let b_set = mb_new_block(mut prog, b)
+    let b_join = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: r_is, then_block: b_join, else_block: b_set })
+    mb_switch_block(mut b, b_set)
+    b_join
+}
+
+priv fn emit_error_ctor_fn(mut prog: MirProgram, name: str, kind: MirErrorKind, slot: u32, with_cause: bool) -> FnId {
+    let b = mb_new(mut prog, name, if with_cause { 2 } else { 1 })
     let p0 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    let (r_this, b_call) = mb_branch_construct(mut prog, mut b, slot)
+    let b_msg_done = mb_skip_undefined(mut prog, mut b, p0)
+    let r_msg = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .StrOp { dst: r_msg, op: .ToStr, args: [p0] })
+    mb_def_hidden_prop(mut prog, mut b, r_this, "message", r_msg, true)
+    mb_term(mut prog, mut b, .Jump { target: b_msg_done })
+    mb_switch_block(mut b, b_msg_done)
+    if with_cause {
+        let p1 = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
+        let rk = mb_const_str(mut prog, mut b, "cause")
+        let r_has = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .HasOwn { dst: r_has, obj: p1, key: rk })
+        let b_cause = mb_new_block(mut prog, b)
+        let b_ret = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: r_has, then_block: b_cause, else_block: b_ret })
+        mb_switch_block(mut b, b_cause)
+        let r_c = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .GetProp { dst: r_c, obj: p1, key: rk })
+        mb_def_hidden_prop(mut prog, mut b, r_this, "cause", r_c, true)
+        mb_term(mut prog, mut b, .Jump { target: b_ret })
+        mb_switch_block(mut b, b_ret)
+    }
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_this } })
+    mb_switch_block(mut b, b_call)
     let dst = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .MakeError { dst, kind, msg: p0 })
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
@@ -2339,7 +2290,7 @@ priv fn add_prelude_slot(
     idx
 }
 
-priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, linked: vein.fe.LinkedProgram) -> PreludeTable {
+priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, refs: HirRefs, embed: bool, linked: vein.fe.LinkedProgram) -> PreludeTable {
     let names: Vec<str> = []
     let slot_map = std.Map.new<str, u32>()
     let b = mb_new(mut prog, "vein:prelude:init", 0)
@@ -2362,7 +2313,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let f_ho = emit_obj_has_own_fn(mut prog, true)
         let f_ts = emit_obj_tostring_fn(mut prog)
         let f_vo = emit_obj_valueof_fn(mut prog)
-        mb_def_method(mut prog, mut b, rp, "hasOwnProperty", f_ho)
+        if refs_want(refs, "hasOwnProperty") { mb_def_method(mut prog, mut b, rp, "hasOwnProperty", f_ho) }
         mb_def_method(mut prog, mut b, rp, "toString", f_ts)
         mb_def_method(mut prog, mut b, rp, "valueOf", f_vo)
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
@@ -2372,7 +2323,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         .None
     }
 
-    if u.needs_eval_fn {
+    if u.needs_eval_fn || u.needs_function_proto {
         let r_fn_proto = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: r_fn_proto, proto: r_obj_proto, sealed_builtin: false })
         if fn_ctor_stub is .Some(fc) {
@@ -2382,7 +2333,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_emit(mut prog, b, .SetRealmProto { kind: .Function, proto: r_fn_proto })
     }
 
-    let iter_self_opt: Option<FnId> = if u.needs_array_proto || u.needs_string_proto {
+    let iter_self_opt: Option<FnId> = if u.needs_iterators {
         .Some(emit_iter_self_fn(mut prog))
     } else {
         .None
@@ -2391,28 +2342,29 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     let r_arr_proto: Option<RegId> = if u.needs_array_proto {
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rp, "push", emit_arr_push_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "pop", emit_arr_pop_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "shift", emit_arr_shift_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "unshift", emit_arr_unshift_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "slice", emit_arr_slice_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "concat", emit_arr_concat_fn(mut prog))
+        if refs_want(refs, "push") { mb_def_method(mut prog, mut b, rp, "push", emit_arr_push_fn(mut prog)) }
+        if refs_want(refs, "pop") { mb_def_method(mut prog, mut b, rp, "pop", emit_arr_pop_fn(mut prog)) }
+        if refs_want(refs, "shift") { mb_def_method(mut prog, mut b, rp, "shift", emit_arr_shift_fn(mut prog)) }
+        if refs_want(refs, "unshift") { mb_def_method(mut prog, mut b, rp, "unshift", emit_arr_unshift_fn(mut prog)) }
+        if refs_want(refs, "slice") { mb_def_method(mut prog, mut b, rp, "slice", emit_arr_slice_fn(mut prog)) }
+        if refs_want(refs, "concat") { mb_def_method(mut prog, mut b, rp, "concat", emit_arr_concat_fn(mut prog)) }
         mb_def_method(mut prog, mut b, rp, "join", emit_arr_join_fn(mut prog))
         mb_def_method(mut prog, mut b, rp, "toString", emit_arr_tostring_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "reverse", emit_arr_reverse_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "indexOf", emit_arr_search_fn(mut prog, "Array.prototype.indexOf", false))
-        mb_def_method(mut prog, mut b, rp, "includes", emit_arr_search_fn(mut prog, "Array.prototype.includes", true))
-        mb_def_method(mut prog, mut b, rp, "map", emit_arr_hof_fn(mut prog, "Array.prototype.map", 0))
-        mb_def_method(mut prog, mut b, rp, "filter", emit_arr_hof_fn(mut prog, "Array.prototype.filter", 1))
-        mb_def_method(mut prog, mut b, rp, "forEach", emit_arr_hof_fn(mut prog, "Array.prototype.forEach", 2))
-        mb_def_method(mut prog, mut b, rp, "find", emit_arr_hof_fn(mut prog, "Array.prototype.find", 3))
-        mb_def_method(mut prog, mut b, rp, "findIndex", emit_arr_hof_fn(mut prog, "Array.prototype.findIndex", 4))
-        mb_def_method(mut prog, mut b, rp, "some", emit_arr_hof_fn(mut prog, "Array.prototype.some", 5))
-        mb_def_method(mut prog, mut b, rp, "every", emit_arr_hof_fn(mut prog, "Array.prototype.every", 6))
-        mb_def_method(mut prog, mut b, rp, "reduce", emit_arr_reduce_fn(mut prog))
-        let f_anext = emit_arr_iter_next_fn(mut prog)
-        let f_aself = iter_self_opt ?? emit_iter_self_fn(mut prog)
-        mb_def_sym_method(mut prog, mut b, rp, 1, emit_arr_sym_iter_fn(mut prog, f_anext, f_aself))
+        if refs_want(refs, "reverse") { mb_def_method(mut prog, mut b, rp, "reverse", emit_arr_reverse_fn(mut prog)) }
+        if refs_want(refs, "indexOf") { mb_def_method(mut prog, mut b, rp, "indexOf", emit_arr_search_fn(mut prog, "Array.prototype.indexOf", false)) }
+        if refs_want(refs, "includes") { mb_def_method(mut prog, mut b, rp, "includes", emit_arr_search_fn(mut prog, "Array.prototype.includes", true)) }
+        if refs_want(refs, "map") { mb_def_method(mut prog, mut b, rp, "map", emit_arr_hof_fn(mut prog, "Array.prototype.map", 0)) }
+        if refs_want(refs, "filter") { mb_def_method(mut prog, mut b, rp, "filter", emit_arr_hof_fn(mut prog, "Array.prototype.filter", 1)) }
+        if refs_want(refs, "forEach") { mb_def_method(mut prog, mut b, rp, "forEach", emit_arr_hof_fn(mut prog, "Array.prototype.forEach", 2)) }
+        if refs_want(refs, "find") { mb_def_method(mut prog, mut b, rp, "find", emit_arr_hof_fn(mut prog, "Array.prototype.find", 3)) }
+        if refs_want(refs, "findIndex") { mb_def_method(mut prog, mut b, rp, "findIndex", emit_arr_hof_fn(mut prog, "Array.prototype.findIndex", 4)) }
+        if refs_want(refs, "some") { mb_def_method(mut prog, mut b, rp, "some", emit_arr_hof_fn(mut prog, "Array.prototype.some", 5)) }
+        if refs_want(refs, "every") { mb_def_method(mut prog, mut b, rp, "every", emit_arr_hof_fn(mut prog, "Array.prototype.every", 6)) }
+        if refs_want(refs, "reduce") { mb_def_method(mut prog, mut b, rp, "reduce", emit_arr_reduce_fn(mut prog)) }
+        if iter_self_opt is .Some(f_aself) {
+            let f_anext = emit_arr_iter_next_fn(mut prog)
+            mb_def_sym_method(mut prog, mut b, rp, 1, emit_arr_sym_iter_fn(mut prog, f_anext, f_aself))
+        }
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .Array, proto: rp })
         .Some(rp)
@@ -2423,41 +2375,43 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     let r_str_pair: (Option<RegId>, Option<FnId>) = if u.needs_string_proto {
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rp, "charCodeAt", emit_str_method_fn(mut prog, "String.prototype.charCodeAt", .CharCodeAt, 1))
-        mb_def_method(mut prog, mut b, rp, "codePointAt", emit_str_method_fn(mut prog, "String.prototype.codePointAt", .CodePointAt, 1))
-        mb_def_method(mut prog, mut b, rp, "charAt", emit_str_method_fn(mut prog, "String.prototype.charAt", .CharAt, 1))
-        mb_def_method(mut prog, mut b, rp, "slice", emit_str_method_fn(mut prog, "String.prototype.slice", .Slice, 2))
-        mb_def_method(mut prog, mut b, rp, "substring", emit_str_method_fn(mut prog, "String.prototype.substring", .Substring, 2))
-        mb_def_method(mut prog, mut b, rp, "indexOf", emit_str_method_fn(mut prog, "String.prototype.indexOf", .IndexOf, 2))
-        mb_def_method(mut prog, mut b, rp, "includes", emit_str_method_fn(mut prog, "String.prototype.includes", .Includes, 2))
-        mb_def_method(mut prog, mut b, rp, "startsWith", emit_str_method_fn(mut prog, "String.prototype.startsWith", .StartsWith, 2))
-        mb_def_method(mut prog, mut b, rp, "endsWith", emit_str_method_fn(mut prog, "String.prototype.endsWith", .EndsWith, 2))
-        mb_def_method(mut prog, mut b, rp, "trim", emit_str_method_fn(mut prog, "String.prototype.trim", .Trim, 0))
+        if refs_want(refs, "charCodeAt") { mb_def_method(mut prog, mut b, rp, "charCodeAt", emit_str_method_fn(mut prog, "String.prototype.charCodeAt", .CharCodeAt, 1)) }
+        if refs_want(refs, "codePointAt") { mb_def_method(mut prog, mut b, rp, "codePointAt", emit_str_method_fn(mut prog, "String.prototype.codePointAt", .CodePointAt, 1)) }
+        if refs_want(refs, "charAt") { mb_def_method(mut prog, mut b, rp, "charAt", emit_str_method_fn(mut prog, "String.prototype.charAt", .CharAt, 1)) }
+        if refs_want(refs, "slice") { mb_def_method(mut prog, mut b, rp, "slice", emit_str_method_fn(mut prog, "String.prototype.slice", .Slice, 2)) }
+        if refs_want(refs, "substring") { mb_def_method(mut prog, mut b, rp, "substring", emit_str_method_fn(mut prog, "String.prototype.substring", .Substring, 2)) }
+        if refs_want(refs, "indexOf") { mb_def_method(mut prog, mut b, rp, "indexOf", emit_str_method_fn(mut prog, "String.prototype.indexOf", .IndexOf, 2)) }
+        if refs_want(refs, "includes") { mb_def_method(mut prog, mut b, rp, "includes", emit_str_method_fn(mut prog, "String.prototype.includes", .Includes, 2)) }
+        if refs_want(refs, "startsWith") { mb_def_method(mut prog, mut b, rp, "startsWith", emit_str_method_fn(mut prog, "String.prototype.startsWith", .StartsWith, 2)) }
+        if refs_want(refs, "endsWith") { mb_def_method(mut prog, mut b, rp, "endsWith", emit_str_method_fn(mut prog, "String.prototype.endsWith", .EndsWith, 2)) }
+        if refs_want(refs, "trim") { mb_def_method(mut prog, mut b, rp, "trim", emit_str_method_fn(mut prog, "String.prototype.trim", .Trim, 0)) }
         if u.needs_regexp {
-            mb_def_method(mut prog, mut b, rp, "split", emit_str_split_regexp_fn(mut prog))
+            if refs_want(refs, "split") { mb_def_method(mut prog, mut b, rp, "split", emit_str_split_regexp_fn(mut prog)) }
         } else {
-            mb_def_method(mut prog, mut b, rp, "split", emit_str_method_fn(mut prog, "String.prototype.split", .Split, 2))
+            if refs_want(refs, "split") { mb_def_method(mut prog, mut b, rp, "split", emit_str_method_fn(mut prog, "String.prototype.split", .Split, 2)) }
         }
-        mb_def_method(mut prog, mut b, rp, "repeat", emit_str_method_fn(mut prog, "String.prototype.repeat", .Repeat, 1))
-        mb_def_method(mut prog, mut b, rp, "concat", emit_str_concat_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "toLowerCase", emit_str_method_fn(mut prog, "String.prototype.toLowerCase", .ToLower, 0))
-        mb_def_method(mut prog, mut b, rp, "toUpperCase", emit_str_method_fn(mut prog, "String.prototype.toUpperCase", .ToUpper, 0))
-        mb_def_method(mut prog, mut b, rp, "toWellFormed", emit_str_method_fn(mut prog, "String.prototype.toWellFormed", .ToStr, 0))
+        if refs_want(refs, "repeat") { mb_def_method(mut prog, mut b, rp, "repeat", emit_str_method_fn(mut prog, "String.prototype.repeat", .Repeat, 1)) }
+        if refs_want(refs, "concat") { mb_def_method(mut prog, mut b, rp, "concat", emit_str_concat_fn(mut prog)) }
+        if refs_want(refs, "toLowerCase") { mb_def_method(mut prog, mut b, rp, "toLowerCase", emit_str_method_fn(mut prog, "String.prototype.toLowerCase", .ToLower, 0)) }
+        if refs_want(refs, "toUpperCase") { mb_def_method(mut prog, mut b, rp, "toUpperCase", emit_str_method_fn(mut prog, "String.prototype.toUpperCase", .ToUpper, 0)) }
+        if refs_want(refs, "toWellFormed") { mb_def_method(mut prog, mut b, rp, "toWellFormed", emit_str_method_fn(mut prog, "String.prototype.toWellFormed", .ToStr, 0)) }
         let f_re_exec_opt: Option<FnId> = if u.needs_regexp {
             let f_ex = emit_regexp_exec_fn(mut prog)
-            let f_sub = emit_get_substitution_fn(mut prog)
-            mb_def_method(mut prog, mut b, rp, "search", emit_str_search_fn(mut prog))
-            mb_def_method(mut prog, mut b, rp, "match", emit_str_match_fn(mut prog, f_ex))
-            mb_def_method(mut prog, mut b, rp, "matchAll", emit_str_match_all_fn(mut prog, f_ex))
-            mb_def_method(mut prog, mut b, rp, "replace", emit_str_replace_impl_fn(mut prog, "String.prototype.replace", false, f_ex, f_sub))
-            mb_def_method(mut prog, mut b, rp, "replaceAll", emit_str_replace_impl_fn(mut prog, "String.prototype.replaceAll", true, f_ex, f_sub))
+            let wants_sub = refs_want_any(refs, ["replace", "replaceAll"])
+            let f_sub: FnId = if wants_sub { emit_get_substitution_fn(mut prog) } else { f_ex }
+            if refs_want(refs, "search") { mb_def_method(mut prog, mut b, rp, "search", emit_str_search_fn(mut prog)) }
+            if refs_want(refs, "match") { mb_def_method(mut prog, mut b, rp, "match", emit_str_match_fn(mut prog, f_ex)) }
+            if refs_want(refs, "matchAll") { mb_def_method(mut prog, mut b, rp, "matchAll", emit_str_match_all_fn(mut prog, f_ex)) }
+            if refs_want(refs, "replace") { mb_def_method(mut prog, mut b, rp, "replace", emit_str_replace_impl_fn(mut prog, "String.prototype.replace", false, f_ex, f_sub)) }
+            if refs_want(refs, "replaceAll") { mb_def_method(mut prog, mut b, rp, "replaceAll", emit_str_replace_impl_fn(mut prog, "String.prototype.replaceAll", true, f_ex, f_sub)) }
             .Some(f_ex)
         } else {
             .None
         }
-        let f_snext = emit_str_iter_next_fn(mut prog)
-        let f_sself = iter_self_opt ?? emit_iter_self_fn(mut prog)
-        mb_def_sym_method(mut prog, mut b, rp, 1, emit_str_sym_iter_fn(mut prog, f_snext, f_sself))
+        if iter_self_opt is .Some(f_sself) {
+            let f_snext = emit_str_iter_next_fn(mut prog)
+            mb_def_sym_method(mut prog, mut b, rp, 1, emit_str_sym_iter_fn(mut prog, f_snext, f_sself))
+        }
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .String, proto: rp })
         (Option<RegId>.Some(rp), f_re_exec_opt)
@@ -2471,8 +2425,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let f_ex = f_re_exec_shared ?? emit_regexp_exec_fn(mut prog)
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rp, "exec", f_ex)
-        mb_def_method(mut prog, mut b, rp, "test", emit_regexp_test_fn(mut prog, f_ex))
+        if refs_want(refs, "exec") { mb_def_method(mut prog, mut b, rp, "exec", f_ex) }
+        if refs_want(refs, "test") { mb_def_method(mut prog, mut b, rp, "test", emit_regexp_test_fn(mut prog, f_ex)) }
         mb_def_method(mut prog, mut b, rp, "toString", emit_regexp_tostring_fn(mut prog))
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .RegExp, proto: rp })
@@ -2485,12 +2439,14 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
         mb_def_method(mut prog, mut b, rp, "then", emit_promise_then_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "catch", emit_promise_catch_fn(mut prog))
-        let f_fv = emit_promise_fin_val_fn(mut prog)
-        let f_ft = emit_promise_fin_throw_fn(mut prog)
-        let f_of = emit_promise_fin_wrap_fn(mut prog, false, f_fv)
-        let f_or = emit_promise_fin_wrap_fn(mut prog, true, f_ft)
-        mb_def_method(mut prog, mut b, rp, "finally", emit_promise_finally_fn(mut prog, f_of, f_or))
+        if refs_want(refs, "catch") { mb_def_method(mut prog, mut b, rp, "catch", emit_promise_catch_fn(mut prog)) }
+        if refs_want(refs, "finally") {
+            let f_fv = emit_promise_fin_val_fn(mut prog)
+            let f_ft = emit_promise_fin_throw_fn(mut prog)
+            let f_of = emit_promise_fin_wrap_fn(mut prog, false, f_fv)
+            let f_or = emit_promise_fin_wrap_fn(mut prog, true, f_ft)
+            mb_def_method(mut prog, mut b, rp, "finally", emit_promise_finally_fn(mut prog, f_of, f_or))
+        }
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .Promise, proto: rp })
         .Some(rp)
@@ -2503,8 +2459,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
         let rs = mb_const_str(mut prog, mut b, "Error")
         let rm_e = mb_const_str(mut prog, mut b, "")
-        mb_def_const_prop(mut prog, mut b, rp, "name", rs, true)
-        mb_def_const_prop(mut prog, mut b, rp, "message", rm_e, true)
+        mb_def_hidden_prop(mut prog, mut b, rp, "name", rs, true)
+        mb_def_hidden_prop(mut prog, mut b, rp, "message", rm_e, true)
         mb_def_method(mut prog, mut b, rp, "toString", emit_error_to_string_fn(mut prog))
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .Error, proto: rp })
@@ -2526,8 +2482,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
             mb_emit(mut prog, b, .NewObject { dst: sp, proto: r_err_proto, sealed_builtin: false })
             let sn = mb_const_str(mut prog, mut b, sname)
             let sm = mb_const_str(mut prog, mut b, "")
-            mb_def_const_prop(mut prog, mut b, sp, "name", sn, true)
-            mb_def_const_prop(mut prog, mut b, sp, "message", sm, true)
+            mb_def_hidden_prop(mut prog, mut b, sp, "name", sn, true)
+            mb_def_hidden_prop(mut prog, mut b, sp, "message", sm, true)
             mb_emit(mut prog, b, .SealObject { obj: sp, sealed_builtin: true, sealed_class: false })
             mb_emit(mut prog, b, .SetRealmProto { kind: skind, proto: sp })
             r_sub_err_protos[sidx] = .Some(sp)
@@ -2550,18 +2506,18 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let ro = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: ro, fn_id: f_oc, env: .None })
         if r_obj_proto is .Some(op) {
-            mb_def_const_prop(mut prog, mut b, ro, "prototype", op, false)
+            mb_def_hidden_prop(mut prog, mut b, ro, "prototype", op, false)
         }
-        mb_def_method(mut prog, mut b, ro, "isFrozen", emit_is_frozen(mut prog))
-        mb_def_method(mut prog, mut b, ro, "keys", emit_obj_keys_fn(mut prog, 0))
-        mb_def_method(mut prog, mut b, ro, "values", emit_obj_keys_fn(mut prog, 1))
-        mb_def_method(mut prog, mut b, ro, "entries", emit_obj_keys_fn(mut prog, 2))
-        mb_def_method(mut prog, mut b, ro, "assign", emit_obj_assign_fn(mut prog))
-        mb_def_method(mut prog, mut b, ro, "create", emit_obj_create_fn(mut prog))
-        mb_def_method(mut prog, mut b, ro, "hasOwn", emit_obj_has_own_fn(mut prog, false))
-        mb_def_method(mut prog, mut b, ro, "setPrototypeOf", emit_obj_set_proto_fn(mut prog))
-        mb_def_method(mut prog, mut b, ro, "getPrototypeOf", emit_obj_get_proto_fn(mut prog))
-        mb_def_method(mut prog, mut b, ro, "defineProperty", emit_obj_define_prop_fn(mut prog))
+        if refs_want(refs, "isFrozen") { mb_def_method(mut prog, mut b, ro, "isFrozen", emit_is_frozen(mut prog)) }
+        if refs_want(refs, "keys") { mb_def_method(mut prog, mut b, ro, "keys", emit_obj_keys_fn(mut prog, 0)) }
+        if refs_want(refs, "values") { mb_def_method(mut prog, mut b, ro, "values", emit_obj_keys_fn(mut prog, 1)) }
+        if refs_want(refs, "entries") { mb_def_method(mut prog, mut b, ro, "entries", emit_obj_keys_fn(mut prog, 2)) }
+        if refs_want(refs, "assign") { mb_def_method(mut prog, mut b, ro, "assign", emit_obj_assign_fn(mut prog)) }
+        if refs_want(refs, "create") { mb_def_method(mut prog, mut b, ro, "create", emit_obj_create_fn(mut prog)) }
+        if refs_want(refs, "hasOwn") { mb_def_method(mut prog, mut b, ro, "hasOwn", emit_obj_has_own_fn(mut prog, false)) }
+        if refs_want(refs, "setPrototypeOf") { mb_def_method(mut prog, mut b, ro, "setPrototypeOf", emit_obj_set_proto_fn(mut prog)) }
+        if refs_want(refs, "getPrototypeOf") { mb_def_method(mut prog, mut b, ro, "getPrototypeOf", emit_obj_get_proto_fn(mut prog)) }
+        if refs_want(refs, "defineProperty") { mb_def_method(mut prog, mut b, ro, "defineProperty", emit_obj_define_prop_fn(mut prog)) }
         mb_emit(mut prog, b, .SealObject { obj: ro, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Object")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: ro })
@@ -2569,17 +2525,17 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     }
 
     if u.needs_array {
-        let f_ac = emit_arr_ctor_fn(mut prog)
+        let sl = add_prelude_slot(mut names, mut slot_map, "Array")
+        let f_ac = emit_arr_ctor_fn(mut prog, sl)
         let ra = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: ra, fn_id: f_ac, env: .None })
         if r_arr_proto is .Some(ap) {
-            mb_def_const_prop(mut prog, mut b, ra, "prototype", ap, false)
+            mb_def_hidden_prop(mut prog, mut b, ra, "prototype", ap, false)
         }
-        mb_def_method(mut prog, mut b, ra, "isArray", emit_arr_is_array_fn(mut prog))
-        mb_def_method(mut prog, mut b, ra, "of", emit_arr_of_fn(mut prog))
-        mb_def_method(mut prog, mut b, ra, "from", emit_arr_from_fn(mut prog))
+        if refs_want(refs, "isArray") { mb_def_method(mut prog, mut b, ra, "isArray", emit_arr_is_array_fn(mut prog)) }
+        if refs_want(refs, "of") { mb_def_method(mut prog, mut b, ra, "of", emit_arr_of_fn(mut prog)) }
+        if refs_want(refs, "from") { mb_def_method(mut prog, mut b, ra, "from", emit_arr_from_fn(mut prog)) }
         mb_emit(mut prog, b, .SealObject { obj: ra, sealed_builtin: true, sealed_class: false })
-        let sl = add_prelude_slot(mut names, mut slot_map, "Array")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: ra })
         global_regs.push(("Array", ra))
     }
@@ -2589,10 +2545,10 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let rs = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: rs, fn_id: f_sc, env: .None })
         if r_str_proto is .Some(sp) {
-            mb_def_const_prop(mut prog, mut b, rs, "prototype", sp, false)
+            mb_def_hidden_prop(mut prog, mut b, rs, "prototype", sp, false)
         }
-        mb_def_method(mut prog, mut b, rs, "fromCharCode", emit_str_static_varargs_fn(mut prog, "String.fromCharCode", .FromCharCode))
-        mb_def_method(mut prog, mut b, rs, "fromCodePoint", emit_str_static_varargs_fn(mut prog, "String.fromCodePoint", .FromCodePoint))
+        if refs_want(refs, "fromCharCode") { mb_def_method(mut prog, mut b, rs, "fromCharCode", emit_str_static_varargs_fn(mut prog, "String.fromCharCode", .FromCharCode)) }
+        if refs_want(refs, "fromCodePoint") { mb_def_method(mut prog, mut b, rs, "fromCodePoint", emit_str_static_varargs_fn(mut prog, "String.fromCodePoint", .FromCodePoint)) }
         mb_emit(mut prog, b, .SealObject { obj: rs, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "String")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rs })
@@ -2607,18 +2563,18 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let f_if = emit_math_unary_fn(mut prog, "isFinite", .IsFinite)
         let rn = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: rn, fn_id: f_nc, env: .None })
-        mb_def_method(mut prog, mut b, rn, "isNaN", emit_math_unary_fn(mut prog, "Number.isNaN", .NumIsNaN))
-        mb_def_method(mut prog, mut b, rn, "isFinite", emit_math_unary_fn(mut prog, "Number.isFinite", .NumIsFinite))
-        mb_def_method(mut prog, mut b, rn, "isInteger", emit_math_unary_fn(mut prog, "Number.isInteger", .NumIsInteger))
-        mb_def_method(mut prog, mut b, rn, "isSafeInteger", emit_math_unary_fn(mut prog, "Number.isSafeInteger", .NumIsSafeInteger))
-        mb_def_method(mut prog, mut b, rn, "parseInt", f_pi)
-        mb_def_method(mut prog, mut b, rn, "parseFloat", f_pf)
+        if refs_want(refs, "isNaN") { mb_def_method(mut prog, mut b, rn, "isNaN", emit_math_unary_fn(mut prog, "Number.isNaN", .NumIsNaN)) }
+        if refs_want(refs, "isFinite") { mb_def_method(mut prog, mut b, rn, "isFinite", emit_math_unary_fn(mut prog, "Number.isFinite", .NumIsFinite)) }
+        if refs_want(refs, "isInteger") { mb_def_method(mut prog, mut b, rn, "isInteger", emit_math_unary_fn(mut prog, "Number.isInteger", .NumIsInteger)) }
+        if refs_want(refs, "isSafeInteger") { mb_def_method(mut prog, mut b, rn, "isSafeInteger", emit_math_unary_fn(mut prog, "Number.isSafeInteger", .NumIsSafeInteger)) }
+        if refs_want(refs, "parseInt") { mb_def_method(mut prog, mut b, rn, "parseInt", f_pi) }
+        if refs_want(refs, "parseFloat") { mb_def_method(mut prog, mut b, rn, "parseFloat", f_pf) }
         let r_maxs = mb_const_f64(mut prog, mut b, 9_007_199_254_740_991.0)
         let r_mins = mb_const_f64(mut prog, mut b, -9_007_199_254_740_991.0)
         let r_eps = mb_const_f64(mut prog, mut b, 2.220446049250313e-16)
-        mb_def_const_prop(mut prog, mut b, rn, "MAX_SAFE_INTEGER", r_maxs, false)
-        mb_def_const_prop(mut prog, mut b, rn, "MIN_SAFE_INTEGER", r_mins, false)
-        mb_def_const_prop(mut prog, mut b, rn, "EPSILON", r_eps, false)
+        mb_def_hidden_prop(mut prog, mut b, rn, "MAX_SAFE_INTEGER", r_maxs, false)
+        mb_def_hidden_prop(mut prog, mut b, rn, "MIN_SAFE_INTEGER", r_mins, false)
+        mb_def_hidden_prop(mut prog, mut b, rn, "EPSILON", r_eps, false)
         mb_emit(mut prog, b, .SealObject { obj: rn, sealed_builtin: true, sealed_class: false })
         let sl_n = add_prelude_slot(mut names, mut slot_map, "Number")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl_n, val: rn })
@@ -2671,22 +2627,20 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     if u.needs_math {
         let rm = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rm, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rm, "abs", emit_math_unary_fn(mut prog, "Math.abs", .Abs))
-        mb_def_method(mut prog, mut b, rm, "floor", emit_math_unary_fn(mut prog, "Math.floor", .Floor))
-        mb_def_method(mut prog, mut b, rm, "ceil", emit_math_unary_fn(mut prog, "Math.ceil", .Ceil))
-        mb_def_method(mut prog, mut b, rm, "round", emit_math_unary_fn(mut prog, "Math.round", .Round))
-        mb_def_method(mut prog, mut b, rm, "trunc", emit_math_unary_fn(mut prog, "Math.trunc", .Trunc))
-        mb_def_method(mut prog, mut b, rm, "sqrt", emit_math_unary_fn(mut prog, "Math.sqrt", .Sqrt))
-        mb_def_method(mut prog, mut b, rm, "sign", emit_math_unary_fn(mut prog, "Math.sign", .Sign))
-        mb_def_method(mut prog, mut b, rm, "clz32", emit_math_unary_fn(mut prog, "Math.clz32", .Clz32))
-        mb_def_method(mut prog, mut b, rm, "pow", emit_math_binary_fn(mut prog, "Math.pow", .Pow))
-        mb_def_method(mut prog, mut b, rm, "imul", emit_math_binary_fn(mut prog, "Math.imul", .Imul))
-        mb_def_method(mut prog, mut b, rm, "min", emit_math_varargs_fn(mut prog, "Math.min", .Min))
-        mb_def_method(mut prog, mut b, rm, "max", emit_math_varargs_fn(mut prog, "Math.max", .Max))
+        if refs_want(refs, "abs") { mb_def_method(mut prog, mut b, rm, "abs", emit_math_unary_fn(mut prog, "Math.abs", .Abs)) }
+        if refs_want(refs, "floor") { mb_def_method(mut prog, mut b, rm, "floor", emit_math_unary_fn(mut prog, "Math.floor", .Floor)) }
+        if refs_want(refs, "ceil") { mb_def_method(mut prog, mut b, rm, "ceil", emit_math_unary_fn(mut prog, "Math.ceil", .Ceil)) }
+        if refs_want(refs, "round") { mb_def_method(mut prog, mut b, rm, "round", emit_math_unary_fn(mut prog, "Math.round", .Round)) }
+        if refs_want(refs, "trunc") { mb_def_method(mut prog, mut b, rm, "trunc", emit_math_unary_fn(mut prog, "Math.trunc", .Trunc)) }
+        if refs_want(refs, "sqrt") { mb_def_method(mut prog, mut b, rm, "sqrt", emit_math_unary_fn(mut prog, "Math.sqrt", .Sqrt)) }
+        if refs_want(refs, "sign") { mb_def_method(mut prog, mut b, rm, "sign", emit_math_unary_fn(mut prog, "Math.sign", .Sign)) }
+        if refs_want(refs, "clz32") { mb_def_method(mut prog, mut b, rm, "clz32", emit_math_unary_fn(mut prog, "Math.clz32", .Clz32)) }
+        if refs_want(refs, "pow") { mb_def_method(mut prog, mut b, rm, "pow", emit_math_binary_fn(mut prog, "Math.pow", .Pow)) }
+        if refs_want(refs, "imul") { mb_def_method(mut prog, mut b, rm, "imul", emit_math_binary_fn(mut prog, "Math.imul", .Imul)) }
+        if refs_want(refs, "min") { mb_def_method(mut prog, mut b, rm, "min", emit_math_varargs_fn(mut prog, "Math.min", .Min)) }
+        if refs_want(refs, "max") { mb_def_method(mut prog, mut b, rm, "max", emit_math_varargs_fn(mut prog, "Math.max", .Max)) }
         for (mname, mop) in math_ext_table() {
-            if (u.math_ext & math_ext_bit(mname)) == 0 {
-                continue
-            }
+            if !refs_want(refs, mname) { continue }
             let f_m = if mop == .Hypot {
                 emit_math_hypot_fn(mut prog)
             } else if mop == .Atan2 {
@@ -2698,8 +2652,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         }
         let r_pi_c = mb_const_f64(mut prog, mut b, 3.141592653589793)
         let r_e_c = mb_const_f64(mut prog, mut b, 2.718281828459045)
-        mb_def_const_prop(mut prog, mut b, rm, "PI", r_pi_c, false)
-        mb_def_const_prop(mut prog, mut b, rm, "E", r_e_c, false)
+        mb_def_hidden_prop(mut prog, mut b, rm, "PI", r_pi_c, false)
+        mb_def_hidden_prop(mut prog, mut b, rm, "E", r_e_c, false)
         mb_emit(mut prog, b, .SealObject { obj: rm, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Math")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rm })
@@ -2709,14 +2663,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     if u.needs_json {
         let rj = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rj, proto: r_obj_proto, sealed_builtin: false })
-        let need_p = u.needs_json_parse || !u.needs_json_stringify
-        let need_s = u.needs_json_stringify || !u.needs_json_parse
-        if need_p {
-            mb_def_method(mut prog, mut b, rj, "parse", emit_json_parse_fn(mut prog))
-        }
-        if need_s {
-            mb_def_method(mut prog, mut b, rj, "stringify", emit_json_stringify_fn(mut prog))
-        }
+        if refs_want(refs, "parse") { mb_def_method(mut prog, mut b, rj, "parse", emit_json_parse_fn(mut prog)) }
+        if refs_want(refs, "stringify") { mb_def_method(mut prog, mut b, rj, "stringify", emit_json_stringify_fn(mut prog)) }
         mb_emit(mut prog, b, .SealObject { obj: rj, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "JSON")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rj })
@@ -2726,11 +2674,11 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     if u.needs_reflect {
         let rr = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rr, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rr, "get", emit_reflect_get_fn(mut prog))
-        mb_def_method(mut prog, mut b, rr, "set", emit_reflect_set_fn(mut prog))
-        mb_def_method(mut prog, mut b, rr, "has", emit_reflect_has_fn(mut prog))
-        mb_def_method(mut prog, mut b, rr, "deleteProperty", emit_reflect_delete_fn(mut prog))
-        mb_def_method(mut prog, mut b, rr, "ownKeys", emit_obj_keys_fn(mut prog, 0))
+        if refs_want(refs, "get") { mb_def_method(mut prog, mut b, rr, "get", emit_reflect_get_fn(mut prog)) }
+        if refs_want(refs, "set") { mb_def_method(mut prog, mut b, rr, "set", emit_reflect_set_fn(mut prog)) }
+        if refs_want(refs, "has") { mb_def_method(mut prog, mut b, rr, "has", emit_reflect_has_fn(mut prog)) }
+        if refs_want(refs, "deleteProperty") { mb_def_method(mut prog, mut b, rr, "deleteProperty", emit_reflect_delete_fn(mut prog)) }
+        if refs_want(refs, "ownKeys") { mb_def_method(mut prog, mut b, rr, "ownKeys", emit_obj_keys_fn(mut prog, 0)) }
         mb_emit(mut prog, b, .SealObject { obj: rr, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Reflect")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rr })
@@ -2742,10 +2690,10 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: rp, fn_id: f_pc, env: .None })
         if r_prom_proto is .Some(pp) {
-            mb_def_const_prop(mut prog, mut b, rp, "prototype", pp, false)
+            mb_def_hidden_prop(mut prog, mut b, rp, "prototype", pp, false)
         }
-        mb_def_method(mut prog, mut b, rp, "resolve", emit_promise_resolve_fn(mut prog))
-        mb_def_method(mut prog, mut b, rp, "reject", emit_promise_reject_fn(mut prog))
+        if refs_want(refs, "resolve") { mb_def_method(mut prog, mut b, rp, "resolve", emit_promise_resolve_fn(mut prog)) }
+        if refs_want(refs, "reject") { mb_def_method(mut prog, mut b, rp, "reject", emit_promise_reject_fn(mut prog)) }
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Promise")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rp })
@@ -2768,13 +2716,13 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
             ("ReferenceError", .ReferenceError, r_sub_err_protos[3]),
         ]
         for (ename, ekind, eproto) in err_defs {
-            let f_ec = emit_error_ctor_fn(mut prog, ename, ekind)
+            let sl = add_prelude_slot(mut names, mut slot_map, ename)
+            let f_ec = emit_error_ctor_fn(mut prog, ename, ekind, sl, refs_want(refs, "cause"))
             let re = mb_alloc_reg(mut prog, mut b)
             mb_emit(mut prog, b, .MakeClosure { dst: re, fn_id: f_ec, env: .None })
             if eproto is .Some(ep) {
-                mb_def_const_prop(mut prog, mut b, re, "prototype", ep, false)
+                mb_def_hidden_prop(mut prog, mut b, re, "prototype", ep, false)
             }
-            let sl = add_prelude_slot(mut names, mut slot_map, ename)
             mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: re })
             global_regs.push((ename.clone(), re))
         }
@@ -2785,9 +2733,9 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let rsym = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: rsym, fn_id: f_sc, env: .None })
         let r_sit = mb_const_sym(mut prog, mut b, 1)
-        mb_def_const_prop(mut prog, mut b, rsym, "iterator", r_sit, false)
+        mb_def_hidden_prop(mut prog, mut b, rsym, "iterator", r_sit, false)
         let r_stp = mb_const_sym(mut prog, mut b, 2)
-        mb_def_const_prop(mut prog, mut b, rsym, "toPrimitive", r_stp, false)
+        mb_def_hidden_prop(mut prog, mut b, rsym, "toPrimitive", r_stp, false)
         mb_emit(mut prog, b, .SealObject { obj: rsym, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Symbol")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rsym })
@@ -2816,7 +2764,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let rre = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: rre, fn_id: f_rc, env: .None })
         if r_re_proto is .Some(rep) {
-            mb_def_const_prop(mut prog, mut b, rre, "prototype", rep, false)
+            mb_def_hidden_prop(mut prog, mut b, rre, "prototype", rep, false)
         }
         mb_emit(mut prog, b, .SealObject { obj: rre, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "RegExp")
@@ -2829,7 +2777,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_emit(mut prog, b, .NewObject { dst: rproc, proto: r_obj_proto, sealed_builtin: false })
         let rargv = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .GetArgv { dst: rargv })
-        mb_def_const_prop(mut prog, mut b, rproc, "argv", rargv, true)
+        mb_def_field(mut prog, mut b, rproc, "argv", rargv)
         let sl = add_prelude_slot(mut names, mut slot_map, "process")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rproc })
         global_regs.push(("process", rproc))
@@ -2847,8 +2795,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let r_list = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewArray { dst: r_list, elems: [] })
         let r_z = mb_const_f64(mut prog, mut b, 0.0)
-        mb_def_const_prop(mut prog, mut b, r_st, "list", r_list, true)
-        mb_def_const_prop(mut prog, mut b, r_st, "count", r_z, true)
+        mb_def_field(mut prog, mut b, r_st, "list", r_list)
+        mb_def_field(mut prog, mut b, r_st, "count", r_z)
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: st_sl, val: r_st })
 
         let f_st = emit_set_timeout_fn(mut prog, p_mod, st_sl)
@@ -2879,11 +2827,11 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let rg = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rg, proto: r_obj_proto, sealed_builtin: false })
         for (gname, greg) in global_regs {
-            mb_def_const_prop(mut prog, mut b, rg, gname, greg, true)
+            mb_def_hidden_prop(mut prog, mut b, rg, gname, greg, true)
         }
         let ru = mb_const_undef(mut prog, mut b)
-        mb_def_const_prop(mut prog, mut b, rg, "undefined", ru, false)
-        mb_def_const_prop(mut prog, mut b, rg, "globalThis", rg, true)
+        mb_def_hidden_prop(mut prog, mut b, rg, "undefined", ru, false)
+        mb_def_hidden_prop(mut prog, mut b, rg, "globalThis", rg, true)
         let sl = add_prelude_slot(mut names, mut slot_map, "globalThis")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rg })
     }
@@ -2918,6 +2866,11 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
 
 /// Hidden own key on every class constructor. `new` tests it to tell classes from plain functions.
 pub const CLASS_MARKER_KEY: str = "\u{2}#__vein_class__"
+
+/// Hidden method of built-in iterator classes, written `$$step` in their source. It returns the next value,
+/// or a hole at the end, so loops need no result object. Built-in prototypes are sealed, which makes its
+/// presence proof that `next` is the built-in one.
+pub const ITER_STEP_KEY: str = "\u{2}step"
 
 priv fn mangle_prop_name(name: str) -> str {
     if name.starts_with("#") {
@@ -3056,10 +3009,19 @@ priv struct ProgramLowerer {
     pub next_label_id: u32
     pub class_field_counts: std.Map<str, Vec<str>>
     pub uses_new_target: bool
-    pub function_metadata: bool
+    /// Some code can read `name` of a function.
+    pub reads_fn_names: bool
     pub private_scopes: Vec<std.Map<str, ClassId>>
     pub class_ids: std.Map<str, ClassId>
+    /// Some built-in iterator class of the program has a `$$step` method.
+    pub has_step_iterators: bool
+    /// Shape of `{ value, done }` objects made by `$$iterResult`.
+    pub iter_result_class: Option<ClassId>
     pub host_slots: Vec<HostSlot>
+    /// Globals that built-in sources provide, by name.
+    pub builtin_slots: std.Map<str, (ModId, u32)>
+    /// First defect found while lowering a built-in source.
+    pub builtin_err: Option<str>
 }
 
 priv struct FnLowerState {
@@ -3692,6 +3654,9 @@ priv fn fn_lookup_var(pl: ProgramLowerer, st: FnLowerState, name: str) -> Option
     if pl.prelude.global_slots.lookup_str(name) is .Some(gsl) {
         return .Some(.GlobalSlot { slot: gsl, is_const: false })
     }
+    if pl.builtin_slots.lookup_str(name) is .Some((b_mod, b_slot)) {
+        return .Some(.EsmSlot { mod_id: b_mod, slot: b_slot, is_const: true, readonly_import: true })
+    }
     .None
 }
 
@@ -3706,6 +3671,9 @@ priv fn fn_read_var(
     }
     let Some_vs = fn_lookup_var(pl, st, name)
     let .Some(vs) = Some_vs else {
+        if pl.builtin_err is .None && is_builtin_global(name) {
+            pl.builtin_err = .Some("internal error: built-in $name was referenced but not selected")
+        }
         if safe_typeof {
             return mb_const_undef(mut pl.prog, mut st.b)
         }
@@ -3913,7 +3881,11 @@ priv fn lower_pattern_bind(
             let b_bind = mb_new_block(mut pl.prog, st.b)
             mb_term(mut pl.prog, mut st.b, .Branch { cond: r_isu, then_block: b_def, else_block: b_bind })
             mb_switch_block(mut st.b, b_def)
-            let r_dv = lower_expr(mut pl, mut st, default_expr)
+            let r_dv = if pm_pattern_name(pl.linked.modules[st.mod_idx.to_u64()].module, target) is .Some(tn) {
+                lower_expr(mut pl, mut st, default_expr)
+            } else {
+                lower_expr(mut pl, mut st, default_expr)
+            }
             mb_emit(mut pl.prog, st.b, .Copy { dst: r_eff, src: r_dv })
             mb_term(mut pl.prog, mut st.b, .Jump { target: b_bind })
             mb_switch_block(mut st.b, b_bind)
@@ -3945,7 +3917,7 @@ priv fn lower_pattern_bind(
             let b_try = mb_new_block(mut pl.prog, st.b)
             let b_catch = mb_new_block(mut pl.prog, st.b)
             let b_after = mb_new_block(mut pl.prog, st.b)
-            emit_iter_unless_fast(mut pl, mut st, cur, b_try)
+            emit_iter_unless_unclosed(mut pl, mut st, cur, b_try)
             mb_emit(mut pl.prog, st.b, .PushTry { catch_block: .Some(b_catch), catch_reg: r_err, finally_block: .None, after_block: b_after })
             mb_term(mut pl.prog, mut st.b, .Jump { target: b_try })
             mb_switch_block(mut st.b, b_try)
@@ -3986,7 +3958,7 @@ priv fn lower_pattern_bind(
                 mb_emit(mut pl.prog, st.b, .Copy { dst: r_done, src: r_exhausted })
                 lower_pattern_bind(mut pl, mut st, rp, r_arr, is_init)
             }
-            emit_iter_unless_fast(mut pl, mut st, cur, b_after)
+            emit_iter_unless_unclosed(mut pl, mut st, cur, b_after)
             let b_close_norm = mb_new_block(mut pl.prog, st.b)
             let b_leave_ok = mb_new_block(mut pl.prog, st.b)
             mb_term(mut pl.prog, mut st.b, .Branch { cond: r_done, then_block: b_leave_ok, else_block: b_close_norm })
@@ -4020,6 +3992,11 @@ priv struct IterCursor {
     priv fast: Option<RegId>
     priv idx: RegId
     priv it: RegId
+    /// The `$$step` method of a built-in iterator, else `undefined`; see `ITER_STEP_KEY`.
+    priv step: Option<RegId>
+    /// Leaving the loop early has nobody to tell: the index path, or a built-in iterator that has no
+    /// `return` when the loop starts. The body then runs without a `try` region.
+    priv unclosed: Option<RegId>
     priv k_next: RegId
     priv k_done: RegId
     priv k_val: RegId
@@ -4032,11 +4009,19 @@ priv fn emit_iter_open(mut pl: ProgramLowerer, mut st: FnLowerState, iterable: R
     let src = if can_index { mb_alloc_reg(mut pl.prog, mut st.b) } else { iterable }
     let r_it = mb_alloc_reg(mut pl.prog, mut st.b)
     let r_idx = if can_index { mb_const_f64(mut pl.prog, mut st.b, 0.0) } else { r_it }
+    let step: Option<RegId> = if can_index && pl.has_step_iterators { .Some(mb_const_undef(mut pl.prog, mut st.b)) } else { .None }
     let b_ready = mb_new_block(mut pl.prog, st.b)
+    let unclosed: Option<RegId> = .None
     let fast: Option<RegId> = if can_index {
         mb_emit(mut pl.prog, st.b, .Copy { dst: src, src: iterable })
         let r_fast = mb_alloc_reg(mut pl.prog, mut st.b)
         mb_emit(mut pl.prog, st.b, .IsPristineArray { dst: r_fast, val: src })
+        unclosed = .Some(r_fast)
+        if step is .Some(_) {
+            let r_free = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .Copy { dst: r_free, src: r_fast })
+            unclosed = .Some(r_free)
+        }
         let b_open = mb_new_block(mut pl.prog, st.b)
         mb_term(mut pl.prog, mut st.b, .Branch { cond: r_fast, then_block: b_ready, else_block: b_open })
         mb_switch_block(mut st.b, b_open)
@@ -4048,12 +4033,29 @@ priv fn emit_iter_open(mut pl: ProgramLowerer, mut st: FnLowerState, iterable: R
     let r_it_fn = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_it_fn, obj: src, key: r_sym })
     mb_emit(mut pl.prog, st.b, .Call { dst: r_it, callee: r_it_fn, this_arg: src, args: [] })
+    if step is .Some(r_step) {
+        let r_k = mb_const_str(mut pl.prog, mut st.b, ITER_STEP_KEY)
+        mb_emit(mut pl.prog, st.b, .GetProp { dst: r_step, obj: r_it, key: r_k })
+        if unclosed is .Some(r_free) {
+            let b_step = mb_new_block(mut pl.prog, st.b)
+            let b_keys = mb_new_block(mut pl.prog, st.b)
+            mb_term(mut pl.prog, mut st.b, .Branch { cond: r_step, then_block: b_step, else_block: b_keys })
+            mb_switch_block(mut st.b, b_step)
+            let r_kret = mb_const_str(mut pl.prog, mut st.b, "return")
+            let r_ret = mb_alloc_reg(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .GetProp { dst: r_ret, obj: r_it, key: r_kret })
+            let r_none = mb_const_undef(mut pl.prog, mut st.b)
+            mb_emit(mut pl.prog, st.b, .BinOp { dst: r_free, op: .StrictEq, lhs: r_ret, rhs: r_none })
+            mb_term(mut pl.prog, mut st.b, .Jump { target: b_keys })
+            mb_switch_block(mut st.b, b_keys)
+        }
+    }
     let k_next = mb_const_str(mut pl.prog, mut st.b, "next")
     let k_done = mb_const_str(mut pl.prog, mut st.b, "done")
     let k_val = mb_const_str(mut pl.prog, mut st.b, "value")
     mb_term(mut pl.prog, mut st.b, .Jump { target: b_ready })
     mb_switch_block(mut st.b, b_ready)
-    IterCursor { src, fast, idx: r_idx, it: r_it, k_next, k_done, k_val }
+    IterCursor { src, fast, idx: r_idx, it: r_it, step, unclosed, k_next, k_done, k_val }
 }
 
 /// Advances `cur`: continues in a fresh block with the next value in the returned register, or jumps
@@ -4080,6 +4082,19 @@ priv fn emit_iter_step(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCu
         mb_term(mut pl.prog, mut st.b, .Jump { target: b_got })
         mb_switch_block(mut st.b, b_next)
     }
+    if cur.step is .Some(r_step) {
+        let b_step = mb_new_block(mut pl.prog, st.b)
+        let b_proto = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_step, then_block: b_step, else_block: b_proto })
+        mb_switch_block(mut st.b, b_step)
+        mb_emit(mut pl.prog, st.b, .Call { dst: r_val, callee: r_step, this_arg: cur.it, args: [] })
+        let r_end = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .ConstArrayHole { dst: r_end })
+        let r_is_end = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: r_is_end, op: .StrictEq, lhs: r_val, rhs: r_end })
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_is_end, then_block: b_done, else_block: b_got })
+        mb_switch_block(mut st.b, b_proto)
+    }
     let r_nfn = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_nfn, obj: cur.it, key: cur.k_next })
     let r_step = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -4095,11 +4110,11 @@ priv fn emit_iter_step(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCu
     r_val
 }
 
-/// Branches to `b_index` on the index path; continues in a fresh block on the protocol path.
-priv fn emit_iter_unless_fast(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor, b_index: BlockId) {
-    if cur.fast is .Some(r_fast) {
+/// Branches to `b_free` when the iterator needs no closing; continues in a fresh block otherwise.
+priv fn emit_iter_unless_unclosed(mut pl: ProgramLowerer, mut st: FnLowerState, cur: IterCursor, b_free: BlockId) {
+    if cur.unclosed is .Some(r_free) {
         let b_proto = mb_new_block(mut pl.prog, st.b)
-        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_fast, then_block: b_index, else_block: b_proto })
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_free, then_block: b_free, else_block: b_proto })
         mb_switch_block(mut st.b, b_proto)
     }
 }
@@ -4524,9 +4539,11 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     if method { push_capture(mut pl, mut st, "*home*", r_obj) }
                     let rv = lower_expr(mut pl, mut st, pr.value)
                     if method { st.scopes.truncate(st.scopes.len() - 1) }
-                    if pl.function_metadata && pr.kind != .Init && (pr.key is .Computed { .. } || pr.kind == .Getter || pr.kind == .Setter) {
+                    if pr.kind != .Init {
                         let prefix = if pr.kind == .Getter { "get " } else if pr.kind == .Setter { "set " } else { "" }
-                        computed_function_name(mut pl.prog, mut st.b, rv, rk, prefix)
+                        name_method(mut pl, mut st, rv, prop_fn_name(pm, pr.key), rk, prefix)
+                    } else if pr.key is .Computed { .. } && is_unnamed_function(pm, pr.value) {
+                        name_function(mut pl, mut st, rv, prop_fn_name(pm, pr.key), rk, "")
                     }
                     match pr.kind {
                         .Getter => {
@@ -4691,6 +4708,12 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 mb_throw_err(mut pl.prog, mut st.b, .ReferenceError, "super() called outside derived constructor")
                 return mb_const_undef(mut pl.prog, mut st.b)
             }
+            if pm.exprs[callee.idx.to_u64()] is .Ident { name: iname } && iname.starts_with("$$")
+                && is_builtin_module(pl, st.mod_idx)
+                && lower_intrinsic_call(mut pl, mut st, iname, args) is .Some(r_in)
+            {
+                return r_in
+            }
             if pl.host_slots.len() > 0 && !optional && !has_spread_arg(pm, args)
                 && pm.exprs[callee.idx.to_u64()] is .Ident { name: cname }
                 && fn_lookup_var(pl, st, cname) is .Some(.EsmSlot { mod_id: h_mid, slot: h_sl, .. })
@@ -4788,6 +4811,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 })
                 mb_term(mut pl.prog, mut st.b, .Jump { target: b_done })
                 mb_switch_block(mut st.b, b_fn)
+                mb_check_constructor(mut pl, mut st, r_ctor, callee)
                 let r_kproto = mb_const_str(mut pl.prog, mut st.b, "prototype")
                 let r_proto = mb_alloc_reg(mut pl.prog, mut st.b)
                 mb_emit(mut pl.prog, st.b, .GetProp { dst: r_proto, obj: r_ctor, key: r_kproto })
@@ -4817,6 +4841,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 })
                 mb_term(mut pl.prog, mut st.b, .Jump { target: b_done })
                 mb_switch_block(mut st.b, b_fn)
+                mb_check_constructor(mut pl, mut st, r_ctor, callee)
                 let r_kproto = mb_const_str(mut pl.prog, mut st.b, "prototype")
                 let r_proto = mb_alloc_reg(mut pl.prog, mut st.b)
                 mb_emit(mut pl.prog, st.b, .GetProp { dst: r_proto, obj: r_ctor, key: r_kproto })
@@ -5055,7 +5080,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
         .Spread { arg } => lower_expr(mut pl, mut st, arg),
         .RequireCall { target_mod_id, .. } => {
             let dst = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .CjsRequire { dst, mod_id: ModId { raw: target_mod_id + 1 } })
+            mb_emit(mut pl.prog, st.b, .CjsRequire { dst, mod_id: pl.mod_metas[target_mod_id.to_u64()].mir_mod_id })
             dst
         }
         .StaticRequire { .. } => {
@@ -5433,6 +5458,7 @@ priv fn lower_fn_decl_to_closure(
         push_capture(mut pl, mut st, "*new.target*", none)
     }
     let fn_id = lower_hir_fn(mut pl, st.mod_idx, st, fd, class_ctx_opt)
+    pl.prog.functions[fn_id.raw.to_u64()].js = source_fn_traits(fd.name, fd, is_builtin_module(pl, st.mod_idx))
     let cur_env = fn_cur_env_reg(st)
     let r_cls = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_cls, fn_id, env: cur_env })
@@ -5443,10 +5469,7 @@ priv fn lower_fn_decl_to_closure(
         mb_emit(mut pl.prog, st.b, .EnvStore { env, depth: 0, slot: 0, val: r_cls })
         let construct = mb_alloc_reg(mut pl.prog, mut st.b)
         mb_emit(mut pl.prog, st.b, .MakeClosure { dst: construct, fn_id, env: .Some(env) })
-        mb_def_const_prop(mut pl.prog, mut st.b, r_cls, CONSTRUCT_ENTRY, construct, false)
-    }
-    if pl.function_metadata {
-        function_properties(mut pl.prog, mut st.b, r_cls, fd.name, expected_arguments(fd))
+        mb_def_hidden_prop(mut pl.prog, mut st.b, r_cls, CONSTRUCT_ENTRY, construct, false)
     }
     r_cls
 }
@@ -5684,6 +5707,13 @@ priv fn lower_async_state_machine_fn(
     bw.fn_id
 }
 
+/// Identifies the class a name refers to, so that same-named classes of other modules or built-ins stay
+/// apart.
+priv fn class_key(pl: ProgramLowerer, st: FnLowerState, name: str) -> str {
+    if fn_lookup_var(pl, st, name) is .Some(.EsmSlot { mod_id, slot, .. }) { return "${mod_id.raw}:$slot" }
+    "${st.mod_idx}/$name"
+}
+
 priv fn lower_class_decl(
     mut pl: ProgramLowerer,
     mut st: FnLowerState,
@@ -5697,7 +5727,7 @@ priv fn lower_class_decl(
     let computed = for m in cd.members { if m.computed is .Some(_) { break true } } else { false }
     let sealed = !cd.is_dynamic
     let parent_cid: Option<ClassId> = if cd.super_name is .Some(sn) {
-        pl.class_ids.lookup_str(sn)
+        pl.class_ids.lookup_str(class_key(pl, st, sn))
     } else {
         .None
     }
@@ -5705,7 +5735,7 @@ priv fn lower_class_decl(
     let next_class_id = ClassId { raw: pl.prog.classes.len().to_u32() }
     let field_names: Vec<str> = []
     if cd.super_name is .Some(sn) {
-        if pl.class_field_counts.lookup_str(sn) is .Some(pfields) {
+        if pl.class_field_counts.lookup_str(class_key(pl, st, sn)) is .Some(pfields) {
             for pf in pfields { field_names.push(pf.clone()) }
         }
     }
@@ -5735,14 +5765,14 @@ priv fn lower_class_decl(
     if cd.name.len() > 0 {
         let fc_copy: Vec<str> = []
         for fnm in field_names { fc_copy.push(fnm.clone()) }
-        pl.class_field_counts.insert(cd.name.clone(), move fc_copy)
+        pl.class_field_counts.insert(class_key(pl, st, cd.name), move fc_copy)
     }
     let slot_count = field_names.len().to_u32()
     let class_id = pl.prog.add_class(cname, parent_cid, sealed, field_names)
     pl.prog.classes[class_id.raw.to_u64()].is_factory = st.scopes.len() > 0
     pl.prog.classes[class_id.raw.to_u64()].has_dynamic_layout = has_unknown_super || computed
     if cd.name.len() > 0 && st.scopes.len() == 0 {
-        pl.class_ids.insert(cd.name.clone(), class_id)
+        pl.class_ids.insert(class_key(pl, st, cd.name), class_id)
     }
 
     let super_ctor_opt: Option<RegId> = if cd.super_name is .Some(sn) {
@@ -5854,9 +5884,12 @@ priv fn lower_class_decl(
             this_slot_reg: RegId { raw: 0 },
             is_outer_reg: .None,
         }
-        lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move b_ctor, r_ce, cfd, .Some(cc))
+        let cfid = lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move b_ctor, r_ce, cfd, .Some(cc))
+        pl.prog.functions[cfid.raw.to_u64()].js = source_fn_traits(if cd.name.is_empty() { cd.inferred_name } else { cd.name }, cfd, false)
+        cfid
     } else {
         let b_def = mb_new(mut pl.prog, cname, 0)
+        pl.prog.functions[b_def.fn_id.raw.to_u64()].js.name = if cd.name.is_empty() { cd.inferred_name.clone() } else { cd.name.clone() }
         let r_ce = mb_alloc_reg(mut pl.prog, mut b_def)
         mb_emit(mut pl.prog, b_def, .LoadCalleeEnv { dst: r_ce })
         let r_hp = mb_alloc_reg(mut pl.prog, mut b_def)
@@ -5943,15 +5976,8 @@ priv fn lower_class_decl(
     pl.prog.classes[class_id.raw.to_u64()].ctor_fn = .Some(ctor_fn_id)
     let r_ctor = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_ctor, fn_id: ctor_fn_id, env: .Some(r_cenv) })
-    if pl.function_metadata {
-        let count: u32 = if ctor_decl_opt is .Some(d) && pm.decls[d.idx.to_u64()] is .Func { decl: fd } {
-            expected_arguments(fd)
-        } else { 0 }
-        let display = if cd.name.is_empty() { cd.inferred_name.clone() } else { cd.name.clone() }
-        function_properties(mut pl.prog, mut st.b, r_ctor, display, count)
-    }
     let r_true_cls = mb_const_bool(mut pl.prog, mut st.b, true)
-    mb_def_const_prop(mut pl.prog, mut st.b, r_ctor, CLASS_MARKER_KEY, r_true_cls, false)
+    mb_def_hidden_prop(mut pl.prog, mut st.b, r_ctor, CLASS_MARKER_KEY, r_true_cls, false)
     mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot: 2, val: r_ctor })
     mb_def_hidden_prop(mut pl.prog, mut st.b, r_ctor, "prototype", r_proto, false)
     mb_def_hidden_prop(mut pl.prog, mut st.b, r_proto, "constructor", r_ctor, true)
@@ -5962,7 +5988,8 @@ priv fn lower_class_decl(
     for m in cd.members {
         if m.kind == .Constructor || m.kind == .StaticBlock || m.func_decl is .None { continue }
         let target_obj = if m.is_static { r_ctor } else { r_proto }
-        let mkey = class_member_key(mut pl, mut st, m, class_id)
+        let is_step = m.name == "$$step" && is_builtin_module(pl, st.mod_idx)
+        let mkey = if is_step { mb_const_str(mut pl.prog, mut st.b, ITER_STEP_KEY) } else { class_member_key(mut pl, mut st, m, class_id) }
         if m.func_decl is .Some(fdid) {
             let .Func { decl: mfd } = pm.decls[fdid.idx.to_u64()] else { continue }
             let scope_idx = st.scopes.len() - 1
@@ -5991,6 +6018,7 @@ priv fn lower_class_decl(
                 }
                 lower_hir_fn_with_builder(mut pl, st.mod_idx, st, move bm, r_me, mfd, .Some(cc))
             }
+            pl.prog.functions[m_fn_id.raw.to_u64()].js = source_fn_traits(m.name, mfd, true)
             let mname_sid = pl.prog.intern_str(mangle_private_prop(class_id, m.name))
             pl.prog.classes[class_id.raw.to_u64()].methods.push(MirClassMethod {
                 name: mname_sid,
@@ -6000,14 +6028,9 @@ priv fn lower_class_decl(
             })
             let r_mcls = mb_alloc_reg(mut pl.prog, mut st.b)
             mb_emit(mut pl.prog, st.b, .MakeClosure { dst: r_mcls, fn_id: m_fn_id, env: .Some(r_cenv) })
-            if pl.function_metadata {
-                let name = if m.kind == .Getter { "get ${m.name}" } else if m.kind == .Setter { "set ${m.name}" } else { m.name.clone() }
-                function_properties(mut pl.prog, mut st.b, r_mcls, name, expected_arguments(mfd))
-                if m.computed is .Some(_) {
-                    let prefix = if m.kind == .Getter { "get " } else if m.kind == .Setter { "set " } else { "" }
-                    computed_function_name(mut pl.prog, mut st.b, r_mcls, mkey, prefix)
-                }
-            }
+            let prefix = if m.kind == .Getter { "get " } else if m.kind == .Setter { "set " } else { "" }
+            let name = if m.computed is .Some(e) { prop_fn_name(pm, .Computed { expr: e }) } else { m.name.clone() }
+            name_method(mut pl, mut st, r_mcls, name, mkey, prefix)
             if !m.is_static && m.name.starts_with("#") {
                 fn_write_var(mut pl, mut st, "*method${fdid.idx}", r_mcls, true)
             } else {
@@ -7129,7 +7152,7 @@ priv fn lower_for_of_stmt(
     let cur = if enumerate && !in_async {
         let fast = mb_const_bool(mut pl.prog, mut st.b, true)
         let idx = mb_const_f64(mut pl.prog, mut st.b, 0.0)
-        IterCursor { src: source, fast: .Some(fast), idx, it: source, k_next: idx, k_done: idx, k_val: idx }
+        IterCursor { src: source, fast: .Some(fast), idx, it: source, step: .None, unclosed: .Some(fast), k_next: idx, k_done: idx, k_val: idx }
     } else { emit_iter_open(mut pl, mut st, source) }
 
     let bnames: Vec<str> = []
@@ -7169,7 +7192,7 @@ priv fn lower_for_of_stmt(
         mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: live, else_block: b_head })
         mb_switch_block(mut st.b, live)
     }
-    emit_iter_unless_fast(mut pl, mut st, cur, b_body_try)
+    emit_iter_unless_unclosed(mut pl, mut st, cur, b_body_try)
     let rf = mb_const_bool(mut pl.prog, mut st.b, false)
     mb_emit(mut pl.prog, st.b, .Copy { dst: r_normal, src: rf })
     mb_emit(mut pl.prog, st.b, .Copy { dst: r_threw, src: rf })
@@ -7225,7 +7248,7 @@ priv fn lower_for_of_stmt(
 
     mb_switch_block(mut st.b, b_body_cont)
     mb_emit(mut pl.prog, st.b, .PopLabel { label: cont_lid })
-    emit_iter_unless_fast(mut pl, mut st, cur, b_head)
+    emit_iter_unless_unclosed(mut pl, mut st, cur, b_head)
     let rt = mb_const_bool(mut pl.prog, mut st.b, true)
     mb_emit(mut pl.prog, st.b, .Copy { dst: r_normal, src: rt })
     mb_term(mut pl.prog, mut st.b, .LeaveTry)
@@ -7384,12 +7407,29 @@ priv fn lower_program(
     if em_idx < linked.modules.len() {
         prog.entry_script_path = linked.modules[em_idx].path.clone()
     }
-    let usage = scan_prelude_usage(linked)
+    let plan = match plan_builtins(linked) {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let usage = prelude_usage(plan)
     if boundary is .Some(bd) {
         enable_typed_arrays(mut usage, embed_view_kinds(bd))
     }
-    let prelude = emit_prelude_module(mut prog, usage, is_embed, linked)
+    let prelude = emit_prelude_module(mut prog, usage, plan.refs, is_embed, linked)
     prog.prelude_fn_end = prog.functions.len()
+    finish_prelude_traits(mut prog)
+    let user_mods = linked.modules.len()
+    for unit in plan.units {
+        linked.modules.push(vein.fe.LinkedModule {
+            mod_id: linked.modules.len().to_u32(),
+            path: "$BUILTIN_MODULE_PREFIX${unit.name}.ts",
+            kind: .Esm,
+            module: pruned_builtin_module(unit),
+            esm_deps: [],
+            dynamic_deps: [],
+        })
+    }
+    let builtin_mods = linked.modules.len() - user_mods
 
     let has_builtin_io_mod = false
     let mod_metas: Vec<ModMeta> = Vec.with_capacity<ModMeta>(linked.modules.len())
@@ -7482,7 +7522,7 @@ priv fn lower_program(
         }
         mod_metas.push(ModMeta {
             mod_idx: mi.to_u32(),
-            mir_mod_id: ModId { raw: mi.to_u32() + 1 },
+            mir_mod_id: ModId { raw: (if mi < user_mods { mi + builtin_mods } else { mi - user_mods }).to_u32() + 1 },
             is_cjs,
             esm_slot_names: slot_names,
             esm_slots: slots,
@@ -7511,7 +7551,6 @@ priv fn lower_program(
     }
 
     let host_slots: Vec<HostSlot> = if is_embed { collect_host_slots(linked, mod_metas) } else { [] }
-    let function_metadata = reads_metadata(linked)
     let uses_new_target = for lm in linked.modules {
         let used = for e in lm.module.exprs {
             if e is .Ident { name } && name == "*new.target*" { break true }
@@ -7520,7 +7559,7 @@ priv fn lower_program(
     } else { false }
     let pl = ProgramLowerer {
         uses_new_target,
-        function_metadata,
+        reads_fn_names: refs_want(plan.refs, "name"),
         linked,
         prog,
         prelude,
@@ -7529,13 +7568,25 @@ priv fn lower_program(
         class_field_counts: std.Map.new<str, Vec<str>>(),
         private_scopes: [],
         class_ids: std.Map.new<str, ClassId>(),
+        has_step_iterators: plan_has_step_iterators(plan),
+        iter_result_class: .None,
         host_slots,
+        builtin_slots: std.Map.new<str, (ModId, u32)>(),
+        builtin_err: .None,
+    }
+    for ui in 0u64..builtin_mods {
+        let mm = pl.mod_metas[user_mods + ui]
+        for g in pl.linked.modules[user_mods + ui].module.manifest.value_exports {
+            if mm.esm_slots.lookup_str(g) is .Some(sl) { pl.builtin_slots.insert(g.clone(), (mm.mir_mod_id, sl)) }
+        }
     }
 
-    let hoist_fns: Vec<Option<FnId>> = []
-    let body_fns: Vec<FnId> = []
-    let is_tla_mods: Vec<bool> = []
-    for mi in 0u64..pl.linked.modules.len() {
+    let hoist_fns: Vec<Option<FnId>> = Vec.filled<Option<FnId>>(pl.linked.modules.len(), .None)
+    let body_fns: Vec<FnId> = Vec.filled<FnId>(pl.linked.modules.len(), pl.prelude.init_fn)
+    let is_tla_mods: Vec<bool> = Vec.filled<bool>(pl.linked.modules.len(), false)
+    for at in 0u64..pl.linked.modules.len() {
+        if at == builtin_mods { pl.prog.builtin_fn_end = pl.prog.functions.len() }
+        let mi = if at < builtin_mods { user_mods + at } else { at - builtin_mods }
         let lm = pl.linked.modules[mi]
         let pm = lm.module
         let is_cjs = pl.mod_metas[mi].is_cjs
@@ -7569,9 +7620,7 @@ priv fn lower_program(
             let bnames_copy: Vec<str> = []
             for bn in pl.mod_metas[mi].esm_slot_names { bnames_copy.push(bn.clone()) }
             let _ = pl.prog.add_module(lm.path.clone(), .Esm, bfid, bnames_copy)
-            hoist_fns.push(.None)
-            body_fns.push(bfid)
-            is_tla_mods.push(false)
+            body_fns[mi] = bfid
         } else if is_cjs {
             let b_cjs = mb_new(mut pl.prog, "cjs:${lm.path}", 2)
             let captured = collect_captured_by_nested(pm, pm.top_stmts)
@@ -7647,9 +7696,7 @@ priv fn lower_program(
                 mb_term(mut pl.prog, mut st.b, .Complete { comp: CompletionVal { kind: .Return, val_reg: ru } })
             }
             let _ = pl.prog.add_module(lm.path.clone(), .Cjs, st.b.fn_id, [])
-            hoist_fns.push(.None)
-            body_fns.push(st.b.fn_id)
-            is_tla_mods.push(false)
+            body_fns[mi] = st.b.fn_id
         } else {
             let (var_names, fn_decls) = collect_hoisted_vars_and_fns(pm, pm.top_stmts)
             let b_hoist = mb_new(mut pl.prog, "esm:hoist:${lm.path}", 0)
@@ -7864,11 +7911,12 @@ priv fn lower_program(
             let bnames_copy: Vec<str> = []
             for bn in pl.mod_metas[mi].esm_slot_names { bnames_copy.push(bn.clone()) }
             let _ = pl.prog.add_module(lm.path.clone(), .Esm, body_fn_id, bnames_copy)
-            hoist_fns.push(.Some(h_st.b.fn_id))
-            body_fns.push(body_fn_id)
-            is_tla_mods.push(has_tla)
+            hoist_fns[mi] = .Some(h_st.b.fn_id)
+            body_fns[mi] = body_fn_id
+            is_tla_mods[mi] = has_tla
         }
     }
+    if pl.builtin_err is .Some(msg) { return .Err(msg) }
 
     pl.prog.uses_regexp = usage.needs_regexp
     pl.prog.uses_io_ext = usage.needs_timers || has_builtin_io_mod
@@ -7895,7 +7943,7 @@ priv fn lower_program(
         })
     }
     let entry_has_tla = if entry_idx < is_tla_mods.len() { is_tla_mods[entry_idx] } else { false }
-    let prelude_empty = pl.prelude.global_slots.len() == 0
+    let prelude_empty = builtin_mods == 0 && pl.prelude.global_slots.len() == 0
         && pl.prog.functions[pl.prelude.init_fn.raw.to_u64()].blocks.len() == 1
         && pl.prog.functions[pl.prelude.init_fn.raw.to_u64()].blocks[0].insts.len() <= 1
     if entry_idx < pl.mod_metas.len()
@@ -7924,6 +7972,20 @@ priv fn lower_program(
     let r_pcls = mb_alloc_reg(mut pl.prog, mut b_entry)
     mb_emit(mut pl.prog, b_entry, .MakeClosure { dst: r_pcls, fn_id: pl.prelude.init_fn, env: .None })
     mb_emit(mut pl.prog, b_entry, .Call { dst: r_ig, callee: r_pcls, this_arg: r_u, args: [] })
+    for ui in 0u64..builtin_mods {
+        if hoist_fns[user_mods + ui] is .Some(hf) { mb_call_fn(mut pl.prog, mut b_entry, hf, r_ig, r_u) }
+        mb_call_fn(mut pl.prog, mut b_entry, body_fns[user_mods + ui], r_ig, r_u)
+    }
+    if pl.prelude.global_slots.lookup_str("globalThis") is .Some(gt) && builtin_mods > 0 {
+        let r_gt = mb_alloc_reg(mut pl.prog, mut b_entry)
+        mb_emit(mut pl.prog, b_entry, .EsmGetBinding { dst: r_gt, mod_id: pl.prelude.mod_id, slot: gt })
+        for g in pl.builtin_slots.keys_view() {
+            let .Some((g_mod, g_slot)) = pl.builtin_slots.lookup_str(g) else { continue }
+            let r_g = mb_alloc_reg(mut pl.prog, mut b_entry)
+            mb_emit(mut pl.prog, b_entry, .EsmGetBinding { dst: r_g, mod_id: g_mod, slot: g_slot })
+            mb_def_hidden_prop(mut pl.prog, mut b_entry, r_gt, g, r_g, true)
+        }
+    }
 
     for mi in 0u64..body_fns.len() {
         if pl.prelude.global_slots.lookup_str("*body:$mi") is .Some(slot) {
@@ -8253,5 +8315,6 @@ priv fn lower_program(
 
     let entry_mod = pl.prog.add_module("vein:entry", .Esm, b_entry.fn_id, [])
     pl.prog.entry_module = entry_mod
+    finish_fn_traits(mut pl.prog, plan.refs)
     .Ok(pl.prog)
 }
