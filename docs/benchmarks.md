@@ -155,6 +155,51 @@ Parsing the string arrays fell from 2.112 / 22.127 ms to 0.100 / 2.462 ms (0.38�
 
 Build `target/vein build bench/concat-once.ts -o target/once` and run `target/once`. The output is a checksum (105000000) and elapsed nanoseconds. A million distinct 40 + 40 byte pairs are consumed immediately. The flat result uses 96 bytes instead of 128 for a backing, index and prefix, reducing cumulative result allocation from 128 MB to 96 MB. These are allocation counts, independent of peak RSS. Nine interleaved runs took 426.87 ms with unconditional backing allocation, 418.37 ms with flat pairs and 163.90 ms with both flat pairs and the string prototype cache (medians).
 
+### Everyday operations
+
+Measured on 2026-12-26 with the compiler at `d68db32`, on an Apple M1 Pro with Node 26.15.1 and Bun 1.4.5. Each case of [`bench/basics.ts`](../bench/basics.ts) is one tight loop in its own process. The numbers are CPU time in milliseconds, best of two or three runs, minus the CPU time of an empty run. The machine was busy, so read small differences as approximate. Tight loops also favor a JIT, which can remove work that a real program needs.
+
+By geometric mean, Vein took about 13× Node's time and 18× Bun's. The two cases marked `>` were stopped after 12 seconds.
+
+| Case | Vein | Node | Bun | Vein / Node |
+|---|---:|---:|---:|---:|
+| `field` | 293.6 | 112.0 | 102.9 | 2.6× |
+| `priv` | > 6968 | 40.0 | 27.8 | > 174.2× |
+| `privMethod` | > 7063 | 43.8 | 49.7 | > 161.3× |
+| `method` | 403.3 | 78.7 | 89.7 | 5.1× |
+| `getter` | 1965.0 | 41.0 | 27.0 | 47.9× |
+| `newBase` | 91.3 | 33.1 | 25.7 | 2.8× |
+| `newInit` | 61.2 | 21.3 | 25.1 | 2.9× |
+| `newDerived` | 297.2 | 26.2 | 15.3 | 11.3× |
+| `newDynamic` | 55.6 | 17.7 | 21.8 | 3.1× |
+| `superCall` | 245.5 | 16.0 | 10.0 | 15.3× |
+| `closure` | 196.4 | 68.3 | 51.6 | 2.9× |
+| `arrayIndex` | 139.9 | 40.4 | 47.6 | 3.5× |
+| `forOf` | 220.9 | 54.7 | 50.3 | 4.0× |
+| `destructArray` | 6113.9 | 16.8 | 24.2 | 363.9× |
+| `destructObject` | 1773.1 | 35.0 | 28.2 | 50.7× |
+| `literal` | 5107.3 | 34.8 | 26.9 | 146.8× |
+| `dynKey` | 3001.2 | 95.9 | 29.5 | 31.3× |
+| `strBuild` | 214.8 | 51.9 | 44.0 | 4.1× |
+| `strScan` | 897.1 | 35.1 | 27.8 | 25.6× |
+| `strIndex` | 1404.1 | 33.5 | 21.6 | 41.9× |
+| `strSlice` | 289.7 | 41.1 | 22.9 | 7.0× |
+| `strIndexOf` | 286.3 | 36.8 | 18.0 | 7.8× |
+| `strStartsWith` | 5678.5 | 32.6 | 27.8 | 174.2× |
+| `strEqual` | 170.1 | 55.5 | 27.5 | 3.1× |
+| `strSplit` | 310.1 | 58.3 | 38.8 | 5.3× |
+| `strJoin` | 1512.3 | 58.7 | 19.5 | 25.8× |
+| `strTemplate` | 715.4 | 29.1 | 21.5 | 24.6× |
+| `tryCatch` | 220.0 | 64.9 | 51.0 | 3.4× |
+| `spread` | 508.4 | 30.7 | 33.2 | 16.6× |
+| `mapFilter` | 2452.8 | 59.5 | 44.6 | 41.2× |
+| `frozenField` | 217.2 | 108.8 | 100.7 | 2.0× |
+| `frozenMethod` | 393.4 | 103.1 | 94.6 | 3.8× |
+| `frozenArray` | 36.7 | 119.9 | 229.9 | 0.3× |
+| `symbolKey` | 226.8 | 22.9 | 8.7 | 9.9× |
+| `factoryPrivate` | 1558.4 | 23.8 | 10.3 | 65.5× |
+| `privateGetter` | 1469.8 | 32.9 | 12.9 | 44.7× |
+
 ---
 
 ## 5. 28-Package Real-World npm Audit (`T2` Sealed-World Validation)

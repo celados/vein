@@ -2,6 +2,13 @@
 
 **Compile TypeScript ahead of time into a 68 KB native binary—or link it straight into C, C++, and Rust at 2,000 FPS.**
 
+> [!IMPORTANT]
+> **Archived on 2026-12-26. Vein was an experiment and is no longer developed.** Numeric code, startup time and memory
+> turned out well. Everyday code did not: object literals, destructuring, getters, private fields and many string and
+> array methods still take slow general paths. On 36 small tests of such operations, Vein was slower than Node in 35,
+> by about 13× on average ([results](docs/benchmarks.md#everyday-operations)). Much of the standard library is missing.
+> To compile TypeScript to native programs, look at [tsn](https://github.com/typenoon/tsn).
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Written in Blood](https://img.shields.io/badge/100%25_Pure_Blood-80k_LOC-crimson.svg)](https://github.com/anomalyco/blood)
 [![Platform](https://img.shields.io/badge/platform-macOS_arm64_%7C_Linux_x86__64_%2F_arm64-lightgrey.svg)](docs/verification.md)
@@ -38,7 +45,7 @@ Measured across interleaved alternating rounds on Apple Silicon (`strip -x` nati
 | **`hello.ts` binary size** | 32.7 KB | **66.6 KB** | runtime | runtime | **`+34 KB` over raw C** |
 | **`hello.ts` cold start (p50)** | 2.39 ms | **2.61 ms** | 18.27 ms | 55.39 ms | **`+0.22 ms` over C · `21.2×` faster than Node** |
 | **`hello.ts` peak RSS** | 1.33 MB | **1.39 MB** | 13.81 MB | 68.33 MB | **`49.2×` less RAM than Node** |
-| **6-benchmark compute geomean (Apple M6)** | — | **1.00× (ref)** | — | 2.62× slower | **`2.62×` faster than Node** (`floatloop` `6.50×`, `intloop` `4.59×`, `sieve` `2.28×`) |
+| **6 numeric benchmarks, geomean (Apple M6)** | — | **1.00× (ref)** | — | 2.62× slower | **`2.62×` faster than Node** (`floatloop` `6.50×`, `intloop` `4.59×`, `sieve` `2.28×`) |
 | **WAL SQLite (`2k` inserts + `200` queries)** | — | **19.10 ms** | 31.70 ms | 52.93 ms | **`1.66×` faster than Bun · `2.77×` faster than Node** (`6.16 MB` RSS) |
 | **Live HTTP/1.1 + WAL SQLite + gzip service** | — | **1.84 MiB RAM** | ~25 MiB | ~65 MiB | **`288 KB` heap cage + `848 KB` I/O slabs (`vmmap`)** |
 
@@ -184,17 +191,18 @@ Deep dive into the `T1–T6` contract and `R01–R10` safety invariants in **[`d
 
 ## Radical Honesty: Where Vein Wins vs. Where It Still Loses Today
 
-We benchmark to find bottlenecks, not to hide them. Here is where Vein stands today (`v0.1.0`):
+We benchmark to find bottlenecks, not to hide them. Here is where Vein stood when it was archived (`v0.1.0`):
 
-| Dimension | Status Today | Details |
+| Dimension | Final Status | Details |
 |---|---|---|
 | **CLI startup & memory footprint** | **Wins (`21×` faster, `49×` less RAM vs Node)** | `68 KB` Tier-0 binary, `2.61 ms` cold start (`+0.22 ms` over `-O3` C), `1.39 MB` RSS. |
 | **Numeric & 3D scene-graph math** | **Wins vs AOT (`3.74×` `tsn`), matches JIT (`1.09×` JSC)** | `2.62×` geomean faster than Node across 6 compute benchmarks; `22×` faster than JIT-less JSC. |
 | **Embedded SQLite (`vein:sqlite`)** | **Wins (`1.66×` Bun, `2.77×` Node)** | Pure Blood `pkg/bsqlite` WAL mode statically compiled with zero FFI marshaling tax (`19.1 ms`, `6.2 MB` RSS). |
+| **Everyday operations (objects, strings, callbacks)** | **Loses (about `13×` slower than Node)** | Slower in 35 of 36 small tests: class fields and calls by `2.6–5×`, object literals, destructuring and private fields by `50–360×`. See [the results](docs/benchmarks.md#everyday-operations). |
 | **`T2` sealed-prototype compatibility** | **`0.0%` false-positive rate (`0 / 28` npm libs)** | Zero audited modern npm libraries mutate built-in prototypes after startup. |
 | **Heavy `JSON.stringify` throughput** | **Slower than V8 / JSC today** | `JSON.parse` streams natively via `std.json.Cursor`, but `JSON.stringify` currently reflects through `vein:prelude` (`toJSON`/proxy-safe) with string concatenations instead of a native `Vec<u8>` fast path for plain objects. |
 | **Backreference RegExp hot loops** | **Slower than JIT regex engines today** | Linear `/u` patterns run through `pkg/regex` `pike_unicode`, while backreferences (`\1`) run an interpreted pure Blood PCRE matcher without runtime machine-code generation. |
-| **Standard library & ES2022 surface** | **Active expansion** | `18 / 28` audited npm packages already compile to native PIE; wiring global `Map`, `Set`, `Date`, `BigInt`, global `Uint8Array` ctor, `decodeURIComponent`, `#private` fields, and `function*` generators is next on the roadmap. |
+| **Standard library & ES2022 surface** | **Incomplete** | `18 / 28` audited npm packages already compile to native PIE; wiring global `Map`, `Set`, `Date`, `BigInt`, global `Uint8Array` ctor, `decodeURIComponent`, `#private` fields, and `function*` generators was never finished on `main`. |
 
 ---
 
