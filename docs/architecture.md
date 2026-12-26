@@ -40,6 +40,8 @@ flowchart TB
 
 Vein refuses to pay a permanent 10x runtime tax across 100% of code just to preserve ~1% of legacy ECMAScript dynamic reflection hazards. Every in-contract program executes with exact semantics; every out-of-contract construct fails loudly at compile time or at the slow-path entry with a deterministic diagnostic—never undefined behavior or silent miscomputation.
 
+[The language Vein compiles](language.md) lists the features this leaves in and out.
+
 | ID | Explicit Tradeoff (Rejected / Normalized Edge) | Architectural Payoff |
 |---|---|---|
 | **`T1`** | **Zero synchronous Blood-to-JS callbacks.** No `@export` runtime function ever calls back into user JavaScript synchronously. `NoGC` exports never allocate; `MayGC` exports take only `*mut VmCtx` + `RootIdx(u32)` / `ObjId(u32)`. | Every user-extensible JS protocol (`Array`/`String` callbacks, `JSON` `toJSON`/`reviver`/`replacer`, getters/setters, `ToPrimitive`, iterator closing, Promise thenables) compiles inside self-hosted `vein:prelude` as ordinary AOT code—zero cross-ABI trampoline tax and full LLVM inlining. |

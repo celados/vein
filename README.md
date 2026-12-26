@@ -224,6 +224,7 @@ docs/       Architecture, C/Rust embedding guide, full benchmark report & verifi
 
 ## Documentation
 
+- **[The Language Vein Compiles: Modern TypeScript, No Legacy JavaScript](docs/language.md)**
 - **[Architecture & Closed-World Contract (`T1–T6`, `R01–R10`)](docs/architecture.md)**
 - **[Embedding Vein in C, C++, and Rust (`--staticlib`)](docs/embedding.md)**
 - **[Benchmarks & 28-Package npm Compatibility Audit](docs/benchmarks.md)**
