@@ -73,7 +73,7 @@ This puts `vein` and its prebuilt runtime archives in `~/.vein` and links `~/.lo
 ### 1. Compile TypeScript to a Standalone Native Executable
 
 ```sh
-# Build the Vein compiler from source (requires Blood v0.0.19+ and Clang 16+)
+# Build the Vein compiler from source (requires Blood v0.0.23+ and Clang 16+)
 blood build vein -o target/vein
 ./target/vein doctor
 # => vein doctor: ok (stripped PIE = 68208 bytes, ...)
