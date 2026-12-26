@@ -1,0 +1,153 @@
+# Nightly fuzzing and soak verification on self-hosted Linux x86-64 and macOS arm64.
+#
+# Runs the 5-way AOT/VM/Node GC fuzzer with a fresh seed, expanded L1 dual-seed heap refinement
+# sweeps, and the GC + 100k-frame embedded soak tests.
+name: Nightly Fuzz & Soak
+
+on:
+  schedule:
+    # 03:17 Asia/Shanghai (off-hours for shared self-hosted runners).
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: Optional explicit u64 seed for reproducing a fuzz run (leave empty for fresh seed)
+        type: string
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-and-soak:
+    name: Fuzz & soak (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: linux
+            runner: celados-linux
+          - platform: macos-arm64
+            os: macos
+            runner: [self-hosted, macOS, ARM64, macmini]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          clean: ${{ matrix.os != 'macos' }}
+
+      - name: Prepare persistent macOS workspace
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          git reset --hard --quiet
+          rm -rf dist target .vein-cache
+          cache_dir="${XDG_CACHE_HOME:-$HOME/Library/Caches}/blood"
+          size_kb="$(du -sk "$cache_dir" 2>/dev/null | cut -f1 || true)"
+          if [ "${size_kb:-0}" -gt 10485760 ]; then rm -rf "$cache_dir"; fi
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          missing=""
+          command -v clang >/dev/null 2>&1 || missing="$missing clang"
+          command -v lld >/dev/null 2>&1 || missing="$missing lld"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
+          toolchain="$HOME/.blood/toolchains/v$version"
+          if [ ! -x "$toolchain/blood" ]; then
+            asset="blood-$version-$PLATFORM.tar.gz"
+            download="$(mktemp -d)"
+            gh release download "v$version" --repo anomalyco/blood --dir "$download" \
+              --pattern "$asset" --pattern SHA256SUMS.txt
+            expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
+            else
+              actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
+            fi
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "Checksum mismatch for $asset" >&2
+              exit 1
+            fi
+            mkdir -p "$HOME/.blood/toolchains"
+            unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
+            tar -xzf "$download/$asset" -C "$unpacked"
+            chmod 755 "$unpacked"
+            rm -rf "$toolchain"
+            mv "$unpacked" "$toolchain"
+            rm -rf "$download"
+          fi
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Compute fresh nightly seeds
+        id: seeds
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+        run: |
+          set -euo pipefail
+          if [ -n "$INPUT_SEED" ]; then
+            fuzz_seed="$INPUT_SEED"
+          else
+            fuzz_seed="$(( $(date -u +%s) * 6364136223846793005 + ${GITHUB_RUN_ID:-1} ))"
+            fuzz_seed="${fuzz_seed#-}"
+            [ "$fuzz_seed" -eq 0 ] && fuzz_seed=1
+          fi
+          sweep_start="$(( (${GITHUB_RUN_NUMBER:-1} * 32) % 10000 ))"
+          echo "fuzz_seed=$fuzz_seed" >> "$GITHUB_OUTPUT"
+          echo "sweep_start=$sweep_start" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Nightly Fuzz & Soak (${PLATFORM})"
+            echo "- \`VEIN_FUZZ_SEED\`: \`${fuzz_seed}\`"
+            echo "- L1 dual-seed sweep window: \`${sweep_start}:32\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Five-way AOT/VM/Node GC fuzzer (fresh seed)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+          VEIN_FUZZ_SEED: ${{ steps.seeds.outputs.fuzz_seed }}
+        run: blood test vein -k aot_gc_fuzz_five_way_multi_phase_programs --show-output --timeout 900
+
+      - name: L1 dual-seed abstract heap sweeps (fresh seeds)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          blood test 'vein.verify.L1 dual-seed exploration sweep' --seeds "${{ steps.seeds.outputs.sweep_start }}:32" --timeout 900
+          blood test 'vein.verify.L1 Track-Generational dual-seed exploration sweep' --seeds "${{ steps.seeds.outputs.sweep_start }}:32" --timeout 900
+
+      - name: GC and embedded soak suites (serialized)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          blood test -k 'GenImmix soak' --show-output --timeout 900
+          blood test vein -k embedded_soak_100k_frames_hold_memory_and_tail_latency --show-output --timeout 900

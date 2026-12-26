@@ -1,0 +1,258 @@
+# Continuous integration on pull requests and pushes to main.
+#
+# - Runs check, lint, doctor, the full Blood verification suite (excluding timing-sensitive
+#   gates), and the test262 conformance ratchet on Linux x86-64 and macOS arm64.
+#   (No Linux arm64 runner is currently provisioned.)
+# - Runs timing-sensitive gates (`@tag("timing")`) sequentially in a dedicated follow-up job
+#   instead of retrying under load.
+# - Trusted branches run on self-hosted runners; public fork PRs stay on GitHub-hosted runners
+#   so untrusted code never executes inside the self-hosted pool.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Build, test, and test262 (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: linux
+            self_hosted: '"celados-linux"'
+            hosted: '"ubuntu-latest"'
+          - platform: macos-arm64
+            os: macos
+            self_hosted: '["self-hosted", "macOS", "ARM64", "macmini"]'
+            hosted: '"macos-latest"'
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && matrix.hosted || matrix.self_hosted) }}
+    timeout-minutes: 45
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      # clean: false preserves incremental caches on the persistent macOS host; Linux pods start clean.
+      - uses: actions/checkout@v7
+        with:
+          clean: ${{ matrix.os != 'macos' }}
+
+      - name: Prepare persistent macOS workspace
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          git reset --hard --quiet
+          rm -rf dist target .vein-cache
+          # Cap the Blood user cache at 10 GiB on persistent hosts; cold rebuild is the fallback.
+          cache_dir="${XDG_CACHE_HOME:-$HOME/Library/Caches}/blood"
+          size_kb="$(du -sk "$cache_dir" 2>/dev/null | cut -f1 || true)"
+          if [ "${size_kb:-0}" -gt 10485760 ]; then rm -rf "$cache_dir"; fi
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          missing=""
+          command -v clang >/dev/null 2>&1 || missing="$missing clang"
+          command -v lld >/dev/null 2>&1 || missing="$missing lld"
+          [ -x /usr/bin/time ] || missing="$missing time"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
+
+      - name: Install Rust toolchain if missing
+        run: |
+          set -euo pipefail
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
+            rustc --version
+            exit 0
+          fi
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          "$HOME/.cargo/bin/rustc" --version
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "package.lock does not pin exactly one Blood release: $version" >&2
+            exit 1
+          fi
+          toolchain="$HOME/.blood/toolchains/v$version"
+          if [ ! -x "$toolchain/blood" ]; then
+            asset="blood-$version-$PLATFORM.tar.gz"
+            download="$(mktemp -d)"
+            gh release download "v$version" --repo anomalyco/blood --dir "$download" \
+              --pattern "$asset" --pattern SHA256SUMS.txt
+            expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
+            else
+              actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
+            fi
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "Checksum mismatch for $asset: expected ${expected:-<missing>}, got $actual" >&2
+              exit 1
+            fi
+            mkdir -p "$HOME/.blood/toolchains"
+            unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
+            tar -xzf "$download/$asset" -C "$unpacked"
+            chmod 755 "$unpacked"
+            rm -rf "$toolchain"
+            mv "$unpacked" "$toolchain"
+            rm -rf "$download"
+          fi
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Check and lint all packages
+        run: |
+          set -euo pipefail
+          blood check abi/ rt/ regex_rt/ io_rt/ vein/
+          blood lint abi/ rt/ regex_rt/ io_rt/ vein/
+
+      - name: Build CLI and run doctor
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build vein -o target/vein
+          ./target/vein doctor
+
+      - name: Run full verification suite (non-timing)
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood test --all-reaching --skip-tag timing --timeout 900
+
+      - name: Run test262 conformance ratchet
+        run: |
+          set -euo pipefail
+          bun scripts/test262.ts --vein target/vein 2>&1 | tee .test262-cache/ci-summary.txt
+          {
+            echo "### test262 (${PLATFORM})"
+            echo '```'
+            grep -E '^(TOTAL |AOT sample|  VM pass|  \[fail\]|RATCHET )' .test262-cache/ci-summary.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  timing:
+    name: Timing-sensitive gates (${{ matrix.platform }})
+    needs: check-and-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: linux
+            self_hosted: '"celados-linux"'
+            hosted: '"ubuntu-latest"'
+          - platform: macos-arm64
+            os: macos
+            self_hosted: '["self-hosted", "macOS", "ARM64", "macmini"]'
+            hosted: '"macos-latest"'
+    runs-on: ${{ fromJSON((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && matrix.hosted || matrix.self_hosted) }}
+    timeout-minutes: 30
+    env:
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          clean: ${{ matrix.os != 'macos' }}
+
+      - name: Prepare persistent macOS workspace
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          git reset --hard --quiet
+          rm -rf dist target .vein-cache
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          missing=""
+          command -v clang >/dev/null 2>&1 || missing="$missing clang"
+          command -v lld >/dev/null 2>&1 || missing="$missing lld"
+          [ -x /usr/bin/time ] || missing="$missing time"
+          if [ -n "$missing" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $missing
+          fi
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's|^ *ref: "refs/tags/v\([0-9.]*\)".*|\1|p' package.lock | sort -u)"
+          toolchain="$HOME/.blood/toolchains/v$version"
+          if [ ! -x "$toolchain/blood" ]; then
+            asset="blood-$version-$PLATFORM.tar.gz"
+            download="$(mktemp -d)"
+            gh release download "v$version" --repo anomalyco/blood --dir "$download" \
+              --pattern "$asset" --pattern SHA256SUMS.txt
+            expected="$(awk -v name="$asset" '$2 == name { print $1 }' "$download/SHA256SUMS.txt")"
+            if command -v sha256sum >/dev/null 2>&1; then
+              actual="$(sha256sum "$download/$asset" | awk '{ print $1 }')"
+            else
+              actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
+            fi
+            if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
+              echo "Checksum mismatch for $asset" >&2
+              exit 1
+            fi
+            mkdir -p "$HOME/.blood/toolchains"
+            unpacked="$(mktemp -d "$HOME/.blood/toolchains/.incoming.XXXXXX")"
+            tar -xzf "$download/$asset" -C "$unpacked"
+            chmod 755 "$unpacked"
+            rm -rf "$toolchain"
+            mv "$unpacked" "$toolchain"
+            rm -rf "$download"
+          fi
+          echo "$toolchain" >> "$GITHUB_PATH"
+          "$toolchain/blood" --version
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Run timing-sensitive tests sequentially
+        env:
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: |
+          set -euo pipefail
+          # Run each timing-sensitive test in isolation with zero self-contention and zero retries.
+          blood test vein -k l2_diff_suite_d_size_unwind_and_cold_start --show-output --timeout 600
+          blood test vein -k m2_spec_suite_2_paired_throughput_and_rss_gate --show-output --timeout 600
+          blood test vein -k embedded_soak_100k_frames_hold_memory_and_tail_latency --show-output --timeout 600
