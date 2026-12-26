@@ -1,7 +1,8 @@
-# Nightly fuzzing and soak verification on self-hosted Linux x86-64 and macOS arm64.
+# Nightly fuzzing, soak verification, and strict test262 ratchet check on main.
 #
 # Runs the 5-way AOT/VM/Node GC fuzzer with a fresh seed, expanded L1 dual-seed heap refinement
-# sweeps, and the GC + 100k-frame embedded soak tests.
+# sweeps, the GC + 100k-frame embedded soak tests, and the strict test262 ratchet (failing if
+# test262/known-failures/ has newly passing or stale entries that need `--update`).
 name: Nightly Fuzz & Soak
 
 on:
@@ -24,7 +25,7 @@ permissions:
 
 jobs:
   fuzz-and-soak:
-    name: Fuzz & soak (${{ matrix.platform }})
+    name: Fuzz, soak & strict test262 (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +37,7 @@ jobs:
             os: macos
             runner: [self-hosted, macOS, ARM64, macmini]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       PLATFORM: ${{ matrix.platform }}
     steps:
@@ -72,6 +73,10 @@ jobs:
         with:
           node-version: '24'
 
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
       - name: Install Blood
         env:
           GH_TOKEN: ${{ github.token }}
@@ -91,7 +96,7 @@ jobs:
               actual="$(shasum -a 256 "$download/$asset" | awk '{ print $1 }')"
             fi
             if [ -z "$expected" ] || [ "$actual" != "$expected" ]; then
-              echo "Checksum mismatch for $asset" >&2
+              echo "Checksum mismatch for $asset: expected ${expected:-<missing>}, got $actual" >&2
               exit 1
             fi
             mkdir -p "$HOME/.blood/toolchains"
@@ -105,8 +110,12 @@ jobs:
           echo "$toolchain" >> "$GITHUB_PATH"
           "$toolchain/blood" --version
 
-      - name: Fetch Blood packages
-        run: blood pkg fetch
+      - name: Fetch Blood packages and build vein
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          mkdir -p target
+          blood build vein -o target/vein
 
       - name: Compute fresh nightly seeds
         id: seeds
@@ -151,3 +160,15 @@ jobs:
           set -euo pipefail
           blood test -k 'GenImmix soak' --show-output --timeout 900
           blood test vein -k embedded_soak_100k_frames_hold_memory_and_tail_latency --show-output --timeout 900
+
+      - name: Strict test262 ratchet check (must shrink stale known-failures)
+        run: |
+          set -euo pipefail
+          mkdir -p .test262-cache
+          bun scripts/test262.ts --vein target/vein --jobs 8 --strict-ratchet 2>&1 | tee .test262-cache/nightly-test262.txt
+          {
+            echo "### Nightly test262 strict ratchet (${PLATFORM})"
+            echo '```'
+            grep -E '^(TOTAL |AOT sample|  VM pass|  \[fail\]|RATCHET )' .test262-cache/nightly-test262.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
