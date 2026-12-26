@@ -138,7 +138,7 @@ priv fn is_string_regexp_method_name(name: str) -> bool {
 }
 
 priv fn is_object_proto_method_name(name: str) -> bool {
-    name == "hasOwnProperty" || name == "toString" || name == "valueOf" || name == "constructor"
+    name == "propertyIsEnumerable" || name == "hasOwnProperty" || name == "toString" || name == "valueOf" || name == "constructor"
 }
 
 priv fn is_promise_method_name(name: str) -> bool {
@@ -413,7 +413,12 @@ priv fn mb_def_method(
     let rk = mb_const_str(mut prog, mut b, name)
     let rc = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .MakeClosure { dst: rc, fn_id, env: .None })
-    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: rc, writable: true, setup: .Field })
+    let method = prog.strings[prog.functions[fn_id.raw.to_u64()].name.raw.to_u64()].clone()
+    if method.starts_with("Object.") || method.starts_with("Reflect.") || method == name {
+        let arity: u32 = if name == "assign" || name == "get" { 2 } else if name == "set" { 3 } else { prog.functions[fn_id.raw.to_u64()].param_count }
+        function_metadata(mut prog, mut b, rc, name, arity, false)
+    }
+    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: rc, writable: true, setup: .Hidden })
 }
 
 priv fn mb_def_sym_method(
@@ -449,8 +454,7 @@ priv fn mb_def_const_prop(
     val_reg: RegId,
     writable: bool,
 ) {
-    let rk = mb_const_str(mut prog, mut b, name)
-    mb_emit(mut prog, b, .DefineDataProp { obj: obj_reg, key: rk, val: val_reg, writable, setup: .Field })
+    mb_def_hidden_prop(mut prog, mut b, obj_reg, name, val_reg, writable)
 }
 
 priv fn emit_console_log_fn(mut prog: MirProgram) -> FnId {
@@ -833,6 +837,7 @@ priv fn emit_arr_pop_fn(mut prog: MirProgram) -> FnId {
     let b_pop = mb_new_block(mut prog, b)
     mb_term(mut prog, mut b, .Branch { cond: r_eq, then_block: b_empty, else_block: b_pop })
     mb_switch_block(mut b, b_empty)
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: mb_const_str(mut prog, mut b, "length"), val: rz })
     let ru = mb_const_undef(mut prog, mut b)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: ru } })
     mb_switch_block(mut b, b_pop)
@@ -840,8 +845,10 @@ priv fn emit_arr_pop_fn(mut prog: MirProgram) -> FnId {
     let r_nlen = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .BinOp { dst: r_nlen, op: .Sub, lhs: r_len, rhs: r_one })
     let r_val = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .ArrayGet { dst: r_val, arr: r_this, idx: r_nlen })
-    mb_emit(mut prog, b, .ArraySetLen { arr: r_this, new_len: r_nlen })
+    mb_emit(mut prog, b, .GetProp { dst: r_val, obj: r_this, key: r_nlen })
+    let deleted = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .DeleteProp { dst: deleted, obj: r_this, key: r_nlen })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: mb_const_str(mut prog, mut b, "length"), val: r_nlen })
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_val } })
     b.fn_id
 }
@@ -859,11 +866,12 @@ priv fn emit_arr_shift_fn(mut prog: MirProgram) -> FnId {
     let b_do = mb_new_block(mut prog, b)
     mb_term(mut prog, mut b, .Branch { cond: r_eq, then_block: b_empty, else_block: b_do })
     mb_switch_block(mut b, b_empty)
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: mb_const_str(mut prog, mut b, "length"), val: rz })
     let ru = mb_const_undef(mut prog, mut b)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: ru } })
     mb_switch_block(mut b, b_do)
     let r_first = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .ArrayGet { dst: r_first, arr: r_this, idx: rz })
+    mb_emit(mut prog, b, .GetProp { dst: r_first, obj: r_this, key: rz })
     let r_one = mb_const_f64(mut prog, mut b, 1.0)
     let r_i = mb_const_f64(mut prog, mut b, 1.0)
     let b_cond = mb_new_block(mut prog, b)
@@ -879,13 +887,15 @@ priv fn emit_arr_shift_fn(mut prog: MirProgram) -> FnId {
     mb_emit(mut prog, b, .ArrayGetRaw { dst: r_el, arr: r_this, idx: r_i })
     let r_prev = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .BinOp { dst: r_prev, op: .Sub, lhs: r_i, rhs: r_one })
-    mb_emit(mut prog, b, .ArraySet { arr: r_this, idx: r_prev, val: r_el })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: r_prev, val: r_el })
     mb_emit(mut prog, b, .BinOp { dst: r_i, op: .Add, lhs: r_i, rhs: r_one })
     mb_term(mut prog, mut b, .Jump { target: b_cond })
     mb_switch_block(mut b, b_done)
     let r_nlen = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .BinOp { dst: r_nlen, op: .Sub, lhs: r_len, rhs: r_one })
-    mb_emit(mut prog, b, .ArraySetLen { arr: r_this, new_len: r_nlen })
+    let deleted = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .DeleteProp { dst: deleted, obj: r_this, key: r_nlen })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: mb_const_str(mut prog, mut b, "length"), val: r_nlen })
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_first } })
     b.fn_id
 }
@@ -920,7 +930,7 @@ priv fn emit_arr_unshift_fn(mut prog: MirProgram) -> FnId {
     mb_emit(mut prog, b, .ArrayGetRaw { dst: r_el, arr: r_this, idx: r_k })
     let r_dst_i = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .BinOp { dst: r_dst_i, op: .Add, lhs: r_k, rhs: r_alen })
-    mb_emit(mut prog, b, .ArraySet { arr: r_this, idx: r_dst_i, val: r_el })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: r_dst_i, val: r_el })
     mb_term(mut prog, mut b, .Jump { target: b_s1_cond })
 
     mb_switch_block(mut b, b_s2_init)
@@ -936,7 +946,7 @@ priv fn emit_arr_unshift_fn(mut prog: MirProgram) -> FnId {
     mb_switch_block(mut b, b_s2_body)
     let r_ae = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .ArrayGet { dst: r_ae, arr: r_args, idx: r_j })
-    mb_emit(mut prog, b, .ArraySet { arr: r_this, idx: r_j, val: r_ae })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: r_j, val: r_ae })
     mb_emit(mut prog, b, .BinOp { dst: r_j, op: .Add, lhs: r_j, rhs: r_one })
     mb_term(mut prog, mut b, .Jump { target: b_s2_cond })
 
@@ -1191,8 +1201,8 @@ priv fn emit_arr_reverse_fn(mut prog: MirProgram) -> FnId {
     let r_b = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .ArrayGetRaw { dst: r_a, arr: r_this, idx: r_lo })
     mb_emit(mut prog, b, .ArrayGetRaw { dst: r_b, arr: r_this, idx: r_hi })
-    mb_emit(mut prog, b, .ArraySet { arr: r_this, idx: r_lo, val: r_b })
-    mb_emit(mut prog, b, .ArraySet { arr: r_this, idx: r_hi, val: r_a })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: r_lo, val: r_b })
+    mb_emit(mut prog, b, .SetProp { obj: r_this, key: r_hi, val: r_a })
     mb_emit(mut prog, b, .BinOp { dst: r_lo, op: .Add, lhs: r_lo, rhs: r_one })
     mb_emit(mut prog, b, .BinOp { dst: r_hi, op: .Sub, lhs: r_hi, rhs: r_one })
     mb_term(mut prog, mut b, .Jump { target: b_cond })
@@ -1625,11 +1635,12 @@ priv fn emit_obj_keys_fn(mut prog: MirProgram, mode: u32) -> FnId {
     let p0 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
     let r_keys = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .OwnKeys { inherited: false, dst: r_keys, obj: p0 })
     if mode == 0 {
+        mb_emit(mut prog, b, .OwnKeys { inherited: false, dst: r_keys, obj: p0 })
         mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_keys } })
         return b.fn_id
     }
+    mb_emit(mut prog, b, .PropertyOp { dst: r_keys, op: vein.abi.OWN_NAMES, obj: p0, key: p0, arg: p0 })
     let r_out = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .NewArray { dst: r_out, elems: [] })
     let r_len = mb_alloc_reg(mut prog, mut b)
@@ -1647,6 +1658,8 @@ priv fn emit_obj_keys_fn(mut prog: MirProgram, mode: u32) -> FnId {
     mb_switch_block(mut b, b_body)
     let r_k = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .ArrayGet { dst: r_k, arr: r_keys, idx: r_i })
+    let b_next = mb_new_block(mut prog, b)
+    guard_enumerable(mut prog, mut b, p0, r_k, b_next)
     let r_v = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .GetProp { dst: r_v, obj: p0, key: r_k })
     if mode == 1 {
@@ -1656,6 +1669,8 @@ priv fn emit_obj_keys_fn(mut prog: MirProgram, mode: u32) -> FnId {
         mb_emit(mut prog, b, .NewArray { dst: r_pair, elems: [r_k, r_v] })
         mb_emit(mut prog, b, .ArrayPush { arr: r_out, val: r_pair })
     }
+    mb_term(mut prog, mut b, .Jump { target: b_next })
+    mb_switch_block(mut b, b_next)
     mb_emit(mut prog, b, .BinOp { dst: r_i, op: .Add, lhs: r_i, rhs: r_one })
     mb_term(mut prog, mut b, .Jump { target: b_cond })
     mb_switch_block(mut b, b_done)
@@ -1667,6 +1682,16 @@ priv fn emit_obj_assign_fn(mut prog: MirProgram) -> FnId {
     let b = mb_new(mut prog, "Object.assign", 1)
     let r_target = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: r_target, index: 0 })
+    let null_arg = mb_const_null(mut prog, mut b)
+    let invalid = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .BinOp { dst: invalid, op: .LooseEq, lhs: r_target, rhs: null_arg })
+    let fail = mb_new_block(mut prog, b)
+    let ready = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: invalid, then_block: fail, else_block: ready })
+    mb_switch_block(mut b, fail)
+    mb_throw_err(mut prog, mut b, .TypeError, "Cannot convert null or undefined")
+    mb_switch_block(mut b, ready)
+    r_target = box_value(mut prog, mut b, r_target)
     let r_srcs = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadRestParams { dst: r_srcs, start_idx: 1 })
     let r_slen = mb_alloc_reg(mut prog, mut b)
@@ -1694,7 +1719,7 @@ priv fn emit_obj_assign_fn(mut prog: MirProgram) -> FnId {
     mb_term(mut prog, mut b, .Branch { cond: r_snu, then_block: b_snext, else_block: b_copy })
     mb_switch_block(mut b, b_copy)
     let r_keys = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .OwnKeys { inherited: false, dst: r_keys, obj: r_src })
+    mb_emit(mut prog, b, .PropertyOp { dst: r_keys, op: vein.abi.OWN_ALL, obj: r_src, key: r_src, arg: r_src })
     let r_klen = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .ArrayLen { dst: r_klen, arr: r_keys })
     let r_ki = mb_const_f64(mut prog, mut b, 0.0)
@@ -1706,9 +1731,13 @@ priv fn emit_obj_assign_fn(mut prog: MirProgram) -> FnId {
     mb_switch_block(mut b, b_kb)
     let r_k = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .ArrayGet { dst: r_k, arr: r_keys, idx: r_ki })
+    let b_next = mb_new_block(mut prog, b)
+    guard_enumerable(mut prog, mut b, r_src, r_k, b_next)
     let r_v = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .GetProp { dst: r_v, obj: r_src, key: r_k })
     mb_emit(mut prog, b, .SetProp { obj: r_target, key: r_k, val: r_v })
+    mb_term(mut prog, mut b, .Jump { target: b_next })
+    mb_switch_block(mut b, b_next)
     mb_emit(mut prog, b, .BinOp { dst: r_ki, op: .Add, lhs: r_ki, rhs: r_one })
     mb_term(mut prog, mut b, .Jump { target: b_kc })
     mb_switch_block(mut b, b_snext)
@@ -1716,16 +1745,6 @@ priv fn emit_obj_assign_fn(mut prog: MirProgram) -> FnId {
     mb_term(mut prog, mut b, .Jump { target: b_sc })
     mb_switch_block(mut b, b_done)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_target } })
-    b.fn_id
-}
-
-priv fn emit_obj_create_fn(mut prog: MirProgram) -> FnId {
-    let b = mb_new(mut prog, "Object.create", 1)
-    let p0 = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
-    let r_o = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .NewObject { dst: r_o, proto: .Some(p0), sealed_builtin: false })
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_o } })
     b.fn_id
 }
 
@@ -1758,142 +1777,14 @@ priv fn emit_obj_set_proto_fn(mut prog: MirProgram) -> FnId {
     b.fn_id
 }
 
-priv fn emit_obj_get_proto_fn(mut prog: MirProgram) -> FnId {
+priv fn emit_obj_get_proto_fn(mut prog: MirProgram, reflect: bool = false) -> FnId {
     let b = mb_new(mut prog, "Object.getPrototypeOf", 1)
     let p0 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    if reflect { require_object(mut prog, mut b, p0) }
     let dst = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .GetPrototypeOf { dst, obj: p0 })
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
-    b.fn_id
-}
-
-priv fn emit_obj_define_prop_fn(mut prog: MirProgram) -> FnId {
-    let b = mb_new(mut prog, "Object.defineProperty", 3)
-    let p0 = mb_alloc_reg(mut prog, mut b)
-    let p1 = mb_alloc_reg(mut prog, mut b)
-    let p2 = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
-    mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
-    mb_emit(mut prog, b, .LoadParam { dst: p2, index: 2 })
-    let r_kget = mb_const_str(mut prog, mut b, "get")
-    let r_kset = mb_const_str(mut prog, mut b, "set")
-    let r_kval = mb_const_str(mut prog, mut b, "value")
-    let r_kw = mb_const_str(mut prog, mut b, "writable")
-    let r_kc = mb_const_str(mut prog, mut b, "configurable")
-    let r_hg = mb_alloc_reg(mut prog, mut b)
-    let r_hs = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst: r_hg, obj: p2, key: r_kget })
-    mb_emit(mut prog, b, .HasOwn { dst: r_hs, obj: p2, key: r_kset })
-    let b_acc = mb_new_block(mut prog, b)
-    let b_chk_s = mb_new_block(mut prog, b)
-    let b_data = mb_new_block(mut prog, b)
-    let b_done = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_hg, then_block: b_acc, else_block: b_chk_s })
-    mb_switch_block(mut b, b_chk_s)
-    mb_term(mut prog, mut b, .Branch { cond: r_hs, then_block: b_acc, else_block: b_data })
-
-    mb_switch_block(mut b, b_acc)
-    let r_gv = mb_alloc_reg(mut prog, mut b)
-    let r_sv = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .GetProp { dst: r_gv, obj: p2, key: r_kget })
-    mb_emit(mut prog, b, .GetProp { dst: r_sv, obj: p2, key: r_kset })
-    let ru_a = mb_const_undef(mut prog, mut b)
-    let r_hca = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst: r_hca, obj: p2, key: r_kc })
-    let b_ac_has = mb_new_block(mut prog, b)
-    let b_ac_def = mb_new_block(mut prog, b)
-    let b_ac_t = mb_new_block(mut prog, b)
-    let b_ac_f = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_hca, then_block: b_ac_has, else_block: b_ac_def })
-    mb_switch_block(mut b, b_ac_def)
-    mb_emit(mut prog, b, .DefinePropDesc { obj: p0, key: p1, val: ru_a, getter: .Some(r_gv), setter: .Some(r_sv), is_accessor: true, writable: -1, configurable: -1 })
-    mb_term(mut prog, mut b, .Jump { target: b_done })
-    mb_switch_block(mut b, b_ac_has)
-    let r_ca = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .GetProp { dst: r_ca, obj: p2, key: r_kc })
-    mb_term(mut prog, mut b, .Branch { cond: r_ca, then_block: b_ac_t, else_block: b_ac_f })
-    mb_switch_block(mut b, b_ac_t)
-    mb_emit(mut prog, b, .DefinePropDesc { obj: p0, key: p1, val: ru_a, getter: .Some(r_gv), setter: .Some(r_sv), is_accessor: true, writable: -1, configurable: 1 })
-    mb_term(mut prog, mut b, .Jump { target: b_done })
-    mb_switch_block(mut b, b_ac_f)
-    mb_emit(mut prog, b, .DefinePropDesc { obj: p0, key: p1, val: ru_a, getter: .Some(r_gv), setter: .Some(r_sv), is_accessor: true, writable: -1, configurable: 0 })
-    mb_term(mut prog, mut b, .Jump { target: b_done })
-
-    mb_switch_block(mut b, b_data)
-    let r_hv = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst: r_hv, obj: p2, key: r_kval })
-    let r_val = mb_const_undef(mut prog, mut b)
-    let b_v_has = mb_new_block(mut prog, b)
-    let b_v_no = mb_new_block(mut prog, b)
-    let b_v_old = mb_new_block(mut prog, b)
-    let b_v_done = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_hv, then_block: b_v_has, else_block: b_v_no })
-    mb_switch_block(mut b, b_v_has)
-    mb_emit(mut prog, b, .GetProp { dst: r_val, obj: p2, key: r_kval })
-    mb_term(mut prog, mut b, .Jump { target: b_v_done })
-    mb_switch_block(mut b, b_v_no)
-    let r_ex = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst: r_ex, obj: p0, key: p1 })
-    mb_term(mut prog, mut b, .Branch { cond: r_ex, then_block: b_v_old, else_block: b_v_done })
-    mb_switch_block(mut b, b_v_old)
-    mb_emit(mut prog, b, .GetProp { dst: r_val, obj: p0, key: p1 })
-    mb_term(mut prog, mut b, .Jump { target: b_v_done })
-
-    mb_switch_block(mut b, b_v_done)
-    let r_hw = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst: r_hw, obj: p2, key: r_kw })
-    let r_hcd = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst: r_hcd, obj: p2, key: r_kc })
-    let r_wv = mb_const_bool(mut prog, mut b, false)
-    let r_cv = mb_const_bool(mut prog, mut b, false)
-    let b_rw = mb_new_block(mut prog, b)
-    let b_rc_chk = mb_new_block(mut prog, b)
-    let b_rc = mb_new_block(mut prog, b)
-    let b_disp = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_hw, then_block: b_rw, else_block: b_rc_chk })
-    mb_switch_block(mut b, b_rw)
-    mb_emit(mut prog, b, .GetProp { dst: r_wv, obj: p2, key: r_kw })
-    mb_term(mut prog, mut b, .Jump { target: b_rc_chk })
-    mb_switch_block(mut b, b_rc_chk)
-    mb_term(mut prog, mut b, .Branch { cond: r_hcd, then_block: b_rc, else_block: b_disp })
-    mb_switch_block(mut b, b_rc)
-    mb_emit(mut prog, b, .GetProp { dst: r_cv, obj: p2, key: r_kc })
-    mb_term(mut prog, mut b, .Jump { target: b_disp })
-
-    mb_switch_block(mut b, b_disp)
-    let b_w_has = mb_new_block(mut prog, b)
-    let b_w_def = mb_new_block(mut prog, b)
-    let b_w1 = mb_new_block(mut prog, b)
-    let b_w0 = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_hw, then_block: b_w_has, else_block: b_w_def })
-    mb_switch_block(mut b, b_w_has)
-    mb_term(mut prog, mut b, .Branch { cond: r_wv, then_block: b_w1, else_block: b_w0 })
-
-    let w_blocks: Vec<(BlockId, i32)> = [(b_w_def, -1), (b_w1, 1), (b_w0, 0)]
-    for wb in w_blocks {
-        let (blk_w, w_code) = wb
-        mb_switch_block(mut b, blk_w)
-        let b_ch = mb_new_block(mut prog, b)
-        let b_cd = mb_new_block(mut prog, b)
-        let b_c1 = mb_new_block(mut prog, b)
-        let b_c0 = mb_new_block(mut prog, b)
-        mb_term(mut prog, mut b, .Branch { cond: r_hcd, then_block: b_ch, else_block: b_cd })
-        mb_switch_block(mut b, b_cd)
-        mb_emit(mut prog, b, .DefinePropDesc { obj: p0, key: p1, val: r_val, getter: .None, setter: .None, is_accessor: false, writable: w_code, configurable: -1 })
-        mb_term(mut prog, mut b, .Jump { target: b_done })
-        mb_switch_block(mut b, b_ch)
-        mb_term(mut prog, mut b, .Branch { cond: r_cv, then_block: b_c1, else_block: b_c0 })
-        mb_switch_block(mut b, b_c1)
-        mb_emit(mut prog, b, .DefinePropDesc { obj: p0, key: p1, val: r_val, getter: .None, setter: .None, is_accessor: false, writable: w_code, configurable: 1 })
-        mb_term(mut prog, mut b, .Jump { target: b_done })
-        mb_switch_block(mut b, b_c0)
-        mb_emit(mut prog, b, .DefinePropDesc { obj: p0, key: p1, val: r_val, getter: .None, setter: .None, is_accessor: false, writable: w_code, configurable: 0 })
-        mb_term(mut prog, mut b, .Jump { target: b_done })
-    }
-
-    mb_switch_block(mut b, b_done)
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: p0 } })
     b.fn_id
 }
 
@@ -1904,6 +1795,7 @@ priv fn emit_reflect_get_fn(mut prog: MirProgram) -> FnId {
     let p2 = mb_alloc_reg(mut prog, mut b)
     let rc = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    require_object(mut prog, mut b, p0)
     mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
     mb_emit(mut prog, b, .LoadParam { dst: p2, index: 2 })
     mb_emit(mut prog, b, .LoadParamCount { dst: rc })
@@ -1933,6 +1825,7 @@ priv fn emit_reflect_set_fn(mut prog: MirProgram) -> FnId {
     let p3 = mb_alloc_reg(mut prog, mut b)
     let rc = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    require_object(mut prog, mut b, p0)
     mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
     mb_emit(mut prog, b, .LoadParam { dst: p2, index: 2 })
     mb_emit(mut prog, b, .LoadParam { dst: p3, index: 3 })
@@ -1960,21 +1853,10 @@ priv fn emit_reflect_has_fn(mut prog: MirProgram) -> FnId {
     let p0 = mb_alloc_reg(mut prog, mut b)
     let p1 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
+    require_object(mut prog, mut b, p0)
     mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
     let dst = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .BinOp { dst, op: .In, lhs: p1, rhs: p0 })
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
-    b.fn_id
-}
-
-priv fn emit_reflect_delete_fn(mut prog: MirProgram) -> FnId {
-    let b = mb_new(mut prog, "Reflect.deleteProperty", 2)
-    let p0 = mb_alloc_reg(mut prog, mut b)
-    let p1 = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
-    mb_emit(mut prog, b, .LoadParam { dst: p1, index: 1 })
-    let dst = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .DeleteProp { dst, obj: p0, key: p1 })
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
     b.fn_id
 }
@@ -2266,16 +2148,7 @@ priv fn emit_object_ctor_fn(mut prog: MirProgram) -> FnId {
     let b = mb_new(mut prog, "Object", 1)
     let p0 = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadParam { dst: p0, index: 0 })
-    let r_iso = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .IsObject { dst: r_iso, val: p0 })
-    let b_ret = mb_new_block(mut prog, b)
-    let b_new = mb_new_block(mut prog, b)
-    mb_term(mut prog, mut b, .Branch { cond: r_iso, then_block: b_ret, else_block: b_new })
-    mb_switch_block(mut b, b_ret)
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: p0 } })
-    mb_switch_block(mut b, b_new)
-    let r_o = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .NewObject { dst: r_o, proto: .None, sealed_builtin: false })
+    let r_o = box_value(mut prog, mut b, p0)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_o } })
     b.fn_id
 }
@@ -2291,6 +2164,8 @@ priv fn emit_obj_valueof_fn(mut prog: MirProgram) -> FnId {
     let b = mb_new(mut prog, "Object.prototype.valueOf", 0)
     let r_t = mb_alloc_reg(mut prog, mut b)
     mb_emit(mut prog, b, .LoadThis { dst: r_t })
+    let slot = mb_const_sym(mut prog, mut b, vein.abi.BOX_VALUE)
+    r_t = property_op(mut prog, mut b, vein.abi.OWN_UNBOX, r_t, slot, r_t)
     mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: r_t } })
     b.fn_id
 }
@@ -2363,9 +2238,10 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let f_ts = emit_obj_tostring_fn(mut prog)
         let f_vo = emit_obj_valueof_fn(mut prog)
         mb_def_method(mut prog, mut b, rp, "hasOwnProperty", f_ho)
+        mb_def_method(mut prog, mut b, rp, "propertyIsEnumerable", emit_property_fn(mut prog, "propertyIsEnumerable", vein.abi.OWN_ENUMERABLE, false))
         mb_def_method(mut prog, mut b, rp, "toString", f_ts)
         mb_def_method(mut prog, mut b, rp, "valueOf", f_vo)
-        mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
+        if !u.needs_object { mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false }) }
         mb_emit(mut prog, b, .SetRealmProto { kind: .Object, proto: rp })
         .Some(rp)
     } else {
@@ -2506,7 +2382,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_const_prop(mut prog, mut b, rp, "name", rs, true)
         mb_def_const_prop(mut prog, mut b, rp, "message", rm_e, true)
         mb_def_method(mut prog, mut b, rp, "toString", emit_error_to_string_fn(mut prog))
-        mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
+        if !u.needs_error { mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false }) }
         mb_emit(mut prog, b, .SetRealmProto { kind: .Error, proto: rp })
         .Some(rp)
     } else {
@@ -2528,7 +2404,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
             let sm = mb_const_str(mut prog, mut b, "")
             mb_def_const_prop(mut prog, mut b, sp, "name", sn, true)
             mb_def_const_prop(mut prog, mut b, sp, "message", sm, true)
-            mb_emit(mut prog, b, .SealObject { obj: sp, sealed_builtin: true, sealed_class: false })
+            if !u.needs_error { mb_emit(mut prog, b, .SealObject { obj: sp, sealed_builtin: true, sealed_class: false }) }
             mb_emit(mut prog, b, .SetRealmProto { kind: skind, proto: sp })
             r_sub_err_protos[sidx] = .Some(sp)
         }
@@ -2550,18 +2426,31 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         let ro = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .MakeClosure { dst: ro, fn_id: f_oc, env: .None })
         if r_obj_proto is .Some(op) {
+            function_metadata(mut prog, mut b, ro, "Object", 1, false)
             mb_def_const_prop(mut prog, mut b, ro, "prototype", op, false)
+            mb_def_const_prop(mut prog, mut b, op, "constructor", ro, true)
+            mb_emit(mut prog, b, .SealObject { obj: op, sealed_builtin: true, sealed_class: false })
         }
-        mb_def_method(mut prog, mut b, ro, "isFrozen", emit_is_frozen(mut prog))
         mb_def_method(mut prog, mut b, ro, "keys", emit_obj_keys_fn(mut prog, 0))
         mb_def_method(mut prog, mut b, ro, "values", emit_obj_keys_fn(mut prog, 1))
         mb_def_method(mut prog, mut b, ro, "entries", emit_obj_keys_fn(mut prog, 2))
         mb_def_method(mut prog, mut b, ro, "assign", emit_obj_assign_fn(mut prog))
-        mb_def_method(mut prog, mut b, ro, "create", emit_obj_create_fn(mut prog))
+        mb_def_method(mut prog, mut b, ro, "create", emit_descriptors_fn(mut prog, true, true))
         mb_def_method(mut prog, mut b, ro, "hasOwn", emit_obj_has_own_fn(mut prog, false))
         mb_def_method(mut prog, mut b, ro, "setPrototypeOf", emit_obj_set_proto_fn(mut prog))
         mb_def_method(mut prog, mut b, ro, "getPrototypeOf", emit_obj_get_proto_fn(mut prog))
-        mb_def_method(mut prog, mut b, ro, "defineProperty", emit_obj_define_prop_fn(mut prog))
+        mb_def_method(mut prog, mut b, ro, "defineProperty", emit_property_fn(mut prog, "defineProperty", vein.abi.OWN_DEFINE, false))
+        mb_def_method(mut prog, mut b, ro, "getOwnPropertyDescriptor", emit_property_fn(mut prog, "getOwnPropertyDescriptor", vein.abi.OWN_DESCRIPTOR, false))
+        mb_def_method(mut prog, mut b, ro, "getOwnPropertyNames", emit_property_fn(mut prog, "getOwnPropertyNames", vein.abi.OWN_NAMES, false))
+        mb_def_method(mut prog, mut b, ro, "getOwnPropertySymbols", emit_property_fn(mut prog, "getOwnPropertySymbols", vein.abi.OWN_SYMBOLS, false))
+        mb_def_method(mut prog, mut b, ro, "preventExtensions", emit_property_fn(mut prog, "preventExtensions", vein.abi.OWN_PREVENT, false))
+        mb_def_method(mut prog, mut b, ro, "seal", emit_property_fn(mut prog, "seal", vein.abi.OWN_SEAL, false))
+        mb_def_method(mut prog, mut b, ro, "freeze", emit_property_fn(mut prog, "freeze", vein.abi.OWN_FREEZE, false))
+        mb_def_method(mut prog, mut b, ro, "isExtensible", emit_property_fn(mut prog, "isExtensible", vein.abi.OWN_EXTENSIBLE, false))
+        mb_def_method(mut prog, mut b, ro, "isSealed", emit_property_fn(mut prog, "isSealed", vein.abi.OWN_SEALED, false))
+        mb_def_method(mut prog, mut b, ro, "isFrozen", emit_property_fn(mut prog, "isFrozen", vein.abi.OWN_FROZEN, false))
+        mb_def_method(mut prog, mut b, ro, "defineProperties", emit_descriptors_fn(mut prog, true, false))
+        mb_def_method(mut prog, mut b, ro, "getOwnPropertyDescriptors", emit_descriptors_fn(mut prog, false, false))
         mb_emit(mut prog, b, .SealObject { obj: ro, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Object")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: ro })
@@ -2729,8 +2618,14 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_method(mut prog, mut b, rr, "get", emit_reflect_get_fn(mut prog))
         mb_def_method(mut prog, mut b, rr, "set", emit_reflect_set_fn(mut prog))
         mb_def_method(mut prog, mut b, rr, "has", emit_reflect_has_fn(mut prog))
-        mb_def_method(mut prog, mut b, rr, "deleteProperty", emit_reflect_delete_fn(mut prog))
-        mb_def_method(mut prog, mut b, rr, "ownKeys", emit_obj_keys_fn(mut prog, 0))
+        mb_def_method(mut prog, mut b, rr, "defineProperty", emit_property_fn(mut prog, "defineProperty", vein.abi.OWN_TRY_DEFINE, true))
+        mb_def_method(mut prog, mut b, rr, "getOwnPropertyDescriptor", emit_property_fn(mut prog, "getOwnPropertyDescriptor", vein.abi.OWN_DESCRIPTOR, true))
+        mb_def_method(mut prog, mut b, rr, "deleteProperty", emit_property_fn(mut prog, "deleteProperty", vein.abi.OWN_DELETE, true))
+        mb_def_method(mut prog, mut b, rr, "ownKeys", emit_property_fn(mut prog, "ownKeys", vein.abi.OWN_ALL, true))
+        mb_def_method(mut prog, mut b, rr, "preventExtensions", emit_property_fn(mut prog, "preventExtensions", vein.abi.OWN_PREVENT, true))
+        mb_def_method(mut prog, mut b, rr, "isExtensible", emit_property_fn(mut prog, "isExtensible", vein.abi.OWN_EXTENSIBLE, true))
+        mb_def_method(mut prog, mut b, rr, "setPrototypeOf", emit_property_fn(mut prog, "setPrototypeOf", vein.abi.OWN_SET_PROTO, true))
+        mb_def_method(mut prog, mut b, rr, "getPrototypeOf", emit_obj_get_proto_fn(mut prog, true))
         mb_emit(mut prog, b, .SealObject { obj: rr, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Reflect")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rr })
@@ -2771,8 +2666,11 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
             let f_ec = emit_error_ctor_fn(mut prog, ename, ekind)
             let re = mb_alloc_reg(mut prog, mut b)
             mb_emit(mut prog, b, .MakeClosure { dst: re, fn_id: f_ec, env: .None })
+            function_metadata(mut prog, mut b, re, ename, 1, false)
             if eproto is .Some(ep) {
                 mb_def_const_prop(mut prog, mut b, re, "prototype", ep, false)
+                mb_def_const_prop(mut prog, mut b, ep, "constructor", re, true)
+                mb_emit(mut prog, b, .SealObject { obj: ep, sealed_builtin: true, sealed_class: false })
             }
             let sl = add_prelude_slot(mut names, mut slot_map, ename)
             mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: re })
@@ -2788,6 +2686,8 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_const_prop(mut prog, mut b, rsym, "iterator", r_sit, false)
         let r_stp = mb_const_sym(mut prog, mut b, 2)
         mb_def_const_prop(mut prog, mut b, rsym, "toPrimitive", r_stp, false)
+        let tag = mb_const_sym(mut prog, mut b, 3)
+        mb_def_const_prop(mut prog, mut b, rsym, "toStringTag", tag, false)
         mb_emit(mut prog, b, .SealObject { obj: rsym, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Symbol")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rsym })
@@ -2916,26 +2816,12 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
     }
 }
 
-/// Hidden own key on every class constructor. `new` tests it to tell classes from plain functions.
-pub const CLASS_MARKER_KEY: str = "\u{2}#__vein_class__"
 
-priv fn mangle_prop_name(name: str) -> str {
-    if name.starts_with("#") {
-        let out = std.text.from_utf8_lossy([2u8])
-        out.push(name)
-        return out
-    }
-    name.clone()
-}
+priv fn mangle_prop_name(name: str) -> str { name.clone() }
 
+/// Compiler binding only. The corresponding runtime key is a private atom.
 priv fn mangle_private_prop(class_id: ClassId, name: str) -> str {
-    if name.starts_with("#") {
-        let out = std.text.from_utf8_lossy([2u8])
-        out.push("#c${class_id.raw}:")
-        out.push(name)
-        return out
-    }
-    name.clone()
+    if name.starts_with("#") { "*private:${class_id.raw}:$name" } else { name.clone() }
 }
 
 priv fn mangle_member_in_state(pl: ProgramLowerer, name: str) -> str {
@@ -3928,7 +3814,7 @@ priv fn lower_pattern_bind(
                     lower_pattern_bind(mut pl, mut st, pr.value, r_rest, is_init)
                 } else {
                     let rk = match pr.key {
-                        .Ident { name } => mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(name)),
+                        .Ident { name } => mb_const_str(mut pl.prog, mut st.b, name),
                         .Computed { expr } => lower_expr(mut pl, mut st, expr),
                     }
                     excluded_regs.push(rk)
@@ -4491,7 +4377,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     mb_term(mut pl.prog, mut st.b, .Branch { cond: r_nu, then_block: b_after, else_block: b_copy })
                     mb_switch_block(mut st.b, b_copy)
                     let r_keys = mb_alloc_reg(mut pl.prog, mut st.b)
-                    mb_emit(mut pl.prog, st.b, .OwnKeys { inherited: false, dst: r_keys, obj: r_src })
+                    mb_emit(mut pl.prog, st.b, .PropertyOp { dst: r_keys, op: vein.abi.OWN_ALL, obj: r_src, key: r_src, arg: r_src })
                     let r_klen = mb_alloc_reg(mut pl.prog, mut st.b)
                     mb_emit(mut pl.prog, st.b, .ArrayLen { dst: r_klen, arr: r_keys })
                     let r_i = mb_const_f64(mut pl.prog, mut st.b, 0.0)
@@ -4506,15 +4392,19 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                     mb_switch_block(mut st.b, b_kb)
                     let r_k = mb_alloc_reg(mut pl.prog, mut st.b)
                     mb_emit(mut pl.prog, st.b, .ArrayGet { dst: r_k, arr: r_keys, idx: r_i })
+                    let b_next = mb_new_block(mut pl.prog, st.b)
+                    guard_enumerable(mut pl.prog, mut st.b, r_src, r_k, b_next)
                     let r_v = mb_alloc_reg(mut pl.prog, mut st.b)
                     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_v, obj: r_src, key: r_k })
                     mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_obj, key: r_k, val: r_v, writable: true, setup: .Ordinary })
+                    mb_term(mut pl.prog, mut st.b, .Jump { target: b_next })
+                    mb_switch_block(mut st.b, b_next)
                     mb_emit(mut pl.prog, st.b, .BinOp { dst: r_i, op: .Add, lhs: r_i, rhs: r_one })
                     mb_term(mut pl.prog, mut st.b, .Jump { target: b_kc })
                     mb_switch_block(mut st.b, b_after)
                 } else {
                     let rk = match pr.key {
-                        .Ident { name } => mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(name)),
+                        .Ident { name } => mb_const_str(mut pl.prog, mut st.b, name),
                         .Computed { expr } => lower_expr(mut pl, mut st, expr),
                     }
                     let method = if pr.kind != .Init && pm.exprs[pr.value.idx.to_u64()] is .FnExpr { decl, .. }
@@ -4522,7 +4412,9 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                         uses_implicit(pm, fd, "*home*")
                     } else { false }
                     if method { push_capture(mut pl, mut st, "*home*", r_obj) }
-                    let rv = lower_expr(mut pl, mut st, pr.value)
+                    let rv = if pr.kind != .Init && pm.exprs[pr.value.idx.to_u64()] is .FnExpr { decl, .. } {
+                        lower_fn_decl_to_closure(mut pl, mut st, decl, .None, true)
+                    } else { lower_expr(mut pl, mut st, pr.value) }
                     if method { st.scopes.truncate(st.scopes.len() - 1) }
                     if pl.function_metadata && pr.kind != .Init && (pr.key is .Computed { .. } || pr.kind == .Getter || pr.kind == .Setter) {
                         let prefix = if pr.kind == .Getter { "get " } else if pr.kind == .Setter { "set " } else { "" }
@@ -4768,9 +4660,25 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
         }
         .NewExpr { callee, args } => {
             let r_ctor = lower_expr(mut pl, mut st, callee)
-            let r_kcls = mb_const_str(mut pl.prog, mut st.b, CLASS_MARKER_KEY)
+            if pm.exprs[callee.idx.to_u64()] is .Ident { name }
+                && (name == "String" || name == "Number" || name == "Boolean")
+                && fn_lookup_var(pl, st, name) is .Some(.GlobalSlot { .. })
+            {
+                let primitive = mb_alloc_reg(mut pl.prog, mut st.b)
+                let receiver = mb_const_undef(mut pl.prog, mut st.b)
+                if has_spread_arg(pm, args) {
+                    let arr = lower_args_spread_arr(mut pl, mut st, args)
+                    mb_emit(mut pl.prog, st.b, .CallSpread { dst: primitive, callee: r_ctor, this_arg: receiver, args_arr: arr })
+                } else {
+                    let values: Vec<RegId> = []
+                    for a in args { values.push(lower_expr(mut pl, mut st, a)) }
+                    mb_emit(mut pl.prog, st.b, .Call { dst: primitive, callee: r_ctor, this_arg: receiver, args: move values })
+                }
+                return box_value(mut pl.prog, mut st.b, primitive)
+            }
+            let r_kcls = mb_const_sym(mut pl.prog, mut st.b, vein.abi.CLASS_TAG)
             let r_is_cls = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .HasOwn { dst: r_is_cls, obj: r_ctor, key: r_kcls })
+            mb_emit(mut pl.prog, st.b, .PropertyOp { dst: r_is_cls, op: vein.abi.OWN_CLASS, obj: r_ctor, key: r_kcls, arg: r_ctor })
             let r_dst = mb_alloc_reg(mut pl.prog, mut st.b)
             let b_cls = mb_new_block(mut pl.prog, st.b)
             let b_fn = mb_new_block(mut pl.prog, st.b)
@@ -4852,7 +4760,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                         .OptionalChain { expr } => lower_optional_chain(mut pl, mut st, expr, true, .None),
                         .Member { object, prop, .. } => {
                             let ro = lower_expr(mut pl, mut st, object)
-                            let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
+                            let rk = mb_const_str(mut pl.prog, mut st.b, prop)
                             let dst = mb_alloc_reg(mut pl.prog, mut st.b)
                             mb_emit(mut pl.prog, st.b, .DeleteProp { dst, obj: ro, key: rk })
                             dst
@@ -5421,6 +5329,7 @@ priv fn lower_fn_decl_to_closure(
     mut st: FnLowerState,
     decl_id: vein.fe.DeclId,
     class_ctx_opt: Option<ClassCtx>,
+    method: bool = false,
 ) -> RegId {
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
     let .Func { decl: fd } = pm.decls[decl_id.idx.to_u64()] else {
@@ -5443,10 +5352,11 @@ priv fn lower_fn_decl_to_closure(
         mb_emit(mut pl.prog, st.b, .EnvStore { env, depth: 0, slot: 0, val: r_cls })
         let construct = mb_alloc_reg(mut pl.prog, mut st.b)
         mb_emit(mut pl.prog, st.b, .MakeClosure { dst: construct, fn_id, env: .Some(env) })
-        mb_def_const_prop(mut pl.prog, mut st.b, r_cls, CONSTRUCT_ENTRY, construct, false)
+        let key = mb_const_sym(mut pl.prog, mut st.b, vein.abi.CONSTRUCT_ENTRY)
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_cls, key, val: construct, writable: false, setup: .Hidden })
     }
     if pl.function_metadata {
-        function_properties(mut pl.prog, mut st.b, r_cls, fd.name, expected_arguments(fd))
+        function_metadata(mut pl.prog, mut st.b, r_cls, fd.name, expected_arguments(fd), !method && !fd.is_arrow && !fd.is_async)
     }
     r_cls
 }
@@ -5721,12 +5631,8 @@ priv fn lower_class_decl(
     pl.private_scopes.push(move private_names)
     for m in cd.members {
         if !m.is_static && (m.kind == .Field || m.kind == .PrivateField) {
-            if m.computed is .Some(_) || (factory && m.kind == .PrivateField) { inst_fields.push(m.clone()); continue }
-            let mn = if m.kind == .PrivateField {
-                mangle_private_prop(next_class_id, m.name)
-            } else {
-                mangle_prop_name(m.name)
-            }
+            if m.computed is .Some(_) || m.kind == .PrivateField { inst_fields.push(m.clone()); continue }
+            let mn = m.name.clone()
             let dup = for ex in field_names { if ex == mn { break true } } else { false }
             if !dup { field_names.push(mn) }
             inst_fields.push(m.clone())
@@ -5805,6 +5711,7 @@ priv fn lower_class_decl(
             let desc = mb_const_str(mut pl.prog, mut st.b, m.name)
             let val = mb_alloc_reg(mut pl.prog, mut st.b)
             mb_emit(mut pl.prog, st.b, .SymbolNew { dst: val, desc })
+            val = property_op(mut pl.prog, mut st.b, vein.abi.OWN_PRIVATE, val, val, val)
             mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot, val })
             st.scopes[scope].vars.insert(brand, .EnvSlot { env_id: class_env_id, slot, is_const: true, is_tdz: false })
             slot += 1
@@ -5951,7 +5858,8 @@ priv fn lower_class_decl(
         function_properties(mut pl.prog, mut st.b, r_ctor, display, count)
     }
     let r_true_cls = mb_const_bool(mut pl.prog, mut st.b, true)
-    mb_def_const_prop(mut pl.prog, mut st.b, r_ctor, CLASS_MARKER_KEY, r_true_cls, false)
+    let tag = mb_const_sym(mut pl.prog, mut st.b, vein.abi.CLASS_TAG)
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_ctor, key: tag, val: r_true_cls, writable: false, setup: .Hidden })
     mb_emit(mut pl.prog, st.b, .EnvStore { env: r_cenv, depth: 0, slot: 2, val: r_ctor })
     mb_def_hidden_prop(mut pl.prog, mut st.b, r_ctor, "prototype", r_proto, false)
     mb_def_hidden_prop(mut pl.prog, mut st.b, r_proto, "constructor", r_ctor, true)
@@ -7687,13 +7595,17 @@ priv fn lower_program(
                     if pl.mod_metas[mi].imports.lookup_str(imp.local_name) is .Some(.EsmNamespace { target_mod_idx }) {
                         if pl.mod_metas[mi].esm_slots.lookup_str(imp.local_name) is .Some(ns_sl) {
                             let r_ns = mb_alloc_reg(mut pl.prog, mut h_st.b)
-                            mb_emit(mut pl.prog, h_st.b, .NewObject { dst: r_ns, proto: .None, sealed_builtin: false })
+                            let null_proto = mb_const_null(mut pl.prog, mut h_st.b)
+                            mb_emit(mut pl.prog, h_st.b, .NewObject { dst: r_ns, proto: .Some(null_proto), sealed_builtin: false })
                             let exp_names: Vec<str> = []
                             let seen_m: Vec<u32> = []
                             collect_all_export_names(pl.linked, pl.mod_metas, target_mod_idx, mut seen_m, mut exp_names)
+                            exp_names.sort()
+                            let has_exports = false
                             for en in exp_names {
                                 let vis: Vec<str> = []
                                 if resolve_export_origin_slot(pl.linked, pl.mod_metas, target_mod_idx, en, mut vis) is .Some(ri) {
+                                    has_exports = true
                                     let bg = mb_new(mut pl.prog, "ns:get:$en", 0)
                                     let rv = match ri {
                                         .EsmBinding { origin_mod, origin_slot } => {
@@ -7729,7 +7641,12 @@ priv fn lower_program(
                                     })
                                 }
                             }
-                            mb_emit(mut pl.prog, h_st.b, .SealObject { obj: r_ns, sealed_builtin: true, sealed_class: false })
+                            let tag = mb_const_sym(mut pl.prog, mut h_st.b, 3)
+                            let module_name = mb_const_str(mut pl.prog, mut h_st.b, "Module")
+                            mb_emit(mut pl.prog, h_st.b, .DefineDataProp { obj: r_ns, key: tag, val: module_name, writable: false, setup: .Hidden })
+                            // Only live exports report writable. The tag alone is already frozen.
+                            let lock = if has_exports { vein.abi.OWN_NAMESPACE } else { vein.abi.OWN_FREEZE }
+                            let _ = property_op(mut pl.prog, mut h_st.b, lock, r_ns, r_ns, r_ns)
                             mb_emit(mut pl.prog, h_st.b, .EsmSetBinding { mod_id: mir_mid, slot: ns_sl, val: r_ns })
                         }
                     }

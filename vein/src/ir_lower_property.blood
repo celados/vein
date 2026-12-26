@@ -1,0 +1,234 @@
+namespace vein.ir
+
+priv fn property_op(mut prog: MirProgram, mut b: MirBuilder, op: u32, obj: RegId, key: RegId, arg: RegId) -> RegId {
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .PropertyOp { dst, op, obj, key, arg })
+    dst
+}
+
+priv fn require_object(mut prog: MirProgram, mut b: MirBuilder, obj: RegId) {
+    let ok = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .IsObject { dst: ok, val: obj })
+    let pass = mb_new_block(mut prog, b)
+    let fail_blk = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: ok, then_block: pass, else_block: fail_blk })
+    mb_switch_block(mut b, fail_blk)
+    mb_throw_err(mut prog, mut b, .TypeError, "Expected an object")
+    mb_switch_block(mut b, pass)
+}
+
+/// HasProperty followed by Get is observable. Keep this sequence in MIR, including
+/// inherited descriptor fields, with one unobservable hole for each missing field.
+priv fn to_descriptor(mut prog: MirProgram, mut b: MirBuilder, obj: RegId) -> RegId {
+    require_object(mut prog, mut b, obj)
+    let fields: Vec<RegId> = []
+    for name in ["enumerable", "configurable", "value", "writable", "get", "set"] {
+        let key = mb_const_str(mut prog, mut b, name)
+        let present = mb_alloc_reg(mut prog, mut b)
+        let value = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .ConstArrayHole { dst: value })
+        mb_emit(mut prog, b, .BinOp { dst: present, op: .In, lhs: key, rhs: obj })
+        let read = mb_new_block(mut prog, b)
+        let next = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Branch { cond: present, then_block: read, else_block: next })
+        mb_switch_block(mut b, read)
+        mb_emit(mut prog, b, .GetProp { dst: value, obj, key })
+        if name == "get" || name == "set" {
+            let undef = mb_const_undef(mut prog, mut b)
+            let skip = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .BinOp { dst: skip, op: .StrictEq, lhs: value, rhs: undef })
+            let check = mb_new_block(mut prog, b)
+            let bad = mb_new_block(mut prog, b)
+            mb_term(mut prog, mut b, .Branch { cond: skip, then_block: next, else_block: check })
+            mb_switch_block(mut b, check)
+            let callable = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .IsCallable { dst: callable, val: value })
+            mb_term(mut prog, mut b, .Branch { cond: callable, then_block: next, else_block: bad })
+            mb_switch_block(mut b, bad)
+            mb_throw_err(mut prog, mut b, .TypeError, "Invalid accessor")
+        } else {
+            mb_term(mut prog, mut b, .Jump { target: next })
+        }
+        mb_switch_block(mut b, next)
+        fields.push(value)
+    }
+    let arg = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewArray { dst: arg, elems: move fields })
+    property_op(mut prog, mut b, vein.abi.OWN_VALIDATE, obj, obj, arg)
+}
+
+priv fn emit_property_fn(mut prog: MirProgram, name: str, op: u32, reflect: bool) -> FnId {
+    let from_this = op == vein.abi.OWN_ENUMERABLE
+    let define = op == vein.abi.OWN_DEFINE || op == vein.abi.OWN_TRY_DEFINE
+    let argc: u32 = if define { 3 } else if op == vein.abi.OWN_DESCRIPTOR || op == vein.abi.OWN_DELETE || op == vein.abi.OWN_SET_PROTO { 2 } else { 1 }
+    let b = mb_new(mut prog, name, argc)
+    let obj = mb_alloc_reg(mut prog, mut b)
+    let key = mb_alloc_reg(mut prog, mut b)
+    if from_this {
+        mb_emit(mut prog, b, .LoadThis { dst: obj })
+    } else {
+        mb_emit(mut prog, b, .LoadParam { dst: obj, index: 0 })
+    }
+    mb_emit(mut prog, b, .LoadParam { dst: key, index: if from_this { 0 } else { 1 } })
+    if reflect || define { require_object(mut prog, mut b, obj) }
+    if define || from_this || op == vein.abi.OWN_DESCRIPTOR || op == vein.abi.OWN_DELETE {
+        key = property_op(mut prog, mut b, vein.abi.OWN_TO_KEY, obj, key, obj)
+    }
+    let arg = if define {
+        let desc = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadParam { dst: desc, index: 2 })
+        to_descriptor(mut prog, mut b, desc)
+    } else { obj }
+    let result = if define || op == vein.abi.OWN_DESCRIPTOR {
+        descriptor_op(mut prog, mut b, op, obj, key, arg)
+    } else { property_op(mut prog, mut b, op, obj, key, arg) }
+    let dst = if reflect && op == vein.abi.OWN_PREVENT { mb_const_bool(mut prog, mut b, true) } else { result }
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
+    b.fn_id
+}
+
+priv fn emit_descriptors_fn(mut prog: MirProgram, define: bool, create: bool) -> FnId {
+    let name = if create { "Object.create" } else if define { "Object.defineProperties" } else { "Object.getOwnPropertyDescriptors" }
+    let b = mb_new(mut prog, name, if define { 2 } else { 1 })
+    let p = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .LoadParam { dst: p, index: 0 })
+    let target = if define && !create {
+        require_object(mut prog, mut b, p)
+        p
+    } else {
+        let t = mb_alloc_reg(mut prog, mut b)
+        if create {
+            let null_v = mb_const_null(mut prog, mut b)
+            let is_null = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .BinOp { dst: is_null, op: .StrictEq, lhs: p, rhs: null_v })
+            let test_obj = mb_new_block(mut prog, b)
+            let ready = mb_new_block(mut prog, b)
+            mb_term(mut prog, mut b, .Branch { cond: is_null, then_block: ready, else_block: test_obj })
+            mb_switch_block(mut b, test_obj)
+            require_object(mut prog, mut b, p)
+            mb_term(mut prog, mut b, .Jump { target: ready })
+            mb_switch_block(mut b, ready)
+        }
+        let proto = if create { p } else { object_proto(mut prog, mut b) }
+        mb_emit(mut prog, b, .NewObject { dst: t, proto: .Some(proto), sealed_builtin: false })
+        t
+    }
+    let done = mb_new_block(mut prog, b)
+    let src = if define {
+        let r = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .LoadParam { dst: r, index: 1 })
+        if create {
+            let undef = mb_const_undef(mut prog, mut b)
+            let skip = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .BinOp { dst: skip, op: .StrictEq, lhs: r, rhs: undef })
+            let proceed = mb_new_block(mut prog, b)
+            mb_term(mut prog, mut b, .Branch { cond: skip, then_block: done, else_block: proceed })
+            mb_switch_block(mut b, proceed)
+        }
+        r
+    } else { p }
+    let keys = property_op(mut prog, mut b, vein.abi.OWN_ALL, src, src, src)
+    let pending = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .NewArray { dst: pending, elems: [] })
+    let one = mb_const_f64(mut prog, mut b, 1.0)
+    for phase in 0u32..(if define { 2u32 } else { 1u32 }) {
+        let arr = if phase == 0 { keys } else { pending }
+        let len = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .ArrayLen { dst: len, arr })
+        let i = mb_const_f64(mut prog, mut b, 0.0)
+        let cond = mb_new_block(mut prog, b)
+        let body = mb_new_block(mut prog, b)
+        let next = mb_new_block(mut prog, b)
+        let end = mb_new_block(mut prog, b)
+        mb_term(mut prog, mut b, .Jump { target: cond })
+        mb_switch_block(mut b, cond)
+        let more = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .BinOp { dst: more, op: .Lt, lhs: i, rhs: len })
+        mb_term(mut prog, mut b, .Branch { cond: more, then_block: body, else_block: end })
+        mb_switch_block(mut b, body)
+        let key = mb_alloc_reg(mut prog, mut b)
+        mb_emit(mut prog, b, .ArrayGet { dst: key, arr, idx: i })
+        if !define {
+            let val = descriptor_op(mut prog, mut b, vein.abi.OWN_DESCRIPTOR, src, key, src)
+            mb_emit(mut prog, b, .DefineDataProp { obj: target, key, val, writable: true, setup: .Ordinary })
+        } else if phase == 0 {
+            guard_enumerable(mut prog, mut b, src, key, next)
+            let desc = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .GetProp { dst: desc, obj: src, key })
+            let arg = to_descriptor(mut prog, mut b, desc)
+            mb_emit(mut prog, b, .ArrayPush { arr: pending, val: key })
+            mb_emit(mut prog, b, .ArrayPush { arr: pending, val: arg })
+        } else {
+            mb_emit(mut prog, b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
+            let arg = mb_alloc_reg(mut prog, mut b)
+            mb_emit(mut prog, b, .ArrayGet { dst: arg, arr, idx: i })
+            let _ = descriptor_op(mut prog, mut b, vein.abi.OWN_DEFINE, target, key, arg)
+        }
+        mb_term(mut prog, mut b, .Jump { target: next })
+        mb_switch_block(mut b, next)
+        mb_emit(mut prog, b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
+        mb_term(mut prog, mut b, .Jump { target: cond })
+        mb_switch_block(mut b, end)
+    }
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, done)
+    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: target } })
+    b.fn_id
+}
+
+priv fn function_metadata(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, name: str, arity: u32, constructible: bool) {
+    function_properties(mut prog, mut b, obj, name, arity)
+    if constructible {
+        let proto = mb_alloc_reg(mut prog, mut b)
+        let parent = object_proto(mut prog, mut b)
+        mb_emit(mut prog, b, .NewObject { dst: proto, proto: .Some(parent), sealed_builtin: false })
+        mb_def_const_prop(mut prog, mut b, obj, "prototype", proto, true)
+        mb_def_const_prop(mut prog, mut b, proto, "constructor", obj, true)
+    }
+}
+
+/// Own keys are snapshotted before a copy. Earlier getters may still hide,
+/// reveal or delete a later key before its turn.
+priv fn guard_enumerable(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, key: RegId, next: BlockId) {
+    let include = property_op(mut prog, mut b, vein.abi.OWN_ENUMERABLE, obj, key, obj)
+    let read = mb_new_block(mut prog, b)
+    mb_term(mut prog, mut b, .Branch { cond: include, then_block: read, else_block: next })
+    mb_switch_block(mut b, read)
+}
+
+/// Read live bindings through the existing MIR getter protocol. Runtime
+/// descriptor operations never call back into JS.
+priv fn descriptor_op(mut prog: MirProgram, mut b: MirBuilder, op: u32, obj: RegId, key: RegId, arg: RegId) -> RegId {
+    let exported = property_op(mut prog, mut b, vein.abi.OWN_IS_EXPORT, obj, key, obj)
+    let live = mb_new_block(mut prog, b)
+    let ordinary = mb_new_block(mut prog, b)
+    let done = mb_new_block(mut prog, b)
+    let dst = mb_alloc_reg(mut prog, mut b)
+    mb_term(mut prog, mut b, .Branch { cond: exported, then_block: live, else_block: ordinary })
+    mb_switch_block(mut b, live)
+    let value = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetProp { dst: value, obj, key })
+    if op == vein.abi.OWN_DESCRIPTOR {
+        mb_emit(mut prog, b, .PropertyOp { dst, op: vein.abi.OWN_EXPORT_DESCRIPTOR, obj, key, arg: value })
+        mb_term(mut prog, mut b, .Jump { target: done })
+    } else {
+        mb_emit(mut prog, b, .ArrayPush { arr: arg, val: value })
+        mb_term(mut prog, mut b, .Jump { target: ordinary })
+    }
+    mb_switch_block(mut b, ordinary)
+    mb_emit(mut prog, b, .PropertyOp { dst, op, obj, key, arg })
+    mb_term(mut prog, mut b, .Jump { target: done })
+    mb_switch_block(mut b, done)
+    dst
+}
+
+priv fn object_proto(mut prog: MirProgram, mut b: MirBuilder) -> RegId {
+    let proto = mb_alloc_reg(mut prog, mut b)
+    mb_emit(mut prog, b, .GetRealmProto { dst: proto, kind: .Object })
+    proto
+}
+
+priv fn box_value(mut prog: MirProgram, mut b: MirBuilder, value: RegId) -> RegId {
+    let slot = mb_const_sym(mut prog, mut b, vein.abi.BOX_VALUE)
+    property_op(mut prog, mut b, vein.abi.OWN_BOX, value, slot, value)
+}

@@ -63,6 +63,9 @@ BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600
 # --staticlib C11 & Rust host embedding + packed array / TypedArray / leaf / inlining codegen
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embed_ -k m4_ --timeout 600
 
+# Strict property transitions, observable key order, JSON callbacks and frozen stores
+blood test 'vein.verify.property_model_five_way descriptor transitions and integrity levels' --engine native --timeout 900
+
 # 240 randomized multi-phase programs: Node, MIR VM, and AOT on default, compact poisoned, and StressMoveAll heaps
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k aot_gc_fuzz --show-output --timeout 900
 

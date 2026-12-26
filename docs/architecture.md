@@ -70,6 +70,17 @@ These ten invariants govern the compiler/runtime boundary and are enforced by L0
 
 ---
 
+### Own properties, integrity and internal slots
+
+`abi/src/property.blood` defines complete data and accessor descriptors. An update is six ordered fields with a hole for each omitted member. An explicit `undefined` therefore clears a getter or setter. MIR reads inherited descriptor members and executes getters in ECMAScript order. Both engines use the same validation routine, with a receiver-specific check for extensibility, array length, integer-indexed views and the existing T2 restrictions. A batch of descriptors is converted before the first write. A module export reads its live binding in MIR before reporting a public data descriptor.
+
+A normal record needs no additional words. A dynamic table already stores the property kind in the low byte, plus writable (`0x100`), declared member (`0x200`), non-configurable (`0x400`) and non-enumerable (`0x800`) bits. A virtual prototype projection (`0x1000`) is omitted from own keys. Slot 4, formerly a duplicate of the key count, stores the integrity level. Sealing removes configurability and freezing also removes data writability at lookup time. These restrictions apply to declared fields even when their values remain in fixed slots. A sealed class layout alone does not imply `Object.isSealed`.
+
+- Plain JSON records keep their two arrays until a descriptor change requires the dynamic table. Unusual descriptors cause the direct JSON walk to resume at the next unread key.
+- Dense arrays keep their backing store. The existing low metadata word points to the optional table for named keys, exceptional index attributes, a read-only length or an integrity level. The same nonzero word already rejects speculative packed-array stores. The class store guard includes the restricted-record bit in its existing header mask. A typed view holds its table edge in the low half of word 3, with byte length still in the header. The collector traces both the table and the buffer.
+- String keys, symbol atoms and private atoms have distinct identities even with identical text. Native atom tags participate in equality. The VM escapes leading NULs when entering its key domain. A user string can begin with any code unit. Private slots never enter public key lists or inherit the receiver's integrity restrictions.
+- `OwnKeys` returns enumerable strings. Its `inherited` mode walks prototypes and also records non-enumerable shadows. `PropertyOp` with `OWN_ALL` snapshots indices in ascending order, remaining strings in insertion order, then symbols. Consumers that execute user code recheck each descriptor before copying its value.
+
 ### String storage and append ownership
 
 A JS string header always reports its own byte and UTF-16 lengths. Short and balanced pairs stay flat. Appending a suffix at most half the size of a flat left operand of at least 96 bytes starts a growable backing. Further appends to a prefix keep using this representation. A two-word immutable prefix header describes each result. Its high metadata word is a traced id for contiguous, geometrically grown storage. Only the prefix ending at the current write frontier can extend that storage. Appending to an older prefix forks the bytes. Static literals remain read-only. Large storage goes directly to LOS and growth can retry with an exact flat allocation under memory pressure.

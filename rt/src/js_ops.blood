@@ -30,7 +30,7 @@ priv const DYN_TBL_KEYS: u32 = 0
 priv const DYN_TBL_VALS: u32 = 1
 priv const DYN_TBL_KINDS: u32 = 2
 priv const DYN_TBL_SETTERS: u32 = 3
-priv const DYN_TBL_LEN: u32 = 4
+priv const DYN_TBL_INTEGRITY: u32 = 4
 priv const DYN_TBL_ORDER: u32 = 5
 
 priv const CLOSURE_SLOT_FN_ID: u32 = 0
@@ -392,10 +392,12 @@ priv fn dyn_table_of(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<vein
         return .None
     }
     let hdr = raw_read_header(ctx.heap_base, obj_id)
-    if hdr.kind() != vein.abi.KIND_RECORD {
-        return .None
-    }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
+    let ext_raw = if hdr.kind() == vein.abi.KIND_ARRAY {
+        vein.abi.unpack_lo_u32(hdr.meta_word)
+    } else if hdr.kind() == vein.abi.KIND_TYPED_VIEW {
+        vein.abi.unpack_lo_u32(raw_read_u64(vein.abi.cage_addr(ctx.heap_base, obj_id), 3))
+    } else if hdr.kind() == vein.abi.KIND_RECORD { vein.abi.unpack_hi_u32(hdr.meta_word) }
+    else { return .None }
     if ext_raw == 0 {
         return .None
     }
@@ -464,7 +466,7 @@ priv fn ensure_dyn_table_rooted(
     let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_VALS, root_get(ctx, r_vals))
     let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_KINDS, root_get(ctx, r_kinds))
     let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_SETTERS, root_get(ctx, r_setters))
-    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_LEN, vein.abi.box_f64(0.0))
+    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_INTEGRITY, vein.abi.box_f64(0.0))
     let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_ORDER, vein.abi.Val.undefined())
 
     let .Some(live_target) = root_get(ctx, target_root).as_obj() else {
@@ -474,10 +476,17 @@ priv fn ensure_dyn_table_rooted(
         return .None
     }
     let thdr = raw_read_header(ctx.heap_base, live_target)
-    let proto_raw = vein.abi.unpack_lo_u32(thdr.meta_word)
-    let next_hdr = vein.abi.HeapHeader {
-        tag_word: thdr.tag_word,
-        meta_word: vein.abi.pack_u32_pair(proto_raw, live_tbl.raw),
+    let next_hdr = if thdr.kind() == vein.abi.KIND_TYPED_VIEW {
+        let addr = vein.abi.cage_addr(ctx.heap_base, live_target)
+        raw_write_u64(addr, 3, vein.abi.pack_u32_pair(live_tbl.raw, vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))))
+        thdr
+    } else if thdr.kind() == vein.abi.KIND_ARRAY {
+        vein.abi.HeapHeader {
+            tag_word: thdr.with_flags(thdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED).tag_word,
+            meta_word: vein.abi.pack_u32_pair(live_tbl.raw, vein.abi.unpack_hi_u32(thdr.meta_word)),
+        }
+    } else {
+        vein.abi.HeapHeader { tag_word: thdr.tag_word, meta_word: vein.abi.pack_u32_pair(vein.abi.unpack_lo_u32(thdr.meta_word), live_tbl.raw) }
     }
     raw_write_header(ctx.heap_base, live_target, next_hdr)
     gc_write_barrier_obj(ctx, live_target, live_tbl)
@@ -788,9 +797,6 @@ priv fn dyn_table_upsert_rooted(
     let .Some(t4) = root_get(ctx, r_tbl).as_obj() else { return false }
     let _ = record_set_slot(mut ctx, t4, DYN_TBL_SETTERS, vein.abi.Val.from_obj(new_s))
 
-    let .Some(k_live) = record_get_slot(ctx, t4, DYN_TBL_KEYS).as_obj() else { return false }
-    let new_len = array_len(ctx, k_live)
-    let _ = record_set_slot(mut ctx, t4, DYN_TBL_LEN, vein.abi.box_f64(new_len.to_f64()))
     true
 }
 
@@ -812,7 +818,7 @@ pub fn js_prop_set_data_rooted(
         return false
     }
     let hdr = raw_read_header(ctx.heap_base, target_id)
-    if hdr.kind() != vein.abi.KIND_RECORD {
+    if hdr.kind() != vein.abi.KIND_RECORD && hdr.kind() != vein.abi.KIND_ARRAY && hdr.kind() != vein.abi.KIND_TYPED_VIEW {
         set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
         return false
     }
@@ -921,7 +927,7 @@ pub fn js_prop_delete(
         return false
     }
     let hdr = raw_read_header(ctx.heap_base, target_id)
-    if hdr.kind() != vein.abi.KIND_RECORD {
+    if hdr.kind() != vein.abi.KIND_RECORD && hdr.kind() != vein.abi.KIND_ARRAY && hdr.kind() != vein.abi.KIND_TYPED_VIEW {
         set_error(mut ctx, vein.abi.ERR_TYPE_SEALED, vein.abi.Val.undefined())
         return false
     }
@@ -988,7 +994,6 @@ pub fn js_prop_delete(
     array_set_len(ctx, vals_id, new_n)
     array_set_len(ctx, kinds_id, new_n)
     array_set_len(ctx, setters_id, new_n)
-    let _ = record_set_slot(mut ctx, tbl_id, DYN_TBL_LEN, vein.abi.box_f64(new_n.to_f64()))
     true
 }
 

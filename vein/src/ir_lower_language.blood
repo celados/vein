@@ -62,12 +62,15 @@ priv fn class_member_key(mut pl: ProgramLowerer, mut st: FnLowerState, member: v
     if member.computed is .Some(expr) {
         return fn_read_var(mut pl, mut st, "*key${expr.idx}", false)
     }
-    private_key(mut pl, mut st, mangle_private_prop(id, member.name))
+    if member.name.starts_with("#") { return private_key(mut pl, mut st, mangle_private_prop(id, member.name)) }
+    mb_const_str(mut pl.prog, mut st.b, member.name)
 }
 
 priv fn private_key(mut pl: ProgramLowerer, mut st: FnLowerState, name: str) -> RegId {
-    if name.starts_with("\u{2}#") && fn_lookup_var(pl, st, name) is .Some(_) {
-        return fn_read_var(mut pl, mut st, name, false)
+    if name.starts_with("*private:") {
+        if fn_lookup_var(pl, st, name).is_some() { return fn_read_var(mut pl, mut st, name, false) }
+        let sid = pl.prog.intern_str(name)
+        return mb_const_sym(mut pl.prog, mut st.b, 0x8100_0000 | sid.raw)
     }
     mb_const_str(mut pl.prog, mut st.b, name)
 }
@@ -87,7 +90,7 @@ priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.Cl
 
 priv fn checked_key(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, prop: str) -> RegId {
     let name = mangle_member_in_state(pl, prop)
-    let key = private_key(mut pl, mut st, name)
+    let key = if prop.starts_with("#") { private_key(mut pl, mut st, name) } else { mb_const_str(mut pl.prog, mut st.b, prop) }
     if prop.starts_with("#") { let _ = check_private(mut pl, mut st, obj, key, false) }
     key
 }
@@ -242,7 +245,8 @@ priv fn reads_metadata(linked: vein.fe.LinkedProgram) -> bool {
             }
         }
         for expr in lm.module.exprs {
-            if expr is .Member { prop, .. } && (prop == "length" || prop == "name") { return true }
+            if expr is .Member { prop, .. } && (prop == "length" || prop == "name" || prop == "prototype") { return true }
+            if expr is .Ident { name } && (name == "Object" || name == "Reflect") { return true }
             if expr is .Index { .. } { return true }
             if expr is .StringLit { value } && (value == "length" || value == "name") { return true }
         }
@@ -262,8 +266,8 @@ priv fn expected_arguments(fd: vein.fe.HirFnDecl) -> u32 {
 priv fn function_properties(mut prog: MirProgram, mut b: MirBuilder, closure: RegId, name: str, length: u32) {
     let n = mb_const_str(mut prog, mut b, name)
     let len = mb_const_f64(mut prog, mut b, length.to_f64())
-    mb_def_hidden_prop(mut prog, mut b, closure, "name", n, false)
     mb_def_hidden_prop(mut prog, mut b, closure, "length", len, false)
+    mb_def_hidden_prop(mut prog, mut b, closure, "name", n, false)
 }
 
 priv fn computed_function_name(mut prog: MirProgram, mut b: MirBuilder, closure: RegId, key: RegId, prefix: str) {
@@ -303,15 +307,11 @@ priv fn computed_function_name(mut prog: MirProgram, mut b: MirBuilder, closure:
     mb_switch_block(mut b, done)
 }
 
-priv const FROZEN_TEMPLATE: str = "\u{2}#frozen"
-
 priv fn emit_template_array(mut prog: MirProgram, mut b: MirBuilder, parts: Vec<str>) -> RegId {
     let dst = mb_alloc_reg(mut prog, mut b)
     let elems: Vec<RegId> = []
     for part in parts { elems.push(mb_const_str(mut prog, mut b, part)) }
     mb_emit(mut prog, b, .NewArray { dst, elems })
-    let yes = mb_const_bool(mut prog, mut b, true)
-    mb_def_hidden_prop(mut prog, mut b, dst, FROZEN_TEMPLATE, yes, false)
     dst
 }
 
@@ -320,20 +320,9 @@ priv fn emit_template_object(mut prog: MirProgram, mut b: MirBuilder, cooked: Ve
     let strings = emit_template_array(mut prog, mut b, cooked)
     let original = emit_template_array(mut prog, mut b, raw)
     mb_def_hidden_prop(mut prog, mut b, strings, "raw", original, false)
-    mb_emit(mut prog, b, .SealObject { obj: original, sealed_builtin: true, sealed_class: false })
-    mb_emit(mut prog, b, .SealObject { obj: strings, sealed_builtin: true, sealed_class: false })
+    let _ = property_op(mut prog, mut b, vein.abi.OWN_FREEZE, original, original, original)
+    let _ = property_op(mut prog, mut b, vein.abi.OWN_FREEZE, strings, strings, strings)
     strings
-}
-
-priv fn emit_is_frozen(mut prog: MirProgram) -> FnId {
-    let b = mb_new(mut prog, "Object.isFrozen", 1)
-    let obj = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .LoadParam { dst: obj, index: 0 })
-    let key = mb_const_str(mut prog, mut b, FROZEN_TEMPLATE)
-    let dst = mb_alloc_reg(mut prog, mut b)
-    mb_emit(mut prog, b, .HasOwn { dst, obj, key })
-    mb_term(mut prog, mut b, .Complete { comp: CompletionVal { kind: .Return, val_reg: dst } })
-    b.fn_id
 }
 
 priv fn parameter_tdz(fd: vein.fe.HirFnDecl) -> bool {
@@ -353,12 +342,10 @@ priv fn require_object_coercible(mut prog: MirProgram, mut b: MirBuilder, val: R
     mb_switch_block(mut b, ok)
 }
 
-priv const CONSTRUCT_ENTRY: str = "\u{2}#construct"
-
 /// Ordinary functions observing new.target have two closures sharing one compiled body.
 priv fn construct_entry(mut pl: ProgramLowerer, mut st: FnLowerState, ctor: RegId) -> RegId {
     if !pl.uses_new_target { return ctor }
-    let key = mb_const_str(mut pl.prog, mut st.b, CONSTRUCT_ENTRY)
+    let key = mb_const_sym(mut pl.prog, mut st.b, vein.abi.CONSTRUCT_ENTRY)
     let cond = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .HasOwn { dst: cond, obj: ctor, key })
     let dst = mb_alloc_reg(mut pl.prog, mut st.b)
@@ -396,7 +383,7 @@ priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId
     let r_rest = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .NewObject { dst: r_rest, proto: .None, sealed_builtin: false })
     let r_keys = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .OwnKeys { inherited: false, dst: r_keys, obj: val_reg })
+    mb_emit(mut pl.prog, st.b, .PropertyOp { dst: r_keys, op: vein.abi.OWN_ALL, obj: val_reg, key: val_reg, arg: val_reg })
     let r_len = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .ArrayLen { dst: r_len, arr: r_keys })
     let r_i = mb_const_f64(mut pl.prog, mut st.b, 0.0)
@@ -420,6 +407,7 @@ priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId
         mb_term(mut pl.prog, mut st.b, .Branch { cond: r_eq, then_block: b_next, else_block: b_cont })
         mb_switch_block(mut st.b, b_cont)
     }
+    guard_enumerable(mut pl.prog, mut st.b, val_reg, r_k, b_next)
     let r_v = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: r_v, obj: val_reg, key: r_k })
     mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_rest, key: r_k, val: r_v, writable: true, setup: .Ordinary })

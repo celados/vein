@@ -1,0 +1,514 @@
+namespace vein.ir
+
+priv struct VmPropEntry {
+    pub key: str
+    pub property: vein.abi.Property
+    pub sealed: bool
+    pub order: u64
+}
+
+priv struct VmProperties {
+    pub entries: Vec<VmPropEntry>
+    pub level: u32
+    pub namespace_object: bool
+    pub regex: bool
+}
+
+priv fn vm_index(id: vein.abi.ObjId) -> u64 { id.raw.to_u64() - 1 }
+
+priv fn vm_level(vm: MirVm, id: vein.abi.ObjId) -> u32 {
+    vm.properties[vm_index(id)].level
+}
+
+// The VM's key codec is injective. Reserve separate tags for symbols and
+// private slots. A literal NUL always gets escaped on entry to the key domain.
+priv fn vm_symbol_key(id: u32) -> str { "\u{0}s$id" }
+
+priv fn vm_symbol_id(k: str) -> Option<u32> {
+    if !k.starts_with("\u{0}s") { return .None }
+    .Some((std.num.parse_u64(k[2..k.len()]) ?? 0).to_u32())
+}
+
+priv fn vm_public_key(k: str) -> str {
+    if k.starts_with("\u{0}") { "\u{0}$k" } else { k.clone() }
+}
+
+priv fn vm_key_text(k: str) -> str {
+    if k.starts_with("\u{0}\u{0}") { k[1..k.len()].clone() } else { k.clone() }
+}
+
+priv fn prop_key_from_val(vm: MirVm, v: vein.abi.Val) -> str {
+    if v.as_symbol() is .Some(s) { return vm_symbol_key(s.raw) }
+    vm_public_key(val_to_str(vm, v))
+}
+
+priv fn vm_private_key(k: str) -> bool {
+    k.starts_with("\u{0}i") || (vm_symbol_id(k) ?? 0) >= vein.abi.INTERNAL_SYMBOL_BASE
+}
+
+priv fn vm_entry(vm: MirVm, id: vein.abi.ObjId, key: str) -> Option<u64> {
+    let idx = vm_index(id)
+    for i in 0u64..vm.properties[idx].entries.len() {
+        if vm.properties[idx].entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vm_put_entry(mut vm: MirVm, id: vein.abi.ObjId, key: str, property: vein.abi.Property, sealed: bool) {
+    let idx = vm_index(id)
+    if vm_entry(vm, id, key) is .Some(i) {
+        vm.properties[idx].entries[i].property = property
+        return
+    }
+    let order = if get_heap_ref(vm, id) is .Some(.Obj(oi)) {
+        let n = vm.objs[oi].next_prop_order
+        vm.objs[oi].next_prop_order += 1
+        n
+    } else { vm.properties[idx].entries.len() + 1 }
+    vm.properties[idx].entries.push(VmPropEntry { key: key.clone(), property, sealed, order })
+}
+
+priv fn vm_drop_entry(mut vm: MirVm, id: vein.abi.ObjId, key: str) {
+    let .Some(i) = vm_entry(vm, id, key) else { return }
+    let idx = vm_index(id)
+    let n = vm.properties[idx].entries.len()
+    for j in i..(n - 1) {
+        let e = vm.properties[idx].entries[j + 1]
+        vm.properties[idx].entries[j] = VmPropEntry { key: e.key.clone(), property: e.property, sealed: e.sealed, order: e.order }
+    }
+    vm.properties[idx].entries.truncate(n - 1)
+}
+
+priv fn vm_slot(vm: MirVm, oi: u64, key: str) -> Option<u64> {
+    for i in 0u64..vm.objs[oi].class_slot_names.len() {
+        if vm.objs[oi].class_slot_names[i] == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn vm_length_writable(vm: MirVm, id: vein.abi.ObjId) -> bool {
+    if vm_level(vm, id) == 3 { return false }
+    if vm_entry(vm, id, "length") is .Some(i) { return vm.properties[vm_index(id)].entries[i].property.writable }
+    true
+}
+
+priv fn vm_own(vm: MirVm, id: vein.abi.ObjId, key: str) -> Option<vein.abi.Property> {
+    let .Some(h) = get_heap_ref(vm, id) else { return .None }
+    let level = vm_level(vm, id)
+    let private = vm_private_key(key)
+    let p = if vm_entry(vm, id, key) is .Some(i) {
+        let d = vm.properties[vm_index(id)].entries[i].property
+        if !d.accessor && d.value.bits == vein.abi.VAL_TDZ_UNINIT_BITS { return .None }
+        if h is .Arr(ai) {
+            if key == "length" { d.value = vein.abi.box_f64(vm.arrs[ai].elems.len().to_f64()) }
+            if !d.accessor && parse_array_index(key) is .Some(ix) && ix < vm.arrs[ai].elems.len() {
+                d.value = vm.arrs[ai].elems[ix]
+            }
+        }
+        d
+    } else {
+        match h {
+            .Obj(oi) => {
+                let .Some(si) = vm_slot(vm, oi, key) else { return .None }
+                let v = vm.objs[oi].class_slots[si]
+                if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { return .None }
+                vein.abi.data_property(v, vein.abi.ORDINARY)
+            }
+            .Arr(ai) => {
+                let n = vm.arrs[ai].elems.len()
+                if key == "length" {
+                    vein.abi.data_property(vein.abi.box_f64(n.to_f64()), vein.abi.LENGTH)
+                } else {
+                    let .Some(i) = parse_array_index(key) else { return .None }
+                    if i >= n || vm.arrs[ai].elems[i].bits == vein.abi.VAL_ARRAY_HOLE_BITS { return .None }
+                    vein.abi.data_property(vm.arrs[ai].elems[i], vein.abi.ORDINARY)
+                }
+            }
+            .View(vi) => {
+                if parse_array_index(key) is .Some(i) && i < vm_view_live_len(vm, vi) {
+                    return .Some(vein.abi.data_property(vein.abi.box_f64(vm_view_get(vm, vi, i)), vein.abi.ORDINARY))
+                }
+                return .None
+            }
+            .Str(si) => {
+                let n = str_utf16_len(vm.strs[si]).to_u64()
+                if key == "length" { return .Some(vein.abi.data_property(vein.abi.box_f64(n.to_f64()), vein.abi.CONSTANT)) }
+                if parse_array_index(key) is .Some(i) && i < n { return .Some(vein.abi.data_property(vein.abi.Val.undefined(), vein.abi.Attributes { writable: false, enumerable: true, configurable: false })) }
+                return .None
+            }
+            _ => return .None,
+        }
+    }
+    if level >= 2 && !private { p.configurable = false }
+    if level == 3 && !private { p.writable = false }
+    .Some(p)
+}
+
+priv fn vm_virtual(vm: MirVm, id: vein.abi.ObjId, key: str) -> bool {
+    vm.properties[vm_index(id)].regex && vein.abi.regexp_virtual(key)
+}
+
+priv fn obj_has_own(vm: MirVm, id: vein.abi.ObjId, key: str) -> bool {
+    vm_own(vm, id, key).is_some() && !vm_virtual(vm, id, key)
+}
+
+priv fn lookup_prop_chain(mut vm: MirVm, start_id: vein.abi.ObjId, key: str) -> PropLookupResult {
+    let cursor = Option<vein.abi.ObjId>.Some(start_id)
+    let remaining = vm.heap_refs.len()
+    while cursor is .Some(cur) && remaining > 0 {
+        remaining -= 1
+        let .Some(h) = get_heap_ref(vm, cur) else { break }
+        if vm_own(vm, cur, key) is .Some(found) {
+            let p = found
+            if p.accessor {
+                return .FoundAccessor { holder: cur, getter: .Some(p.value), setter: .Some(p.setter) }
+            }
+            if h is .Str(si) && parse_array_index(key) is .Some(i) {
+                p.value = alloc_str_val(mut vm, str_slice_utf16_vm(vm.strs[si], i.to_i64(), (i + 1).to_i64()))
+            }
+            return .FoundData { holder: cur, val: p.value, writable: p.writable }
+        }
+        if h is .View(vi) && vm_view_own_data(vm, vi, key) is .Some((val, writable)) {
+            return .FoundData { holder: cur, val, writable }
+        }
+        if h is .Buffer(bi) && key == "byteLength" {
+            return .FoundData { holder: cur, val: vein.abi.box_f64(vm.buffers[bi].bytes.len().to_f64()), writable: false }
+        }
+        if h is .Err(ei) {
+            if key == "name" { return .FoundData { holder: cur, val: alloc_str_val(mut vm, error_kind_name(vm.errs[ei].kind)), writable: true } }
+        }
+        cursor = get_obj_proto(vm, cur)
+    }
+    .NotFound
+}
+
+priv fn vm_entries(vm: MirVm, id: vein.abi.ObjId, op: u32) -> (Vec<str>, Vec<vein.abi.Val>) {
+    let .Some(h) = get_heap_ref(vm, id) else { return ([], []) }
+    let keys: Vec<str> = []
+    let ords: Vec<u64> = []
+    let vals: Vec<vein.abi.Val> = []
+    let symbols: Vec<str> = []
+    let sym_vals: Vec<vein.abi.Val> = []
+    let all = op == vein.abi.OWN_ALL || op == vein.abi.OWN_NAMES || op == vein.abi.OWN_SYMBOLS
+    if op != vein.abi.OWN_SYMBOLS {
+        if h is .Obj(oi) {
+            for si in 0u64..vm.objs[oi].class_slot_names.len() {
+                let v = vm.objs[oi].class_slots[si]
+                if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { continue }
+                keys.push(vm.objs[oi].class_slot_names[si].clone())
+                ords.push(vm.objs[oi].class_slot_orders[si])
+                vals.push(v)
+            }
+        }
+        let n = match h {
+            .Arr(ai) => vm.arrs[ai].elems.len(),
+            .View(vi) => vm_view_live_len(vm, vi),
+            .Str(si) => str_utf16_len(vm.strs[si]).to_u64(),
+            _ => 0u64,
+        }
+        for i in 0u64..n {
+            if vm_own(vm, id, "$i") is .Some(d) && (all || d.enumerable) {
+                keys.push("$i")
+                ords.push(0)
+                vals.push(d.value)
+            }
+        }
+        if all && (h is .Arr(_) || h is .Str(_)) {
+            keys.push("length")
+            ords.push(0)
+            vals.push(vein.abi.box_f64(n.to_f64()))
+        }
+    }
+    for e in vm.properties[vm_index(id)].entries {
+        if vm_private_key(e.key) || vm_virtual(vm, id, e.key) || (!all && !e.property.enumerable) { continue }
+        if h is .Arr(_) && (e.key == "length" || parse_array_index(e.key).is_some()) { continue }
+        if !e.property.accessor && e.property.value.bits == vein.abi.VAL_TDZ_UNINIT_BITS { continue }
+        let v = if e.property.accessor { vein.abi.Val.undefined() } else { e.property.value }
+        if vm_symbol_id(e.key).is_some() {
+            if op == vein.abi.OWN_ALL || op == vein.abi.OWN_SYMBOLS || op == vein.abi.OWN_COPY {
+                symbols.push(e.key.clone())
+                sym_vals.push(v)
+            }
+        } else if op != vein.abi.OWN_SYMBOLS {
+            keys.push(e.key.clone())
+            ords.push(e.order)
+            vals.push(v)
+        }
+    }
+    let (sorted, values) = sort_entries_ordinary(move keys, move ords, move vals)
+    for i in 0u64..symbols.len() { sorted.push(symbols[i].clone()); values.push(sym_vals[i]) }
+    (sorted, values)
+}
+
+priv fn obj_own_enumerable_keys(vm: MirVm, id: vein.abi.ObjId) -> Vec<str> {
+    let (keys, _) = vm_entries(vm, id, 0)
+    keys
+}
+
+priv fn vm_apply(mut vm: MirVm, id: vein.abi.ObjId, key: str, p: vein.abi.Property, setup: bool, assignment: bool) -> Result<(), str> {
+    let .Some(h) = get_heap_ref(vm, id) else { return .Err("Invalid target") }
+    let old = vm_own(vm, id, key)
+    if old.is_none() && vm_level(vm, id) != 0 && !vm_private_key(key) { return .Err("Object is not extensible") }
+    if !setup && vm_entry(vm, id, key) is .Some(i) && vm.properties[vm_index(id)].entries[i].sealed {
+        let instance = if h is .Obj(oi) { vm.objs[oi].class_id.is_some() } else { false }
+        if !assignment || !instance { return .Err(if assignment { "Cannot write sealed class property" } else { "Cannot redefine sealed class property" }) }
+    }
+    let sealed = false
+    match h {
+        .Obj(oi) => {
+            if !setup && vm.objs[oi].sealed_builtin { return .Err(if assignment { "Cannot write property on sealed builtin object" } else { "Cannot redefine sealed class property" }) }
+            if vm_slot(vm, oi, key) is .Some(si) {
+                if !setup && !assignment && vm.objs[oi].sealed_class { return .Err("Cannot redefine declared field on sealed class instance") }
+                if !p.accessor && (setup || assignment || (p.enumerable && p.configurable && p.writable)) && vm_entry(vm, id, key).is_none() {
+                    set_class_slot_val(mut vm, oi, si, p.value)
+                    return .Ok(())
+                }
+                set_class_slot_val(mut vm, oi, si, vein.abi.Val.tdz_uninit())
+            }
+            sealed = setup && vm.objs[oi].sealed_class && !vm_private_key(key)
+        }
+        .Arr(ai) => {
+            let n = vm.arrs[ai].elems.len()
+            if key == "length" {
+                let num = val_to_number(vm, p.value)
+                let len = to_uint32_js(num).to_u64()
+                if num != len.to_f64() || len > 0x3fff_ffff { return .Err("Invalid array length") }
+                let j = n
+                while j > len {
+                    j -= 1
+                    let blocked = if vm_own(vm, id, "$j") is .Some(d) { !d.configurable } else { false }
+                    if blocked {
+                        vm.arrs[ai].elems.truncate(j + 1)
+                        if !p.writable { vm_put_entry(mut vm, id, key, p, false) }
+                        return .Err("Cannot delete array element")
+                    }
+                    vm_drop_entry(mut vm, id, "$j")
+                }
+                if n > len { vm.arrs[ai].elems.truncate(len) }
+                while vm.arrs[ai].elems.len() < len { vm.arrs[ai].elems.push(vein.abi.Val.array_hole()) }
+                if p.writable { return .Ok(()) }
+            }
+            if parse_array_index(key) is .Some(i) {
+                if i >= n && !vm_length_writable(vm, id) { return .Err("Cannot extend array") }
+                if i >= 0x3fff_ffff { return .Err("Invalid array length") }
+                while vm.arrs[ai].elems.len() <= i { vm.arrs[ai].elems.push(vein.abi.Val.array_hole()) }
+                vm.arrs[ai].elems[i] = if p.accessor { vein.abi.Val.array_hole() } else { p.value }
+                if !p.accessor && p.writable && p.enumerable && p.configurable {
+                    vm_drop_entry(mut vm, id, key)
+                    return .Ok(())
+                }
+            }
+        }
+        .View(vi) => {
+            if vm_is_canonical_numeric(key) {
+                if !assignment && (p.accessor || !p.configurable || !p.writable || !p.enumerable || old.is_none()) { return .Err("Invalid typed array descriptor") }
+                return vm_view_set_by_key(mut vm, vi, key, p.value)
+            }
+        }
+        .Str(_) => return .Err("Not an object"),
+        _ => {}
+    }
+    vm_put_entry(mut vm, id, key, p, sealed)
+    .Ok(())
+}
+
+priv fn vm_define(mut vm: MirVm, id: vein.abi.ObjId, key: str, fields: [vein.abi.Val]) -> Result<(), str> {
+    let old = vm_own(vm, id, key)
+    let same = if old is .Some(p) {
+        p.value.bits == fields[2].bits || (!p.value.is_f64() && js_strict_eq(vm, p.value, fields[2]))
+    } else { false }
+    if fields.len() == 7 {
+        let live = fields[6]
+        let equal = live.bits == fields[2].bits || (!live.is_f64() && js_strict_eq(vm, live, fields[2]))
+        return if vein.abi.export_compatible(fields, equal) { .Ok(()) } else { .Err("Cannot redefine module export") }
+    }
+    let .Some(d) = vein.abi.validate_property(old, fields, same) else { return .Err("Invalid property definition") }
+    vm_apply(mut vm, id, key, d, false, false)
+}
+
+priv fn define_own_prop_inner(mut vm: MirVm, id: vein.abi.ObjId, key: str, prop: VmProp, setup: PropSetup) -> Result<(), str> {
+    let old = vm_own(vm, id, key)
+    if old is .Some(d) && !d.configurable && !vm_private_key(key) { return .Err("Cannot redefine property") }
+    let enumerable = setup != .Hidden
+    let conf = setup != .Hidden || (key != "prototype" && !(vm.properties[vm_index(id)].regex && key == "lastIndex"))
+    let p = match prop {
+        .Data { val, writable } => vein.abi.data_property(val, vein.abi.Attributes { writable, enumerable, configurable: conf }),
+        .Accessor { getter, setter } => {
+            let prev = if old is .Some(d) && d.accessor { d } else { vein.abi.data_property(vein.abi.Val.undefined(), vein.abi.CONSTANT) }
+            vein.abi.Property { accessor: true, value: getter ?? prev.value, setter: setter ?? prev.setter, writable: false, enumerable, configurable: conf }
+        }
+    }
+    vm_apply(mut vm, id, key, p, setup != .Ordinary, false)
+}
+
+priv fn set_own_data_prop(mut vm: MirVm, id: vein.abi.ObjId, key: str, val: vein.abi.Val) -> Result<(), str> {
+    let d = vm_own(vm, id, key) ?? vein.abi.data_property(val, vein.abi.ORDINARY)
+    if d.accessor || !d.writable { return .Err("Cannot assign to read only property") }
+    d.value = val
+    vm_apply(mut vm, id, key, d, false, true)
+}
+
+priv fn delete_own_prop(mut vm: MirVm, id: vein.abi.ObjId, key: str) -> Result<bool, str> {
+    let .Some(h) = get_heap_ref(vm, id) else { return .Err("Invalid target") }
+    if h is .Obj(oi) && vm.objs[oi].sealed_builtin { return .Err("Cannot delete property on sealed builtin object") }
+    let .Some(d) = vm_own(vm, id, key) else { return .Ok(true) }
+    if !d.configurable || (h is .View(_) && parse_array_index(key).is_some()) { return .Ok(false) }
+    if vm_entry(vm, id, key) is .Some(i) && vm.properties[vm_index(id)].entries[i].sealed { return .Err("Cannot delete sealed class property") }
+    if h is .Obj(oi) && vm_slot(vm, oi, key) is .Some(si) {
+        if vm.objs[oi].sealed_class { return .Err("Cannot delete declared field on sealed class instance") }
+        set_class_slot_val(mut vm, oi, si, vein.abi.Val.tdz_uninit())
+    }
+    if h is .Arr(ai) && parse_array_index(key) is .Some(i) && i < vm.arrs[ai].elems.len() {
+        vm.arrs[ai].elems[i] = vein.abi.Val.array_hole()
+    }
+    vm_drop_entry(mut vm, id, key)
+    .Ok(true)
+}
+
+priv fn vm_property_op(mut vm: MirVm, op: u32, obj: vein.abi.Val, k: vein.abi.Val, arg: vein.abi.Val) -> Result<vein.abi.Val, str> {
+    let undef = vein.abi.Val.undefined()
+    let id = obj.as_obj() ?? vein.abi.ObjId.null()
+    if op == vein.abi.OWN_PRIVATE && obj.as_symbol() is .Some(sym) {
+        return .Ok(vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: 0xc000_0000 | sym.raw }))
+    }
+    if op == vein.abi.OWN_BOX {
+        if is_object_val(vm, obj) { return .Ok(obj) }
+        let proto = if id.raw != 0 && vm.realm_protos[2].is_some() { vm.realm_protos[2] } else { vm.realm_protos[0] }
+        let box = alloc_plain_obj(mut vm, proto, false)
+        if obj.bits != vein.abi.VAL_NULL_BITS && obj.bits != vein.abi.VAL_UNDEFINED_BITS {
+            vm_put_entry(mut vm, box, vm_symbol_key(vein.abi.BOX_VALUE), vein.abi.data_property(obj, vein.abi.CONSTANT), false)
+        }
+        if get_heap_ref(vm, id) is .Some(.Str(si)) {
+            let n = str_utf16_len(vm.strs[si]).to_u64()
+            for i in 0u64..n {
+                let ch = alloc_str_val(mut vm, str_slice_utf16_vm(vm.strs[si], i.to_i64(), (i + 1).to_i64()))
+                vm_put_entry(mut vm, box, "$i", vein.abi.data_property(ch, vein.abi.Attributes { writable: false, enumerable: true, configurable: false }), false)
+            }
+            vm_put_entry(mut vm, box, "length", vein.abi.data_property(vein.abi.box_f64(n.to_f64()), vein.abi.CONSTANT), false)
+        }
+        return .Ok(vein.abi.Val.from_obj(box))
+    }
+    if op == vein.abi.OWN_UNBOX {
+        return .Ok(if vm_own(vm, id, vm_symbol_key(vein.abi.BOX_VALUE)) is .Some(d) { d.value } else { obj })
+    }
+    if op == vein.abi.OWN_CLASS { return .Ok(vein.abi.Val.bool_val(obj_has_own(vm, id, vm_symbol_key(vein.abi.CLASS_TAG)))) }
+    if op >= vein.abi.OWN_PREVENT && op <= vein.abi.OWN_FROZEN {
+        if !is_object_val(vm, obj) {
+            return .Ok(if op <= vein.abi.OWN_FREEZE { obj } else { vein.abi.Val.bool_val(op != vein.abi.OWN_EXTENSIBLE) })
+        }
+        let level = vm_level(vm, id)
+        if op <= vein.abi.OWN_FREEZE {
+            let next = op - vein.abi.OWN_PREVENT + 1
+            vm.properties[vm_index(id)].level = std.num.max(level, next)
+            if op >= vein.abi.OWN_SEAL && get_heap_ref(vm, id) is .Some(.View(vi)) && vm_view_live_len(vm, vi) > 0 {
+                return .Err("Cannot change integrity level")
+            }
+            if op == vein.abi.OWN_FREEZE && vm.properties[vm_index(id)].namespace_object {
+                vm.properties[vm_index(id)].level = std.num.max(level, 1)
+                return .Err("Cannot freeze object")
+            }
+            return .Ok(obj)
+        }
+        if op == vein.abi.OWN_EXTENSIBLE { return .Ok(vein.abi.Val.bool_val(level == 0)) }
+        if level == 0 { return .Ok(vein.abi.Val.bool_val(false)) }
+        let frozen = op == vein.abi.OWN_FROZEN
+        let (keys, _) = vm_entries(vm, id, vein.abi.OWN_ALL)
+        for key in keys {
+            if get_heap_ref(vm, id) is .Some(.View(_)) && parse_array_index(key).is_some() {
+                if frozen { return .Ok(vein.abi.Val.bool_val(false)) }
+                continue
+            }
+            if vm_own(vm, id, key) is .Some(p) && (p.configurable || (frozen && (p.writable || vm.properties[vm_index(id)].namespace_object))) {
+                return .Ok(vein.abi.Val.bool_val(false))
+            }
+        }
+        return .Ok(vein.abi.Val.bool_val(true))
+    }
+    if obj.bits == vein.abi.VAL_NULL_BITS || obj.bits == vein.abi.VAL_UNDEFINED_BITS { return .Err("Cannot convert null or undefined") }
+    if op == vein.abi.OWN_NAMESPACE {
+        vm.properties[vm_index(id)].level = 2
+        vm.properties[vm_index(id)].namespace_object = true
+        return .Ok(obj)
+    }
+    if (op >= vein.abi.OWN_NAMES && op <= vein.abi.OWN_COPY) || op == vein.abi.OWN_FOR_IN {
+        let values: Vec<vein.abi.Val> = []
+        let keys: Vec<str> = []
+        if op == vein.abi.OWN_FOR_IN {
+            if id.raw != 0 { keys = vm_enumerate_keys(vm, id) }
+        } else {
+            let (own, _) = vm_entries(vm, id, op)
+            keys = move own
+        }
+        for key in keys {
+            if vm_symbol_id(key) is .Some(sid) {
+                values.push(vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: sid }))
+            } else { values.push(alloc_str_val(mut vm, vm_key_text(key))) }
+        }
+        return .Ok(vein.abi.Val.from_obj(alloc_arr(mut vm, .None, move values)))
+    }
+    if op == vein.abi.OWN_SET_PROTO {
+        if !is_object_val(vm, k) && k.bits != vein.abi.VAL_NULL_BITS { return .Err("Invalid prototype") }
+        return .Ok(vein.abi.Val.bool_val(set_object_proto(mut vm, id, k.as_obj()).is_ok()))
+    }
+    let key = prop_key_from_val(vm, k)
+    if op == vein.abi.OWN_IS_EXPORT {
+        let export_key = id.raw != 0 && vm.properties[vm_index(id)].namespace_object && k.as_symbol().is_none() && obj_has_own(vm, id, key)
+        return .Ok(vein.abi.Val.bool_val(export_key))
+    }
+    if op == vein.abi.OWN_DELETE {
+        let ok = delete_own_prop(mut vm, id, key).ok() ?? false
+        return .Ok(vein.abi.Val.bool_val(ok))
+    }
+    if op == vein.abi.OWN_STATIC_FIELD {
+        if vm_apply(mut vm, id, key, vein.abi.data_property(arg, vein.abi.ORDINARY), false, false) is .Err(msg) { return .Err(msg) }
+        return .Ok(obj)
+    }
+    if op == vein.abi.OWN_VALIDATE || op == vein.abi.OWN_DEFINE || op == vein.abi.OWN_TRY_DEFINE {
+        let .Some(aid) = arg.as_obj() else { return .Err("Invalid descriptor") }
+        let .Some(.Arr(ai)) = get_heap_ref(vm, aid) else { return .Err("Invalid descriptor") }
+        let fields = vm.arrs[ai].elems.clone()
+        if op == vein.abi.OWN_VALIDATE {
+            if vein.abi.validate_property(.None, fields, true).is_none() { return .Err("Invalid descriptor") }
+            return .Ok(arg)
+        }
+        for i in [0u64, 1u64, 3u64] {
+            if fields[i].bits != vein.abi.VAL_ARRAY_HOLE_BITS { fields[i] = vein.abi.Val.bool_val(val_to_boolean(vm, fields[i])) }
+        }
+        if vm_define(mut vm, id, key, fields) is .Err(msg) {
+            if op == vein.abi.OWN_TRY_DEFINE && msg != "Invalid array length" { return .Ok(vein.abi.Val.bool_val(false)) }
+            return .Err(msg)
+        }
+        return .Ok(if op == vein.abi.OWN_DEFINE { obj } else { vein.abi.Val.bool_val(true) })
+    }
+    if !obj_has_own(vm, id, key) { return .Ok(if op == vein.abi.OWN_ENUMERABLE { vein.abi.Val.bool_val(false) } else { undef }) }
+    let .Some(p) = vm_own(vm, id, key) else { return .Ok(undef) }
+    if op == vein.abi.OWN_ENUMERABLE { return .Ok(vein.abi.Val.bool_val(p.enumerable)) }
+    if op == vein.abi.OWN_EXPORT_DESCRIPTOR {
+        p = vein.abi.data_property(arg, vein.abi.Attributes { writable: true, enumerable: true, configurable: false })
+    }
+    if get_heap_ref(vm, id) is .Some(.Str(si)) && parse_array_index(key) is .Some(i) {
+        p.value = alloc_str_val(mut vm, str_slice_utf16_vm(vm.strs[si], i.to_i64(), (i + 1).to_i64()))
+    }
+    let result = alloc_plain_obj(mut vm, vm.realm_protos[0], false)
+    for pair in vein.abi.descriptor_entries(p) {
+        let (name, value) = pair
+        vm_put_entry(mut vm, result, name, vein.abi.data_property(value, vein.abi.ORDINARY), false)
+    }
+    .Ok(vein.abi.Val.from_obj(result))
+}
+
+priv fn vm_enumerate_keys(vm: MirVm, id: vein.abi.ObjId) -> Vec<str> {
+    let keys: Vec<str> = []
+    let seen = std.Map.new<str, bool>()
+    let cursor = Option<vein.abi.ObjId>.Some(id)
+    while cursor is .Some(cur) {
+        let (names, _) = vm_entries(vm, cur, vein.abi.OWN_NAMES)
+        for name in names {
+            if seen.lookup(name) ?? false { continue }
+            seen.insert(name.clone(), true)
+            if vm_own(vm, cur, name) is .Some(d) && d.enumerable { keys.push(name.clone()) }
+        }
+        cursor = get_obj_proto(vm, cur)
+    }
+    keys
+}
