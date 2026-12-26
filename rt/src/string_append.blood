@@ -1,0 +1,128 @@
+namespace vein.rt
+
+/// Borrowed until the next collection. Views never chain, even after a fork.
+pub fn string_payload(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u64 needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, id)
+    let data = if hdr.shape_id() == vein.abi.STRING_SHAPE_PREFIX {
+        vein.abi.ObjId { raw: vein.abi.unpack_hi_u32(hdr.meta_word) }
+    } else { id }
+    vein.abi.cage_addr(ctx.heap_base, data) + 16
+}
+
+priv fn string_checkpoints(ctx: vein.abi.VmCtx, hdr: vein.abi.HeapHeader, bytes: u64) -> (u64, u64) needs { std.Unsafe } {
+    let n = hdr.aux_len().to_u64()
+    let high = vein.abi.unpack_hi_u32(hdr.meta_word)
+    if hdr.shape_id() == vein.abi.STRING_SHAPE_PREFIX {
+        let backing = raw_read_header(ctx.heap_base, vein.abi.ObjId { raw: high })
+        return (bytes + align_up(backing.aux_len().to_u64(), 8), vein.abi.checkpoint_words(n))
+    }
+    if hdr.shape_id() == vein.abi.STRING_SHAPE_INDEXED {
+        return (bytes + align_up(n, 8), vein.abi.checkpoint_words(n))
+    }
+    if high != 0 && high < ctx.static_end_id {
+        let id = vein.abi.ObjId { raw: high }
+        let cp = raw_read_header(ctx.heap_base, id)
+        if cp.kind() == vein.abi.KIND_STRING && cp.shape_id() == 1 {
+            return (vein.abi.cage_addr(ctx.heap_base, id) + 16, vein.abi.unpack_lo_u32(cp.meta_word).to_u64())
+        }
+    }
+    (0, 0)
+}
+
+/// Each checkpoint records the scalar overlapping the corresponding byte boundary.
+/// Both the old end and the new end are scalar boundaries, including for astral text.
+priv fn index_suffix(bytes: u64, capacity: u64, start: u64, start_units: u64, end: u64) needs { std.Unsafe } {
+    let table = bytes + align_up(capacity, 8)
+    let stride = vein.abi.STRING_CHECKPOINT_STRIDE
+    let next = align_up(start, stride)
+    if next >= end { return }
+    let pos = start
+    let units = start_units
+    while pos < end {
+        let b = raw_read_u8(bytes, pos)
+        let size = if b < 0x80 { 1u64 } else if b < 0xe0 { 2u64 } else if b < 0xf0 { 3u64 } else { 4u64 }
+        if pos + size > next {
+            raw_write_u64(table, next / stride, pack_utf16_checkpoint(units.to_u32(), pos.to_u32()))
+            next += stride
+            if next >= end { break }
+        }
+        units += if size == 4 { 2u64 } else { 1u64 }
+        pos += size
+    }
+}
+
+priv fn finish_flat_string(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) needs { std.Unsafe } {
+    let hdr = raw_read_header(ctx.heap_base, id)
+    if hdr.shape_id() == vein.abi.STRING_SHAPE_INDEXED {
+        let n = hdr.aux_len().to_u64()
+        index_suffix(vein.abi.cage_addr(ctx.heap_base, id) + 16, n, 0, 0, n)
+    }
+}
+
+/// The backing's aux_len is capacity and its meta_word holds the published byte
+/// frontier. A saved prefix can never overwrite a descendant's bytes or index.
+priv fn append_prefix(
+    mut ctx: vein.abi.VmCtx,
+    left: vein.abi.RootIdx,
+    right: vein.abi.RootIdx,
+    n: u64,
+    units: u64,
+    end: u64,
+    end_units: u64,
+) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    let .Some(first) = root_get(ctx, left).as_obj() else { return .None }
+    let header = raw_read_header(ctx.heap_base, first)
+    let reuse = false
+    if header.shape_id() == vein.abi.STRING_SHAPE_PREFIX {
+        let prev = vein.abi.ObjId { raw: vein.abi.unpack_hi_u32(header.meta_word) }
+        let store = raw_read_header(ctx.heap_base, prev)
+        reuse = store.meta_word == n && store.aux_len().to_u64() >= end
+    }
+
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return .None }
+    defer frame_leave(mut ctx, base)
+    let slot = vein.abi.RootIdx { raw: base }
+    if reuse {
+        root_set(ctx, slot, vein.abi.Val.from_obj(vein.abi.ObjId { raw: vein.abi.unpack_hi_u32(header.meta_word) }))
+    } else {
+        let cap = std.num.min(MAX_STRING_BYTES, std.num.max(n * 2, end))
+        let h = vein.abi.HeapHeader.make(vein.abi.KIND_STRING, vein.abi.OBJ_FLAG_INIT_DONE,
+            vein.abi.STRING_SHAPE_INDEXED, cap.to_u32(), 0)
+        let .Some(store) = alloc_cage_words(mut ctx, h.total_words(), false) else {
+            // Slack and the optional ASCII index must not turn a fitting result into OOM.
+            if ctx.last_err_kind != vein.abi.ERR_OOM_HEAP { return .None }
+            clear_error(mut ctx)
+            let .Some(exact) = alloc_flat_string(mut ctx, end, end_units.to_u32()) else { return .None }
+            let .Some(a) = root_get(ctx, left).as_obj() else { return .None }
+            let .Some(b) = root_get(ctx, right).as_obj() else { return .None }
+            let dst = vein.abi.cage_addr(ctx.heap_base, exact) + 16
+            let _ = SysMem.c_memcpy(dst, string_payload(ctx, a), std.ffi.CSize.from_u64(n))
+            let _ = SysMem.c_memcpy(dst + n, string_payload(ctx, b), std.ffi.CSize.from_u64(end - n))
+            finish_flat_string(ctx, exact)
+            return .Some(exact)
+        }
+        raw_write_header(ctx.heap_base, store, h)
+        root_set(ctx, slot, vein.abi.Val.from_obj(store))
+    }
+
+    let .Some(id) = alloc_cage_words(mut ctx, 2, false) else { return .None }
+    let .Some(backing) = root_get(ctx, slot).as_obj() else { return .None }
+    let .Some(a) = root_get(ctx, left).as_obj() else { return .None }
+    let .Some(b) = root_get(ctx, right).as_obj() else { return .None }
+    let dst = vein.abi.cage_addr(ctx.heap_base, backing) + 16
+    let h = raw_read_header(ctx.heap_base, backing)
+    if !reuse {
+        let _ = SysMem.c_memcpy(dst, string_payload(ctx, a), std.ffi.CSize.from_u64(n))
+    }
+    let _ = SysMem.c_memcpy(dst + n, string_payload(ctx, b), std.ffi.CSize.from_u64(end - n))
+    if end != end_units {
+        let extend = reuse && n != units
+        index_suffix(dst, h.aux_len().to_u64(), if extend { n } else { 0 }, if extend { units } else { 0 }, end)
+    }
+    raw_write_header(ctx.heap_base, backing, vein.abi.HeapHeader { tag_word: h.tag_word, meta_word: end })
+    raw_write_header(ctx.heap_base, id, vein.abi.HeapHeader.make(vein.abi.KIND_STRING,
+        vein.abi.OBJ_FLAG_INIT_DONE, vein.abi.STRING_SHAPE_PREFIX, end.to_u32(),
+        vein.abi.pack_u32_pair(end_units.to_u32(), backing.raw)))
+    gc_write_barrier_obj(ctx, id, backing)
+    .Some(id)
+}

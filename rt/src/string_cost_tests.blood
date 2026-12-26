@@ -29,3 +29,54 @@ test "stringify_allocation_cost includes task frames, external buffers and LOS" 
         assert cost <= n * 64
     }
 }
+
+test "append_allocation_cost includes bytes copied on growth, views and LOS" {
+    provide { std.Unsafe, SysMem, std.sys.Host } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_generational(4096, 131_072, 131_072, 128))
+        defer destroy_vm(mut ctx)
+        let .Some((base, _)) = frame_enter(mut ctx, 3) else { assert false; return }
+        defer frame_leave(mut ctx, base)
+        let left = vein.abi.RootIdx { raw: base }
+        let right = vein.abi.RootIdx { raw: base + 1 }
+        let saved = vein.abi.RootIdx { raw: base + 2 }
+        let .Some(chunk) = alloc_string(mut ctx, b"abcdefghij", 10) else { assert false; return }
+        root_set(ctx, right, vein.abi.Val.from_obj(chunk))
+        root_set(ctx, left, root_get(ctx, right))
+        let before = allocated_bytes(ctx)
+        for i in 1u32..4096 {
+            let .Some(id) = js_str_concat_rooted(mut ctx, left, right) else { assert false; return }
+            root_set(ctx, left, vein.abi.Val.from_obj(id))
+            if i == 1000 { root_set(ctx, saved, root_get(ctx, left)) }
+            if i == 2000 { collect_minor_garbage(mut ctx); collect_major_garbage(mut ctx) }
+        }
+        let cost = allocated_bytes(ctx) - before
+        let .Some(result) = root_get(ctx, left).as_obj() else { assert false; return }
+        let .Some(prefix) = root_get(ctx, saved).as_obj() else { assert false; return }
+        let n = string_byte_len(ctx, result).to_u64()
+        std.sys.Stdio.eprintln("append: $cost allocated bytes for $n bytes")
+        assert n == 40960 && string_byte_len(ctx, prefix) == 10010
+        assert string_char_code_at(ctx, result, 40959).as_f64() == .Some(106.0)
+        assert cost <= n * 12
+    }
+}
+
+test "append_spare_capacity is optional under tight LOS pressure" {
+    provide { std.Unsafe, SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert init_vm(mut ctx, CageConfig.compact_generational(4096, 16_384, 4096, 128))
+        defer destroy_vm(mut ctx)
+        let .Some((base, _)) = frame_enter(mut ctx, 2) else { assert false; return }
+        defer frame_leave(mut ctx, base)
+        let a = vein.abi.RootIdx { raw: base }
+        let b = vein.abi.RootIdx { raw: base + 1 }
+        let bytes = Vec.filled<u8>(14000, 65)
+        let .Some(id) = alloc_string(mut ctx, bytes, 14000) else { assert false; return }
+        root_set(ctx, a, vein.abi.Val.from_obj(id))
+        let .Some(tail) = alloc_string(mut ctx, b"!", 1) else { assert false; return }
+        root_set(ctx, b, vein.abi.Val.from_obj(tail))
+        let .Some(joined) = js_str_concat_rooted(mut ctx, a, b) else { assert false; return }
+        assert ctx.exc_has == 0 && string_byte_len(ctx, joined) == 14001
+        assert string_char_code_at(ctx, joined, 14000).as_f64() == .Some(33.0)
+    }
+}

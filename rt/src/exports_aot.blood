@@ -993,7 +993,7 @@ priv fn aot_is_hidden_key_str(ctx: vein.abi.VmCtx, key_id: vein.abi.ObjId) -> bo
     if hdr.kind() != vein.abi.KIND_STRING || hdr.aux_len() == 0 {
         return false
     }
-    let b0 = raw_read_u8(vein.abi.cage_addr(ctx.heap_base, key_id) + 16, 0)
+    let b0 = raw_read_u8(string_payload(ctx, key_id), 0)
     b0 == 1u8 || b0 == 2u8
 }
 
@@ -3320,6 +3320,16 @@ pub fn core_aot_binop(
                     }
                     return vein.abi.VAL_UNDEFINED_BITS
                 }
+                if l_is_str && lv.as_obj() is .Some(id) && string_byte_len(ctx, id) >= UTF8_CHECKPOINT_STRIDE {
+                    let .Some(text) = aot_to_str_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
+                    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+                    defer frame_leave(mut ctx, base)
+                    let tmp = vein.abi.RootIdx { raw: base }
+                    let .Some(suffix) = alloc_usv_string(mut ctx, text) else { return vein.abi.VAL_UNDEFINED_BITS }
+                    root_set(ctx, tmp, vein.abi.Val.from_obj(suffix))
+                    let .Some(joined) = js_str_concat_rooted(mut ctx, r_l, tmp) else { return vein.abi.VAL_UNDEFINED_BITS }
+                    return vein.abi.Val.from_obj(joined).bits
+                }
                 let .Some(ls) = aot_to_str_checked(mut ctx, lv) else { return vein.abi.VAL_UNDEFINED_BITS }
                 let .Some(rs) = aot_to_str_checked(mut ctx, rv) else { return vein.abi.VAL_UNDEFINED_BITS }
                 let out = ls
@@ -4923,6 +4933,7 @@ pub fn core_aot_json_stringify_step(
         if status == 0 && ctx.exc_has == 0 && writer.len != 0 {
             if alloc_flat_string(mut ctx, writer.len, writer.units.to_u32()) is .Some(id) {
                 let _ = SysMem.c_memcpy(vein.abi.cage_addr(ctx.heap_base, id) + 16, writer.ptr, std.ffi.CSize.from_u64(writer.len))
+                finish_flat_string(ctx, id)
                 result = vein.abi.Val.from_obj(id)
             }
         }
@@ -5292,29 +5303,6 @@ priv fn aot_str_to_u16_vec(s: str) -> Vec<u16> {
     out
 }
 
-priv fn aot_find_u16(hay: str, needle: str, from_idx: i64) -> i64 {
-    let hu = aot_str_to_u16_vec(hay)
-    let nu = aot_str_to_u16_vec(needle)
-    let hl = hu.len()
-    let nl = nu.len()
-    let start: u64 = if from_idx < 0 { 0 } else if from_idx.to_u64() > hl { hl } else { from_idx.to_u64() }
-    if nl == 0 { return start.to_i64() }
-    if nl > hl { return -1 }
-    let i = start
-    while i + nl <= hl {
-        let ok = for j in 0u64..nl {
-            if hu[i + j] != nu[j] {
-                break false
-            }
-        } else {
-            true
-        }
-        if ok { return i.to_i64() }
-        i += 1
-    }
-    -1
-}
-
 priv fn aot_js_trim(s: str) -> str {
     let bytes: [u8] = s
     let n = bytes.len()
@@ -5329,19 +5317,12 @@ priv fn aot_js_trim(s: str) -> str {
     std.text.from_utf8_lossy(bytes[st..en])
 }
 
-priv fn aot_ascii_case(s: str, upper: bool) -> str {
-    let bytes: [u8] = s
-    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
-    for b in bytes {
-        if upper && b >= 0x61 && b <= 0x7a {
-            out.push(b - 32)
-        } else if !upper && b >= 0x41 && b <= 0x5a {
-            out.push(b + 32)
-        } else {
-            out.push(b)
-        }
+priv fn as_string_id(mut ctx: vein.abi.VmCtx, value: vein.abi.Val) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
+    if value.as_obj() is .Some(id) && raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_STRING {
+        return .Some(id)
     }
-    std.text.from_utf8_lossy(out.view_of())
+    let text = aot_val_to_str(ctx, value)
+    alloc_usv_string(mut ctx, text)
 }
 
 priv fn aot_clz32(x: u32) -> u32 {
@@ -5575,14 +5556,14 @@ pub fn core_aot_str_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> 
             return vein.abi.VAL_UNDEFINED_BITS
         }
         if op == 8 || op == 9 {
-            let s = aot_val_to_str(ctx, a0)
             let needle = aot_val_to_str(ctx, a1)
             let from_idx = if argc > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
                 aot_to_int_trunc(aot_to_number_f64(mut ctx, a2))
             } else {
                 0
             }
-            let found = aot_find_u16(s, needle, from_idx)
+            let .Some(id) = as_string_id(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let found = find_string(ctx, id, needle, from_idx)
             if op == 8 { return vein.abi.box_f64(found.to_f64()).bits }
             return vein.abi.Val.bool_val(found >= 0).bits
         }
@@ -5634,87 +5615,87 @@ pub fn core_aot_str_op(mut ctx: vein.abi.VmCtx, op: u32, args_root_raw: u32) -> 
             return vein.abi.VAL_UNDEFINED_BITS
         }
         if op == 13 {
-            let s = aot_val_to_str(ctx, a0)
-            let limit: u64 = if argc > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
-                aot_to_uint32(aot_to_number_f64(mut ctx, a2)).to_u64()
-            } else {
-                std.u32.MAX.to_u64()
-            }
-            let parts: Vec<Vec<u16>> = []
-            if limit > 0 {
-                if argc <= 1 || a1.bits == vein.abi.VAL_UNDEFINED_BITS {
-                    parts.push(aot_str_to_u16_vec(s))
-                } else {
-                    let hu = aot_str_to_u16_vec(s)
-                    let su = aot_str_to_u16_vec(aot_val_to_str(ctx, a1))
-                    if su.len() == 0 {
-                        let i: u64 = 0
-                        while i < hu.len() && parts.len() < limit {
-                            parts.push([hu[i]])
-                            i += 1
-                        }
-                    } else {
-                        let pos: u64 = 0
-                        let hl = hu.len()
-                        let sl = su.len()
-                        while parts.len() < limit {
-                            let found_opt: Option<u64> = .None
-                            if pos + sl <= hl {
-                                let sc = pos
-                                while sc + sl <= hl {
-                                    let m = for j in 0u64..sl {
-                                        if hu[sc + j] != su[j] { break false }
-                                    } else {
-                                        true
-                                    }
-                                    if m { found_opt = .Some(sc); break }
-                                    sc += 1
-                                }
-                            }
-                            if found_opt is .Some(fi) {
-                                let sub: Vec<u16> = Vec.with_capacity<u16>(fi - pos)
-                                for k in pos..fi { sub.push(hu[k]) }
-                                parts.push(move sub)
-                                pos = fi + sl
-                            } else {
-                                let sub: Vec<u16> = Vec.with_capacity<u16>(hl - pos)
-                                for k in pos..hl { sub.push(hu[k]) }
-                                parts.push(move sub)
-                                break
-                            }
-                        }
-                    }
-                }
-            }
-            let .Some(aid) = js_alloc_array_cap(mut ctx, parts.len().to_u32()) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let limit = if argc > 2 && a2.bits != vein.abi.VAL_UNDEFINED_BITS {
+                aot_to_uint32(aot_to_number_f64(mut ctx, a2))
+            } else { std.u32.MAX }
+            let whole = argc <= 1 || a1.bits == vein.abi.VAL_UNDEFINED_BITS
+            let sep = if whole { "" } else { aot_val_to_str(ctx, a1) }
+            let .Some(id) = as_string_id(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r_s, vein.abi.Val.from_obj(id))
+            let end = string_utf16_len(ctx, id)
+            let step = check_valid_usv_utf8(sep) ?? 0
+            let .Some(aid) = js_alloc_array_cap(mut ctx, 8) else { return vein.abi.VAL_UNDEFINED_BITS }
             root_set(ctx, r_arr, vein.abi.Val.from_obj(aid))
-            for p in parts {
-                let .Some(sid) = alloc_string_from_utf16_units(mut ctx, p.view_of()) else { return vein.abi.VAL_UNDEFINED_BITS }
-                root_set(ctx, r_el, vein.abi.Val.from_obj(sid))
-                let .Some(na) = js_array_push_rooted(mut ctx, r_arr, r_el) else { return vein.abi.VAL_UNDEFINED_BITS }
-                root_set(ctx, r_arr, vein.abi.Val.from_obj(na))
+            let pos: u32 = 0
+            for _ in 0u32..limit {
+                let .Some(live) = root_get(ctx, r_s).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+                if !whole && step == 0 && pos == end { break }
+                let hit = if whole { -1i64 } else if step == 0 { pos.to_i64() + 1 } else {
+                    find_string(ctx, live, sep, pos.to_i64())
+                }
+                let stop = if hit < 0 { end } else { hit.to_u32() }
+                let .Some(part) = string_slice_utf16(mut ctx, r_s, pos.to_i64(), stop.to_i64()) else { return vein.abi.VAL_UNDEFINED_BITS }
+                root_set(ctx, r_el, vein.abi.Val.from_obj(part))
+                let .Some(next) = js_array_push_rooted(mut ctx, r_arr, r_el) else { return vein.abi.VAL_UNDEFINED_BITS }
+                root_set(ctx, r_arr, vein.abi.Val.from_obj(next))
+                if hit < 0 { break }
+                pos = stop + step
             }
             return root_get(ctx, r_arr).bits
         }
         if op == 14 {
-            let s = aot_val_to_str(ctx, a0)
             let cnt = aot_to_number_f64(mut ctx, a1)
             if cnt == std.f64.INFINITY || cnt < 0.0 || cnt > 1_000_000.0 {
                 aot_throw_err(mut ctx, AOT_ERR_RANGE, "Invalid count value for repeat")
                 return vein.abi.VAL_UNDEFINED_BITS
             }
             let n: u64 = if cnt.is_nan() { 0 } else { cnt.trunc().to_u64() }
-            let out = ""
-            for _ in 0u64..n { out.push(s) }
-            let ob: [u8] = out
-            if alloc_usv_string(mut ctx, ob) is .Some(sid) { return vein.abi.Val.from_obj(sid).bits }
-            return vein.abi.VAL_UNDEFINED_BITS
+            let .Some(id) = as_string_id(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r_s, vein.abi.Val.from_obj(id))
+            let size = string_byte_len(ctx, id).to_u64()
+            if n == 1 || size == 0 { return root_get(ctx, r_s).bits }
+            let total = size * n
+            if total > MAX_STRING_BYTES {
+                aot_throw_err(mut ctx, AOT_ERR_RANGE, "Invalid string length")
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            let units = (string_utf16_len(ctx, id).to_u64() * n).to_u32()
+            let .Some(out) = alloc_flat_string(mut ctx, total, units) else { return vein.abi.VAL_UNDEFINED_BITS }
+            if total > 0 {
+                let .Some(live) = root_get(ctx, r_s).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+                let dst = vein.abi.cage_addr(ctx.heap_base, out) + 16
+                let _ = SysMem.c_memcpy(dst, string_payload(ctx, live), std.ffi.CSize.from_u64(size))
+                let written = size
+                while written < total {
+                    let chunk = std.num.min(written, total - written)
+                    let _ = SysMem.c_memcpy(dst + written, dst, std.ffi.CSize.from_u64(chunk))
+                    written += chunk
+                }
+                finish_flat_string(ctx, out)
+            }
+            return vein.abi.Val.from_obj(out).bits
         }
         if op == 15 || op == 16 {
-            let out = aot_ascii_case(aot_val_to_str(ctx, a0), op == 16)
-            let ob: [u8] = out
-            if alloc_usv_string(mut ctx, ob) is .Some(sid) { return vein.abi.Val.from_obj(sid).bits }
-            return vein.abi.VAL_UNDEFINED_BITS
+            let .Some(id) = as_string_id(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r_s, vein.abi.Val.from_obj(id))
+            let n = string_byte_len(ctx, id).to_u64()
+            let units = string_utf16_len(ctx, id)
+            let .Some(out) = alloc_flat_string(mut ctx, n, units) else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(live) = root_get(ctx, r_s).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+            let src = string_payload(ctx, live)
+            let dst = vein.abi.cage_addr(ctx.heap_base, out) + 16
+            let first = if op == 16 { 0x61u8 } else { 0x41u8 }
+            for i in 0u64..n {
+                let b = raw_read_u8(src, i)
+                raw_write_u8(dst, i, if b >= first && b <= first + 25 { b ^ 32 } else { b })
+            }
+            finish_flat_string(ctx, out)
+            return vein.abi.Val.from_obj(out).bits
+        }
+        if op == 17 || op == 19 {
+            if a0.as_obj() is .Some(sid) && raw_read_header(ctx.heap_base, sid).kind() == vein.abi.KIND_STRING {
+                return a0.bits
+            }
         }
         if op == 17 {
             let .Some(out) = aot_to_str_checked(mut ctx, a0) else { return vein.abi.VAL_UNDEFINED_BITS }

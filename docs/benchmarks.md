@@ -117,6 +117,34 @@ Measured across 7 interleaved rounds on Apple M1 Pro:
 
 Build with `target/vein build bench/json-roundtrip.ts -o target/round`. Compare `target/round`, `bun bench/json-roundtrip.ts` and `node bench/json-roundtrip.ts` including startup. All print `1076130`. For stringify alone change the last line to `run(n, false)` for each size and rebuild. Five calls at 500, 1,000 and 2,000 rows took 30.79, 58.13 and 112.12 ms (seven-run medians). The last case writes 213,226 bytes per call. The previous 2,910 ms row had no checked-in fixture, so use the linked workload for comparisons going forward.
 
+### Strings and JSON (Apple M6, Node 26.14)
+
+Run `node bench/strings.mjs` after building `target/vein`. The driver emits the same workload with two monotonic clock adapters, checks the observations, and reports five-run medians in milliseconds. Each cell includes all iterations, excluding setup, compilation and process startup. The two sizes use 1,000 and 2,000 chunks or rows unless stated otherwise. The results measure the specified observations, including cases where a VM can defer materializing bytes when only length is observed.
+
+| Workload | Iterations | Vein small / large | Node small / large |
+|---|---:|---:|---:|
+| append 10 bytes, 10k / 20k / 40k | 5 | 1.755 / 3.479 / 6.971 | 0.670 / 0.802 / 1.631 |
+| short concat and read | 100,000 | 17.252 | 0.559 |
+| join | 10 | 2.072 / 4.139 | 0.039 / 0.087 |
+| template, 40 / 80 parts | 200 | 1.001 / 2.071 | 0.058 / 0.200 |
+| split | 10 | 0.355 / 0.815 | 0.122 / 0.246 |
+| replace | 100 | 0.198 / 0.236 | 0.015 / 0.013 |
+| replaceAll | 1 | 0.564 / 1.123 | 0.014 / 0.025 |
+| repeat | 100 | 0.115 / 0.293 | 0.004 / 0.005 |
+| slice | 500 | 0.112 / 0.264 | 0.014 / 0.013 |
+| indexOf, absent needle | 500 | 1.676 / 3.246 | 0.053 / 0.085 |
+| ASCII toLowerCase | 100 | 0.765 / 1.313 | 0.051 / 0.041 |
+| charCodeAt, ASCII | 2 | 1.129 / 2.251 | 0.102 / 0.174 |
+| indexed read, ASCII | 2 | 0.546 / 1.092 | 0.093 / 0.160 |
+| charCodeAt, mixed UTF-8 | 2 | 1.595 / 3.190 | 0.101 / 0.130 |
+| indexed read, mixed UTF-8 | 2 | 1.403 / 2.888 | 0.101 / 0.197 |
+| stringify nested rows | 3 | 6.690 / 13.489 | 0.083 / 0.137 |
+| stringify numbers | 5 | 2.029 / 3.677 | 0.015 / 0.029 |
+| stringify escaped string, 100 / 200 kB | 5 | 1.167 / 2.273 | 0.411 / 0.743 |
+| parse string array, 1 / 10 MB | 1 | 2.112 / 22.127 | 0.298 / 3.393 |
+
+The separate short-only control (15 interleaved runs, 100,000 iterations) took 17.312 ms before prefix sharing and 17.315 ms after. Concatenation, join and templates share the append implementation. Repeated literal replacement also needed a search starting at the supplied cursor instead of rebuilding a UTF-16 copy of the entire input at each match. Dynamic Unicode indexing now uses the same checkpoint stride as literals. The remaining gaps include per-element calls and eager flat results. Parsing takes 7.1× and 6.5× Node's time on these documents and scales with input length.
+
 ---
 
 ## 5. 28-Package Real-World npm Audit (`T2` Sealed-World Validation)

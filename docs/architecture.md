@@ -68,6 +68,12 @@ These ten invariants govern the compiler/runtime boundary and are enforced by L0
 
 ---
 
+### String storage and append ownership
+
+A JS string header always reports its own byte and UTF-16 lengths. Short concatenations stay flat. At 64 bytes a concatenation can instead produce a two-word immutable prefix header. Its high metadata word is a traced id for contiguous, geometrically grown storage. Only the prefix ending at the current write frontier can extend that storage. Appending to an older prefix forks the bytes. Static literals remain read-only. Large storage goes directly to LOS and growth can retry with an exact flat allocation under memory pressure.
+
+Readers borrow `string_payload` until the next safepoint. They never flatten or allocate to resolve a prefix. Dynamic non-ASCII strings carry 64-byte checkpoints after their payload, and prefix lookups bound the shared index to their own length. The first non-ASCII append indexes the preceding ASCII text once. Later appends index only new boundaries. The GC traces and rewrites the prefix edge, including on promotion. No byte or checkpoint in a published non-ASCII prefix changes.
+
 ## 3. Closed-World AOT Optimizations
 
 ### Canonical `BoxF64` NaN-Boxing

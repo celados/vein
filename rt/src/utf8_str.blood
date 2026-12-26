@@ -528,37 +528,22 @@ pub fn string_locate_utf16(
     if byte_len == utf16_len {
         return .Some(Utf16CursorPos { scalar_byte_idx: u16_idx, in_surrogate_mid: false })
     }
-    let payload_addr = vein.abi.cage_addr(ctx.heap_base, str_id) + 16
+    let payload_addr = string_payload(ctx, str_id)
     let n = byte_len.to_u64()
     let target_u16 = u16_idx.to_u64()
     let pos: u64 = 0
     let cur_u16: u64 = 0
-    let cp_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
-    if cp_raw != 0 && cp_raw < ctx.static_end_id {
-        let cp_id = vein.abi.ObjId { raw: cp_raw }
-        let cp_hdr = raw_read_header(ctx.heap_base, cp_id)
-        if cp_hdr.kind() == vein.abi.KIND_STRING && cp_hdr.shape_id() == 1 {
-            let cp_len = vein.abi.unpack_lo_u32(cp_hdr.meta_word).to_u64()
-            if cp_len > 0 {
-                let cp_addr = vein.abi.cage_addr(ctx.heap_base, cp_id)
-                let lo: u64 = 0
-                let hi: u64 = cp_len
-                while lo + 1 < hi {
-                    let mid = lo + ((hi - lo) >> 1)
-                    let entry = raw_read_u64(cp_addr, 2 + mid)
-                    if checkpoint_utf16_units(entry) <= u16_idx {
-                        lo = mid
-                    } else {
-                        hi = mid
-                    }
-                }
-                let best = raw_read_u64(cp_addr, 2 + lo)
-                if checkpoint_utf16_units(best) <= u16_idx {
-                    cur_u16 = checkpoint_utf16_units(best).to_u64()
-                    pos = checkpoint_byte_start(best).to_u64()
-                }
-            }
+    let (cp_addr, count) = string_checkpoints(ctx, hdr, payload_addr)
+    if count > 0 {
+        let lo: u64 = 0
+        let hi = count
+        while lo + 1 < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            if checkpoint_utf16_units(raw_read_u64(cp_addr, mid)) <= u16_idx { lo = mid } else { hi = mid }
         }
+        let best = raw_read_u64(cp_addr, lo)
+        cur_u16 = checkpoint_utf16_units(best).to_u64()
+        pos = checkpoint_byte_start(best).to_u64()
     }
     while pos < n {
         if (pos & 7) == 0 && pos + 8 <= n && (target_u16 - cur_u16) >= 8 {
@@ -599,7 +584,7 @@ pub fn string_char_code_at(ctx: vein.abi.VmCtx, str_id: vein.abi.ObjId, u16_idx:
         return vein.abi.Val { bits: vein.abi.CANON_NAN_BITS }
     }
     let hdr = raw_read_header(ctx.heap_base, str_id)
-    let payload_addr = vein.abi.cage_addr(ctx.heap_base, str_id) + 16
+    let payload_addr = string_payload(ctx, str_id)
     let cp = decode_usv_from_cage(payload_addr, hdr.aux_len().to_u64(), pos.scalar_byte_idx.to_u64())
     if cp < SUPPLEMENTARY_BASE {
         return vein.abi.box_f64(cp.to_f64())
@@ -620,7 +605,7 @@ pub fn string_code_point_at(ctx: vein.abi.VmCtx, str_id: vein.abi.ObjId, u16_idx
         return vein.abi.Val.undefined()
     }
     let hdr = raw_read_header(ctx.heap_base, str_id)
-    let payload_addr = vein.abi.cage_addr(ctx.heap_base, str_id) + 16
+    let payload_addr = string_payload(ctx, str_id)
     let cp = decode_usv_from_cage(payload_addr, hdr.aux_len().to_u64(), pos.scalar_byte_idx.to_u64())
     if pos.in_surrogate_mid && cp >= SUPPLEMENTARY_BASE {
         let lo = SURROGATE_LO_MIN + ((cp - SUPPLEMENTARY_BASE) & 0x3ff)
@@ -705,28 +690,9 @@ pub fn string_slice_utf16(
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
         return .None
     }
-    let payload_words = (out_byte_len + 7) >> 3
-
-    let .Some(out_id) = alloc_cage_words(mut ctx, 2 + payload_words, false) else {
-        return .None
-    }
-    let .Some(live_src_id) = root_get(ctx, str_root).as_obj() else {
-        return .None
-    }
-
-    let out_hdr = vein.abi.HeapHeader.make(
-        vein.abi.KIND_STRING,
-        vein.abi.OBJ_FLAG_INIT_DONE,
-        0,
-        out_byte_len.to_u32(),
-        vein.abi.pack_u32_pair(out_u16_len, 0),
-    )
-    raw_write_header(ctx.heap_base, out_id, out_hdr)
-    let out_addr = vein.abi.cage_addr(ctx.heap_base, out_id)
-    if payload_words > 0 {
-        raw_write_u64(out_addr, 1 + payload_words, 0)
-    }
-    let dst = out_addr + 16
+    let .Some(out_id) = alloc_flat_string(mut ctx, out_byte_len, out_u16_len) else { return .None }
+    let .Some(live_src_id) = root_get(ctx, str_root).as_obj() else { return .None }
+    let dst = vein.abi.cage_addr(ctx.heap_base, out_id) + 16
     let dst_off: u64 = 0
     if start_mid {
         raw_write_u8(dst, 0, 0xef)
@@ -735,7 +701,7 @@ pub fn string_slice_utf16(
         dst_off = 3
     }
     if mid_bytes > 0 {
-        let src_payload = vein.abi.cage_addr(ctx.heap_base, live_src_id) + 16
+        let src_payload = string_payload(ctx, live_src_id)
         let _ = SysMem.c_memcpy(dst + dst_off, src_payload + mid_start_byte, std.ffi.CSize.from_u64(mid_bytes))
         dst_off += mid_bytes
     }
@@ -744,6 +710,7 @@ pub fn string_slice_utf16(
         raw_write_u8(dst, dst_off + 1, 0xbf)
         raw_write_u8(dst, dst_off + 2, 0xbd)
     }
+    finish_flat_string(ctx, out_id)
     .Some(out_id)
 }
 
@@ -775,8 +742,8 @@ pub fn string_cmp_utf16(
     let b_len = bhdr.aux_len().to_u64()
     let a_u16 = vein.abi.unpack_lo_u32(ahdr.meta_word).to_u64()
     let b_u16 = vein.abi.unpack_lo_u32(bhdr.meta_word).to_u64()
-    let a_addr = vein.abi.cage_addr(ctx.heap_base, a_id) + 16
-    let b_addr = vein.abi.cage_addr(ctx.heap_base, b_id) + 16
+    let a_addr = string_payload(ctx, a_id)
+    let b_addr = string_payload(ctx, b_id)
 
     let min_len = if a_len < b_len { a_len } else { b_len }
     let i: u64 = 0
@@ -852,8 +819,8 @@ pub fn string_equals(ctx: vein.abi.VmCtx, a_id: vein.abi.ObjId, b_id: vein.abi.O
     if a_len != bhdr.aux_len().to_u64() {
         return false
     }
-    let a_addr = vein.abi.cage_addr(ctx.heap_base, a_id) + 16
-    let b_addr = vein.abi.cage_addr(ctx.heap_base, b_id) + 16
+    let a_addr = string_payload(ctx, a_id)
+    let b_addr = string_payload(ctx, b_id)
     let i: u64 = 0
     while i + 8 <= a_len {
         if raw_read_u64(a_addr, i >> 3) != raw_read_u64(b_addr, i >> 3) {
@@ -881,7 +848,7 @@ pub fn string_copy_utf8(ctx: vein.abi.VmCtx, str_id: vein.abi.ObjId) -> Vec<u8> 
     }
     let n = hdr.aux_len().to_u64()
     let out: Vec<u8> = Vec.with_capacity<u8>(n)
-    let addr = vein.abi.cage_addr(ctx.heap_base, str_id) + 16
+    let addr = string_payload(ctx, str_id)
     for i in 0u64..n {
         out.push(raw_read_u8(addr, i))
     }
