@@ -14,7 +14,7 @@ blood build vein -o target/vein
 
 Expected result:
 - Exits `0` and prints `vein doctor: ok (stripped PIE = <bytes> bytes, ...)`.
-- `<bytes>` must remain **`< 98,304` (`96 KiB`)** (currently `84,752 B` on macOS arm64). Mach-O segments grow in 16 KiB pages, so a few hundred bytes of code can move this number by a whole page. A real `console.log` program must stay `< 81,920` (currently `68,176 B`). The limits prove that Tier 1 (`regex_rt`) and Tier 2 (`io_rt`) do not leak into the Tier 0 binary, and that no C++ `libunwind` dependency reached the link line.
+- `<bytes>` must remain **`< 98,304` (`96 KiB`)** (currently `84,752 B` on macOS arm64). Mach-O segments grow in 16 KiB pages, so a few hundred bytes of code can move this number by a whole page. A real `console.log` program must stay `< 81,920` (currently `68,192 B`). The limits prove that Tier 1 (`regex_rt`) and Tier 2 (`io_rt`) do not leak into the Tier 0 binary, and that no C++ `libunwind` dependency reached the link line.
 
 ### Runtime lookup
 
@@ -62,6 +62,9 @@ BLOOD_NO_VERDICT_CACHE=1 blood test -k m3_e2e --show-output --timeout 600
 
 # --staticlib C11 & Rust host embedding + packed array / TypedArray / leaf / inlining codegen
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k embed_ -k m4_ --timeout 600
+
+# Strict property transitions, observable key order, JSON callbacks and frozen stores
+blood test 'vein.verify.property_model_five_way descriptor transitions and integrity levels' --engine native --timeout 900
 
 # 240 randomized multi-phase programs: Node, MIR VM, and AOT on default, compact poisoned, and StressMoveAll heaps
 BLOOD_NO_VERDICT_CACHE=1 blood test vein -k aot_gc_fuzz --show-output --timeout 900
@@ -123,7 +126,7 @@ bun scripts/test262.ts
 bun scripts/test262.ts --update
 ```
 
-- **Minimal replacement harness**: `test262/harness-minimal.js` stands in for `sta.js` and `assert.js` until plain function `.prototype`, `Error` `.constructor`/`.name`, and `Function.prototype.call` are implemented; all other `includes` (such as `propertyHelper.js`) load verbatim from upstream `test262/harness/`. Pass `--upstream-harness` to test against upstream `sta.js` + `assert.js`. Full JSONL results are written to `.test262-cache/results/latest.jsonl`.
+- **Minimal replacement harness**: `test262/harness-minimal.js` stands in for `sta.js` and `assert.js` while `Function.prototype.call` support remains incomplete. All other `includes` (such as `propertyHelper.js`) load verbatim from upstream `test262/harness/`. Pass `--upstream-harness` to test against upstream `sta.js` + `assert.js`. Full JSONL results are written to `.test262-cache/results/latest.jsonl`.
 
 ---
 

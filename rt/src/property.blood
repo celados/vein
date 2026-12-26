@@ -1,0 +1,458 @@
+namespace vein.rt
+
+@export("vein_rt_property_op")
+pub fn rt_property_op(mut ctx: vein.abi.VmCtx, op: u32, obj: u32, key: u32, arg: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_property_op(mut ctx, op, obj, key, arg)
+    }
+}
+
+
+priv const PROP_NON_ENUM: u64 = 0x800
+priv const PROP_VIRTUAL: u64 = 0x1000
+priv const KEY_SYMBOL: u8 = 64
+priv const KEY_SLOT: u8 = 4
+priv const KEY_TAG_MASK: u8 = 68
+priv const INTEGRITY_MASK: u32 = 3
+priv const NAMESPACE_BIT: u32 = 4
+
+/// Key atoms occupy string storage but their header tag participates in equality.
+/// Neither public strings nor their leading bytes confer slot identity.
+pub fn alloc_internal_key(mut ctx: vein.abi.VmCtx, bytes: [u8]) -> Option<vein.abi.ObjId> needs { std.Unsafe, SysMem } {
+    let .Some(id) = alloc_usv_string(mut ctx, bytes) else { return .None }
+    let h = raw_read_header(ctx.heap_base, id)
+    raw_write_header(ctx.heap_base, id, h.with_flags(h.flags() | KEY_SLOT))
+    .Some(id)
+}
+
+pub fn alloc_symbol_key(mut ctx: vein.abi.VmCtx, symbol: u32) -> Option<vein.abi.ObjId> needs { std.Unsafe, SysMem } {
+    let name = "sym:$symbol"
+    let bytes: [u8] = name
+    if symbol >= vein.abi.INTERNAL_SYMBOL_BASE { return alloc_internal_key(mut ctx, bytes) }
+    let .Some(id) = alloc_usv_string(mut ctx, bytes) else { return .None }
+    let h = raw_read_header(ctx.heap_base, id)
+    raw_write_header(ctx.heap_base, id, h.with_flags(h.flags() | KEY_SYMBOL))
+    .Some(id)
+}
+
+priv fn key_index(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<u32> needs { std.Unsafe } {
+    aot_parse_array_index(std.text.from_utf8_lossy(string_copy_utf8(ctx, id)))
+}
+
+priv fn slot_key(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    (raw_read_header(ctx.heap_base, id).flags() & KEY_SLOT) != 0
+}
+
+priv fn integrity(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> u32 needs { std.Unsafe } {
+    let h = raw_read_header(ctx.heap_base, id)
+    if (h.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) == 0 && h.shape_id() != SHAPE_CLOSURE && h.shape_id() != SHAPE_BUILTIN_FN { return 0 }
+    if h.kind() == vein.abi.KIND_ARRAY_BUFFER { return 1 }
+    let .Some(t) = dyn_table_of(ctx, id) else { return 0 }
+    (record_get_slot(ctx, t, DYN_TBL_INTEGRITY).as_f64() ?? 0.0).to_u32()
+}
+
+priv fn set_integrity(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, level: u32) -> bool needs { std.Unsafe, SysMem } {
+    let .Some(id) = root_get(ctx, obj).as_obj() else { return false }
+    if id.raw < ctx.static_end_id { return false }
+    let h = raw_read_header(ctx.heap_base, id)
+    let prev = integrity(ctx, id)
+    let next = std.num.max(prev & INTEGRITY_MASK, level & INTEGRITY_MASK) | ((prev | level) & NAMESPACE_BIT)
+    if (next & NAMESPACE_BIT) != 0 && (next & INTEGRITY_MASK) == 3 { return false }
+    if h.kind() == vein.abi.KIND_ARRAY_BUFFER {
+        raw_write_header(ctx.heap_base, id, h.with_flags(h.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED))
+        return true
+    }
+    let blocked = level >= 2 && h.kind() == vein.abi.KIND_TYPED_VIEW && h.meta_word != 0
+    let .Some(t) = ensure_dyn_table_rooted(mut ctx, obj) else { return false }
+    let _ = record_set_slot(mut ctx, t, DYN_TBL_INTEGRITY, vein.abi.box_f64(next.to_f64()))
+    let .Some(live) = root_get(ctx, obj).as_obj() else { return false }
+    let hdr = raw_read_header(ctx.heap_base, live)
+    if hdr.kind() != vein.abi.KIND_RECORD || (hdr.shape_id() != SHAPE_CLOSURE && hdr.shape_id() != SHAPE_BUILTIN_FN) {
+        raw_write_header(ctx.heap_base, live, hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED))
+    }
+    aot_bump_proto_epoch_for(mut ctx, live)
+    !blocked
+}
+
+priv fn aot_lookup_own_prop(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, key: vein.abi.RootIdx, setter: bool) -> vein.abi.PropDesc needs { std.Unsafe, SysMem } {
+    let d = aot_lookup_raw_own(mut ctx, obj, key, setter)
+    if d.kind_and_flags == vein.abi.PROP_ABSENT { return d }
+    let .Some(id) = root_get(ctx, obj).as_obj() else { return d }
+    let level = integrity(ctx, id) & INTEGRITY_MASK
+    if level < 2 { return d }
+    if root_get(ctx, key).as_obj() is .Some(k) { if slot_key(ctx, k) { return d } }
+    if raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_TYPED_VIEW {
+        if root_get(ctx, key).as_obj() is .Some(k) { if key_index(ctx, k).is_some() { return d } }
+    }
+    d.kind_and_flags = d.kind_and_flags | PROP_FLAG_NON_CONFIGURABLE
+    if level == 3 { d.kind_and_flags = d.kind_and_flags & (std.u64.MAX ^ PROP_FLAG_WRITABLE) }
+    d
+}
+
+priv fn own_property(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, key: vein.abi.RootIdx) -> Option<vein.abi.Property> needs { std.Unsafe, SysMem } {
+    let d = aot_lookup_own_prop(mut ctx, obj, key, false)
+    let f = d.kind_and_flags
+    if (f & 0xff) == vein.abi.PROP_ABSENT || (f & PROP_VIRTUAL) != 0 { return .None }
+    let p = vein.abi.data_property(vein.abi.Val { bits: d.payload_val }, vein.abi.Attributes { writable: (f & PROP_FLAG_WRITABLE) != 0, enumerable: (f & PROP_NON_ENUM) == 0, configurable: (f & PROP_FLAG_NON_CONFIGURABLE) == 0 })
+    if (f & 0xff) == vein.abi.PROP_ACCESSOR {
+        p.accessor = true
+        p.setter = vein.abi.Val { bits: aot_lookup_own_prop(mut ctx, obj, key, true).payload_val }
+    }
+    .Some(p)
+}
+
+priv fn property_flags(d: vein.abi.Property) -> u64 {
+    let flags = if d.accessor { vein.abi.PROP_ACCESSOR } else { vein.abi.PROP_DATA }
+    if d.writable { flags = flags | PROP_FLAG_WRITABLE }
+    if !d.enumerable { flags = flags | PROP_NON_ENUM }
+    if !d.configurable { flags = flags | PROP_FLAG_NON_CONFIGURABLE }
+    flags
+}
+
+priv fn descriptor_object(mut ctx: vein.abi.VmCtx, p: vein.abi.Property) -> u64 needs { std.Unsafe, SysMem } {
+    let .Some((base, _)) = frame_enter(mut ctx, 6) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    let obj = vein.abi.RootIdx { raw: base }
+    let key = vein.abi.RootIdx { raw: base + 1 }
+    let entries = vein.abi.descriptor_entries(p)
+    for i in 0u32..4 {
+        let (_, v) = entries[i.to_u64()]
+        root_set(ctx, vein.abi.RootIdx { raw: base + 2 + i }, v)
+    }
+    if aot_realm_proto(ctx, 0) is .Some(proto) { root_set(ctx, key, vein.abi.Val.from_obj(proto)) }
+    let bits = core_aot_new_object(mut ctx, 1, key.raw, 0)
+    root_set(ctx, obj, vein.abi.Val { bits })
+    for i in 0u32..4 {
+        let (name, _) = entries[i.to_u64()]
+        let bytes: [u8] = name
+        let .Some(k) = alloc_usv_string(mut ctx, bytes) else { return vein.abi.VAL_UNDEFINED_BITS }
+        root_set(ctx, key, vein.abi.Val.from_obj(k))
+        let value = vein.abi.RootIdx { raw: base + 2 + i }
+        if !dyn_table_upsert_rooted(mut ctx, obj, key, value, value, vein.abi.PROP_DATA | PROP_FLAG_WRITABLE) { return vein.abi.VAL_UNDEFINED_BITS }
+    }
+    root_get(ctx, obj).bits
+}
+
+priv fn array_length_writable(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    let .Some(t) = dyn_table_of(ctx, id) else { return true }
+    if (integrity(ctx, id) & INTEGRITY_MASK) == 3 { return false }
+    let .Some(keys) = record_get_slot(ctx, t, DYN_TBL_KEYS).as_obj() else { return true }
+    let .Some(kinds) = record_get_slot(ctx, t, DYN_TBL_KINDS).as_obj() else { return true }
+    for i in 0u32..array_len(ctx, keys) {
+        if array_get(ctx, keys, i).as_obj() is .Some(k) && string_equals_bytes(ctx, k, b"length") {
+            return ((array_get(ctx, kinds, i).as_f64() ?? 0.0).to_u64() & PROP_FLAG_WRITABLE) != 0
+        }
+    }
+    true
+}
+
+priv fn array_resize(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, n: u32) -> bool needs { std.Unsafe, SysMem } {
+    let .Some(id) = root_get(ctx, obj).as_obj() else { return false }
+    let old = array_len(ctx, id)
+    if old == n { return true }
+    if !array_length_writable(ctx, id) || n > MAX_ARRAY_CAP { return false }
+    if old < n { return aot_ensure_array_len_rooted(mut ctx, obj, n) }
+    let limit = n
+    if (integrity(ctx, id) & INTEGRITY_MASK) >= 2 {
+        let i = old
+        while i > n {
+            i -= 1
+            if aot_raw_array_elem(ctx, id, i).bits != vein.abi.VAL_ARRAY_HOLE_BITS { limit = i + 1; break }
+        }
+    }
+    if dyn_table_of(ctx, id) is .Some(t)
+        && record_get_slot(ctx, t, DYN_TBL_KEYS).as_obj() is .Some(keys)
+        && record_get_slot(ctx, t, DYN_TBL_KINDS).as_obj() is .Some(kinds)
+    {
+        for i in 0u32..array_len(ctx, keys) {
+            if array_get(ctx, keys, i).as_obj() is .Some(k) && key_index(ctx, k) is .Some(index) && index >= limit {
+                let f = (array_get(ctx, kinds, i).as_f64() ?? 0.0).to_u64()
+                if (f & PROP_FLAG_NON_CONFIGURABLE) != 0 || (integrity(ctx, id) & INTEGRITY_MASK) >= 2 { limit = index + 1 }
+            }
+        }
+        let i = array_len(ctx, keys)
+        while i > 0 {
+            i -= 1
+            if array_get(ctx, keys, i).as_obj() is .Some(k) && key_index(ctx, k) is .Some(index) && index >= limit {
+                let _ = js_prop_delete(mut ctx, id, k)
+            }
+        }
+    }
+    array_set_len(ctx, id, limit)
+    limit == n
+}
+
+priv fn write_descriptor(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, key: vein.abi.RootIdx, p: vein.abi.Property, existed: bool) -> bool needs { std.Unsafe, SysMem } {
+    let .Some(id) = root_get(ctx, obj).as_obj() else { return false }
+    let .Some(k) = root_get(ctx, key).as_obj() else { return false }
+    if aot_is_sealed_builtin(ctx, id) || (!existed && integrity(ctx, id) != 0) { return false }
+    let h = raw_read_header(ctx.heap_base, id)
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return false }
+    defer frame_leave(mut ctx, base)
+    let value = vein.abi.RootIdx { raw: base }
+    let setter = vein.abi.RootIdx { raw: base + 1 }
+    root_set(ctx, value, p.value)
+    root_set(ctx, setter, p.setter)
+    let success = true
+    let is_class = h.kind() == vein.abi.KIND_RECORD && h.shape_id() >= SHAPE_CLASS_INST_BASE
+    if h.kind() == vein.abi.KIND_TYPED_VIEW {
+        let name = std.text.from_utf8_lossy(string_copy_utf8(ctx, k))
+        if aot_parse_array_index(name).is_some() || ta_is_canonical_numeric(name) {
+            if !existed || p.accessor || !p.enumerable || !p.configurable || !p.writable { return false }
+            return ta_set_by_key(mut ctx, root_get(ctx, obj), name, p.value) is .Done
+        }
+    } else if h.kind() == vein.abi.KIND_ARRAY {
+        if string_equals_bytes(ctx, k, b"length") {
+            let .Some(num) = aot_to_number_checked(mut ctx, p.value) else { return false }
+            let n = aot_to_uint32(num)
+            if n.to_f64() != num {
+                aot_throw_err(mut ctx, AOT_ERR_RANGE, "Invalid array length")
+                return false
+            }
+            success = array_resize(mut ctx, obj, n)
+            if p.writable { return success }
+        } else if key_index(ctx, k) is .Some(i) {
+            if i >= MAX_ARRAY_CAP || (i >= array_len(ctx, id) && !array_length_writable(ctx, id)) { return false }
+            if !aot_ensure_array_len_rooted(mut ctx, obj, i + 1) { return false }
+            let .Some(live) = root_get(ctx, obj).as_obj() else { return false }
+            let _ = array_set(mut ctx, live, i, if p.accessor { vein.abi.Val.array_hole() } else { root_get(ctx, value) })
+            if !p.accessor && p.enumerable && p.configurable && p.writable {
+                if root_get(ctx, key).as_obj() is .Some(lk) { let _ = js_prop_delete(mut ctx, live, lk) }
+                return true
+            }
+            if !p.accessor { root_set(ctx, value, vein.abi.Val.undefined()) }
+        }
+    } else if h.kind() == vein.abi.KIND_RECORD {
+        if (aot_lookup_record_own_dyn(ctx, id, k, false).kind_and_flags & PROP_FLAG_SEALED) != 0 { return false }
+        if is_class {
+            if aot_class_find_slot(ctx, (h.shape_id() - SHAPE_CLASS_INST_BASE).to_u32(), k) is .Some(si) {
+                if aot_is_sealed_class(ctx, id) { return false }
+                let _ = record_set_slot(mut ctx, id, si, vein.abi.Val.tdz_uninit())
+            }
+            if vein.abi.unpack_hi_u32(h.meta_word) == 0 {
+                if ensure_dyn_table_rooted(mut ctx, obj).is_none() { return false }
+                aot_class_order_seed_if_needed(mut ctx, obj)
+            }
+        }
+        if !upgrade_json_object_rooted(mut ctx, obj) { return false }
+    } else { return false }
+    if !dyn_table_upsert_rooted(mut ctx, obj, key, value, setter, property_flags(p)) { return false }
+    if is_class && !existed { aot_class_order_append_key(mut ctx, obj, key) }
+    if root_get(ctx, obj).as_obj() is .Some(live) { aot_bump_proto_epoch_for(mut ctx, live) }
+    success
+}
+
+priv fn read_fields(ctx: vein.abi.VmCtx, arg: vein.abi.RootIdx) -> Vec<vein.abi.Val> needs { std.Unsafe } {
+    let fields: Vec<vein.abi.Val> = []
+    let .Some(a) = root_get(ctx, arg).as_obj() else { return fields }
+    for i in 0u32..6 {
+        let v = aot_raw_array_elem(ctx, a, i)
+        if (i == 0 || i == 1 || i == 3) && v.bits != vein.abi.VAL_ARRAY_HOLE_BITS {
+            fields.push(vein.abi.Val.bool_val(js_to_boolean(ctx, v)))
+        } else { fields.push(v) }
+    }
+    fields
+}
+
+priv fn integrity_test(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, frozen: bool) -> bool needs { std.Unsafe, SysMem } {
+    let .Some(id) = root_get(ctx, obj).as_obj() else { return true }
+    let state = integrity(ctx, id)
+    if state == 0 { return false }
+    if frozen && (state & NAMESPACE_BIT) != 0 { return false }
+    let view = raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_TYPED_VIEW
+    if view && frozen && raw_read_header(ctx.heap_base, id).meta_word > 0 { return false }
+    let level = state & INTEGRITY_MASK
+    if level == 3 || (!frozen && level == 2) { return true }
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return false }
+    defer frame_leave(mut ctx, base)
+    let keys = vein.abi.RootIdx { raw: base }
+    let key = vein.abi.RootIdx { raw: base + 1 }
+    let bits = property_keys(mut ctx, obj, vein.abi.OWN_ALL)
+    root_set(ctx, keys, vein.abi.Val { bits })
+    let .Some(array) = root_get(ctx, keys).as_obj() else { return false }
+    let n = array_len(ctx, array)
+    for i in 0u32..n {
+        let .Some(a) = root_get(ctx, keys).as_obj() else { return false }
+        root_set(ctx, key, array_get(ctx, a, i))
+        let .Some(k) = aot_prop_key_str_obj(mut ctx, key) else { return false }
+        root_set(ctx, key, vein.abi.Val.from_obj(k))
+        if view && key_index(ctx, k).is_some() { continue }
+        if own_property(mut ctx, obj, key) is .Some(p) && (p.configurable || (frozen && p.writable)) { return false }
+    }
+    true
+}
+
+pub fn core_property_op(mut ctx: vein.abi.VmCtx, op: u32, obj_raw: u32, key_raw: u32, arg_raw: u32) -> u64 needs { std.Unsafe, SysMem } {
+    let obj = vein.abi.RootIdx { raw: obj_raw }
+    let arg = vein.abi.RootIdx { raw: arg_raw }
+    let input = vein.abi.RootIdx { raw: key_raw }
+    let target = root_get(ctx, obj)
+    if op == vein.abi.OWN_PRIVATE && target.as_symbol() is .Some(sym) {
+        return vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: 0xc000_0000 | sym.raw }).bits
+    }
+    if op == vein.abi.OWN_BOX { return box_object(mut ctx, obj, input) }
+    if op == vein.abi.OWN_UNBOX {
+        if !aot_is_object(ctx, target) { return target.bits }
+        let d = core_aot_prop_get_step(mut ctx, obj_raw, key_raw)
+        return if d.kind_and_flags == vein.abi.PROP_ABSENT { root_get(ctx, obj).bits } else { d.payload_val }
+    }
+    if op == vein.abi.OWN_CLASS { return vein.abi.Val.bool_val(core_aot_has_own(mut ctx, obj_raw, key_raw) != 0).bits }
+    if op == vein.abi.OWN_VALIDATE {
+        if vein.abi.validate_property(.None, read_fields(ctx, arg), true).is_none() {
+            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Invalid descriptor")
+        }
+        return root_get(ctx, arg).bits
+    }
+    if op >= vein.abi.OWN_PREVENT && op <= vein.abi.OWN_FROZEN {
+        if !aot_is_object(ctx, target) {
+            return if op <= vein.abi.OWN_FREEZE { target.bits } else { vein.abi.Val.bool_val(op != vein.abi.OWN_EXTENSIBLE).bits }
+        }
+        if op <= vein.abi.OWN_FREEZE {
+            if !set_integrity(mut ctx, obj, op - vein.abi.OWN_PREVENT + 1) { aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot change integrity level") }
+            return root_get(ctx, obj).bits
+        }
+        if op == vein.abi.OWN_EXTENSIBLE {
+            return vein.abi.Val.bool_val(integrity(ctx, target.as_obj() ?? vein.abi.ObjId.null()) == 0).bits
+        }
+        return vein.abi.Val.bool_val(integrity_test(mut ctx, obj, op == vein.abi.OWN_FROZEN)).bits
+    }
+    if op == vein.abi.OWN_NAMESPACE {
+        let _ = set_integrity(mut ctx, obj, 2 | NAMESPACE_BIT)
+        return root_get(ctx, obj).bits
+    }
+    if target.bits == vein.abi.VAL_NULL_BITS || target.bits == vein.abi.VAL_UNDEFINED_BITS {
+        aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot convert null or undefined")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    if (op >= vein.abi.OWN_NAMES && op <= vein.abi.OWN_COPY) || op == vein.abi.OWN_FOR_IN {
+        return property_keys(mut ctx, obj, op)
+    }
+    if op == vein.abi.OWN_IS_EXPORT {
+        let exported = if target.as_obj() is .Some(id) && (integrity(ctx, id) & NAMESPACE_BIT) != 0 && root_get(ctx, input).as_symbol().is_none() {
+            core_aot_has_own(mut ctx, obj_raw, key_raw) != 0
+        } else { false }
+        return vein.abi.Val.bool_val(exported).bits
+    }
+    if op == vein.abi.OWN_EXPORT_DESCRIPTOR {
+        return descriptor_object(mut ctx, vein.abi.data_property(root_get(ctx, arg), vein.abi.Attributes { writable: true, enumerable: true, configurable: false }))
+    }
+    if op == vein.abi.OWN_SET_PROTO {
+        if !aot_is_object(ctx, root_get(ctx, input)) && root_get(ctx, input).bits != vein.abi.VAL_NULL_BITS {
+            aot_throw_err(mut ctx, AOT_ERR_TYPE, "Invalid prototype")
+            return vein.abi.VAL_FALSE_BITS
+        }
+        let ok = core_aot_set_proto(mut ctx, obj_raw, key_raw) != 0
+        if !ok { clear_error(mut ctx) }
+        return vein.abi.Val.bool_val(ok).bits
+    }
+    if op == vein.abi.OWN_DELETE {
+        let ok = try_delete(mut ctx, obj_raw, key_raw) != 0
+        return vein.abi.Val.bool_val(ok).bits
+    }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    let key = vein.abi.RootIdx { raw: base }
+    let .Some(k) = aot_prop_key_str_obj(mut ctx, input) else { return vein.abi.VAL_UNDEFINED_BITS }
+    root_set(ctx, key, vein.abi.Val.from_obj(k))
+    let old = own_property(mut ctx, obj, key)
+    if op == vein.abi.OWN_ENUMERABLE {
+        return vein.abi.Val.bool_val(if old is .Some(d) { d.enumerable } else { false }).bits
+    }
+    if op == vein.abi.OWN_DESCRIPTOR {
+        if old is .Some(d) { return descriptor_object(mut ctx, d) }
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    if (op == vein.abi.OWN_DEFINE || op == vein.abi.OWN_TRY_DEFINE) && root_get(ctx, arg).as_obj() is .Some(a) && array_len(ctx, a) == 7 {
+        let fields = read_fields(ctx, arg)
+        let live = array_get(ctx, a, 6)
+        let same = live.bits == fields[2].bits || (!live.is_f64() && js_strict_eq(ctx, live, fields[2]))
+        let ok = vein.abi.export_compatible(fields, same)
+        if op == vein.abi.OWN_TRY_DEFINE { return vein.abi.Val.bool_val(ok).bits }
+        if !ok { aot_throw_err(mut ctx, AOT_ERR_TYPE, "Cannot redefine module export") }
+        return root_get(ctx, obj).bits
+    }
+    let next = if op == vein.abi.OWN_STATIC_FIELD {
+        Option<vein.abi.Property>.Some(vein.abi.data_property(root_get(ctx, arg), vein.abi.ORDINARY))
+    } else {
+        let fields = read_fields(ctx, arg)
+        let same = if old is .Some(d) {
+            d.value.bits == fields[2].bits || (!d.value.is_f64() && js_strict_eq(ctx, d.value, fields[2]))
+        } else { false }
+        vein.abi.validate_property(old, fields, same)
+    }
+    let ok = if next is .Some(d) { write_descriptor(mut ctx, obj, key, d, old.is_some()) } else { false }
+    if op == vein.abi.OWN_TRY_DEFINE { return vein.abi.Val.bool_val(ok).bits }
+    if !ok && ctx.exc_has == 0 {
+        if root_get(ctx, obj).as_obj() is .Some(live) && (aot_is_sealed_class(ctx, live) || aot_is_sealed_builtin(ctx, live)) {
+            aot_throw_sealed_err(mut ctx, "Cannot redefine sealed class property")
+        } else { aot_throw_err(mut ctx, AOT_ERR_TYPE, "Invalid property definition") }
+    }
+    root_get(ctx, obj).bits
+}
+
+/// RegExp's read-only prototype projections are not own properties.
+pub fn regex_property(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, key: vein.abi.RootIdx, value: vein.abi.RootIdx) -> bool needs { std.Unsafe, SysMem } {
+    let .Some(k) = root_get(ctx, key).as_obj() else { return false }
+    let flags = if string_equals_bytes(ctx, k, b"lastIndex") {
+        vein.abi.PROP_DATA | PROP_FLAG_WRITABLE | PROP_NON_ENUM | PROP_FLAG_NON_CONFIGURABLE
+    } else if slot_key(ctx, k) { vein.abi.PROP_DATA | PROP_NON_ENUM } else { vein.abi.PROP_DATA | PROP_NON_ENUM | PROP_VIRTUAL }
+    dyn_table_upsert_rooted(mut ctx, obj, key, value, value, flags)
+}
+
+/// Store primitive data under a private atom. String wrappers additionally
+/// expose immutable character indices and a non-enumerable length.
+priv fn box_object(mut ctx: vein.abi.VmCtx, source: vein.abi.RootIdx, slot: vein.abi.RootIdx) -> u64 needs { std.Unsafe, SysMem } {
+    let v = root_get(ctx, source)
+    if aot_is_object(ctx, v) { return v.bits }
+    let .Some((base, _)) = frame_enter(mut ctx, 3) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    let obj = vein.abi.RootIdx { raw: base }
+    let key = vein.abi.RootIdx { raw: base + 1 }
+    let value = vein.abi.RootIdx { raw: base + 2 }
+    let is_string = v.as_obj().is_some()
+    let proto = if is_string { aot_realm_proto(ctx, 2) ?? (aot_realm_proto(ctx, 0) ?? vein.abi.ObjId.null()) }
+        else { aot_realm_proto(ctx, 0) ?? vein.abi.ObjId.null() }
+    root_set(ctx, key, vein.abi.Val.from_obj(proto))
+    let bits = core_aot_new_object(mut ctx, 1, key.raw, 0)
+    root_set(ctx, obj, vein.abi.Val { bits })
+    if v.bits == vein.abi.VAL_UNDEFINED_BITS || v.bits == vein.abi.VAL_NULL_BITS { return bits }
+    let .Some(k) = aot_prop_key_str_obj(mut ctx, slot) else { return vein.abi.VAL_UNDEFINED_BITS }
+    root_set(ctx, key, vein.abi.Val.from_obj(k))
+    let fixed = vein.abi.PROP_DATA | PROP_FLAG_NON_CONFIGURABLE
+    if !dyn_table_upsert_rooted(mut ctx, obj, key, source, source, fixed | PROP_NON_ENUM) { return vein.abi.VAL_UNDEFINED_BITS }
+    if is_string && root_get(ctx, source).as_obj() is .Some(id) {
+        let n = string_utf16_len(ctx, id)
+        for i in 0u32..(n + 1) {
+            let name = if i == n { "length" } else { "$i" }
+            let bytes: [u8] = name
+            let .Some(kid) = alloc_usv_string(mut ctx, bytes) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, key, vein.abi.Val.from_obj(kid))
+            let d = aot_lookup_raw_own(mut ctx, source, key, false)
+            root_set(ctx, value, vein.abi.Val { bits: d.payload_val })
+            if !dyn_table_upsert_rooted(mut ctx, obj, key, value, value, d.kind_and_flags) { return vein.abi.VAL_UNDEFINED_BITS }
+        }
+    }
+    root_get(ctx, obj).bits
+}
+
+@export("vein_rt_array_length_number")
+pub fn rt_array_length_number(mut ctx: vein.abi.VmCtx, primitive: u64, prior: u64) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_array_length_number(mut ctx, primitive, prior)
+    }
+}
+
+/// Each ToPrimitive runs in the caller. Only a number survives across callbacks.
+pub fn core_array_length_number(mut ctx: vein.abi.VmCtx, primitive: u64, prior: u64) -> u64 needs { std.Unsafe, SysMem } {
+    let .Some(n) = aot_to_number_checked(mut ctx, vein.abi.Val { bits: primitive }) else { return vein.abi.VAL_UNDEFINED_BITS }
+    if prior == vein.abi.VAL_UNDEFINED_BITS { return vein.abi.box_f64(aot_to_uint32(n).to_f64()).bits }
+    if n != std.f64.from_bits(prior) { aot_throw_err(mut ctx, AOT_ERR_RANGE, "Invalid array length") }
+    prior
+}
+
+priv fn needs_length_conversion(ctx: vein.abi.VmCtx, obj: vein.abi.Val, key: vein.abi.Val, value: vein.abi.Val) -> bool needs { std.Unsafe } {
+    if !aot_is_object(ctx, value) { return false }
+    let .Some(id) = obj.as_obj() else { return false }
+    let .Some(k) = key.as_obj() else { return false }
+    raw_read_header(ctx.heap_base, id).kind() == vein.abi.KIND_ARRAY && string_equals_bytes(ctx, k, b"length") && array_length_writable(ctx, id)
+}

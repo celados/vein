@@ -242,15 +242,11 @@ priv fn scan_program_features(prog: vein.ir.MirProgram, mut f: AotFeatures) {
                     }
                     .DefineDataProp { .. } => f.uses_define_data = true,
                     .DefineAccessor { .. } => f.uses_define_acc = true,
-                    .DefinePropDesc { .. } => {
-                        f.uses_define_data = true
-                        f.uses_define_acc = true
-                        f.uses_to_prim = true
-                    }
                     .DeleteProp { .. } => f.uses_delete_prop = true,
                     .SetPrototypeOf { .. } => f.uses_proto_ops = true,
                     .GetPrototypeOf { .. } => f.uses_proto_ops = true,
                     .HasOwn { .. } => f.uses_has_own = true,
+                    .PropertyOp { op, .. } => { if op == vein.abi.OWN_TO_KEY { f.uses_to_prim = true } else { f.uses_own_keys = true } }
                     .OwnKeys { .. } => f.uses_own_keys = true,
                     .IsArray { .. } => f.uses_type_checks = true,
                     .IsObject { .. } => f.uses_type_checks = true,
@@ -611,6 +607,9 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
     if f.uses_prop_get {
         out.push("declare %PropDesc @vein_rt_aot_prop_get_step(ptr, i32, i32)\n")
     }
+    if f.uses_prop_set || f.uses_prop_set_recv {
+        out.push("declare i64 @vein_rt_array_length_number(ptr, i64, i64)\n")
+    }
     if f.uses_prop_set {
         out.push("declare %PropDesc @vein_rt_aot_prop_set_step(ptr, i32, i32, i32)\n")
     }
@@ -634,6 +633,7 @@ priv fn emit_aot_preamble(f: AotFeatures, gc_modes: Vec<AotGcMode>, emit_globals
         out.push("declare i32 @vein_rt_aot_has_own(ptr, i32, i32)\n")
     }
     if f.uses_own_keys {
+        out.push("declare i64 @vein_rt_property_op(ptr, i32, i32, i32, i32)\n")
         out.push("declare i64 @vein_rt_aot_own_keys(ptr, i32, i32)\n")
     }
     if f.uses_type_checks {
@@ -855,6 +855,32 @@ priv fn emit_helper_ret_comp(mut fb: IrFnBuilder, comp_reg: str) {
     fb.push_line("  ret %Comp $comp_reg")
 }
 
+/// A setter-only descriptor shadows inherited values and reads as undefined.
+/// Both generic and cached reads dispatch the same descriptor protocol.
+priv fn emit_get_result(mut fb: IrFnBuilder, pfx: str, receiver: str) {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    emit_helper_check_exc_ret(mut fb, pfx)
+    fb.push_line("  %kf = extractvalue %PropDesc %desc, 0")
+    fb.push_line("  %k = and i64 %kf, 255")
+    fb.push_line("  %pv = extractvalue %PropDesc %desc, 1")
+    fb.push_line("  %is_acc = icmp eq i64 %k, 2")
+    fb.push_line("  %has_getter = icmp ne i64 %pv, $undef_s")
+    fb.push_line("  %invoke = and i1 %is_acc, %has_getter")
+    fb.push_line("  br i1 %invoke, label %call_get, label %chk_data")
+    fb.push_line("call_get:")
+    fb.push_line("  %sc0 = add i32 %frame_base, 0")
+    fb.push_line("  %sc1 = add i32 %frame_base, 1")
+    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
+    fb.emit_rt_call(.Some("%ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
+    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea)")
+    fb.push_line("  %gc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 $receiver, i32 %sc1)")
+    emit_helper_ret_comp(mut fb, "%gc")
+    fb.push_line("chk_data:")
+    fb.push_line("  %is_d = icmp eq i64 %k, 1")
+    fb.push_line("  %out_v = select i1 %is_d, i64 %pv, i64 $undef_s")
+    emit_helper_ret(mut fb, "1", "0", "%out_v")
+}
+
 priv struct SetStepShape {
     priv sym: str
     priv lead: str
@@ -862,38 +888,52 @@ priv struct SetStepShape {
     priv done: str
 }
 
-priv fn emit_set_step(mut fb: IrFnBuilder, pfx: str, st: SetStepShape, coerce: bool) {
-    let again = if coerce { ", [ %eff_k, %store_num ]" } else { "" }
-    fb.push_line("  %eff_k = phi i32 [ %key_root, %fast_k ], [ %sc_k, %store_tk ]$again")
-    if coerce {
-        fb.push_line("  %eff_v = phi i32 [ %val_root, %fast_k ], [ %val_root, %store_tk ], [ %sc_v, %store_num ]")
-    }
-    let v = if coerce { "%eff_v" } else { "%val_root" }
-    fb.emit_rt_call(.Some("%desc"), "call %PropDesc @${st.sym}(ptr %ctx, i32 ${st.lead}, i32 %eff_k, i32 $v${st.tail})", .None)
+priv fn emit_set_step(mut fb: IrFnBuilder, pfx: str, st: SetStepShape) {
+    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
+    fb.push_line("  %eff_k = phi i32 [ %key_root, %fast_k ], [ %sc_k, %store_tk ], [ %eff_k, %store_num ]")
+    fb.push_line("  %eff_v = phi i32 [ %val_root, %fast_k ], [ %val_root, %store_tk ], [ %sc_v, %store_num ]")
+    fb.emit_rt_call(.Some("%desc"), "call %PropDesc @${st.sym}(ptr %ctx, i32 ${st.lead}, i32 %eff_k, i32 %eff_v${st.tail})", .None)
     emit_helper_check_exc_ret(mut fb, pfx)
     fb.push_line("  %kf = extractvalue %PropDesc %desc, 0")
     fb.push_line("  %k = and i64 %kf, 255")
     fb.push_line("  %pv = extractvalue %PropDesc %desc, 1")
     fb.push_line("  %is_acc = icmp eq i64 %k, ${vein.abi.PROP_ACCESSOR}")
-    if !coerce {
-        fb.push_line("  br i1 %is_acc, label %call_set, label %${st.done}")
-        return
-    }
     fb.push_line("  br i1 %is_acc, label %call_set, label %chk_num")
     fb.push_line("chk_num:")
+    fb.push_line("  %is_len = icmp eq i64 %k, ${vein.abi.PROP_NEEDS_LENGTH}")
     fb.push_line("  %is_num = icmp eq i64 %k, ${vein.abi.PROP_NEEDS_NUMBER}")
-    fb.push_line("  br i1 %is_num, label %conv_num, label %${st.done}")
+    fb.push_line("  %needs_conversion = or i1 %is_num, %is_len")
+    fb.push_line("  br i1 %needs_conversion, label %conv_num, label %${st.done}")
     fb.push_line("conv_num:")
     fb.push_line("  %nc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %val_root, i32 1)")
     fb.push_line("  %nck = extractvalue %Comp %nc, 0")
     fb.push_line("  %ncv = extractvalue %Comp %nc, 2")
     fb.push_line("  %ncth = icmp eq i32 %nck, 2")
-    fb.push_line("  br i1 %ncth, label %prop_num, label %store_num")
+    fb.push_line("  br i1 %ncth, label %prop_num, label %got_primitive")
     fb.push_line("prop_num:")
     emit_helper_ret_comp(mut fb, "%nc")
+    fb.push_line("got_primitive:")
+    fb.push_line("  br i1 %is_len, label %length_uint32, label %store_num")
+    fb.push_line("length_uint32:")
+    fb.emit_rt_call(.Some("%uint32"), "call i64 @vein_rt_array_length_number(ptr %ctx, i64 %ncv, i64 $undef_s)", .None)
+    emit_helper_check_exc_ret(mut fb, pfx)
+    fb.push_line("  %lc = call %Comp @${pfx}to_primitive(ptr %ctx, i32 %val_root, i32 1)")
+    fb.push_line("  %lck = extractvalue %Comp %lc, 0")
+    fb.push_line("  %lcv = extractvalue %Comp %lc, 2")
+    fb.push_line("  %lcth = icmp eq i32 %lck, 2")
+    fb.push_line("  br i1 %lcth, label %prop_len, label %length_number")
+    fb.push_line("prop_len:")
+    emit_helper_ret_comp(mut fb, "%lc")
+    fb.push_line("length_number:")
+    fb.emit_rt_call(.Some("%length"), "call i64 @vein_rt_array_length_number(ptr %ctx, i64 %lcv, i64 %uint32)", .None)
+    emit_helper_check_exc_ret(mut fb, pfx)
+    fb.push_line("  br label %got_length")
+    fb.push_line("got_length:")
+    fb.push_line("  br label %store_num")
     fb.push_line("store_num:")
+    fb.push_line("  %converted = phi i64 [ %ncv, %got_primitive ], [ %length, %got_length ]")
     fb.push_line("  %sc_v = add i32 %frame_base, 3")
-    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_v, i64 %ncv)")
+    fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_v, i64 %converted)")
     fb.push_line("  br label %do_step")
 }
 
@@ -1176,24 +1216,7 @@ priv fn emit_aot_helpers(
         let b_gpr = IrFnBuilder.new("${pfx}get_prop_raw", 2)
         emit_helper_prologue(mut b_gpr, 2)
         b_gpr.emit_rt_call(.Some("%desc"), "call %PropDesc @vein_rt_aot_prop_get_step(ptr %ctx, i32 %obj_root, i32 %key_root)", .None)
-        emit_helper_check_exc_ret(mut b_gpr, pfx)
-        b_gpr.push_line("  %kf = extractvalue %PropDesc %desc, 0")
-        b_gpr.push_line("  %k = and i64 %kf, 255")
-        b_gpr.push_line("  %pv = extractvalue %PropDesc %desc, 1")
-        b_gpr.push_line("  %is_acc = icmp eq i64 %k, 2")
-        b_gpr.push_line("  br i1 %is_acc, label %call_get, label %chk_data")
-        b_gpr.push_line("call_get:")
-        b_gpr.push_line("  %sc0 = add i32 %frame_base, 0")
-        b_gpr.push_line("  %sc1 = add i32 %frame_base, 1")
-        b_gpr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
-        b_gpr.emit_rt_call(.Some("%ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
-        b_gpr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea)")
-        b_gpr.push_line("  %gc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %recv_root, i32 %sc1)")
-        emit_helper_ret_comp(mut b_gpr, "%gc")
-        b_gpr.push_line("chk_data:")
-        b_gpr.push_line("  %is_d = icmp eq i64 %k, 1")
-        b_gpr.push_line("  %out_v = select i1 %is_d, i64 %pv, i64 $undef_s")
-        emit_helper_ret(mut b_gpr, "1", "0", "%out_v")
+        emit_get_result(mut b_gpr, pfx, "%recv_root")
         out.push(b_gpr.finish("$link %Comp @${pfx}get_prop_raw(ptr %ctx, i32 %obj_root, i32 %key_root, i32 %recv_root) noinline"))
         out.push("\n")
     }
@@ -1381,7 +1404,7 @@ priv fn emit_aot_helpers(
     }
 
     if f.uses_prop_set {
-        let set_roots: u32 = if f.uses_ta_op { 4 } else { 3 }
+        let set_roots: u32 = 4
         let b_sp = IrFnBuilder.new("${pfx}set_prop", set_roots)
         emit_helper_prologue(mut b_sp, set_roots)
         b_sp.push_line("  %sc_k = add i32 %frame_base, 2")
@@ -1404,7 +1427,7 @@ priv fn emit_aot_helpers(
         b_sp.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %tkv)")
         b_sp.push_line("  br label %do_step")
         b_sp.push_line("do_step:")
-        emit_set_step(mut b_sp, pfx, SetStepShape { sym: "vein_rt_aot_prop_set_step", lead: "%obj_root", tail: "", done: "done_ok" }, f.uses_ta_op)
+        emit_set_step(mut b_sp, pfx, SetStepShape { sym: "vein_rt_aot_prop_set_step", lead: "%obj_root", tail: "", done: "done_ok" })
         b_sp.push_line("call_set:")
         b_sp.push_line("  %sc0 = add i32 %frame_base, 0")
         b_sp.push_line("  %sc1 = add i32 %frame_base, 1")
@@ -1426,7 +1449,7 @@ priv fn emit_aot_helpers(
     }
 
     if f.uses_prop_set_recv {
-        let set_roots: u32 = if f.uses_ta_op { 4 } else { 3 }
+        let set_roots: u32 = 4
         let b_sr = IrFnBuilder.new("${pfx}set_prop_recv", set_roots)
         emit_helper_prologue(mut b_sr, set_roots)
         b_sr.push_line("  %sc_k = add i32 %frame_base, 2")
@@ -1449,7 +1472,7 @@ priv fn emit_aot_helpers(
         b_sr.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc_k, i64 %tkv)")
         b_sr.push_line("  br label %do_step")
         b_sr.push_line("do_step:")
-        emit_set_step(mut b_sr, pfx, SetStepShape { sym: "vein_rt_aot_prop_set_recv_step", lead: "%tgt_root", tail: ", i32 %recv_root", done: "ret_data" }, f.uses_ta_op)
+        emit_set_step(mut b_sr, pfx, SetStepShape { sym: "vein_rt_aot_prop_set_recv_step", lead: "%tgt_root", tail: ", i32 %recv_root", done: "ret_data" })
         b_sr.push_line("call_set:")
         b_sr.push_line("  %sc0 = add i32 %frame_base, 0")
         b_sr.push_line("  %sc1 = add i32 %frame_base, 1")

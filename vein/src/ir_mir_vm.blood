@@ -22,15 +22,6 @@ priv enum VmProp {
     Accessor { getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val> }
 }
 
-priv struct VmPropEntry {
-    pub enumerable: bool
-    pub key: str
-    pub prop: VmProp
-    pub sealed: bool
-    pub configurable: bool
-    pub order: u64
-}
-
 priv struct VmObject {
     pub proto: Option<vein.abi.ObjId>
     pub sealed_builtin: bool
@@ -40,15 +31,12 @@ priv struct VmObject {
     pub class_slots: Vec<vein.abi.Val>
     pub class_slot_names: Vec<str>
     pub class_slot_orders: Vec<u64>
-    pub props: Vec<VmPropEntry>
     pub next_prop_order: u64
 }
 
 priv struct VmArray {
-    pub frozen: bool
     pub proto: Option<vein.abi.ObjId>
     pub elems: Vec<vein.abi.Val>
-    pub extra_props: Vec<VmPropEntry>
 }
 
 priv struct VmEnv {
@@ -56,13 +44,13 @@ priv struct VmEnv {
     pub slots: Vec<vein.abi.Val>
 }
 
+@derive(Copy)
 priv struct VmClosure {
     pub proto_set: bool
     pub fn_id: FnId
     pub env: Option<vein.abi.ObjId>
     pub proto: Option<vein.abi.ObjId>
     pub class_id: Option<ClassId>
-    pub props: Vec<VmPropEntry>
     pub next_prop_order: u64
 }
 
@@ -196,6 +184,7 @@ priv enum StringifyPhase {
         emitted_any: bool
         prop_key: str
     }
+    AfterArrayPropRead { arr_id: vein.abi.ObjId, idx: u64 }
     EmitArrayNext {
         arr_id: vein.abi.ObjId
         idx: u64
@@ -272,12 +261,13 @@ priv enum ToPrimAction {
     PropGet { dst: RegId, target: vein.abi.Val, receiver: vein.abi.Val }
     PropSet { target: vein.abi.Val, val: vein.abi.Val }
     PropSetRecv { dst: RegId, target: vein.abi.Val, val: vein.abi.Val, receiver: vein.abi.Val }
+    LengthSet { ok_dst: Option<RegId>, array: vein.abi.ObjId, input: vein.abi.Val, prior: Option<u32> }
     ViewSet { ok_dst: Option<RegId>, view: vein.abi.Val, key: vein.abi.Val }
+    PropToKey { dst: RegId }
     PropDelete { dst: RegId, target: vein.abi.Val }
     PropHasOwn { dst: RegId, target: vein.abi.Val }
     PropDefineData { target: vein.abi.Val, val: vein.abi.Val, writable: bool, setup: PropSetup }
     PropDefineAccessor { target: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, setup: PropSetup }
-    PropDefineDesc { target: vein.abi.Val, val: vein.abi.Val, getter: Option<vein.abi.Val>, setter: Option<vein.abi.Val>, is_accessor: bool, writable: i32, configurable: i32 }
 }
 
 @derive(Eq)
@@ -301,6 +291,7 @@ priv enum TaskRef {
 
 /// Pure Blood zero-`Unsafe` register VM executing `MirProgram` with managed typed heap tables.
 pub struct MirVm {
+    priv properties: Vec<VmProperties>
     priv heap_refs: Vec<HeapRef>
     priv strs: Vec<str>
     priv objs: Vec<VmObject>
@@ -363,6 +354,7 @@ pub fn MirVm.with_max_steps(prog: MirProgram, max_steps: u64) -> MirVm {
         protos.push(.None)
     }
     MirVm {
+        properties: [],
         heap_refs: [],
         strs: [],
         objs: [],
@@ -440,6 +432,7 @@ pub fn MirVm.steps(vm: MirVm) -> u64 {
 priv fn push_heap_ref(mut vm: MirVm, href: HeapRef) -> vein.abi.ObjId {
     let id = vein.abi.ObjId { raw: (vm.heap_refs.len() + 1).to_u32() }
     vm.heap_refs.push(href)
+    vm.properties.push(VmProperties { entries: [], level: 0, namespace_object: false, regex: false })
     id
 }
 
@@ -471,16 +464,25 @@ pub fn MirVm.is_sealed_violation_val(vm: MirVm, v: vein.abi.Val) -> bool {
 priv fn alloc_error_val(mut vm: MirVm, kind: MirErrorKind, move msg: str) -> vein.abi.Val {
     let idx = vm.errs.len()
     vm.errs.push(VmErrorObj { kind, message: move msg, is_sealed_violation: false })
-    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+    let id = push_heap_ref(mut vm, .Err(idx))
+    let msg_val = alloc_str_val(mut vm, vm.errs[idx].message.clone())
+    vm_put_entry(mut vm, id, "stack", vein.abi.data_property(msg_val, vein.abi.HIDDEN), false)
+    vm_put_entry(mut vm, id, "message", vein.abi.data_property(msg_val, vein.abi.HIDDEN), false)
+    vein.abi.Val.from_obj(id)
 }
 
 priv fn alloc_sealed_error_val(mut vm: MirVm, move msg: str) -> vein.abi.Val {
     let idx = vm.errs.len()
     vm.errs.push(VmErrorObj { kind: .TypeError, message: move msg, is_sealed_violation: true })
-    vein.abi.Val.from_obj(push_heap_ref(mut vm, .Err(idx)))
+    let id = push_heap_ref(mut vm, .Err(idx))
+    let msg_val = alloc_str_val(mut vm, vm.errs[idx].message.clone())
+    vm_put_entry(mut vm, id, "stack", vein.abi.data_property(msg_val, vein.abi.HIDDEN), false)
+    vm_put_entry(mut vm, id, "message", vein.abi.data_property(msg_val, vein.abi.HIDDEN), false)
+    vein.abi.Val.from_obj(id)
 }
 
 priv fn alloc_type_or_sealed_err(mut vm: MirVm, msg: str) -> vein.abi.Val {
+    if msg == "Invalid array length" { return alloc_error_val(mut vm, .RangeError, msg.clone()) }
     if msg.contains("sealed") {
         alloc_sealed_error_val(mut vm, msg.clone())
     } else {
@@ -499,7 +501,6 @@ priv fn alloc_plain_obj(mut vm: MirVm, proto: Option<vein.abi.ObjId>, sealed_bui
         class_slots: [],
         class_slot_names: [],
         class_slot_orders: [],
-        props: [],
         next_prop_order: 1,
     })
     push_heap_ref(mut vm, .Obj(idx))
@@ -527,7 +528,6 @@ priv fn alloc_class_obj(
         class_slots: move slots,
         class_slot_names: move names,
         class_slot_orders: move orders,
-        props: [],
         next_prop_order: 1,
     })
     push_heap_ref(mut vm, .Obj(idx))
@@ -535,7 +535,7 @@ priv fn alloc_class_obj(
 
 priv fn alloc_arr(mut vm: MirVm, proto: Option<vein.abi.ObjId>, move elems: Vec<vein.abi.Val>) -> vein.abi.ObjId {
     let idx = vm.arrs.len()
-    vm.arrs.push(VmArray { frozen: false, proto, elems: move elems, extra_props: [] })
+    vm.arrs.push(VmArray { proto, elems: move elems })
     push_heap_ref(mut vm, .Arr(idx))
 }
 
@@ -553,7 +553,6 @@ priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -
         env,
         proto: .None,
         class_id: .None,
-        props: [],
         next_prop_order: 1,
     })
     push_heap_ref(mut vm, .Closure(idx))
@@ -1011,23 +1010,6 @@ priv fn vm_error_proto_of(vm: MirVm, kind: MirErrorKind) -> Option<vein.abi.ObjI
     if vm.realm_protos[5] is .Some(p5) { .Some(p5) } else { vm.realm_protos[0] }
 }
 
-priv fn prop_key_from_val(vm: MirVm, v: vein.abi.Val) -> str {
-    if v.classify() is .Symbol(sym) {
-        let k = std.text.from_utf8_lossy([1u8])
-        k.push("sym:${sym.raw}")
-        return k
-    }
-    val_to_str(vm, v)
-}
-
-priv fn is_hidden_prop_key(key: str) -> bool {
-    if key.len() == 0 {
-        return false
-    }
-    let b0 = key.byte(0)
-    b0 == 1u8 || b0 == 2u8
-}
-
 priv fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
     let sc = if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { 0xfffd } else { cp }
     if sc < 0x80 {
@@ -1278,196 +1260,6 @@ priv fn get_obj_proto(vm: MirVm, id: vein.abi.ObjId) -> Option<vein.abi.ObjId> {
     }
 }
 
-priv fn lookup_prop_chain(
-    mut vm: MirVm,
-    start_id: vein.abi.ObjId,
-    key: str,
-) -> PropLookupResult {
-    let cur_opt: Option<vein.abi.ObjId> = .Some(start_id)
-    let slow_opt: Option<vein.abi.ObjId> = .Some(start_id)
-    let step: u64 = 0
-    while cur_opt is .Some(cur) {
-        let .Some(href) = get_heap_ref(vm, cur) else {
-            return .NotFound
-        }
-        let next_proto: Option<vein.abi.ObjId> = .None
-        match href {
-            .Obj(oi) => {
-                let s_len = vm.objs[oi].class_slot_names.len()
-                for si in 0u64..s_len {
-                    if vm.objs[oi].class_slot_names[si] == key {
-                        if si < vm.objs[oi].class_slots.len()
-                            && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
-                        {
-                            return .FoundData { holder: cur, val: vm.objs[oi].class_slots[si], writable: true }
-                        }
-                        break
-                    }
-                }
-                let p_len = vm.objs[oi].props.len()
-                for pi in 0u64..p_len {
-                    if vm.objs[oi].props[pi].key == key {
-                        match vm.objs[oi].props[pi].prop {
-                            .Data { val, writable } => {
-                                if val.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
-                                    return .FoundData { holder: cur, val, writable }
-                                }
-                            }
-                            .Accessor { getter, setter } => {
-                                return .FoundAccessor { holder: cur, getter, setter }
-                            }
-                        }
-                        break
-                    }
-                }
-                next_proto = vm.objs[oi].proto
-            }
-            .Arr(ai) => {
-                if key == "length" {
-                    return .FoundData {
-                        holder: cur,
-                        val: vein.abi.box_f64(vm.arrs[ai].elems.len().to_f64()),
-                        writable: true,
-                    }
-                }
-                if parse_array_index(key) is .Some(idx) && idx < vm.arrs[ai].elems.len() {
-                    let el = vm.arrs[ai].elems[idx]
-                    if el.bits != vein.abi.VAL_ARRAY_HOLE_BITS {
-                        return .FoundData { holder: cur, val: el, writable: true }
-                    }
-                }
-                for pi in 0u64..vm.arrs[ai].extra_props.len() {
-                    if vm.arrs[ai].extra_props[pi].key == key {
-                        return match vm.arrs[ai].extra_props[pi].prop {
-                            .Data { val, writable } => .FoundData { holder: cur, val, writable },
-                            .Accessor { getter, setter } => .FoundAccessor { holder: cur, getter, setter },
-                        }
-                    }
-                }
-                next_proto = if vm.arrs[ai].proto is .Some(p) { .Some(p) } else if vm.realm_protos[1] is .Some(p1) { .Some(p1) } else { vm.realm_protos[0] }
-            }
-            .View(vi) => {
-                if vm_view_own_data(vm, vi, key) is .Some((val, writable)) {
-                    return .FoundData { holder: cur, val, writable }
-                }
-                next_proto = get_obj_proto(vm, cur)
-            }
-            .Buffer(bi) => {
-                if key == "byteLength" {
-                    return .FoundData {
-                        holder: cur,
-                        val: vein.abi.box_f64(vm.buffers[bi].bytes.len().to_f64()),
-                        writable: false,
-                    }
-                }
-                next_proto = get_obj_proto(vm, cur)
-            }
-            .Closure(ci) => {
-                let p_len = vm.closures[ci].props.len()
-                for pi in 0u64..p_len {
-                    if vm.closures[ci].props[pi].key == key {
-                        return match vm.closures[ci].props[pi].prop {
-                            .Data { val, writable } => .FoundData { holder: cur, val, writable },
-                            .Accessor { getter, setter } => .FoundAccessor { holder: cur, getter, setter },
-                        }
-                    }
-                }
-                next_proto = if vm.closures[ci].proto_set { vm.closures[ci].proto } else if vm.realm_protos[3] is .Some(p3) { .Some(p3) } else { vm.realm_protos[0] }
-            }
-            .Str(si) => {
-                if key == "length" {
-                    return .FoundData {
-                        holder: cur,
-                        val: vein.abi.box_f64(str_utf16_len(vm.strs[si]).to_f64()),
-                        writable: false,
-                    }
-                }
-                if parse_array_index(key) is .Some(idx) {
-                    let slen = str_utf16_len(vm.strs[si]).to_u64()
-                    if idx < slen {
-                        let ch = str_slice_utf16_vm(vm.strs[si], idx.to_i64(), (idx + 1).to_i64())
-                        let sv = alloc_str_val(mut vm, move ch)
-                        return .FoundData { holder: cur, val: sv, writable: false }
-                    }
-                }
-                next_proto = if vm.realm_protos[2] is .Some(p2) { .Some(p2) } else { vm.realm_protos[0] }
-            }
-            .Promise(_) => {
-                next_proto = if vm.realm_protos[4] is .Some(p4) { .Some(p4) } else { vm.realm_protos[0] }
-            }
-            .Err(ei) => {
-                if key == "name" {
-                    let s = error_kind_name(vm.errs[ei].kind)
-                    let sv = alloc_str_val(mut vm, move s)
-                    return .FoundData { holder: cur, val: sv, writable: true }
-                }
-                if key == "message" {
-                    let s = vm.errs[ei].message.clone()
-                    let sv = alloc_str_val(mut vm, move s)
-                    return .FoundData { holder: cur, val: sv, writable: true }
-                }
-                next_proto = vm_error_proto_of(vm, vm.errs[ei].kind)
-            }
-            _ => {}
-        }
-        cur_opt = next_proto
-        step += 1
-        if (step & 1) == 0 && slow_opt is .Some(sl) {
-            slow_opt = get_obj_proto(vm, sl)
-        }
-        if cur_opt is .Some(c2) && slow_opt is .Some(s2) && c2 == s2 {
-            break
-        }
-    }
-    .NotFound
-}
-
-priv fn obj_has_own(vm: MirVm, obj_id: vein.abi.ObjId, key: str) -> bool {
-    let .Some(href) = get_heap_ref(vm, obj_id) else {
-        return false
-    }
-    match href {
-        .Obj(oi) => {
-            for si in 0u64..vm.objs[oi].class_slot_names.len() {
-                if vm.objs[oi].class_slot_names[si] == key {
-                    return si < vm.objs[oi].class_slots.len()
-                        && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
-                }
-            }
-            for pi in 0u64..vm.objs[oi].props.len() {
-                if vm.objs[oi].props[pi].key == key {
-                    return match vm.objs[oi].props[pi].prop {
-                        .Data { val, .. } => val.bits != vein.abi.VAL_TDZ_UNINIT_BITS,
-                        .Accessor { .. } => true,
-                    }
-                }
-            }
-            false
-        }
-        .Arr(ai) => {
-            if key == "length" {
-                return true
-            }
-            if parse_array_index(key) is .Some(idx) && idx < vm.arrs[ai].elems.len() {
-                return vm.arrs[ai].elems[idx].bits != vein.abi.VAL_ARRAY_HOLE_BITS
-            }
-            for prop in vm.arrs[ai].extra_props { if prop.key == key { return true } }
-            false
-        }
-        .View(vi) => vm_view_own_data(vm, vi, key) is .Some(_),
-        .Buffer(_) => key == "byteLength",
-        .Closure(ci) => {
-            for pi in 0u64..vm.closures[ci].props.len() {
-                if vm.closures[ci].props[pi].key == key {
-                    return true
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
 priv fn set_class_slot_val(mut vm: MirVm, oi: u64, si: u64, val: vein.abi.Val) {
     if si >= vm.objs[oi].class_slots.len() {
         return
@@ -1560,480 +1352,6 @@ priv fn sort_entries_ordinary(
     (out_keys, out_vals)
 }
 
-priv fn collect_obj_own_entries(vm: MirVm, oi: u64) -> (Vec<str>, Vec<vein.abi.Val>) {
-    let raw_keys: Vec<str> = []
-    let raw_ords: Vec<u64> = []
-    let raw_vals: Vec<vein.abi.Val> = []
-    for si in 0u64..vm.objs[oi].class_slot_names.len() {
-        if si < vm.objs[oi].class_slots.len()
-            && vm.objs[oi].class_slots[si].bits != vein.abi.VAL_TDZ_UNINIT_BITS
-            && !is_hidden_prop_key(vm.objs[oi].class_slot_names[si])
-        {
-            raw_keys.push(vm.objs[oi].class_slot_names[si].clone())
-            let ord = if si < vm.objs[oi].class_slot_orders.len() {
-                vm.objs[oi].class_slot_orders[si]
-            } else {
-                0
-            }
-            raw_ords.push(ord)
-            raw_vals.push(vm.objs[oi].class_slots[si])
-        }
-    }
-    for pi in 0u64..vm.objs[oi].props.len() {
-        if !vm.objs[oi].props[pi].enumerable || is_hidden_prop_key(vm.objs[oi].props[pi].key) {
-            continue
-        }
-        match vm.objs[oi].props[pi].prop {
-            .Data { val: pv, .. } => {
-                if pv.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
-                    raw_keys.push(vm.objs[oi].props[pi].key.clone())
-                    raw_ords.push(vm.objs[oi].props[pi].order)
-                    raw_vals.push(pv)
-                }
-            }
-            .Accessor { .. } => {
-                raw_keys.push(vm.objs[oi].props[pi].key.clone())
-                raw_ords.push(vm.objs[oi].props[pi].order)
-                raw_vals.push(vein.abi.Val.undefined())
-            }
-        }
-    }
-    sort_entries_ordinary(move raw_keys, move raw_ords, move raw_vals)
-}
-
-priv fn vm_enumerate_keys(vm: MirVm, obj: vein.abi.ObjId) -> Vec<str> {
-    let names = std.Set.new<str>()
-    let visited = std.Set.new<u32>()
-    let out: Vec<str> = []
-    let cur: Option<vein.abi.ObjId> = .Some(obj)
-    while cur is .Some(id) {
-        if !visited.insert(id.raw) { break }
-        if get_heap_ref(vm, id) is .Some(.Obj(oi)) {
-            if vm.objs[oi].sealed_builtin { break }
-            if vm.objs[oi].sealed_class && vm.objs[oi].class_id is .None {
-                cur = get_obj_proto(vm, id)
-                continue
-            }
-        }
-        for name in obj_own_enumerable_keys(vm, id) {
-            if names.insert(name.clone()) { out.push(name.clone()) }
-        }
-        cur = get_obj_proto(vm, id)
-    }
-    out
-}
-
-priv fn obj_own_enumerable_keys(vm: MirVm, obj_id: vein.abi.ObjId) -> Vec<str> {
-    let .Some(href) = get_heap_ref(vm, obj_id) else {
-        return []
-    }
-    match href {
-        .Str(si) => {
-            let keys: Vec<str> = []
-            for i in 0u32..str_utf16_len(vm.strs[si]) { keys.push("$i") }
-            keys
-        }
-        .Obj(oi) => {
-            let (keys, _) = collect_obj_own_entries(vm, oi)
-            keys
-        }
-        .Arr(ai) => {
-            let keys: Vec<str> = []
-            for i in 0u64..vm.arrs[ai].elems.len() {
-                if vm.arrs[ai].elems[i].bits != vein.abi.VAL_ARRAY_HOLE_BITS {
-                    keys.push("$i")
-                }
-            }
-            keys
-        }
-        .View(vi) => {
-            let keys: Vec<str> = []
-            for i in 0u64..vm_view_live_len(vm, vi) {
-                keys.push("$i")
-            }
-            keys
-        }
-        .Closure(ci) => {
-            let raw_keys: Vec<str> = []
-            let raw_ords: Vec<u64> = []
-            let raw_vals: Vec<vein.abi.Val> = []
-            for pi in 0u64..vm.closures[ci].props.len() {
-                if vm.closures[ci].props[pi].enumerable && !is_hidden_prop_key(vm.closures[ci].props[pi].key) {
-                    raw_keys.push(vm.closures[ci].props[pi].key.clone())
-                    raw_ords.push(vm.closures[ci].props[pi].order)
-                    raw_vals.push(vein.abi.Val.undefined())
-                }
-            }
-            let (keys, _) = sort_entries_ordinary(move raw_keys, move raw_ords, move raw_vals)
-            keys
-        }
-        _ => [],
-    }
-}
-
-priv fn merge_accessor(old: VmProp, next: VmProp) -> VmProp {
-    if old is .Accessor { getter: g, setter: s } && next is .Accessor { getter, setter } {
-        return .Accessor {
-            getter: if getter is .None { g } else { getter },
-            setter: if setter is .None { s } else { setter },
-        }
-    }
-    next
-}
-
-priv fn define_own_prop_desc_inner(
-    mut vm: MirVm,
-    target_id: vein.abi.ObjId,
-    key: str,
-    prop: VmProp,
-    setup: PropSetup,
-    writable_code: i32,
-    configurable_code: i32,
-) -> Result<(), str> {
-    let allow_sealed_setup = setup != .Ordinary
-    let .Some(href) = get_heap_ref(vm, target_id) else {
-        return .Err("Cannot define property on null")
-    }
-    match href {
-        .Obj(oi) => {
-            if !allow_sealed_setup && vm.objs[oi].sealed_builtin {
-                return .Err("Cannot define property on sealed builtin object")
-            }
-            for si in 0u64..vm.objs[oi].class_slot_names.len() {
-                if vm.objs[oi].class_slot_names[si] == key {
-                    if !allow_sealed_setup && vm.objs[oi].sealed_class {
-                        return .Err("Cannot redefine declared field on sealed class instance")
-                    }
-                    match prop {
-                        .Data { val, .. } => {
-                            set_class_slot_val(mut vm, oi, si, val)
-                            return .Ok(())
-                        }
-                        .Accessor { .. } => {
-                            set_class_slot_val(mut vm, oi, si, vein.abi.Val.tdz_uninit())
-                        }
-                    }
-                }
-            }
-            for pi in 0u64..vm.objs[oi].props.len() {
-                if vm.objs[oi].props[pi].key == key {
-                    if !allow_sealed_setup && vm.objs[oi].props[pi].sealed {
-                        return .Err("Cannot redefine sealed class property")
-                    }
-                    let old_conf = vm.objs[oi].props[pi].configurable
-                    let old_prop = vm.objs[oi].props[pi].prop
-                    if !allow_sealed_setup && !old_conf {
-                        if configurable_code == 1 {
-                            return .Err("Cannot redefine non-configurable property")
-                        }
-                        match (old_prop, prop) {
-                            (.Data { val: old_v, writable: old_w }, .Data { val: new_v, .. }) => {
-                                if !old_w {
-                                    if writable_code == 1 || new_v.bits != old_v.bits {
-                                        return .Err("Cannot redefine non-configurable property")
-                                    }
-                                    return .Ok(())
-                                }
-                            }
-                            (.Accessor { .. }, .Accessor { .. }) => {
-                                if configurable_code == 2 {
-                                    return .Err("Cannot redefine non-configurable property")
-                                }
-                            }
-                            _ => return .Err("Cannot redefine non-configurable property"),
-                        }
-                    }
-                    let next_prop = match prop {
-                        .Data { val, writable } => {
-                            let eff_w = if writable_code == 1 {
-                                true
-                            } else if writable_code == 0 {
-                                false
-                            } else {
-                                match old_prop {
-                                    .Data { writable: ow, .. } => ow,
-                                    .Accessor { .. } => writable,
-                                }
-                            }
-                            VmProp.Data { val, writable: eff_w }
-                        }
-                        .Accessor { .. } => merge_accessor(old_prop, prop),
-                    }
-                    let next_conf = if configurable_code == 1 {
-                        true
-                    } else if configurable_code == 0 {
-                        false
-                    } else {
-                        old_conf
-                    }
-                    let was_tdz = match old_prop {
-                        .Data { val, .. } => val.bits == vein.abi.VAL_TDZ_UNINIT_BITS,
-                        .Accessor { .. } => false,
-                    }
-                    vm.objs[oi].props[pi].prop = next_prop
-                    vm.objs[oi].props[pi].configurable = next_conf
-                    if was_tdz {
-                        let ord = vm.objs[oi].next_prop_order
-                        vm.objs[oi].next_prop_order = ord + 1
-                        vm.objs[oi].props[pi].order = ord
-                    }
-                    if allow_sealed_setup && vm.objs[oi].sealed_class {
-                        vm.objs[oi].props[pi].sealed = true
-                    }
-                    return .Ok(())
-                }
-            }
-            let ord = vm.objs[oi].next_prop_order
-            vm.objs[oi].next_prop_order = ord + 1
-            let mark_sealed = allow_sealed_setup && vm.objs[oi].sealed_class
-            let init_conf = configurable_code == 1 || configurable_code == 2
-            let init_prop = match prop {
-                .Data { val, writable } => {
-                    let eff_w = if writable_code == 1 { true } else if writable_code == 0 { false } else if writable_code == -1 { false } else { writable }
-                    VmProp.Data { val, writable: eff_w }
-                }
-                .Accessor { getter, setter } => VmProp.Accessor { getter, setter },
-            }
-            vm.objs[oi].props.push(VmPropEntry {
-                enumerable: setup != .Hidden,
-                key: key.clone(),
-                prop: init_prop,
-                sealed: mark_sealed,
-                configurable: init_conf,
-                order: ord,
-            })
-            .Ok(())
-        }
-        .Closure(ci) => {
-            for pi in 0u64..vm.closures[ci].props.len() {
-                if vm.closures[ci].props[pi].key == key {
-                    vm.closures[ci].props[pi].enumerable = setup != .Hidden
-                    vm.closures[ci].props[pi].prop = merge_accessor(vm.closures[ci].props[pi].prop, prop)
-                    return .Ok(())
-                }
-            }
-            let ord = vm.closures[ci].next_prop_order
-            vm.closures[ci].next_prop_order = ord + 1
-            vm.closures[ci].props.push(VmPropEntry { enumerable: setup != .Hidden, key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
-            .Ok(())
-        }
-        .Arr(ai) => {
-            if vm.arrs[ai].frozen { return .Err("Cannot modify frozen array") }
-            if parse_array_index(key) is .Some(idx) {
-                match prop {
-                    .Data { val, .. } => {
-                        while vm.arrs[ai].elems.len() <= idx {
-                            vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
-                        }
-                        vm.arrs[ai].elems[idx] = val
-                        return .Ok(())
-                    }
-                    _ => return .Err("Cannot define accessor on array index"),
-                }
-            }
-            for pi in 0u64..vm.arrs[ai].extra_props.len() {
-                if vm.arrs[ai].extra_props[pi].key == key {
-                    vm.arrs[ai].extra_props[pi].prop = merge_accessor(vm.arrs[ai].extra_props[pi].prop, prop)
-                    return .Ok(())
-                }
-            }
-            let ord = vm.arrs[ai].extra_props.len() + 1
-            vm.arrs[ai].extra_props.push(VmPropEntry { enumerable: setup != .Hidden, key: key.clone(), prop, sealed: false, configurable: configurable_code != 0, order: ord })
-            .Ok(())
-        }
-        _ => .Err("Target is not an object"),
-    }
-}
-
-priv fn define_own_prop_inner(
-    mut vm: MirVm,
-    target_id: vein.abi.ObjId,
-    key: str,
-    prop: VmProp,
-    setup: PropSetup,
-) -> Result<(), str> {
-    let wcode = match prop {
-        .Data { writable, .. } => if writable { 1 } else { 0 },
-        .Accessor { .. } => -1,
-    }
-    define_own_prop_desc_inner(mut vm, target_id, key, prop, setup, wcode, 1)
-}
-
-priv fn set_own_data_prop(
-    mut vm: MirVm,
-    target_id: vein.abi.ObjId,
-    key: str,
-    val: vein.abi.Val,
-) -> Result<(), str> {
-    let .Some(href) = get_heap_ref(vm, target_id) else {
-        return .Err("Cannot set property on null")
-    }
-    match href {
-        .Obj(oi) => {
-            if vm.objs[oi].sealed_builtin {
-                return .Err("Cannot write property on sealed builtin object")
-            }
-            for si in 0u64..vm.objs[oi].class_slot_names.len() {
-                if vm.objs[oi].class_slot_names[si] == key {
-                    set_class_slot_val(mut vm, oi, si, val)
-                    return .Ok(())
-                }
-            }
-            for pi in 0u64..vm.objs[oi].props.len() {
-                if vm.objs[oi].props[pi].key == key {
-                    if vm.objs[oi].props[pi].sealed && vm.objs[oi].class_id is .None {
-                        return .Err("Cannot write sealed class property")
-                    }
-                    match vm.objs[oi].props[pi].prop {
-                        .Data { val: prev_val, writable } => {
-                            if !writable {
-                                return .Err("Cannot assign to read only property")
-                            }
-                            vm.objs[oi].props[pi].prop = .Data { val, writable: true }
-                            if prev_val.bits == vein.abi.VAL_TDZ_UNINIT_BITS && val.bits != vein.abi.VAL_TDZ_UNINIT_BITS {
-                                let ord = vm.objs[oi].next_prop_order
-                                vm.objs[oi].next_prop_order = ord + 1
-                                vm.objs[oi].props[pi].order = ord
-                            }
-                            return .Ok(())
-                        }
-                        .Accessor { .. } => {
-                            return .Err("Cannot overwrite accessor without setter")
-                        }
-                    }
-                }
-            }
-            let ord = vm.objs[oi].next_prop_order
-            vm.objs[oi].next_prop_order = ord + 1
-            vm.objs[oi].props.push(VmPropEntry {
-                enumerable: true,
-                key: key.clone(),
-                prop: .Data { val, writable: true },
-                sealed: false,
-                configurable: true,
-                order: ord,
-            })
-            .Ok(())
-        }
-        .Arr(ai) => {
-            if vm.arrs[ai].frozen { return .Err("Cannot modify frozen array") }
-            if key == "length" {
-                let new_len = to_uint32_js(val_to_number(vm, val)).to_u64()
-                if new_len < vm.arrs[ai].elems.len() {
-                    vm.arrs[ai].elems.truncate(new_len)
-                } else {
-                    while vm.arrs[ai].elems.len() < new_len {
-                        vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
-                    }
-                }
-                return .Ok(())
-            }
-            if parse_array_index(key) is .Some(idx) {
-                while vm.arrs[ai].elems.len() <= idx {
-                    vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
-                }
-                vm.arrs[ai].elems[idx] = val
-                return .Ok(())
-            }
-            for pi in 0u64..vm.arrs[ai].extra_props.len() {
-                if vm.arrs[ai].extra_props[pi].key == key {
-                    vm.arrs[ai].extra_props[pi].prop = .Data { val, writable: true }
-                    return .Ok(())
-                }
-            }
-            let ord = vm.arrs[ai].extra_props.len() + 1
-            vm.arrs[ai].extra_props.push(VmPropEntry { enumerable: true, key: key.clone(), prop: .Data { val, writable: true }, sealed: false, configurable: true, order: ord })
-            .Ok(())
-        }
-        .View(vi) => vm_view_set_by_key(mut vm, vi, key, val),
-        .Closure(ci) => {
-            for pi in 0u64..vm.closures[ci].props.len() {
-                if vm.closures[ci].props[pi].key == key {
-                    vm.closures[ci].props[pi].prop = .Data { val, writable: true }
-                    return .Ok(())
-                }
-            }
-            let ord = vm.closures[ci].next_prop_order
-            vm.closures[ci].next_prop_order = ord + 1
-            vm.closures[ci].props.push(VmPropEntry {
-                enumerable: true,
-                key: key.clone(),
-                prop: .Data { val, writable: true },
-                sealed: false,
-                configurable: true,
-                order: ord,
-            })
-            .Ok(())
-        }
-        _ => .Err("Cannot set property on non-object"),
-    }
-}
-
-priv fn delete_own_prop(
-    mut vm: MirVm,
-    target_id: vein.abi.ObjId,
-    key: str,
-) -> Result<bool, str> {
-    let .Some(href) = get_heap_ref(vm, target_id) else {
-        return .Err("Cannot delete property on null")
-    }
-    match href {
-        .Obj(oi) => {
-            if vm.objs[oi].sealed_builtin {
-                return .Err("Cannot delete property on sealed builtin object")
-            }
-            for si in 0u64..vm.objs[oi].class_slot_names.len() {
-                if vm.objs[oi].class_slot_names[si] == key {
-                    if vm.objs[oi].sealed_class {
-                        return .Err("Cannot delete declared field on sealed class instance")
-                    }
-                    set_class_slot_val(mut vm, oi, si, vein.abi.Val.tdz_uninit())
-                    return .Ok(true)
-                }
-            }
-            let found_idx: Option<u64> = .None
-            for pi in 0u64..vm.objs[oi].props.len() {
-                if vm.objs[oi].props[pi].key == key {
-                    if vm.objs[oi].props[pi].sealed {
-                        return .Err("Cannot delete sealed class property")
-                    }
-                    if !vm.objs[oi].props[pi].configurable {
-                        return .Ok(false)
-                    }
-                    found_idx = .Some(pi)
-                    break
-                }
-            }
-            if found_idx is .Some(fi) {
-                let n = vm.objs[oi].props.len()
-                let next_props: Vec<VmPropEntry> = Vec.with_capacity<VmPropEntry>(n - 1)
-                for i in 0u64..n {
-                    if i != fi {
-                        next_props.push(VmPropEntry {
-                            enumerable: vm.objs[oi].props[i].enumerable,
-                            key: vm.objs[oi].props[i].key.clone(),
-                            prop: vm.objs[oi].props[i].prop,
-                            sealed: vm.objs[oi].props[i].sealed,
-                            configurable: vm.objs[oi].props[i].configurable,
-                            order: vm.objs[oi].props[i].order,
-                        })
-                    }
-                }
-                vm.objs[oi].props = move next_props
-            }
-            .Ok(true)
-        }
-        .Arr(ai) => {
-            if vm.arrs[ai].frozen { return .Err("Cannot modify frozen array") }
-            if parse_array_index(key) is .Some(idx) && idx < vm.arrs[ai].elems.len() {
-                vm.arrs[ai].elems[idx] = vein.abi.Val.array_hole()
-            }
-            .Ok(true)
-        }
-        _ => .Ok(true),
-    }
-}
-
 priv fn proto_chain_contains(vm: MirVm, start: vein.abi.ObjId, needle: vein.abi.ObjId) -> bool {
     let slow_opt: Option<vein.abi.ObjId> = .Some(start)
     let fast_opt: Option<vein.abi.ObjId> = .Some(start)
@@ -2068,6 +1386,8 @@ priv fn set_object_proto(
     let .Some(href) = get_heap_ref(vm, target_id) else {
         return .Err("Cannot set prototype on null")
     }
+    if get_obj_proto(vm, target_id) == new_proto { return .Ok(()) }
+    if vm_level(vm, target_id) != 0 { return .Err("Object is not extensible") }
     if new_proto is .Some(np) && proto_chain_contains(vm, np, target_id) {
         return .Err("Cyclic __proto__ value")
     }
@@ -2080,7 +1400,6 @@ priv fn set_object_proto(
             .Ok(())
         }
         .Arr(ai) => {
-            if vm.arrs[ai].frozen { return .Err("Cannot modify frozen array") }
             vm.arrs[ai].proto = new_proto
             .Ok(())
         }
@@ -2104,16 +1423,7 @@ priv fn check_instanceof(vm: MirVm, lhs: vein.abi.Val, rhs: vein.abi.Val) -> Res
         return .Ok(false)
     }
     let target_proto: Option<vein.abi.ObjId> = .None
-    if get_heap_ref(vm, rhs_id) is .Some(.Closure(ci)) {
-        for pi in 0u64..vm.closures[ci].props.len() {
-            if vm.closures[ci].props[pi].key == "prototype" {
-                if vm.closures[ci].props[pi].prop is .Data { val, .. } {
-                    target_proto = val.as_obj()
-                }
-                break
-            }
-        }
-    }
+    if vm_own(vm, rhs_id, "prototype") is .Some(p) { target_proto = p.value.as_obj() }
     let .Some(want_proto) = target_proto else {
         return .Ok(false)
     }
@@ -2706,7 +2016,9 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
                         }
                         copy_keys
                     } else {
-                        obj_own_enumerable_keys(vm, cid)
+                        let public: Vec<str> = []
+                        for k in obj_own_enumerable_keys(vm, cid) { public.push(vm_key_text(k)) }
+                        public
                     }
                     vm.stringify_tasks[task_idx].out.push("{")
                     vm.stringify_tasks[task_idx].stack.push(.EmitObjectNext {
@@ -2730,16 +2042,6 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
                     vm.stringify_tasks[task_idx].out.push("]")
                     continue
                 }
-                let raw_el = if get_heap_ref(vm, arr_id) is .Some(.Arr(arr_i)) && idx < vm.arrs[arr_i].elems.len() {
-                    vm.arrs[arr_i].elems[idx]
-                } else {
-                    vein.abi.Val.undefined()
-                }
-                let el = if raw_el.bits == vein.abi.VAL_ARRAY_HOLE_BITS || raw_el.bits == vein.abi.VAL_TDZ_UNINIT_BITS {
-                    vein.abi.Val.undefined()
-                } else {
-                    raw_el
-                }
                 if idx > 0 {
                     vm.stringify_tasks[task_idx].out.push(",")
                 }
@@ -2748,12 +2050,29 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
                     push_json_indent(mut vm, task_idx, depth)
                 }
                 vm.stringify_tasks[task_idx].stack.push(.EmitArrayNext { arr_id, idx: idx + 1, len })
+                let el = match lookup_prop_chain(mut vm, arr_id, "$idx") {
+                    .FoundData { val, .. } => val,
+                    .FoundAccessor { getter, .. } => {
+                        if getter is .Some(g) && is_callable_val(vm, g) {
+                            vm.stringify_tasks[task_idx].stack.push(.AfterArrayPropRead { arr_id, idx })
+                            return push_call_val(mut vm, prog, g, vein.abi.Val.from_obj(arr_id), move [], .ResumeTask)
+                        }
+                        vein.abi.Val.undefined()
+                    }
+                    .NotFound => vein.abi.Val.undefined(),
+                }
                 vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
                     holder: vein.abi.Val.from_obj(arr_id),
                     key: "$idx",
                     val: el,
                     in_array: true,
                     is_root: false,
+                })
+            }
+            .AfterArrayPropRead { arr_id, idx } => {
+                vm.stringify_tasks[task_idx].stack.push(.SerializeVal {
+                    holder: vein.abi.Val.from_obj(arr_id), key: "$idx",
+                    val: last_res ?? vein.abi.Val.undefined(), in_array: true, is_root: false,
                 })
             }
             .EmitObjectNext { obj_id, keys, idx, emitted_any } => {
@@ -2770,7 +2089,7 @@ priv fn step_stringify_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> O
                     continue
                 }
                 let pkey = keys[idx].clone()
-                match lookup_prop_chain(mut vm, obj_id, pkey) {
+                match lookup_prop_chain(mut vm, obj_id, vm_public_key(pkey)) {
                     .FoundAccessor { getter, .. } => {
                         if getter is .Some(gfn) && is_callable_val(vm, gfn) {
                             vm.stringify_tasks[task_idx].stack.push(.AfterObjectPropRead {
@@ -2867,12 +2186,7 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
         match step {
             .Enter { holder, key, is_arr, arr_idx } => {
                 let live_val = vein.abi.Val.undefined()
-                if is_arr {
-                    if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
-                        let el = vm.arrs[ai].elems[arr_idx]
-                        live_val = if el.bits == vein.abi.VAL_ARRAY_HOLE_BITS { vein.abi.Val.undefined() } else { el }
-                    }
-                } else {
+                {
                     match lookup_prop_chain(mut vm, holder, key) {
                         .FoundData { val: v, .. } => {
                             live_val = v
@@ -2977,7 +2291,7 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
                 }
             }
             .CallReviver { holder, key, val, is_arr, arr_idx } => {
-                let kcopy = key.clone()
+                let kcopy = vm_key_text(key)
                 vm.revive_tasks[task_idx].stack.push(.ApplyResult {
                     holder,
                     key: move key,
@@ -2994,25 +2308,12 @@ priv fn step_revive_task(mut vm: MirVm, prog: MirProgram, task_idx: u64) -> Opti
                     .ResumeTask,
                 )
             }
-            .ApplyResult { holder, key, is_arr, arr_idx } => {
+            .ApplyResult { holder, key, .. } => {
                 let new_val = last_res ?? vein.abi.Val.undefined()
                 if new_val.bits == vein.abi.VAL_UNDEFINED_BITS {
-                    if is_arr {
-                        if get_heap_ref(vm, holder) is .Some(.Arr(ai)) && arr_idx < vm.arrs[ai].elems.len() {
-                            vm.arrs[ai].elems[arr_idx] = vein.abi.Val.array_hole()
-                        }
-                    } else {
-                        let _ = delete_own_prop(mut vm, holder, key)
-                    }
-                } else if is_arr {
-                    if get_heap_ref(vm, holder) is .Some(.Arr(ai)) {
-                        while vm.arrs[ai].elems.len() <= arr_idx {
-                            vm.arrs[ai].elems.push(vein.abi.Val.array_hole())
-                        }
-                        vm.arrs[ai].elems[arr_idx] = new_val
-                    }
+                    let _ = delete_own_prop(mut vm, holder, key)
                 } else {
-                    let _ = define_own_prop_desc_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, .Ordinary, 1, 2)
+                    let _ = define_own_prop_inner(mut vm, holder, key, .Data { val: new_val, writable: true }, .Ordinary)
                 }
             }
         }
@@ -3023,11 +2324,7 @@ priv fn to_prim_hint_str(hint: u8) -> str {
     if hint == 1u8 { "number" } else if hint == 2u8 { "string" } else { "default" }
 }
 
-priv fn to_prim_sym_key() -> str {
-    let s = std.text.from_utf8_lossy([1u8])
-    s.push("sym:2")
-    s
-}
+priv fn to_prim_sym_key() -> str { vm_symbol_key(2) }
 
 priv fn push_to_prim_task(
     mut vm: MirVm,
@@ -3113,6 +2410,23 @@ priv fn finish_to_prim_action(
             vm.tasks.truncate(vm.tasks.len() - 1)
             exec_prop_set_recv_with_key(mut vm, prog, dst, target, prop_key_from_val(vm, prim), val, receiver)
         }
+        .LengthSet { ok_dst, array, input, prior } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            if prim.as_symbol() is .Some(_) {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Cannot convert a Symbol value to a number"))
+            }
+            let number = val_to_number(vm, prim)
+            let .Some(length) = prior else {
+                push_to_prim_task(mut vm, input, 1u8, .LengthSet { ok_dst, array, input, prior: .Some(to_uint32_js(number)) })
+                return .None
+            }
+            if number != length.to_f64() { return .Some(alloc_error_val(mut vm, .RangeError, "Invalid array length")) }
+            let result = set_own_data_prop(mut vm, array, "length", vein.abi.box_f64(length.to_f64()))
+            if ok_dst is .Some(dst) {
+                frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(result is .Ok(_)))
+            } else if result is .Err(msg) { return .Some(alloc_type_or_sealed_err(mut vm, msg)) }
+            .None
+        }
         .ViewSet { ok_dst, view, key } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
             let vid = view.as_obj() ?? vein.abi.ObjId.null()
@@ -3122,13 +2436,18 @@ priv fn finish_to_prim_action(
             if ok_dst is .Some(dst) { frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)) }
             .None
         }
+        .PropToKey { dst } => {
+            vm.tasks.truncate(vm.tasks.len() - 1)
+            frame_write_reg(mut vm, dst, prim)
+            .None
+        }
         .PropDelete { dst, target } => {
             vm.tasks.truncate(vm.tasks.len() - 1)
             let .Some(oid) = target.as_obj() else {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot delete property on non-object"))
             }
             match delete_own_prop(mut vm, oid, prop_key_from_val(vm, prim)) {
-                .Ok(b) => { frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b)); .None }
+                .Ok(b) => { if !b { return .Some(alloc_error_val(mut vm, .TypeError, "Cannot delete property")) }; frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b)); .None }
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
@@ -3158,21 +2477,6 @@ priv fn finish_to_prim_action(
                 return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
             }
             match define_own_prop_inner(mut vm, oid, prop_key_from_val(vm, prim), .Accessor { getter, setter }, setup) {
-                .Ok(()) => .None,
-                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
-            }
-        }
-        .PropDefineDesc { target, val, getter, setter, is_accessor, writable, configurable } => {
-            vm.tasks.truncate(vm.tasks.len() - 1)
-            let .Some(oid) = target.as_obj() else {
-                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
-            }
-            let prop_v = if is_accessor {
-                VmProp.Accessor { getter, setter }
-            } else {
-                VmProp.Data { val, writable: writable == 1 }
-            }
-            match define_own_prop_desc_inner(mut vm, oid, prop_key_from_val(vm, prim), prop_v, .Ordinary, writable, configurable) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
@@ -3555,7 +2859,7 @@ priv fn parse_json_deep_into_vm(
             }
         } else {
             let pkey = frames[fi].pending_key.clone()
-            let _ = define_own_prop_inner(mut vm, cid, pkey, .Data { val: cur_val, writable: true }, .Ordinary)
+            let _ = define_own_prop_inner(mut vm, cid, vm_public_key(pkey), .Data { val: cur_val, writable: true }, .Ordinary)
             let owner = node_stack[node_stack.len() - 1]
             let it_idx = field_iters.len() - 1
             let it = field_iters[it_idx]
@@ -4826,6 +4130,12 @@ priv fn exec_prop_get_with_key(
     }
 }
 
+priv fn start_length_set(mut vm: MirVm, array: vein.abi.ObjId, key: str, input: vein.abi.Val, ok_dst: Option<RegId>) -> bool {
+    if key != "length" || !is_object_val(vm, input) || !(get_heap_ref(vm, array) is .Some(.Arr(_))) || !vm_length_writable(vm, array) { return false }
+    push_to_prim_task(mut vm, input, 1u8, .LengthSet { ok_dst, array, input, prior: .None })
+    true
+}
+
 priv fn exec_prop_set_with_key(
     mut vm: MirVm,
     prog: MirProgram,
@@ -4853,6 +4163,7 @@ priv fn exec_prop_set_with_key(
             if !writable {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot assign to read only property"))
             }
+            if start_length_set(mut vm, oid, kstr, v, .None) { return .None }
             match set_own_data_prop(mut vm, oid, kstr, v) {
                 .Ok(()) => .None,
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
@@ -4906,9 +4217,11 @@ priv fn exec_prop_set_recv_with_key(
                 push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .Some(dst), view: recv, key })
                 return .None
             }
+            if start_length_set(mut vm, rid, kstr, v, .Some(dst)) { return .None }
             match set_own_data_prop(mut vm, rid, kstr, v) {
                 .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
                 .Err(msg) => {
+                    if msg == "Invalid array length" || msg == "Cannot convert a Symbol value to a number" { return .Some(alloc_type_or_sealed_err(mut vm, msg)) }
                     if msg.contains("sealed") {
                         return .Some(alloc_sealed_error_val(mut vm, move msg))
                     }
@@ -4930,9 +4243,11 @@ priv fn exec_prop_set_recv_with_key(
                 push_to_prim_task(mut vm, v, 1u8, .ViewSet { ok_dst: .Some(dst), view: recv, key })
                 return .None
             }
+            if start_length_set(mut vm, rid, kstr, v, .Some(dst)) { return .None }
             match set_own_data_prop(mut vm, rid, kstr, v) {
                 .Ok(()) => frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(true)),
                 .Err(msg) => {
+                    if msg == "Invalid array length" || msg == "Cannot convert a Symbol value to a number" { return .Some(alloc_type_or_sealed_err(mut vm, msg)) }
                     if msg.contains("sealed") {
                         return .Some(alloc_sealed_error_val(mut vm, move msg))
                     }
@@ -5202,15 +4517,12 @@ priv fn exec_inst(
             .None
         }
         .SealObject { obj, sealed_builtin, sealed_class } => {
-            if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Arr(ai)) {
-                vm.arrs[ai].frozen = sealed_builtin
-            }
             if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
                 vm.objs[oi].sealed_builtin = sealed_builtin
                 vm.objs[oi].sealed_class = sealed_class
                 if sealed_class {
-                    for pi in 0u64..vm.objs[oi].props.len() {
-                        vm.objs[oi].props[pi].sealed = true
+                    for pi in 0u64..vm.properties[vm_index(oid)].entries.len() {
+                        vm.properties[vm_index(oid)].entries[pi].sealed = true
                     }
                 }
             }
@@ -5230,7 +4542,7 @@ priv fn exec_inst(
         .SetSlot { obj, slot, val } => {
             let v = frame_read_reg(vm, val)
             if frame_read_reg(vm, obj).as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
-                if vm.objs[oi].sealed_builtin {
+                if vm.objs[oi].sealed_builtin || vm_level(vm, oid) == 3 {
                     return .Some(alloc_error_val(mut vm, .TypeError, "Cannot write slot on sealed builtin"))
                 }
                 let si = slot.to_u64()
@@ -5313,30 +4625,6 @@ priv fn exec_inst(
                 .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
             }
         }
-        .DefinePropDesc { obj, key, val, getter, setter, is_accessor, writable, configurable } => {
-            let target = frame_read_reg(vm, obj)
-            let kval = frame_read_reg(vm, key)
-            let v = frame_read_reg(vm, val)
-            let gv: Option<vein.abi.Val> = if getter is .Some(gr) { .Some(frame_read_reg(vm, gr)) } else { .None }
-            let sv: Option<vein.abi.Val> = if setter is .Some(sr) { .Some(frame_read_reg(vm, sr)) } else { .None }
-            if is_object_val(vm, kval) {
-                push_to_prim_task(mut vm, kval, 2u8, .PropDefineDesc { target, val: v, getter: gv, setter: sv, is_accessor, writable, configurable })
-                return .None
-            }
-            let kstr = prop_key_from_val(vm, kval)
-            let .Some(oid) = target.as_obj() else {
-                return .Some(alloc_error_val(mut vm, .TypeError, "Target is not an object"))
-            }
-            let prop_v = if is_accessor {
-                VmProp.Accessor { getter: gv, setter: sv }
-            } else {
-                VmProp.Data { val: v, writable: writable == 1 }
-            }
-            match define_own_prop_desc_inner(mut vm, oid, kstr, prop_v, .Ordinary, writable, configurable) {
-                .Ok(()) => .None,
-                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
-            }
-        }
         .DeleteProp { dst, obj, key } => {
             let target = frame_read_reg(vm, obj)
             let kval = frame_read_reg(vm, key)
@@ -5350,6 +4638,7 @@ priv fn exec_inst(
             }
             match delete_own_prop(mut vm, oid, kstr) {
                 .Ok(b) => {
+                    if !b { return .Some(alloc_error_val(mut vm, .TypeError, "Cannot delete property")) }
                     frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(b))
                     .None
                 }
@@ -5402,6 +4691,20 @@ priv fn exec_inst(
             frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(res))
             .None
         }
+        .PropertyOp { dst, op, obj, key, arg } => {
+            let target = frame_read_reg(vm, obj)
+            let k = frame_read_reg(vm, key)
+            let a = frame_read_reg(vm, arg)
+            if op == vein.abi.OWN_TO_KEY {
+                if is_object_val(vm, k) { push_to_prim_task(mut vm, k, 2u8, .PropToKey { dst }) }
+                else { frame_write_reg(mut vm, dst, k) }
+                return .None
+            }
+            match vm_property_op(mut vm, op, target, k, a) {
+                .Ok(v) => { frame_write_reg(mut vm, dst, v); .None }
+                .Err(msg) => .Some(alloc_type_or_sealed_err(mut vm, msg)),
+            }
+        }
         .OwnKeys { dst, obj, inherited } => {
             let target = frame_read_reg(vm, obj)
             if !inherited && (target.bits == vein.abi.VAL_NULL_BITS || target.bits == vein.abi.VAL_UNDEFINED_BITS) {
@@ -5411,7 +4714,7 @@ priv fn exec_inst(
             if target.as_obj() is .Some(oid) {
                 let ks = if inherited { vm_enumerate_keys(vm, oid) } else { obj_own_enumerable_keys(vm, oid) }
                 for k in ks {
-                    elems.push(alloc_str_val(mut vm, k.clone()))
+                    elems.push(alloc_str_val(mut vm, vm_key_text(k)))
                 }
             }
             let aid = alloc_arr(mut vm, .None, move elems)
@@ -5484,11 +4787,14 @@ priv fn exec_inst(
             .None
         }
         .ArrayPush { arr, val } => {
-            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) && vm.arrs[ai].frozen {
+            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && vm_level(vm, aid) == 3 {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot modify frozen array"))
             }
             let v = frame_read_reg(vm, val)
             if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) {
+                if vm_level(vm, aid) != 0 || !vm_length_writable(vm, aid) {
+                    return .Some(alloc_error_val(mut vm, .TypeError, "Cannot extend array"))
+                }
                 vm.arrs[ai].elems.push(v)
             }
             .None
@@ -5527,7 +4833,7 @@ priv fn exec_inst(
             .None
         }
         .ArraySet { arr, idx, val } => {
-            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) && vm.arrs[ai].frozen {
+            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && vm_level(vm, aid) == 3 {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot modify frozen array"))
             }
             let i_f = val_to_number(vm, frame_read_reg(vm, idx))
@@ -5555,7 +4861,7 @@ priv fn exec_inst(
             .None
         }
         .ArraySetLen { arr, new_len } => {
-            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && get_heap_ref(vm, aid) is .Some(.Arr(ai)) && vm.arrs[ai].frozen {
+            if frame_read_reg(vm, arr).as_obj() is .Some(aid) && vm_level(vm, aid) == 3 {
                 return .Some(alloc_error_val(mut vm, .TypeError, "Cannot modify frozen array"))
             }
             let nl = to_uint32_js(val_to_number(vm, frame_read_reg(vm, new_len))).to_u64()
@@ -6067,6 +5373,7 @@ priv fn exec_inst(
             let mval = frame_read_reg(vm, msg)
             let mstr = if mval.bits == vein.abi.VAL_UNDEFINED_BITS { "" } else { val_to_str(vm, mval) }
             let ev = alloc_error_val(mut vm, kind, move mstr)
+            if mval.bits == vein.abi.VAL_UNDEFINED_BITS && ev.as_obj() is .Some(id) { vm_drop_entry(mut vm, id, "message") }
             frame_write_reg(mut vm, dst, ev)
             .None
         }
@@ -6508,7 +5815,7 @@ priv fn format_l2_val_into(
                                 } else {
                                     out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[")
                                     stack.push(.Text("]}"))
-                                    let (keys, vals) = collect_obj_own_entries(vm, oi)
+                                    let (keys, vals) = vm_entries(vm, id, 0)
                                     let pi = keys.len()
                                     while pi > 0 {
                                         pi -= 1

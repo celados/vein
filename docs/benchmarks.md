@@ -155,6 +155,24 @@ Parsing the string arrays fell from 2.112 / 22.127 ms to 0.100 / 2.462 ms (0.38Ã
 
 Build `target/vein build bench/concat-once.ts -o target/once` and run `target/once`. The output is a checksum (105000000) and elapsed nanoseconds. A million distinct 40 + 40 byte pairs are consumed immediately. The flat result uses 96 bytes instead of 128 for a backing, index and prefix, reducing cumulative result allocation from 128 MB to 96 MB. These are allocation counts, independent of peak RSS. Nine interleaved runs took 426.87 ms with unconditional backing allocation, 418.37 ms with flat pairs and 163.90 ms with both flat pairs and the string prototype cache (medians).
 
+### Own property costs (Apple M6)
+
+Run `node bench/strings.mjs --properties` after building the compiler to generate the property and stringify probes. The command compares Vein with Node. For the compiler comparison below, the same generated source was built twice, first at `d68db32` and then with property attributes. Each binary ran 16 times on the same idle host with the order reversed every round. All checksums matched. Times are medians in milliseconds per batch, excluding setup.
+
+| Workload | Iterations | Before | After |
+|---|---:|---:|---:|
+| Read an own property | 500,000 | 1.679 | 1.677 |
+| Update an own property | 150,000 | 32.417 | 8.378 |
+| Allocate an empty object, add and read a property | 30,000 | 12.280 | 11.064 |
+| Stringify nested objects, 1,000 / 2,000 | 3 | 0.279 / 0.517 | 0.278 / 0.518 |
+| Stringify numbers, 1,000 / 2,000 | 5 | 0.0439 / 0.0859 | 0.0430 / 0.0834 |
+| Stringify escaped text, 100 / 200 kB | 5 | 0.716 / 1.418 | 0.713 / 1.412 |
+| Stringify 2,000 six-field rows | 100 | 33.799 | 33.175 |
+| Stringify those rows with two-space indentation | 100 | 37.199 | 36.583 |
+| Stringify 2,000 sealed class instances | 100 | 29.206 | 29.180 |
+
+Existing ordinary writable data properties need a single table lookup on assignment. The update uses the usual write barrier and leaves the kind and attribute bits intact. A receiver with an integrity level, a prototype target, or an unusual descriptor falls back to the full assignment path.
+
 ---
 
 ## 5. 28-Package Real-World npm Audit (`T2` Sealed-World Validation)

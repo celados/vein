@@ -55,6 +55,13 @@ add("class", `
 for (const mb of [1,10]) {
   add("parse-" + mb + "MB", `const row = "a".repeat(997); const a=[]; for(let i=0;i<${mb*1000};i++) a.push(row); const s=JSON.stringify(a);`, "sum += JSON.parse(s).length;");
 }
+if (process.argv.includes("--properties")) {
+  const workloads = tests.filter(({ name }) => /^(nested|numbers|long|six-fields|class|pretty)/.test(name));
+  tests.splice(0, tests.length, ...workloads);
+  add("get", "const o={x:1};", "sum+=o.x;", 500000);
+  add("set", "const o={x:1};", "o.x=r;", 150000);
+  add("add", "const o={x:1};", "const a={};a.x=r;sum+=a.x;", 30000);
+}
 const source = tests.map(({name,setup,body,count},i) => `
 function bench${i}() {
   ${setup}

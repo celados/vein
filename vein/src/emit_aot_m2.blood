@@ -702,8 +702,8 @@ pub fn emit_m2_unit_decls(
 /// holds `TDZ_UNINIT` as absent.
 pub fn emit_m2_class_guard_fn(spec: vein.ir.ProgramSpec, pfx: str, inline_hot: bool) -> str {
     let hot_attr = if inline_hot { "alwaysinline nounwind" } else { "nounwind" }
-    let out: str = emit_class_guard_variant(spec, pfx, "", 2047, 1282, hot_attr)
-    out.push(emit_class_guard_variant(spec, pfx, "setup_", 1791, 1026, "noinline nounwind"))
+    let out: str = emit_class_guard_variant(spec, pfx, "", 18431, 1282, hot_attr)
+    out.push(emit_class_guard_variant(spec, pfx, "setup_", 18175, 1026, "noinline nounwind"))
     out
 }
 
@@ -828,29 +828,11 @@ pub fn emit_m2_ic_slow_helper(f: AotFeatures, pfx: str, external_linkage: bool) 
         return ""
     }
     let link = if external_linkage { "define" } else { "define internal" }
-    let undef_s = u64_llvm_i64(vein.abi.VAL_UNDEFINED_BITS)
     let b = IrFnBuilder.new("${pfx}ic_get_prop_slow", 2)
     emit_helper_prologue(mut b, 2)
     b.push_line("  %ic_i64 = ptrtoint ptr %ic_ptr to i64")
     b.emit_rt_call(.Some("%desc"), "call %PropDesc @vein_rt_m2_ic_get_prop(ptr %ctx, i32 %obj_root, i32 %key_root, i64 %ic_i64, i32 %ic_idx)", .None)
-    emit_helper_check_exc_ret(mut b, pfx)
-    b.push_line("  %kf = extractvalue %PropDesc %desc, 0")
-    b.push_line("  %k = and i64 %kf, 255")
-    b.push_line("  %pv = extractvalue %PropDesc %desc, 1")
-    b.push_line("  %is_acc = icmp eq i64 %k, 2")
-    b.push_line("  br i1 %is_acc, label %call_get, label %chk_data")
-    b.push_line("call_get:")
-    b.push_line("  %sc0 = add i32 %frame_base, 0")
-    b.push_line("  %sc1 = add i32 %frame_base, 1")
-    b.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc0, i64 %pv)")
-    b.emit_rt_call(.Some("%ea"), "call i64 @vein_rt_js_alloc_array_cap(ptr %ctx, i32 0)", .None)
-    b.push_line("  call void @vein_root_store(ptr %ctx, i32 %sc1, i64 %ea)")
-    b.push_line("  %gc = call %Comp @${pfx}call_arr(ptr %ctx, i32 %sc0, i32 %obj_root, i32 %sc1)")
-    emit_helper_ret_comp(mut b, "%gc")
-    b.push_line("chk_data:")
-    b.push_line("  %is_d = icmp eq i64 %k, 1")
-    b.push_line("  %out_v = select i1 %is_d, i64 %pv, i64 $undef_s")
-    emit_helper_ret(mut b, "1", "0", "%out_v")
+    emit_get_result(mut b, pfx, "%obj_root")
     let res = b.finish("$link %Comp @${pfx}ic_get_prop_slow(ptr %ctx, i32 %obj_root, i32 %key_root, ptr %ic_ptr, i32 %ic_idx) noinline")
     "$res\n"
 }
@@ -1340,6 +1322,7 @@ priv fn inst_def_reg_emit(inst: vein.ir.MirInst) -> Option<vein.ir.RegId> {
         .DeleteProp { dst, .. } => .Some(dst),
         .GetPrototypeOf { dst, .. } => .Some(dst),
         .HasOwn { dst, .. } => .Some(dst),
+        .PropertyOp { dst, .. } => .Some(dst),
         .OwnKeys { dst, .. } => .Some(dst),
         .IsArray { dst, .. } => .Some(dst),
         .IsPristineArray { dst, .. } => .Some(dst),
@@ -1596,12 +1579,6 @@ priv fn emit_prop_key_slot(mut fb: IrFnBuilder, cc: ClosureCallCtx, key: vein.ir
     let tkv = emit_fn_check_comp_throw(mut fb, "%tkc_$iid", cc.has_ctrl, cc.sc_unwind_off)
     fb.push_line("  %ks_$iid = add i32 %frame_base, $tmp_off")
     fb.push_line("  call void @vein_root_store(ptr %ctx, i32 %ks_$iid, i64 $tkv)")
-}
-
-/// Only `MakeClosure` of a `ctor_fn` is ever tagged with this hidden key, so the fast table decides it.
-priv fn is_class_marker_key(prog: vein.ir.MirProgram, sid: Option<u32>) -> bool {
-    let .Some(i) = sid else { return false }
-    (i.to_u64()) < prog.strings.len() && prog.strings[i.to_u64()] == vein.ir.CLASS_MARKER_KEY
 }
 
 priv fn class_inst_tag_word(class_id: vein.ir.ClassId, sealed: bool, slot_count: u32) -> u64 {
@@ -3806,39 +3783,6 @@ pub fn emit_mir_fn_m2(
                     emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                 }
-                .DefinePropDesc { obj, key, val, getter, setter, is_accessor, writable, configurable } => {
-                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
-                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
-                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
-                    if is_accessor {
-                        let (hg, gr_s) = if getter is .Some(gr) {
-                            fb.push_line("  %gr_$iid = add i32 %frame_base, ${gr.raw}")
-                            (1i32, "%gr_$iid")
-                        } else {
-                            (0i32, "0")
-                        }
-                        let (hs, sr_s) = if setter is .Some(sr) {
-                            fb.push_line("  %sr_$iid = add i32 %frame_base, ${sr.raw}")
-                            (1i32, "%sr_$iid")
-                        } else {
-                            (0i32, "0")
-                        }
-                        fb.emit_rt_call(
-                            .Some("%dad_$iid"),
-                            "call i32 @vein_rt_aot_define_accessor(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 $hg, i32 $gr_s, i32 $hs, i32 $sr_s, i32 $configurable, i32 0)",
-                            .None,
-                        )
-                    } else {
-                        fb.push_line("  %vr_$iid = add i32 %frame_base, ${val.raw}")
-                        fb.emit_rt_call(
-                            .Some("%ddd_$iid"),
-                            "call i32 @vein_rt_aot_define_data_prop(ptr %ctx, i32 %or_$iid, i32 %ks_$iid, i32 %vr_$iid, i32 $writable, i32 $configurable, i32 0)",
-                            .None,
-                        )
-                    }
-                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
-                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
-                }
                 .DeleteProp { dst, obj, key } => {
                     emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
                     fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
@@ -3872,7 +3816,7 @@ pub fn emit_mir_fn_m2(
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
                 }
-                .HasOwn { dst, obj, key } if inline_hot && is_class_marker_key(prog, const_str_regs.lookup(key.raw)) => {
+                .PropertyOp { dst, obj, op, .. } if inline_hot && op == vein.abi.OWN_CLASS => {
                     emit_m2_load_reg(mut fb, rctx, obj, "%ob_$iid")
                     fb.push_line("  %hob_$iid = call i1 @vein_inline_is_class(ptr %ctx, i64 %ob_$iid, ptr @${pfx}fast_table)")
                     fb.push_line("  %hov_$iid = select i1 %hob_$iid, i64 $true_s, i64 $false_s")
@@ -3891,6 +3835,29 @@ pub fn emit_mir_fn_m2(
                     fb.push_line("  %hov_$iid = select i1 %hob_$iid, i64 $true_s, i64 $false_s")
                     emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
                     emit_m2_store_reg(mut fb, rctx, dst, "%hov_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .PropertyOp { dst, op, key, .. } if op == vein.abi.OWN_TO_KEY => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    emit_prop_key_slot(mut fb, cc_ctx, key, const_str_regs.contains(key.raw), sc0_off, iid)
+                    fb.push_line("  %prim_$iid = call i64 @vein_root_load(ptr %ctx, i32 %ks_$iid)")
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%prim_$iid")
+                    let _ = const_str_regs.remove(dst.raw)
+                    let _ = direct_fn_regs.remove(dst.raw)
+                    let _ = math_obj_regs.remove(dst.raw)
+                }
+                .PropertyOp { dst, op, obj, key, arg } => {
+                    emit_m2_flush_mask(mut fb, rctx, flush_cur, func.reg_count)
+                    fb.push_line("  %or_$iid = add i32 %frame_base, ${obj.raw}")
+                    fb.push_line("  %okr_$iid = add i32 %frame_base, ${key.raw}")
+                    fb.push_line("  %oar_$iid = add i32 %frame_base, ${arg.raw}")
+                    fb.emit_rt_call(.Some("%ok_$iid"), "call i64 @vein_rt_property_op(ptr %ctx, i32 $op, i32 %or_$iid, i32 %okr_$iid, i32 %oar_$iid)", .None)
+                    emit_fn_throw_from_ctx(mut fb, pfx, has_ctrl, sc_unwind_off)
+                    emit_m2_reload_mask(mut fb, rctx, reload_cur, func.reg_count)
+                    emit_m2_store_reg(mut fb, rctx, dst, "%ok_$iid")
                     let _ = const_str_regs.remove(dst.raw)
                     let _ = direct_fn_regs.remove(dst.raw)
                     let _ = math_obj_regs.remove(dst.raw)
