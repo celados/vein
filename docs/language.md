@@ -40,7 +40,7 @@ Node is the reference for behavior. Basic operations should stay within twice th
 | `__defineGetter__`, `__lookupGetter__` and relatives | Accessors in a class or literal |
 | `==` and `!=` with anything but `null` or `undefined` | `===`, `!==` |
 | `new.target` in ordinary functions | A class |
-| Changing built-in prototypes, a class or the declared fields of its instances | Functions, subclasses, composition |
+| Changing built-in prototypes or iterators, replacing a built-in global (`globalThis.Map = x`), changing a class or the declared fields of its instances | Functions, subclasses, composition |
 | Accessors or read-only attributes on single array elements, a read-only array `length` | `Object.freeze`, a class |
 | Wrapper objects: `new String()`, `new Number()`, `new Boolean()` | Primitives |
 | `Symbol.species`, `Symbol.isConcatSpreadable`, `Symbol.unscopables` | Explicit conversion |

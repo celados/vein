@@ -52,6 +52,7 @@ priv struct VmClosure {
     pub proto: Option<vein.abi.ObjId>
     pub class_id: Option<ClassId>
     pub next_prop_order: u64
+    pub not_ctor: bool
 }
 
 @derive(Copy, Eq)
@@ -98,6 +99,7 @@ priv enum HeapRef {
     Promise(u64)
     View(u64)
     Buffer(u64)
+    Table(u64)
 }
 
 @derive(Copy, Eq)
@@ -324,6 +326,7 @@ pub struct MirVm {
     priv argv: Vec<str>
     priv views: Vec<VmView>
     priv buffers: Vec<VmBuffer>
+    priv tables: Vec<VmTable>
     priv regexps: Vec<vein.rt.CompiledRegExp>
     priv io_loop: u64
     priv sqlite_reg: u64
@@ -387,6 +390,7 @@ pub fn MirVm.with_max_steps(prog: MirProgram, max_steps: u64) -> MirVm {
         argv: [],
         views: [],
         buffers: [],
+        tables: [],
         regexps: [],
         io_loop: 0,
         sqlite_reg: 0,
@@ -432,7 +436,7 @@ pub fn MirVm.steps(vm: MirVm) -> u64 {
 priv fn push_heap_ref(mut vm: MirVm, href: HeapRef) -> vein.abi.ObjId {
     let id = vein.abi.ObjId { raw: (vm.heap_refs.len() + 1).to_u32() }
     vm.heap_refs.push(href)
-    vm.properties.push(VmProperties { entries: [], level: 0, namespace_object: false, regex: false })
+    vm.properties.push(VmProperties { entries: [], level: 0, namespace_object: false, pruned: "", regex: false })
     id
 }
 
@@ -545,7 +549,7 @@ priv fn alloc_env(mut vm: MirVm, parent: Option<vein.abi.ObjId>, move slots: Vec
     push_heap_ref(mut vm, .Env(idx))
 }
 
-priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -> vein.abi.ObjId {
+priv fn alloc_closure(mut vm: MirVm, prog: MirProgram, fn_id: FnId, env: Option<vein.abi.ObjId>) -> vein.abi.ObjId {
     let idx = vm.closures.len()
     vm.closures.push(VmClosure {
         proto_set: false,
@@ -554,8 +558,18 @@ priv fn alloc_closure(mut vm: MirVm, fn_id: FnId, env: Option<vein.abi.ObjId>) -
         proto: .None,
         class_id: .None,
         next_prop_order: 1,
+        not_ctor: prog.functions[fn_id.raw.to_u64()].js.not_ctor,
     })
-    push_heap_ref(mut vm, .Closure(idx))
+    let id = push_heap_ref(mut vm, .Closure(idx))
+    let traits = vein.abi.Attributes { writable: false, enumerable: false, configurable: true }
+    if prog.fn_lengths {
+        vm_put_entry(mut vm, id, "length", vein.abi.data_property(vein.abi.box_f64(prog.functions[fn_id.raw.to_u64()].js.length.to_f64()), traits), false)
+    }
+    if prog.fn_names.len() > 0 {
+        let name = alloc_str_val(mut vm, prog.functions[fn_id.raw.to_u64()].js.name.clone())
+        vm_put_entry(mut vm, id, "name", vein.abi.data_property(name, traits), false)
+    }
+    id
 }
 
 priv fn alloc_builtin_fn(mut vm: MirVm, bf: VmBuiltinFn) -> vein.abi.ObjId {
@@ -666,10 +680,51 @@ priv fn val_to_str(vm: MirVm, v: vein.abi.Val) -> str {
                     }
                     out
                 }
+                .Obj(_) => vm_error_text(vm, id) ?? "[object Object]",
                 _ => "[object Object]",
             }
         }
     }
+}
+
+/// Name of the nearest built-in error type in the prototype chain of `id`.
+priv fn vm_error_kind_of(vm: MirVm, id: vein.abi.ObjId) -> Option<str> {
+    if get_heap_ref(vm, id) is .Some(.Err(ei)) { return .Some(error_kind_name(vm.errs[ei].kind)) }
+    let kinds: Vec<(MirErrorKind, RealmProtoKind)> = [
+        (.TypeError, .TypeError), (.RangeError, .RangeError), (.SyntaxError, .SyntaxError),
+        (.ReferenceError, .ReferenceError), (.Error, .Error),
+    ]
+    let cur = get_obj_proto(vm, id)
+    let steps: u32 = 0
+    while cur is .Some(p) && steps < 512 {
+        for (kind, proto) in kinds {
+            if vm.realm_protos[realm_proto_idx(proto)] is .Some(ep) && p == ep { return .Some(error_kind_name(kind)) }
+        }
+        cur = get_obj_proto(vm, p)
+        steps += 1
+    }
+    .None
+}
+
+/// Text of data property `name` along the prototype chain, read without running user code.
+priv fn vm_data_prop_text(vm: MirVm, id: vein.abi.ObjId, name: str) -> Option<str> {
+    let cur: Option<vein.abi.ObjId> = .Some(id)
+    let steps: u32 = 0
+    while cur is .Some(oid) && steps < 512 {
+        if get_heap_ref(vm, oid) is .Some(.Err(ei)) && name == "message" { return .Some(vm.errs[ei].message.clone()) }
+        if vm_own(vm, oid, name) is .Some(p) { return if p.accessor { .None } else { .Some(val_to_str(vm, p.value)) } }
+        cur = get_obj_proto(vm, oid)
+        steps += 1
+    }
+    .None
+}
+
+/// `name: message` of an object that inherits from `Error.prototype`.
+priv fn vm_error_text(vm: MirVm, id: vein.abi.ObjId) -> Option<str> {
+    if vm_error_kind_of(vm, id) is .None { return .None }
+    let n = vm_data_prop_text(vm, id, "name") ?? "Error"
+    let m = vm_data_prop_text(vm, id, "message") ?? ""
+    .Some(if m.len() == 0 { n } else { "$n: $m" })
 }
 
 priv fn val_to_boolean(vm: MirVm, v: vein.abi.Val) -> bool {
@@ -4112,6 +4167,7 @@ priv fn exec_prop_get_with_key(
     }
     match lookup_prop_chain(mut vm, oid, kstr) {
         .NotFound => {
+            if vm_pruned_member(vm, oid, kstr) is .Some(msg) { return .Some(alloc_error_val(mut vm, .TypeError, msg)) }
             frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
             .None
         }
@@ -4474,7 +4530,7 @@ priv fn exec_inst(
             } else {
                 .None
             }
-            let cid = alloc_closure(mut vm, fn_id, env_id)
+            let cid = alloc_closure(mut vm, prog, fn_id, env_id)
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(cid))
             .None
         }
@@ -5362,6 +5418,7 @@ priv fn exec_inst(
             exec_math_op(mut vm, dst, op, args)
         }
         .TaOp { dst, op, args } => vm_exec_ta_op(mut vm, dst, op, args),
+        .RtOp { dst, op, args } => vm_exec_rt_op(mut vm, dst, op, args),
         .HostCall { .. } => .Some(alloc_error_val(mut vm, .TypeError, "Host callbacks require a staticlib embedder")),
         .SymbolNew { dst, .. } => {
             let id = vm.next_symbol_id
@@ -5812,6 +5869,10 @@ priv fn format_l2_val_into(
                                 let (aid, existed) = alias_lookup_or_insert(mut seen, id)
                                 if existed {
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")
+                                } else if vm_error_kind_of(vm, id) is .Some(kname) {
+                                    out.push("{\"t\":\"err\",\"id\":$aid,\"kind\":\"$kname\",\"msg\":")
+                                    out.push(escape_json_str(vm_data_prop_text(vm, id, "message") ?? ""))
+                                    out.push("}")
                                 } else {
                                     out.push("{\"t\":\"obj\",\"id\":$aid,\"props\":[")
                                     stack.push(.Text("]}"))
@@ -5837,7 +5898,7 @@ priv fn format_l2_val_into(
                                     out.push("{\"t\":\"env\",\"id\":$aid}")
                                 }
                             }
-                            .View(_) | .Buffer(_) => {
+                            .View(_) | .Buffer(_) | .Table(_) => {
                                 let (aid, existed) = alias_lookup_or_insert(mut seen, id)
                                 if existed {
                                     out.push("{\"t\":\"ref\",\"id\":$aid}")
@@ -5867,9 +5928,7 @@ pub fn format_l2_observation(vm: MirVm, outcome: VmRunOutcome) -> str {
         }
         .UncaughtThrow(ev) => {
             let err_kind = "UserThrow"
-            if ev.as_obj() is .Some(eid) && get_heap_ref(vm, eid) is .Some(.Err(ei)) {
-                err_kind = error_kind_name(vm.errs[ei].kind)
-            }
+            if ev.as_obj() is .Some(eid) { err_kind = vm_error_kind_of(vm, eid) ?? err_kind }
             out.push("\"status\":\"throw\",\"error\":{\"kind\":\"$err_kind\",\"value\":")
             format_l2_val_into(vm, ev, mut seen, mut out)
             out.push("}")

@@ -1,0 +1,114 @@
+namespace vein.verify
+
+priv const TBL_KEYS: u32 = 48
+
+priv fn some_id(id: Option<vein.abi.ObjId>) -> vein.abi.ObjId { id ?? vein.abi.ObjId { raw: 0 } }
+
+priv fn bits_num(bits: u64) -> f64 {
+    let v = vein.abi.Val { bits }
+    v.as_f64() ?? std.f64.NAN
+}
+
+test "hash table agrees with an entry list while every key moves on every allocation" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(16384, 16384, 256, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, TBL_KEYS + 2) else { assert false; return }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_table = vein.abi.RootIdx { raw: base + TBL_KEYS }
+        for i in 0u32..TBL_KEYS {
+            let r = vein.abi.RootIdx { raw: base + i }
+            let v = match i % 4 {
+                0 => vein.abi.Val.from_obj(some_id(vein.rt.js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE))),
+                1 => vein.abi.Val.from_obj(some_id(vein.rt.alloc_string(mut ctx, std.bytes.of_str("a key of some length $i"), 0))),
+                2 => vein.abi.box_f64(i.to_f64() - 20.5),
+                _ => vein.abi.Val.from_obj(some_id(vein.rt.alloc_array_holes(mut ctx, 3))),
+            }
+            vein.rt.root_set(ctx, r, v)
+        }
+        vein.rt.root_set(ctx, r_table, vein.abi.Val { bits: vein.rt.core_table_new(mut ctx) })
+
+        let model: Vec<(u32, u32)> = []
+        let seed: u64 = 12345
+        for step in 0u32..1500 {
+            seed = (seed * 48271) % 2147483647
+            let k = ((seed >> 4) % TBL_KEYS.to_u64()).to_u32()
+            let r_key = vein.abi.RootIdx { raw: base + k }
+            let at = for i in 0u64..model.len() { if model[i].0 == k { break i } } else { model.len() }
+            let present = at < model.len()
+            let op = (seed >> 12) % 100
+            if op < 60 {
+                let val = vein.abi.box_f64(step.to_f64()).bits
+                let e = vein.rt.core_table_put(ctx, vein.rt.root_get(ctx, r_table).bits, vein.rt.root_get(ctx, r_key).bits, val)
+                if bits_num(e) < 0.0 {
+                    assert !present
+                    vein.rt.root_set(ctx, r_table, vein.abi.Val { bits: vein.rt.core_table_grow(mut ctx, r_table.raw) })
+                    let _ = vein.rt.core_table_put(ctx, vein.rt.root_get(ctx, r_table).bits, vein.rt.root_get(ctx, r_key).bits, val)
+                }
+                if present { model[at] = (k, step) } else { model.push((k, step)) }
+            } else if op < 98 {
+                let gone = vein.rt.core_table_remove(ctx, vein.rt.root_get(ctx, r_table).bits, vein.rt.root_get(ctx, r_key).bits)
+                assert (gone == vein.abi.VAL_TRUE_BITS) == present
+                if present { let _ = model.remove(at)? }
+            } else {
+                vein.rt.root_set(ctx, r_table, vein.abi.Val { bits: vein.rt.core_table_clear(mut ctx, r_table.raw) })
+                model.clear()
+            }
+            vein.rt.collect_garbage(mut ctx)
+            let table = vein.rt.root_get(ctx, r_table).bits
+            assert vein.rt.core_table_size(ctx, table) == vein.abi.box_f64(model.len().to_f64()).bits
+            let pos = 0.0
+            for (mk, mv) in model {
+                let e = vein.rt.core_table_seek(ctx, table, vein.abi.box_f64(pos).bits)
+                assert vein.rt.core_table_word(ctx, table, e, 0) == vein.rt.root_get(ctx, vein.abi.RootIdx { raw: base + mk }).bits
+                assert vein.rt.core_table_word(ctx, table, e, 1) == vein.abi.box_f64(mv.to_f64()).bits
+                pos = bits_num(e) + 1.0
+            }
+            assert bits_num(vein.rt.core_table_seek(ctx, table, vein.abi.box_f64(pos).bits)) == -1.0
+        }
+    }
+}
+
+test "identity hash survives moves and the arrival of an extension table" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.compact_stress(8192, 8192, 128, true))
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 3) else { assert false; return }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let r_obj = vein.abi.RootIdx { raw: base }
+        let r_key = vein.abi.RootIdx { raw: base + 1 }
+        let r_val = vein.abi.RootIdx { raw: base + 2 }
+        vein.rt.root_set(ctx, r_obj, vein.abi.Val.from_obj(some_id(vein.rt.js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE))))
+        let before = some_id(vein.rt.root_get(ctx, r_obj).as_obj())
+        let h = vein.rt.object_identity_hash(ctx, before)
+        assert (h & vein.rt.HASH_TAG) != 0
+        vein.rt.collect_garbage(mut ctx)
+        let moved = some_id(vein.rt.root_get(ctx, r_obj).as_obj())
+        assert moved != before
+        assert vein.rt.object_identity_hash(ctx, moved) == h
+        vein.rt.root_set(ctx, r_key, vein.abi.Val.from_obj(some_id(vein.rt.alloc_string(mut ctx, b"late", 4))))
+        vein.rt.root_set(ctx, r_val, vein.abi.box_f64(3.0))
+        assert vein.rt.js_prop_set_data_rooted(mut ctx, r_obj, false, r_key, r_val)
+        vein.rt.collect_garbage(mut ctx)
+        assert vein.rt.object_identity_hash(ctx, some_id(vein.rt.root_get(ctx, r_obj).as_obj())) == h
+    }
+}
+
+test "large-object space grows past its initial size" {
+    provide { std.Unsafe, vein.rt.SysMem } {
+        let ctx = vein.abi.VmCtx.zeroed()
+        assert vein.rt.init_vm(mut ctx, vein.rt.CageConfig.production_default())
+        defer vein.rt.destroy_vm(mut ctx)
+        let .Some((base, _)) = vein.rt.frame_enter(mut ctx, 4) else { assert false; return }
+        defer vein.rt.frame_leave(mut ctx, base)
+        let limit = ctx.los_limit_id
+        for i in 0u32..4 {
+            let .Some(id) = vein.rt.alloc_array_holes(mut ctx, 1_500_000) else { assert false; return }
+            vein.rt.root_set(ctx, vein.abi.RootIdx { raw: base + i }, vein.abi.Val.from_obj(id))
+        }
+        assert ctx.los_limit_id > limit
+        for i in 0u32..4 { assert vein.rt.array_len(ctx, some_id(vein.rt.root_get(ctx, vein.abi.RootIdx { raw: base + i }).as_obj())) == 1_500_000 }
+    }
+}

@@ -1,0 +1,80 @@
+namespace vein.ir
+
+/// A member that exists in the language but not in this program: `target` is `Map.prototype` or `Math`.
+@derive(Eq)
+priv struct PrunedMember {
+    pub target: str
+    pub name: str
+}
+
+/// Whether the program needs `name` of `target`. Notes what is left out when a wrong type declaration could
+/// still ask for it.
+priv fn wanted(mut pruned: Vec<PrunedMember>, refs: HirRefs, target: str, name: str) -> bool {
+    if refs_want(refs, name) { return true }
+    if refs.has_declared_key { pruned.push(PrunedMember { target: target.clone(), name: name.clone() }) }
+    false
+}
+
+/// The regular expression methods of strings stay out of a program that never names one, even when it has open
+/// keys: see `refs_want_regexp`.
+priv fn note_missing_regexp_methods(mut pruned: Vec<PrunedMember>, refs: HirRefs) {
+    if !refs.has_open_key && !refs.has_declared_key { return }
+    for n in regexp_method_names() { pruned.push(PrunedMember { target: "String.prototype", name: n.clone() }) }
+}
+
+/// Members of `$$extend` sources that the program does without.
+priv fn pruned_extensions(refs: HirRefs) -> Vec<PrunedMember> {
+    let out: Vec<PrunedMember> = []
+    if !refs.has_declared_key { return out }
+    for src in vein.fe.builtin_index() {
+        for (target, name) in src.members {
+            if !refs_want(refs, name) { out.push(PrunedMember { target: target.clone(), name: name.clone() }) }
+        }
+    }
+    out
+}
+
+/// Members of kept built-in classes that the program does without.
+priv fn pruned_class_members(plan: BuiltinPlan) -> Vec<PrunedMember> {
+    let out: Vec<PrunedMember> = []
+    if !plan.refs.has_declared_key { return out }
+    for u in plan.units {
+        for it in u.items {
+            if it.kept { continue }
+            if it.kind is .ClassMember { decl, member } && u.module.decls[decl.idx.to_u64()] is .Class { decl: cd } {
+                let target = if cd.members[member].is_static { it.owner.clone() } else { "${it.owner}.prototype" }
+                out.push(PrunedMember { target, name: it.name.clone() })
+            }
+        }
+    }
+    out
+}
+
+/// Tells the runtime which members `obj` lacks. A lookup that ends without a result and finds its key in such
+/// a record throws instead of returning `undefined`.
+priv fn emit_prune_record(mut prog: MirProgram, mut b: MirBuilder, obj: RegId, target: str, pruned: Vec<PrunedMember>) {
+    let names: Vec<str> = []
+    for p in pruned { if p.target == target { names.push(p.name.clone()) } }
+    if names.len() == 0 { return }
+    let list = mb_const_str(mut prog, mut b, "$target:${std.text.join(names, ",")},")
+    let _ = property_op(mut prog, mut b, vein.abi.OWN_PRUNED, obj, list, list)
+}
+
+/// `emit_prune_record` for every prototype and global object of the prelude.
+priv fn emit_prune_records(mut prog: MirProgram, mut b: MirBuilder, pruned: Vec<PrunedMember>, globals: Vec<(str, RegId)>) {
+    if pruned.len() == 0 { return }
+    let done = std.Set.new<str>()
+    for p in pruned {
+        if !done.insert(p.target.clone()) { continue }
+        let obj: Option<RegId> = if p.target.ends_with(".prototype") {
+            if realm_proto_of_name(p.target[0..p.target.len() - 10]) is .Some(kind) {
+                let r = mb_alloc_reg(mut prog, mut b)
+                mb_emit(mut prog, b, .GetRealmProto { dst: r, kind })
+                .Some(r)
+            } else { .None }
+        } else {
+            for (name, reg) in globals { if name == p.target { break Option<RegId>.Some(reg) } } else { .None }
+        }
+        if obj is .Some(o) { emit_prune_record(mut prog, mut b, o, p.target, pruned) }
+    }
+}

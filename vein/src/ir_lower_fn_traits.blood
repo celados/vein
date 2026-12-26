@@ -1,0 +1,155 @@
+namespace vein.ir
+
+/// Traits of a function written in source. Class constructors go through `new` by their class marker, so
+/// `not_ctor` only matters for the rest.
+priv fn source_fn_traits(name: str, fd: vein.fe.HirFnDecl, is_method: bool) -> FnTraits {
+    let length: u32 = 0
+    for p in fd.params {
+        if p.is_rest || p.default_val is .Some(_) { break }
+        length += 1
+    }
+    FnTraits { name: name.clone(), length, not_ctor: is_method || fd.is_arrow || fd.is_async }
+}
+
+/// The name a function takes from the property it is written under, empty when only known at run time.
+priv fn prop_fn_name(pm: vein.fe.ParsedModule, key: vein.fe.PropKey) -> str {
+    match key {
+        .Ident { name } => name.clone(),
+        .Computed { expr } => {
+            let .Some(name) = constant_key(pm, expr) else { return "" }
+            if pm.exprs[expr.idx.to_u64()] is .Member { .. } { "[Symbol.$name]" } else { name }
+        }
+    }
+}
+
+/// The function whose closure the current block has just put in `reg`.
+priv fn closure_fn_in(prog: MirProgram, b: MirBuilder, reg: RegId) -> Option<FnId> {
+    let blk = prog.functions[b.fn_id.raw.to_u64()].blocks[b.cur_block.raw.to_u64()]
+    let i = blk.insts.len()
+    while i > 0 {
+        i -= 1
+        if blk.insts[i] is .MakeClosure { dst, fn_id, .. } && dst == reg { return .Some(fn_id) }
+    }
+    .None
+}
+
+/// Names the function just closed over in `reg`. An empty `name` is one that only exists at run time, in
+/// `key`; it shadows the static traits as an own property.
+priv fn name_function(mut pl: ProgramLowerer, mut st: FnLowerState, reg: RegId, name: str, key: RegId, prefix: str) {
+    if closure_fn_in(pl.prog, st.b, reg) is .Some(fid) { pl.prog.functions[fid.raw.to_u64()].js.name = "$prefix$name" }
+    if name.is_empty() && pl.reads_fn_names { computed_function_name(mut pl.prog, mut st.b, reg, key, prefix) }
+}
+
+/// Like `name_function`, for a method: `new` on it throws.
+priv fn name_method(mut pl: ProgramLowerer, mut st: FnLowerState, reg: RegId, name: str, key: RegId, prefix: str) {
+    if closure_fn_in(pl.prog, st.b, reg) is .Some(fid) { pl.prog.functions[fid.raw.to_u64()].js.not_ctor = true }
+    name_function(mut pl, mut st, reg, name, key, prefix)
+}
+
+/// Whether `value` is a function without a name of its own, which takes the name of what it is assigned to.
+priv fn is_unnamed_function(pm: vein.fe.ParsedModule, value: vein.fe.ExprId) -> bool {
+    match pm.exprs[value.idx.to_u64()] {
+        .ArrowFn { decl } | .FnExpr { decl, .. } => pm.decls[decl.idx.to_u64()] is .Func { decl: fd } && fd.name.is_empty(),
+        _ => false,
+    }
+}
+
+/// `length` of the hand-emitted functions whose parameter count differs from it.
+priv fn prelude_fn_length(name: str) -> Option<u32> {
+    match name {
+        "Array" | "Promise.prototype.then" => .None,
+        "Array.prototype.concat" | "Array.prototype.push" | "Array.prototype.unshift" | "Array.prototype.reduce" => .Some(1),
+        "Array.prototype.indexOf" | "Array.prototype.includes" | "Array.prototype.join" => .Some(1),
+        "Array.prototype.map" | "Array.prototype.filter" | "Array.prototype.forEach" => .Some(1),
+        "Array.prototype.find" | "Array.prototype.findIndex" | "Array.prototype.some" | "Array.prototype.every" => .Some(1),
+        "String.prototype.concat" | "String.prototype.indexOf" | "String.prototype.includes" => .Some(1),
+        "String.prototype.startsWith" | "String.prototype.endsWith" => .Some(1),
+        "String.fromCharCode" | "String.fromCodePoint" => .Some(1),
+        "Error" | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" => .Some(1),
+        "Math.max" | "Math.min" | "Math.hypot" | "Object.assign" => .Some(2),
+        "Symbol" => .Some(0),
+        "JSON.stringify" => .Some(3),
+        _ => .None,
+    }
+}
+
+priv fn prelude_fn_is_ctor(name: str) -> bool {
+    match name {
+        "Object" | "Array" | "Promise" | "RegExp" | "Function" | "Error" | "TypeError" | "RangeError"
+        | "SyntaxError" | "ReferenceError" | "String" | "Number" | "Boolean" | "ArrayBuffer" => true,
+        _ => vein.abi.view_elem_from_ctor_name(name) is .Some(_),
+    }
+}
+
+/// Derives the traits of every hand-emitted function from its qualified name.
+priv fn finish_prelude_traits(mut prog: MirProgram) {
+    for f in mut prog.functions {
+        let full = prog.strings[f.name.raw.to_u64()]
+        let start: u64 = 0
+        for i in 0u64..full.len() {
+            if full.byte(i) == '.' { start = i + 1 }
+        }
+        f.js = FnTraits {
+            name: full[start..full.len()].clone(),
+            length: prelude_fn_length(full) ?? f.param_count,
+            not_ctor: !prelude_fn_is_ctor(full),
+        }
+    }
+}
+
+/// Records which traits the program can observe, so that programs that never look carry none.
+priv fn finish_fn_traits(mut prog: MirProgram, refs: HirRefs) {
+    prog.fn_lengths = refs_want(refs, "length")
+    if !refs_want(refs, "name") { return }
+    let ids: Vec<StrId> = Vec.with_capacity<StrId>(prog.functions.len())
+    for fi in 0u64..prog.functions.len() {
+        let name = prog.functions[fi].js.name.clone()
+        ids.push(prog.intern_str(name))
+    }
+    prog.fn_names = ids
+}
+
+/// Source text of a callee for error messages: a name or a chain of names.
+priv fn callee_text(pm: vein.fe.ParsedModule, callee: vein.fe.ExprId) -> str {
+    let parts: Vec<str> = []
+    let cur = callee
+    loop {
+        match pm.exprs[cur.idx.to_u64()] {
+            .Member { object, prop, .. } => {
+                parts.push(prop.clone())
+                cur = object
+                continue
+            }
+            .Ident { name } => parts.push(name.clone()),
+            .ThisExpr => parts.push("this"),
+            _ => parts.push("(intermediate value)"),
+        }
+        break
+    }
+    let out: str = ""
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        out.push(parts[i])
+        if i > 0 { out.push(".") }
+    }
+    out
+}
+
+/// Throws unless `new` may be applied to the function in `r_ctor`. Classes never reach this.
+priv fn mb_check_constructor(mut pl: ProgramLowerer, mut st: FnLowerState, r_ctor: RegId, callee: vein.fe.ExprId) {
+    let r_ok = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .RtOp { dst: r_ok, op: .IsConstructor, args: [r_ctor] })
+    let b_ok = mb_new_block(mut pl.prog, st.b)
+    let b_bad = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_ok, then_block: b_ok, else_block: b_bad })
+    mb_switch_block(mut st.b, b_bad)
+    let text = callee_text(pl.linked.modules[st.mod_idx.to_u64()].module, callee)
+    mb_throw_err(mut pl.prog, mut st.b, .TypeError, "$text is not a constructor")
+    mb_switch_block(mut st.b, b_ok)
+}
+
+/// The identifier a destructuring target binds, when it binds just one.
+priv fn pm_pattern_name(pm: vein.fe.ParsedModule, target: vein.fe.PatternId) -> Option<str> {
+    if pm.patterns[target.idx.to_u64()] is .Ident { name } { .Some(name.clone()) } else { .None }
+}

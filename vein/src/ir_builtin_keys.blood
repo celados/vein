@@ -1,0 +1,244 @@
+namespace vein.ir
+
+/// How much is known about a key computed at run time. Only a name can reach a member of a built-in, and
+/// `undefined`, `null`, booleans and numbers never spell one.
+@derive(Copy, Eq)
+priv enum KeyProof {
+    /// Any string is possible. Every member it could name has to be there.
+    Open
+    /// A number by declaration: an annotation, the `length` of an array, a call that returns a position.
+    /// Members are left out, and a lookup that proves the declaration wrong throws; see `wanted`.
+    Declared
+    /// Cannot be a name, whatever the types claim.
+    Proven
+}
+
+/// What a module's syntax says about its names, ignoring scopes: one binding that breaks a rule
+/// disqualifies the name everywhere.
+priv struct KeyFacts {
+    /// Bindings that only ever hold numbers (or `undefined`).
+    pub proven: std.Set<str>
+    /// The same, taking `: number` at its word.
+    pub declared: std.Set<str>
+    /// Bindings declared as, or created as, typed arrays: their elements are numbers.
+    pub views: std.Set<str>
+    /// Bindings declared as, or created as, arrays, strings or typed arrays: their `length` is a number.
+    pub sequences: std.Set<str>
+    /// Class fields declared `: number`.
+    pub fields: std.Set<str>
+    /// Every name the module binds; `Math` in here is not the global.
+    pub bound: std.Set<str>
+}
+
+priv fn returns_position(method: str) -> bool {
+    match method {
+        "indexOf" | "lastIndexOf" | "findIndex" | "findLastIndex" | "charCodeAt" | "codePointAt" => true,
+        _ => false,
+    }
+}
+
+priv fn is_sequence(pm: vein.fe.ParsedModule, facts: KeyFacts, eid: vein.fe.ExprId) -> bool {
+    if pm.exprs[eid.idx.to_u64()] is .Ident { name } { return facts.sequences.contains_str(name) }
+    creates_sequence(pm, eid)
+}
+
+priv fn creates_sequence(pm: vein.fe.ParsedModule, eid: vein.fe.ExprId) -> bool {
+    match pm.exprs[eid.idx.to_u64()] {
+        .ArrayLit { .. } | .StringLit { .. } | .TemplateLit { .. } => true,
+        _ => creates_view(pm, eid),
+    }
+}
+
+priv fn numeric_call(pm: vein.fe.ParsedModule, facts: KeyFacts, trust: bool, callee: vein.fe.ExprId) -> bool {
+    match pm.exprs[callee.idx.to_u64()] {
+        .Ident { name } => (name == "Number" || name == "parseInt" || name == "parseFloat") && !facts.bound.contains_str(name),
+        .Member { object, prop, .. } => {
+            if pm.exprs[object.idx.to_u64()] is .Ident { name } && name == "Math" && !facts.bound.contains_str(name) { return true }
+            trust && returns_position(prop)
+        }
+        _ => false,
+    }
+}
+
+/// Whether evaluating `eid` cannot yield a string or an object, judged from syntax and `facts`.
+priv fn expr_is_numeric(pm: vein.fe.ParsedModule, facts: KeyFacts, trust: bool, eid: vein.fe.ExprId) -> bool {
+    let work: Vec<vein.fe.ExprId> = [eid]
+    while work.len() > 0 {
+        let cur = try { work.pop()? } catch { std.NotFound { .. } => break }
+        match pm.exprs[cur.idx.to_u64()] {
+            .NumberLit { .. } | .BoolLit { .. } | .NullLit | .UndefinedLit => {}
+            .Ident { name } => {
+                let known = if trust { facts.declared.contains_str(name) } else { facts.proven.contains_str(name) }
+                if !known { return false }
+            }
+            .Member { object, prop, .. } => {
+                if !trust { return false }
+                if prop == "length" { if !is_sequence(pm, facts, object) { return false } }
+                else if !facts.fields.contains_str(prop) { return false }
+            }
+            .Index { object, .. } => {
+                let .Ident { name } = pm.exprs[object.idx.to_u64()] else { return false }
+                if !trust || !facts.views.contains_str(name) { return false }
+            }
+            .Call { callee, .. } => { if !numeric_call(pm, facts, trust, callee) { return false } }
+            .Unary { op, .. } => {
+                if op != .Plus && op != .Minus && op != .BitNot && op != .LogicalNot && op != .PreInc && op != .PreDec
+                    && op != .PostInc && op != .PostDec
+                {
+                    return false
+                }
+            }
+            .Binary { op, left, right } => match op {
+                .Add => { work.push(left); work.push(right) }
+                .Sub | .Mul | .Div | .Mod | .Pow | .Shl | .Shr | .UShr | .BitAnd | .BitXor | .BitOr => {}
+                _ => return false,
+            },
+            .Ternary { then_expr, else_expr, .. } => { work.push(then_expr); work.push(else_expr) }
+            .Assign { op, value, .. } => {
+                if op == .Assign || op == .AddAssign { work.push(value) }
+                else if op == .LogicalAndAssign || op == .LogicalOrAssign || op == .NullishAssign { return false }
+            }
+            .Sequence { exprs } => { if exprs.len() > 0 { work.push(exprs[exprs.len() - 1]) } }
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn key_proof(pm: vein.fe.ParsedModule, facts: KeyFacts, eid: vein.fe.ExprId) -> KeyProof {
+    if expr_is_numeric(pm, facts, false, eid) { return .Proven }
+    if expr_is_numeric(pm, facts, true, eid) { .Declared } else { .Open }
+}
+
+priv fn is_view_hint(hint: vein.fe.ShallowTypeHint) -> bool {
+    match hint {
+        .Uint8Array => true,
+        .NamedClass { name } => vein.abi.view_elem_from_ctor_name(name).is_some(),
+        _ => false,
+    }
+}
+
+priv fn is_sequence_hint(hint: vein.fe.ShallowTypeHint) -> bool {
+    hint is .Array || hint is .String || is_view_hint(hint)
+}
+
+priv fn creates_view(pm: vein.fe.ParsedModule, eid: vein.fe.ExprId) -> bool {
+    let .NewExpr { callee, .. } = pm.exprs[eid.idx.to_u64()] else { return false }
+    let .Ident { name } = pm.exprs[callee.idx.to_u64()] else { return false }
+    vein.abi.view_elem_from_ctor_name(name).is_some()
+}
+
+/// Adds the names a destructuring assignment such as `[a, b.c, ...d] = x` writes.
+priv fn push_assigned_names(pm: vein.fe.ParsedModule, target: vein.fe.ExprId, mut out: std.Set<str>) {
+    let work: Vec<vein.fe.ExprId> = [target]
+    while work.len() > 0 {
+        let cur = try { work.pop()? } catch { std.NotFound { .. } => break }
+        match pm.exprs[cur.idx.to_u64()] {
+            .Ident { name } => { let _ = out.insert(name.clone()) }
+            .ArrayLit { elems, .. } => { for el in elems { if el is .Some(e) { work.push(e) } } }
+            .ObjectLit { props } => { for pr in props { work.push(pr.value) } }
+            .Assign { target: inner, .. } | .Spread { arg: inner } => work.push(inner),
+            _ => {}
+        }
+    }
+}
+
+priv fn collect_key_facts(pm: vein.fe.ParsedModule) -> KeyFacts {
+    let facts = KeyFacts {
+        proven: std.Set.new<str>(),
+        declared: std.Set.new<str>(),
+        views: std.Set.new<str>(),
+        sequences: std.Set.new<str>(),
+        fields: std.Set.new<str>(),
+        bound: std.Set.new<str>(),
+    }
+    // Names that get values this pass cannot see, and parameters: callers are free to lie.
+    let opaque = std.Set.new<str>()
+    let params = std.Set.new<str>()
+    let other_params = std.Set.new<str>()
+    let annotated = std.Set.new<str>()
+    let loose = std.Set.new<str>()
+    // Values a name receives, and whether its declaration vouches for them.
+    let deps: Vec<(str, vein.fe.ExprId, bool)> = []
+    let no_view = std.Set.new<str>()
+    let no_sequence = std.Set.new<str>()
+    for s in pm.stmts {
+        match s {
+            .VarDecl { name, pattern, type_hint, init, .. } => {
+                if pattern is .Some(_) { continue }
+                let _ = facts.bound.insert(name.clone())
+                let hinted = type_hint is .Number
+                if hinted { let _ = annotated.insert(name.clone()) } else if init is .None { let _ = loose.insert(name.clone()) }
+                if init is .Some(e) { deps.push((name.clone(), e, hinted)) }
+                if is_view_hint(type_hint) || (init is .Some(e) && creates_view(pm, e)) { let _ = facts.views.insert(name.clone()) }
+                else { let _ = no_view.insert(name.clone()) }
+                if is_sequence_hint(type_hint) || (init is .Some(e) && creates_sequence(pm, e)) { let _ = facts.sequences.insert(name.clone()) }
+                else { let _ = no_sequence.insert(name.clone()) }
+            }
+            .ForOfStmt { binding, pattern, .. } => { if pattern is .None { let _ = opaque.insert(binding.clone()) } }
+            .TryStmt { catch_binding: .Some(cb), .. } => { let _ = opaque.insert(cb.clone()) }
+            _ => {}
+        }
+    }
+    for p in pm.patterns { if p is .Ident { name } { let _ = opaque.insert(name.clone()) } }
+    for d in pm.decls {
+        match d {
+            .Func { decl } => {
+                let _ = opaque.insert(decl.name.clone())
+                for p in decl.params {
+                    if p.is_rest || !(p.type_hint is .Number) { let _ = other_params.insert(p.name.clone()) } else { let _ = params.insert(p.name.clone()) }
+                    if is_view_hint(p.type_hint) { let _ = facts.views.insert(p.name.clone()) } else { let _ = no_view.insert(p.name.clone()) }
+                    if p.is_rest || is_sequence_hint(p.type_hint) { let _ = facts.sequences.insert(p.name.clone()) } else { let _ = no_sequence.insert(p.name.clone()) }
+                }
+            }
+            .Class { decl } => {
+                let _ = opaque.insert(decl.name.clone())
+                for m in decl.members { if m.type_hint is .Number { let _ = facts.fields.insert(m.name.clone()) } }
+            }
+        }
+    }
+    for i in pm.manifest.value_imports { let _ = opaque.insert(i.local_name.clone()) }
+    for n in params.items_view() { let _ = annotated.insert(n.clone()) }
+    let annotated_sequences = facts.sequences.clone()
+    for n in loose.items_view() { let _ = annotated.remove(n) }
+    for e in pm.exprs {
+        let .Assign { op, target, value } = e else { continue }
+        if pm.exprs[target.idx.to_u64()] is .Ident { name } {
+            if op == .Assign || op == .AddAssign { deps.push((name.clone(), value, annotated.contains_str(name))) }
+            else if op == .LogicalAndAssign || op == .LogicalOrAssign || op == .NullishAssign { let _ = opaque.insert(name.clone()) }
+            if op == .Assign && !creates_view(pm, value) { let _ = no_view.insert(name.clone()) }
+            if op == .Assign && !annotated_sequences.contains_str(name) && !creates_sequence(pm, value) { let _ = no_sequence.insert(name.clone()) }
+        } else {
+            push_assigned_names(pm, target, mut opaque)
+        }
+    }
+    for n in opaque.items_view() { let _ = facts.bound.insert(n.clone()) }
+    for n in params.items_view() { let _ = facts.bound.insert(n.clone()) }
+    for n in other_params.items_view() { let _ = facts.bound.insert(n.clone()) }
+    for n in facts.bound.items_view() {
+        if opaque.contains_str(n) || other_params.contains_str(n) { continue }
+        let _ = facts.declared.insert(n.clone())
+        if !params.contains_str(n) { let _ = facts.proven.insert(n.clone()) }
+    }
+    for n in no_view.items_view() { let _ = facts.views.remove(n) }
+    for n in no_sequence.items_view() { let _ = facts.sequences.remove(n) }
+    for n in opaque.items_view() {
+        let _ = facts.sequences.remove(n)
+        let _ = facts.views.remove(n)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for (n, e, vouched) in deps {
+            if facts.proven.contains_str(n) && !expr_is_numeric(pm, facts, false, e) {
+                let _ = facts.proven.remove(n)
+                changed = true
+            }
+            if !vouched && facts.declared.contains_str(n) && !expr_is_numeric(pm, facts, true, e) {
+                let _ = facts.declared.remove(n)
+                changed = true
+            }
+        }
+    }
+    facts
+}

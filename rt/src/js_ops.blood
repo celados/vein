@@ -62,7 +62,7 @@ pub fn js_env_load(
         if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_ENV {
             return vein.abi.Val.undefined()
         }
-        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        cur = hdr.proto_link()
         rem -= 1
     }
     if cur.raw == 0 {
@@ -86,7 +86,7 @@ pub fn js_env_store(
         if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_ENV {
             return false
         }
-        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        cur = hdr.proto_link()
         rem -= 1
     }
     if cur.raw == 0 {
@@ -95,13 +95,21 @@ pub fn js_env_store(
     record_set_slot(mut ctx, cur, slot, val)
 }
 
+/// Set in the `fn_id` argument of a closure allocation when `new` on the closure must throw.
+pub const FN_NOT_CTOR_BIT: u32 = 0x8000_0000
+
 /// Allocates a closure `KIND_RECORD` (`SHAPE_CLOSURE`) capturing `(fn_id, env_root)` (`MayGC`).
 pub fn js_alloc_closure(
     mut ctx: vein.abi.VmCtx,
     fn_id: u32,
     env_root: Option<vein.abi.RootIdx>,
 ) -> Option<vein.abi.ObjId> needs { SysMem, std.Unsafe } {
-    let .Some(cid) = alloc_record(mut ctx, SHAPE_CLOSURE, vein.abi.OBJ_FLAG_INIT_DONE, 2, .None) else {
+    let flags = if (fn_id & FN_NOT_CTOR_BIT) != 0 {
+        vein.abi.OBJ_FLAG_INIT_DONE | vein.abi.OBJ_FLAG_FN_NOT_CTOR
+    } else {
+        vein.abi.OBJ_FLAG_INIT_DONE
+    }
+    let .Some(cid) = alloc_record(mut ctx, SHAPE_CLOSURE, flags, 2, .None) else {
         return .None
     }
     let env_val = if env_root is .Some(er) {
@@ -109,7 +117,7 @@ pub fn js_alloc_closure(
     } else {
         vein.abi.Val.null()
     }
-    let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_FN_ID, vein.abi.box_f64(fn_id.to_f64()))
+    let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_FN_ID, vein.abi.box_f64((fn_id & ~FN_NOT_CTOR_BIT).to_f64()))
     let _ = record_set_slot(mut ctx, cid, CLOSURE_SLOT_ENV, env_val)
     .Some(cid)
 }
@@ -284,7 +292,6 @@ pub fn js_array_push_rooted(
     }
     let live_val = root_get(ctx, val_root)
     let live_old_hdr = raw_read_header(ctx.heap_base, live_old_id)
-    let live_proto_raw = vein.abi.unpack_lo_u32(live_old_hdr.meta_word)
     let live_outer_cap = vein.abi.unpack_hi_u32(live_old_hdr.meta_word)
 
     let new_hdr = vein.abi.HeapHeader.make(
@@ -292,8 +299,9 @@ pub fn js_array_push_rooted(
         vein.abi.OBJ_FLAG_INIT_DONE,
         live_old_hdr.shape_id(),
         len + 1,
-        vein.abi.pack_u32_pair(if live_outer_cap >= 2 { 0 } else { live_proto_raw }, new_cap),
+        vein.abi.pack_u32_pair(0, new_cap),
     )
+    if live_outer_cap < 2 { new_hdr = new_hdr.with_ext_half(live_old_hdr.ext_half()) }
     raw_write_header(ctx.heap_base, new_id, new_hdr)
     let new_addr = vein.abi.cage_addr(ctx.heap_base, new_id)
     for i in 0u64..(new_cap.to_u64()) {
@@ -312,7 +320,7 @@ pub fn js_array_push_rooted(
             live_old_hdr.flags(),
             ARRAY_SHAPE_INDIRECT,
             2,
-            vein.abi.pack_u32_pair(live_proto_raw, live_outer_cap),
+            vein.abi.pack_u32_pair(live_old_hdr.ext_half(), live_outer_cap),
         )
         raw_write_header(ctx.heap_base, live_old_id, indirect_hdr)
         raw_write_u64(old_addr, 2, vein.abi.Val.from_obj(new_id).bits)
@@ -392,16 +400,14 @@ priv fn dyn_table_of(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<vein
         return .None
     }
     let hdr = raw_read_header(ctx.heap_base, obj_id)
-    let ext_raw = if hdr.kind() == vein.abi.KIND_ARRAY {
-        vein.abi.unpack_lo_u32(hdr.meta_word)
-    } else if hdr.kind() == vein.abi.KIND_TYPED_VIEW {
-        vein.abi.unpack_lo_u32(raw_read_u64(vein.abi.cage_addr(ctx.heap_base, obj_id), 3))
-    } else if hdr.kind() == vein.abi.KIND_RECORD { vein.abi.unpack_hi_u32(hdr.meta_word) }
-    else { return .None }
-    if ext_raw == 0 {
+    let ext_id = if hdr.kind() == vein.abi.KIND_TYPED_VIEW {
+        vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(raw_read_u64(vein.abi.cage_addr(ctx.heap_base, obj_id), 3)) }
+    } else {
+        hdr.ext_link()
+    }
+    if ext_id.raw == 0 {
         return .None
     }
-    let ext_id = vein.abi.ObjId { raw: ext_raw }
     let ehdr = raw_read_header(ctx.heap_base, ext_id)
     if ehdr.kind() == vein.abi.KIND_RECORD && ehdr.shape_id() == SHAPE_DYN_TABLE && ehdr.aux_len() >= 5 {
         .Some(ext_id)
@@ -481,16 +487,17 @@ priv fn ensure_dyn_table_rooted(
         raw_write_u64(addr, 3, vein.abi.pack_u32_pair(live_tbl.raw, vein.abi.unpack_hi_u32(raw_read_u64(addr, 3))))
         thdr
     } else if thdr.kind() == vein.abi.KIND_ARRAY {
-        vein.abi.HeapHeader {
-            tag_word: thdr.with_flags(thdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED).tag_word,
-            meta_word: vein.abi.pack_u32_pair(live_tbl.raw, vein.abi.unpack_hi_u32(thdr.meta_word)),
-        }
+        thdr.with_flags(thdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED).with_ext_half(live_tbl.raw)
     } else {
-        vein.abi.HeapHeader { tag_word: thdr.tag_word, meta_word: vein.abi.pack_u32_pair(vein.abi.unpack_lo_u32(thdr.meta_word), live_tbl.raw) }
+        thdr.with_ext_half(live_tbl.raw)
     }
     raw_write_header(ctx.heap_base, live_target, next_hdr)
     gc_write_barrier_obj(ctx, live_target, live_tbl)
-    .Some(live_tbl)
+    if thdr.inline_hash() != 0 {
+        raw_write_header(ctx.heap_base, live_tbl, raw_read_header(ctx.heap_base, live_tbl).with_ext_half(thdr.inline_hash()))
+    }
+    if thdr.kind() == vein.abi.KIND_RECORD && thdr.shape_id() == SHAPE_CLOSURE && !fn_traits_into_table(mut ctx, target_root) { return .None }
+    root_get(ctx, r_tbl).as_obj()
 }
 
 priv fn upgrade_json_object_rooted(
@@ -563,11 +570,7 @@ priv fn proto_of_obj(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> vein.abi.ObjId 
         return vein.abi.ObjId.null()
     }
     let hdr = raw_read_header(ctx.heap_base, id)
-    if hdr.kind() == vein.abi.KIND_RECORD || hdr.kind() == vein.abi.KIND_ARRAY {
-        vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
-    } else {
-        vein.abi.ObjId.null()
-    }
+    hdr.proto_link()
 }
 
 /// Pure atomic prototype-chain property lookup by string key (`NoGC`, `R04/R10`).
@@ -636,7 +639,7 @@ pub fn js_prop_lookup_str(
                 }
             }
         }
-        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        cur = hdr.proto_link()
         step += 1
         if (step & 1) == 0 && slow.raw != 0 {
             slow = proto_of_obj(ctx, slow)
@@ -721,7 +724,7 @@ pub fn js_prop_lookup_setter_str(
                 }
             }
         }
-        cur = vein.abi.ObjId { raw: vein.abi.unpack_lo_u32(hdr.meta_word) }
+        cur = hdr.proto_link()
         step += 1
         if (step & 1) == 0 && slow.raw != 0 {
             slow = proto_of_obj(ctx, slow)
@@ -848,6 +851,16 @@ pub fn js_prop_set_data_rooted(
     defer frame_leave(mut ctx, base)
     let r_undef = vein.abi.RootIdx { raw: base }
     root_set(ctx, r_undef, vein.abi.Val.undefined())
+    let hidden = if root_get(ctx, target_root).as_obj() is .Some(tid)
+        && root_get(ctx, key_root).as_obj() is .Some(kid)
+        && dyn_table_of(ctx, tid) is .Some(tbl)
+        && dyn_table_find_key(ctx, tbl, kid) is .Some(at)
+        && record_get_slot(ctx, tbl, DYN_TBL_KINDS).as_obj() is .Some(kinds)
+    {
+        (array_get(ctx, kinds, at).as_f64() ?? 0.0).to_u64() & PROP_NON_ENUM
+    } else {
+        0
+    }
 
     dyn_table_upsert_rooted(
         mut ctx,
@@ -855,7 +868,7 @@ pub fn js_prop_set_data_rooted(
         key_root,
         val_root,
         r_undef,
-        vein.abi.PROP_DATA | PROP_FLAG_WRITABLE,
+        vein.abi.PROP_DATA | PROP_FLAG_WRITABLE | hidden,
     )
 }
 
@@ -1040,15 +1053,7 @@ pub fn js_set_prototype_of(
     }
     let explicit = hdr.shape_id() == SHAPE_CLOSURE || hdr.shape_id() == SHAPE_BUILTIN_FN
     let next = if explicit { hdr.with_flags(hdr.flags() | vein.abi.OBJ_FLAG_CLOSURE_PROTO_SET) } else { hdr }
-    let ext_raw = vein.abi.unpack_hi_u32(hdr.meta_word)
-    raw_write_header(
-        ctx.heap_base,
-        target_id,
-        vein.abi.HeapHeader {
-            tag_word: next.tag_word,
-            meta_word: vein.abi.pack_u32_pair(proto_id.raw, ext_raw),
-        },
-    )
+    raw_write_header(ctx.heap_base, target_id, next.with_proto_link(proto_id))
     gc_write_barrier_obj(ctx, target_id, proto_id)
     ctx.proto_epoch += 1
     true

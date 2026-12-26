@@ -13,6 +13,8 @@ priv const PROP_VIRTUAL: u64 = 0x1000
 priv const KEY_SYMBOL: u8 = 64
 priv const KEY_SLOT: u8 = 4
 priv const KEY_TAG_MASK: u8 = 68
+/// The atom names a private class member; see `vein.abi.PRIVATE_SYMBOL_BASE`.
+priv const KEY_PRIVATE: u8 = 2
 priv const INTEGRITY_MASK: u32 = 3
 priv const NAMESPACE_BIT: u32 = 4
 
@@ -28,7 +30,14 @@ pub fn alloc_internal_key(mut ctx: vein.abi.VmCtx, bytes: [u8]) -> Option<vein.a
 pub fn alloc_symbol_key(mut ctx: vein.abi.VmCtx, symbol: u32) -> Option<vein.abi.ObjId> needs { std.Unsafe, SysMem } {
     let name = "sym:$symbol"
     let bytes: [u8] = name
-    if symbol >= vein.abi.INTERNAL_SYMBOL_BASE { return alloc_internal_key(mut ctx, bytes) }
+    if symbol >= vein.abi.INTERNAL_SYMBOL_BASE {
+        let .Some(key) = alloc_internal_key(mut ctx, bytes) else { return .None }
+        if symbol >= vein.abi.PRIVATE_SYMBOL_BASE {
+            let kh = raw_read_header(ctx.heap_base, key)
+            raw_write_header(ctx.heap_base, key, kh.with_flags(kh.flags() | KEY_PRIVATE))
+        }
+        return .Some(key)
+    }
     let .Some(id) = alloc_usv_string(mut ctx, bytes) else { return .None }
     let h = raw_read_header(ctx.heap_base, id)
     raw_write_header(ctx.heap_base, id, h.with_flags(h.flags() | KEY_SYMBOL))
@@ -37,6 +46,12 @@ pub fn alloc_symbol_key(mut ctx: vein.abi.VmCtx, symbol: u32) -> Option<vein.abi
 
 priv fn key_index(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> Option<u32> needs { std.Unsafe } {
     aot_parse_array_index(std.text.from_utf8_lossy(string_copy_utf8(ctx, id)))
+}
+
+priv fn private_member_key(ctx: vein.abi.VmCtx, key: vein.abi.Val) -> bool needs { std.Unsafe } {
+    let .Some(id) = key.as_obj() else { return false }
+    let tag = KEY_SLOT | KEY_PRIVATE
+    id.raw != 0 && (raw_read_header(ctx.heap_base, id).flags() & tag) == tag
 }
 
 priv fn slot_key(ctx: vein.abi.VmCtx, id: vein.abi.ObjId) -> bool needs { std.Unsafe } {
@@ -229,7 +244,7 @@ priv fn write_descriptor(mut ctx: vein.abi.VmCtx, obj: vein.abi.RootIdx, key: ve
                 if aot_is_sealed_class(ctx, id) { return false }
                 let _ = record_set_slot(mut ctx, id, si, vein.abi.Val.tdz_uninit())
             }
-            if vein.abi.unpack_hi_u32(h.meta_word) == 0 {
+            if h.ext_link().raw == 0 {
                 if ensure_dyn_table_rooted(mut ctx, obj).is_none() { return false }
                 aot_class_order_seed_if_needed(mut ctx, obj)
             }
@@ -289,6 +304,10 @@ pub fn core_property_op(mut ctx: vein.abi.VmCtx, op: u32, obj_raw: u32, key_raw:
     let target = root_get(ctx, obj)
     if op == vein.abi.OWN_PRIVATE && target.as_symbol() is .Some(sym) {
         return vein.abi.Val.from_symbol(vein.abi.SymbolId { raw: 0xc000_0000 | sym.raw }).bits
+    }
+    if op == vein.abi.OWN_PRUNED {
+        record_pruned_members(mut ctx, obj, input)
+        return target.bits
     }
     if op == vein.abi.OWN_BOX { return box_object(mut ctx, obj, input) }
     if op == vein.abi.OWN_UNBOX {
