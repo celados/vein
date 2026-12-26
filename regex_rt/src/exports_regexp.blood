@@ -1,12 +1,48 @@
 namespace vein.rt
 
-priv struct CompiledJsRegExpEntry {
-    pub owner_table: u64
-    pub re: CompiledRegExp
+priv struct RegExpTableRegistry {
+    pub table_tag: u16
+    pub live_count: u32
+    pub slots_box: u64
+    pub cursors_box: u64
+    pub matchers_box: u64
+    pub m_scratches_box: u64
+    pub pikes_box: u64
+    pub p_works_box: u64
+    pub vm_progs_box: u64
+    pub vm_scratches_box: u64
+    pub free_slots: Vec<u32>
+    pub cache: Map<str, u64>
+    pub lit_cache: Vec<u64>
+    pub last_spans: Vec<JsCaptureSpanBytes>
+    pub last_exec_handle: u64
+    pub last_out_bytes: std.bytes.Bytes
+    pub last_split_spans: Vec<(i64, i64)>
 }
 
-priv struct RegExpTableRegistry {
-    pub active: Vec<u64>
+@derive(Copy)
+priv struct RegExpBoxes {
+    pub slots_box: u64
+    pub cursors_box: u64
+    pub matchers_box: u64
+    pub m_scratches_box: u64
+    pub pikes_box: u64
+    pub p_works_box: u64
+    pub vm_progs_box: u64
+    pub vm_scratches_box: u64
+}
+
+priv fn pack_re_handle(table_tag: u16, gen: u32, idx: u64) -> u64 {
+    ((table_tag.to_u64() & 0xffff) << 48)
+        | (((gen & 0x00ff_ffff).to_u64()) << 24)
+        | ((idx + 1) & 0x00ff_ffff)
+}
+
+priv fn unpack_re_handle(handle: u64) -> (u16, u32, u64) {
+    let tag = ((handle >> 48) & 0xffff).to_u16()
+    let gen = ((handle >> 24) & 0x00ff_ffff).to_u32()
+    let idx_p1 = handle & 0x00ff_ffff
+    (tag, gen, if idx_p1 > 0 { idx_p1 - 1 } else { 0xFFFF_FFFF })
 }
 
 priv fn read_raw_bytes_to_str(ptr: u64, byte_len: u64) -> Option<str> needs { std.Unsafe } {
@@ -47,16 +83,71 @@ priv fn require_rooted_string(
     .Some(obj_id)
 }
 
-/// Allocates a persistent `std.hot`-backed compiled-RegExp table registry (`NoGC`).
+priv fn get_table_boxes(table_handle: u64, expected_tag: u16) -> Option<RegExpBoxes> {
+    std.hot.try_with_box<RegExpTableRegistry, Option<RegExpBoxes>>(table_handle, |reg| {
+        if reg.table_tag != expected_tag {
+            return .None
+        }
+        .Some(RegExpBoxes {
+            slots_box: reg.slots_box,
+            cursors_box: reg.cursors_box,
+            matchers_box: reg.matchers_box,
+            m_scratches_box: reg.m_scratches_box,
+            pikes_box: reg.pikes_box,
+            p_works_box: reg.p_works_box,
+            vm_progs_box: reg.vm_progs_box,
+            vm_scratches_box: reg.vm_scratches_box,
+        })
+    }) ?? .None
+}
+
+/// Allocates a persistent flat-`Vec` compiled-RegExp table registry with zero-`memmove` hot execution (`NoGC`).
 pub fn js_regex_table_new() -> u64 {
-    let reg = RegExpTableRegistry { active: [] }
+    let slots_v: Vec<FlatRegExpSlot> = []
+    let cursors_v: Vec<FlatCursor> = []
+    let matchers_v: Vec<regex.Matcher> = []
+    let m_scratches_v: Vec<regex.Scratch> = []
+    let pikes_v: Vec<regex.Pike> = []
+    let p_works_v: Vec<regex.PikeWork> = []
+    let vm_progs_v: Vec<JsVmProg> = []
+    let vm_scratches_v: Vec<JsVmScratch> = []
+
+    let .Ok(slots_box) = std.hot.try_box_new<Vec<FlatRegExpSlot>>(move slots_v) else { return 0 }
+    let .Ok(cursors_box) = std.hot.try_box_new<Vec<FlatCursor>>(move cursors_v) else { return 0 }
+    let .Ok(matchers_box) = std.hot.try_box_new<Vec<regex.Matcher>>(move matchers_v) else { return 0 }
+    let .Ok(m_scratches_box) = std.hot.try_box_new<Vec<regex.Scratch>>(move m_scratches_v) else { return 0 }
+    let .Ok(pikes_box) = std.hot.try_box_new<Vec<regex.Pike>>(move pikes_v) else { return 0 }
+    let .Ok(p_works_box) = std.hot.try_box_new<Vec<regex.PikeWork>>(move p_works_v) else { return 0 }
+    let .Ok(vm_progs_box) = std.hot.try_box_new<Vec<JsVmProg>>(move vm_progs_v) else { return 0 }
+    let .Ok(vm_scratches_box) = std.hot.try_box_new<Vec<JsVmScratch>>(move vm_scratches_v) else { return 0 }
+
+    let tag_u16 = (((slots_box ^ (matchers_box >> 16) ^ (pikes_box >> 8) ^ (vm_progs_box >> 24)) & 0xffff) | 1).to_u16()
+    let reg = RegExpTableRegistry {
+        table_tag: tag_u16,
+        live_count: 0,
+        slots_box,
+        cursors_box,
+        matchers_box,
+        m_scratches_box,
+        pikes_box,
+        p_works_box,
+        vm_progs_box,
+        vm_scratches_box,
+        free_slots: [],
+        cache: Map.new<str, u64>(),
+        lit_cache: [],
+        last_spans: [],
+        last_exec_handle: 0,
+        last_out_bytes: std.bytes.Bytes.new(),
+        last_split_spans: [],
+    }
     match std.hot.try_box_new<RegExpTableRegistry>(move reg) {
         .Ok(h) => h,
         .Err(_) => 0,
     }
 }
 
-/// Destroys a persistent compiled-RegExp table registry and drops every remaining live entry (`NoGC`).
+/// Destroys a persistent compiled-RegExp table registry and drops all flat engine stores (`NoGC`).
 pub fn js_regex_table_free(table_handle: u64) {
     if table_handle == 0 {
         return
@@ -64,64 +155,608 @@ pub fn js_regex_table_free(table_handle: u64) {
     let .Some(reg) = std.hot.try_box_into_inner<RegExpTableRegistry>(table_handle) else {
         return
     }
-    for i in 0u64..reg.active.len() {
-        let _ = std.hot.try_box_drop<CompiledJsRegExpEntry>(reg.active[i])
-    }
+    let _ = std.hot.try_box_drop<Vec<FlatRegExpSlot>>(reg.slots_box)
+    let _ = std.hot.try_box_drop<Vec<FlatCursor>>(reg.cursors_box)
+    let _ = std.hot.try_box_drop<Vec<regex.Matcher>>(reg.matchers_box)
+    let _ = std.hot.try_box_drop<Vec<regex.Scratch>>(reg.m_scratches_box)
+    let _ = std.hot.try_box_drop<Vec<regex.Pike>>(reg.pikes_box)
+    let _ = std.hot.try_box_drop<Vec<regex.PikeWork>>(reg.p_works_box)
+    let _ = std.hot.try_box_drop<Vec<JsVmProg>>(reg.vm_progs_box)
+    let _ = std.hot.try_box_drop<Vec<JsVmScratch>>(reg.vm_scratches_box)
 }
 
-/// Returns the number of live compiled RegExp handles currently registered in `table_handle` (`NoGC`).
+/// Returns the number of live compiled handles currently registered in `table_handle` (`NoGC`).
 pub fn js_regex_table_live_count(table_handle: u64) -> u32 {
     if table_handle == 0 {
         return 0
     }
-    std.hot.try_with_box<RegExpTableRegistry, u32>(table_handle, |reg| reg.active.len().to_u32()) ?? 0
+    std.hot.try_with_box<RegExpTableRegistry, u32>(table_handle, |reg| reg.live_count) ?? 0
 }
 
-/// Compiles a JS `/u` RegExp from UTF-8 pattern and flags strings into persistent `table_handle` (`NoGC`).
-/// Returns a generational `std.hot` handle on success, or `0` on `SyntaxError` / OOM while recording `ctx` error state.
+/// Compiles a JS RegExp from Blood `str` pattern and flags into `table_handle` (`NoGC`, `R06`).
 pub fn js_regex_compile_str(
     mut ctx: vein.abi.VmCtx,
     table_handle: u64,
     pattern: str,
     flags: str,
 ) -> u64 {
-    let table_ok = table_handle != 0
-        && (std.hot.try_with_box<RegExpTableRegistry, bool>(table_handle, |_| true) ?? false)
-    if !table_ok {
-        set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
+    if table_handle == 0 {
+        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
         return 0
     }
-    let compiled = match compile_js_regexp(pattern, flags) {
-        .Ok(c) => c,
-        .Err(_) => {
-            set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
-            return 0
+    let meta_res = std.hot.try_with_box<RegExpTableRegistry, Option<(u16, RegExpBoxes)>>(table_handle, |reg| {
+        .Some((reg.table_tag, RegExpBoxes {
+            slots_box: reg.slots_box,
+            cursors_box: reg.cursors_box,
+            matchers_box: reg.matchers_box,
+            m_scratches_box: reg.m_scratches_box,
+            pikes_box: reg.pikes_box,
+            p_works_box: reg.p_works_box,
+            vm_progs_box: reg.vm_progs_box,
+            vm_scratches_box: reg.vm_scratches_box,
+        }))
+    }) ?? .None
+    let .Some((ttag, b)) = meta_res else {
+        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+        return 0
+    }
+
+    let compiled_opt: Option<FlatRegExpSlot> = std.hot.try_with_box_mut<Vec<regex.Matcher>, Option<FlatRegExpSlot>>(b.matchers_box, |mut matchers| {
+        std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<FlatRegExpSlot>>(b.m_scratches_box, |mut m_scratches| {
+            std.hot.try_with_box_mut<Vec<regex.Pike>, Option<FlatRegExpSlot>>(b.pikes_box, |mut pikes| {
+                std.hot.try_with_box_mut<Vec<regex.PikeWork>, Option<FlatRegExpSlot>>(b.p_works_box, |mut p_works| {
+                    std.hot.try_with_box_mut<Vec<JsVmProg>, Option<FlatRegExpSlot>>(b.vm_progs_box, |mut vm_progs| {
+                        std.hot.try_with_box_mut<Vec<JsVmScratch>, Option<FlatRegExpSlot>>(b.vm_scratches_box, |mut vm_scratches| {
+                            match compile_js_regexp_flat(
+                                pattern,
+                                flags,
+                                mut matchers,
+                                mut m_scratches,
+                                mut pikes,
+                                mut p_works,
+                                mut vm_progs,
+                                mut vm_scratches,
+                            ) {
+                                .Ok(slot) => .Some(move slot),
+                                .Err(_) => .None,
+                            }
+                        }) ?? .None
+                    }) ?? .None
+                }) ?? .None
+            }) ?? .None
+        }) ?? .None
+    }) ?? .None
+
+    let .Some(slot_val) = compiled_opt else {
+        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+        return 0
+    }
+
+    let slot_cell: Option<FlatRegExpSlot> = .Some(move slot_val)
+    let reuse_idx: Option<u64> = std.hot.try_with_box_mut<RegExpTableRegistry, Option<u64>>(table_handle, |mut reg| {
+        reg.live_count += 1
+        if reg.free_slots.len() > 0 {
+            let last = reg.free_slots.len() - 1
+            let idx = reg.free_slots[last].to_u64()
+            reg.free_slots.truncate(last)
+            .Some(idx)
+        } else {
+            .None
         }
-    }
-    let entry = CompiledJsRegExpEntry {
-        owner_table: table_handle,
-        re: move compiled,
-    }
-    let handle = match std.hot.try_box_new<CompiledJsRegExpEntry>(move entry) {
-        .Ok(h) => h,
-        .Err(_) => {
-            set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
-            return 0
+    }) ?? .None
+
+    let assigned_idx: u64 = 0
+    let assigned_gen: u32 = 1
+    let ok_s = std.hot.try_with_box_mut<Vec<FlatRegExpSlot>, bool>(b.slots_box, |mut slots| {
+        let .Some(s) = std.mem.take(mut slot_cell) else { return false }
+        match reuse_idx {
+            .Some(idx) => {
+                assigned_idx = idx
+                let next_gen = (slots[idx].gen + 1) & 0x00ff_ffff
+                assigned_gen = if next_gen == 0 { 1 } else { next_gen }
+                s.gen = assigned_gen
+                slots[idx] = move s
+            }
+            .None => {
+                assigned_idx = slots.len()
+                assigned_gen = 1
+                s.gen = 1
+                slots.push(move s)
+            }
         }
-    }
-    let registered = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
-        reg.active.push(handle)
         true
     }) ?? false
-    if !registered {
-        let _ = std.hot.try_box_drop<CompiledJsRegExpEntry>(handle)
+    if !ok_s {
         set_error(mut ctx, vein.abi.ERR_OOM_HEAP, vein.abi.Val.undefined())
         return 0
     }
-    handle
+    let _ = std.hot.try_with_box_mut<Vec<FlatCursor>, bool>(b.cursors_box, |mut cursors| {
+        if assigned_idx < cursors.len() {
+            cursors[assigned_idx] = FlatCursor.zero()
+        } else {
+            cursors.push(FlatCursor.zero())
+        }
+        true
+    })
+    pack_re_handle(ttag, assigned_gen, assigned_idx)
 }
 
-/// Compiles a JS `/u` RegExp from rooted cage `KIND_STRING` handles into `table_handle` (`NoGC`).
+/// Compiles or retrieves a cached compiled RegExp handle in `table_handle` (`NoGC`).
+pub fn js_regex_compile_cached(
+    mut ctx: vein.abi.VmCtx,
+    table_handle: u64,
+    pattern: str,
+    flags: str,
+    lit_id: u32,
+) -> u64 {
+    if table_handle == 0 {
+        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+        return 0
+    }
+    if lit_id > 0 {
+        let li = lit_id.to_u64()
+        let hit = std.hot.try_with_box<RegExpTableRegistry, u64>(table_handle, |reg| {
+            if li < reg.lit_cache.len() { reg.lit_cache[li] } else { 0u64 }
+        }) ?? 0u64
+        if hit != 0 {
+            return hit
+        }
+    }
+    let cache_key = "${flags}\u{0000}${pattern}"
+    let cached_h = std.hot.try_with_box<RegExpTableRegistry, u64>(table_handle, |reg| {
+        reg.cache.lookup(cache_key) ?? 0u64
+    }) ?? 0u64
+    if cached_h != 0 {
+        if lit_id > 0 {
+            let li = lit_id.to_u64()
+            let _ = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+                let need = li + 1
+                if reg.lit_cache.len() < need {
+                    reg.lit_cache.reserve(need - reg.lit_cache.len())
+                    while reg.lit_cache.len() < need {
+                        reg.lit_cache.push(0u64)
+                    }
+                }
+                reg.lit_cache[li] = cached_h
+                true
+            })
+        }
+        return cached_h
+    }
+    let h = js_regex_compile_str(mut ctx, table_handle, pattern, flags)
+    if h == 0 {
+        return 0
+    }
+    let _ = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+        reg.cache.insert(cache_key.clone(), h)
+        if lit_id > 0 {
+            let li = lit_id.to_u64()
+            let need = li + 1
+            if reg.lit_cache.len() < need {
+                reg.lit_cache.reserve(need - reg.lit_cache.len())
+                while reg.lit_cache.len() < need {
+                    reg.lit_cache.push(0u64)
+                }
+            }
+            reg.lit_cache[li] = h
+        }
+        true
+    })
+    h
+}
+
+/// Returns the cached escaped `.source` string of compiled handle `handle` (`NoGC`).
+pub fn js_regex_source_str(table_handle: u64, handle: u64) -> str {
+    if table_handle == 0 || handle == 0 {
+        return "(?:)"
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return "(?:)" }
+    std.hot.try_with_box<Vec<FlatRegExpSlot>, str>(b.slots_box, |slots| {
+        if idx < slots.len() && slots[idx].live && slots[idx].gen == hgen {
+            slots[idx].source_escaped.clone()
+        } else {
+            "(?:)"
+        }
+    }) ?? "(?:)"
+}
+
+/// Returns the cached canonical `.flags` string of compiled handle `handle` (`NoGC`).
+pub fn js_regex_flags_str(table_handle: u64, handle: u64) -> str {
+    if table_handle == 0 || handle == 0 {
+        return ""
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return "" }
+    std.hot.try_with_box<Vec<FlatRegExpSlot>, str>(b.slots_box, |slots| {
+        if idx < slots.len() && slots[idx].live && slots[idx].gen == hgen {
+            slots[idx].canonical_flags.clone()
+        } else {
+            ""
+        }
+    }) ?? ""
+}
+
+/// Runs zero-`memmove`, zero-allocation `.test()` / `.search()` directly on flat engine slices (`NoGC`).
+pub fn js_regex_test_slice_ex(
+    table_handle: u64,
+    handle: u64,
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    last_index_u16: u32,
+    mode: JsTestMode,
+) -> i64 {
+    if table_handle == 0 || handle == 0 {
+        return -3
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return -3 }
+    let is_ascii = hay.len() == u16_len.to_u64()
+
+    let fast_info: (i32, u32) = std.hot.try_with_box<Vec<FlatRegExpSlot>, (i32, u32)>(b.slots_box, |slots| {
+        if idx >= slots.len() || !slots[idx].live || slots[idx].gen != hgen {
+            return (-3, FLAT_NONE)
+        }
+        let stateful = (slots[idx].flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+        if mode.stateless_only && stateful {
+            return (-5, FLAT_NONE)
+        }
+        if !stateful && !mode.need_span && slots[idx].matcher_id != FLAT_NONE && slots[idx].ci_ascii_lit.len() == 0
+            && (slots[idx].uses_pike || (slots[idx].uses_ascii_fast_pike && is_ascii))
+        {
+            if !mode.builtin_mode && last_index_u16 > 0 {
+                return (0, FLAT_NONE)
+            }
+            return (1, slots[idx].matcher_id)
+        }
+        (0, FLAT_NONE)
+    }) ?? (-3, FLAT_NONE)
+
+    if fast_info.0 < 0 {
+        return fast_info.0.to_i64()
+    }
+    if fast_info.0 == 1 {
+        let mid = fast_info.1.to_u64()
+        let hit = std.hot.try_with_box<Vec<regex.Matcher>, bool>(b.matchers_box, |matchers| {
+            std.hot.try_with_box_mut<Vec<regex.Scratch>, bool>(b.m_scratches_box, |mut m_scratches| {
+                regex.Matcher.is_match_bytes_at_scratch(matchers[mid], hay, 0, mut m_scratches[mid])
+            }) ?? false
+        }) ?? false
+        return if hit { 0 } else { -1 }
+    }
+
+    let out_opt = std.hot.try_with_box<Vec<FlatRegExpSlot>, Option<JsTestOutcome>>(b.slots_box, |slots| {
+        std.hot.try_with_box_mut<Vec<FlatCursor>, Option<JsTestOutcome>>(b.cursors_box, |mut cursors| {
+            std.hot.try_with_box<Vec<regex.Matcher>, Option<JsTestOutcome>>(b.matchers_box, |matchers| {
+                std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<JsTestOutcome>>(b.m_scratches_box, |mut m_scratches| {
+                    std.hot.try_with_box<Vec<regex.Pike>, Option<JsTestOutcome>>(b.pikes_box, |pikes| {
+                        std.hot.try_with_box_mut<Vec<regex.PikeWork>, Option<JsTestOutcome>>(b.p_works_box, |mut p_works| {
+                            std.hot.try_with_box<Vec<JsVmProg>, Option<JsTestOutcome>>(b.vm_progs_box, |vm_progs| {
+                                std.hot.try_with_box_mut<Vec<JsVmScratch>, Option<JsTestOutcome>>(b.vm_scratches_box, |mut vm_scratches| {
+                                    .Some(flat_test_regexp(
+                                        slots[idx],
+                                        mut cursors[idx],
+                                        matchers.view_of(),
+                                        mut m_scratches,
+                                        pikes.view_of(),
+                                        mut p_works,
+                                        vm_progs.view_of(),
+                                        mut vm_scratches,
+                                        hay,
+                                        u16_len,
+                                        hay_tag,
+                                        last_index_u16,
+                                        mode,
+                                    ))
+                                }) ?? .None
+                            }) ?? .None
+                        }) ?? .None
+                    }) ?? .None
+                }) ?? .None
+            }) ?? .None
+        }) ?? .None
+    }) ?? .None
+    match out_opt {
+        .Some(.NoMatch) => -1,
+        .Some(.BudgetExceeded) => -2,
+        .Some(.Matched { start_u16, end_u16 }) => if mode.need_span { start_u16.to_i64() } else { end_u16.to_i64() },
+        .None => -3,
+    }
+}
+
+/// Runs zero-allocation boolean `.test()` / span-0 match on a zero-copy byte slice (`NoGC`).
+pub fn js_regex_test_slice(
+    table_handle: u64,
+    handle: u64,
+    hay: [u8],
+    u16_len: u32,
+    last_index_u16: u32,
+    mode: JsTestMode,
+) -> i64 {
+    js_regex_test_slice_ex(table_handle, handle, hay, u16_len, 0, last_index_u16, mode)
+}
+
+/// Runs zero-copy, zero-`memmove` `exec` on `hay` and stashes byte+UTF-16 spans into `table_handle` (`NoGC`).
+pub fn js_regex_exec_slice_stash(
+    table_handle: u64,
+    handle: u64,
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    last_index_u16: u32,
+    builtin_mode: bool,
+) -> i64 {
+    if table_handle == 0 || handle == 0 {
+        return -3
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return -3 }
+    let is_ascii = hay.len() == u16_len.to_u64()
+
+    if is_ascii {
+        let fast_dfa: (i32, u32, u32) = std.hot.try_with_box<Vec<FlatRegExpSlot>, (i32, u32, u32)>(b.slots_box, |slots| {
+            if idx >= slots.len() || !slots[idx].live || slots[idx].gen != hgen {
+                return (-3, FLAT_NONE, 0u32)
+            }
+            let stateful = (slots[idx].flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+            let eff_u16 = if builtin_mode && !stateful { 0u32 } else { last_index_u16 }
+            if eff_u16 > u16_len {
+                return (-1, FLAT_NONE, 0u32)
+            }
+            if slots[idx].num_captures == 0 && slots[idx].ci_ascii_lit.len() == 0 && (slots[idx].uses_pike || slots[idx].uses_ascii_fast_pike)
+                && (slots[idx].can_direct_dfa_span || (!slots[idx].has_ambiguous_alt && !slots[idx].has_lazy))
+            {
+                if slots[idx].is_anchored_start && eff_u16 > 0 {
+                    return (-1, FLAT_NONE, 0u32)
+                }
+                let sticky = (slots[idx].flags & REGEXP_FLAG_Y) != 0
+                if sticky {
+                    if slots[idx].sticky_matcher_id != FLAT_NONE {
+                        return (2, slots[idx].sticky_matcher_id, eff_u16)
+                    }
+                } else if slots[idx].matcher_id != FLAT_NONE {
+                    return (1, slots[idx].matcher_id, eff_u16)
+                }
+            }
+            (0, FLAT_NONE, 0u32)
+        }) ?? (-3, FLAT_NONE, 0u32)
+        if fast_dfa.0 < 0 {
+            return fast_dfa.0.to_i64()
+        }
+        if fast_dfa.0 > 0 {
+            let mid = fast_dfa.1.to_u64()
+            let sb = fast_dfa.2.to_u64()
+            let is_sticky = fast_dfa.0 == 2
+            let span_opt: Option<(u64, u64)> = std.hot.try_with_box<Vec<regex.Matcher>, Option<(u64, u64)>>(b.matchers_box, |matchers| {
+                std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<(u64, u64)>>(b.m_scratches_box, |mut m_scratches| {
+                    if is_sticky {
+                        let sub = hay[sb..hay.len()]
+                        if regex.Matcher.find_bytes_at_scratch(matchers[mid], sub, 0, mut m_scratches[mid]) is .Some(sp) && sp.lo == 0 {
+                            .Some((sb, sb + sp.hi))
+                        } else {
+                            .None
+                        }
+                    } else if regex.Matcher.find_bytes_at_scratch(matchers[mid], hay, sb, mut m_scratches[mid]) is .Some(sp) {
+                        .Some((sp.lo, sp.hi))
+                    } else {
+                        .None
+                    }
+                }) ?? .None
+            }) ?? .None
+            let .Some((lo, hi)) = span_opt else { return -1 }
+            let groups: Vec<JsCaptureSpanBytes> = [JsCaptureSpanBytes {
+                matched: true,
+                start_u16: lo.to_u32(),
+                end_u16: hi.to_u32(),
+                start_byte: lo,
+                end_byte: hi,
+            }]
+            let _ = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+                reg.last_spans = move groups
+                reg.last_exec_handle = handle
+                true
+            })
+            return hi.to_i64()
+        }
+    }
+
+    let res_opt = std.hot.try_with_box<Vec<FlatRegExpSlot>, Option<JsExecBytesResult>>(b.slots_box, |slots| {
+        if idx >= slots.len() || !slots[idx].live || slots[idx].gen != hgen {
+            return .None
+        }
+        std.hot.try_with_box_mut<Vec<FlatCursor>, Option<JsExecBytesResult>>(b.cursors_box, |mut cursors| {
+            std.hot.try_with_box<Vec<regex.Matcher>, Option<JsExecBytesResult>>(b.matchers_box, |matchers| {
+                std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<JsExecBytesResult>>(b.m_scratches_box, |mut m_scratches| {
+                    std.hot.try_with_box<Vec<regex.Pike>, Option<JsExecBytesResult>>(b.pikes_box, |pikes| {
+                        std.hot.try_with_box_mut<Vec<regex.PikeWork>, Option<JsExecBytesResult>>(b.p_works_box, |mut p_works| {
+                            std.hot.try_with_box<Vec<JsVmProg>, Option<JsExecBytesResult>>(b.vm_progs_box, |vm_progs| {
+                                std.hot.try_with_box_mut<Vec<JsVmScratch>, Option<JsExecBytesResult>>(b.vm_scratches_box, |mut vm_scratches| {
+                                    .Some(flat_exec_regexp_bytes(
+                                        slots[idx],
+                                        mut cursors[idx],
+                                        matchers.view_of(),
+                                        mut m_scratches,
+                                        pikes.view_of(),
+                                        mut p_works,
+                                        vm_progs.view_of(),
+                                        mut vm_scratches,
+                                        hay,
+                                        u16_len,
+                                        hay_tag,
+                                        last_index_u16,
+                                        builtin_mode,
+                                    ))
+                                }) ?? .None
+                            }) ?? .None
+                        }) ?? .None
+                    }) ?? .None
+                }) ?? .None
+            }) ?? .None
+        }) ?? .None
+    }) ?? .None
+    match res_opt {
+        .Some(.NoMatch) => -1,
+        .Some(.BudgetExceeded) => -2,
+        .Some(.Match { groups }) => {
+            let end_u16 = if groups.len() > 0 { groups[0].end_u16.to_i64() } else { 0i64 }
+            let _ = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+                reg.last_spans = move groups
+                reg.last_exec_handle = handle
+                true
+            })
+            end_u16
+        }
+        .None => -3,
+    }
+}
+
+/// Takes the stashed capture spans (with byte bounds) and handle from the previous `js_regex_exec_slice_stash` call (`NoGC`).
+pub fn js_regex_take_stashed_exec_bytes(table_handle: u64) -> (u64, Vec<JsCaptureSpanBytes>) {
+    if table_handle == 0 {
+        return (0, [])
+    }
+    std.hot.try_with_box_mut<RegExpTableRegistry, (u64, Vec<JsCaptureSpanBytes>)>(table_handle, |mut reg| {
+        let h = reg.last_exec_handle
+        let sp = std.mem.take(mut reg.last_spans)
+        reg.last_exec_handle = 0
+        (h, move sp)
+    }) ?? (0, [])
+}
+
+/// Runs zero-copy, zero-`memmove` string replacement on `hay` and stashes resulting UTF-8 bytes (`NoGC`).
+pub fn js_regex_replace_slice_stash(
+    table_handle: u64,
+    handle: u64,
+    hay: [u8],
+    u16_len: u32,
+    repl: [u8],
+    global: bool,
+) -> i32 {
+    if table_handle == 0 || handle == 0 {
+        return -3
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return -3 }
+    let res_opt = std.hot.try_with_box<Vec<FlatRegExpSlot>, Option<Result<std.bytes.Bytes, bool>>>(b.slots_box, |slots| {
+        if idx >= slots.len() || !slots[idx].live || slots[idx].gen != hgen {
+            return .None
+        }
+        std.hot.try_with_box<Vec<regex.Matcher>, Option<Result<std.bytes.Bytes, bool>>>(b.matchers_box, |matchers| {
+            std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<Result<std.bytes.Bytes, bool>>>(b.m_scratches_box, |mut m_scratches| {
+                std.hot.try_with_box<Vec<regex.Pike>, Option<Result<std.bytes.Bytes, bool>>>(b.pikes_box, |pikes| {
+                    std.hot.try_with_box_mut<Vec<regex.PikeWork>, Option<Result<std.bytes.Bytes, bool>>>(b.p_works_box, |mut p_works| {
+                        std.hot.try_with_box<Vec<JsVmProg>, Option<Result<std.bytes.Bytes, bool>>>(b.vm_progs_box, |vm_progs| {
+                            std.hot.try_with_box_mut<Vec<JsVmScratch>, Option<Result<std.bytes.Bytes, bool>>>(b.vm_scratches_box, |mut vm_scratches| {
+                                .Some(flat_replace_regexp(
+                                    slots[idx],
+                                    matchers.view_of(),
+                                    mut m_scratches,
+                                    pikes.view_of(),
+                                    mut p_works,
+                                    vm_progs.view_of(),
+                                    mut vm_scratches,
+                                    hay,
+                                    u16_len,
+                                    repl,
+                                    global,
+                                ))
+                            }) ?? .None
+                        }) ?? .None
+                    }) ?? .None
+                }) ?? .None
+            }) ?? .None
+        }) ?? .None
+    }) ?? .None
+    match res_opt {
+        .Some(.Ok(out_b)) => {
+            let _ = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+                reg.last_out_bytes = move out_b
+                true
+            })
+            1
+        }
+        .Some(.Err(_)) => -2,
+        .None => -3,
+    }
+}
+
+/// Takes stashed output bytes from `js_regex_replace_slice_stash` (`NoGC`).
+pub fn js_regex_take_stashed_bytes(table_handle: u64) -> std.bytes.Bytes {
+    if table_handle == 0 {
+        return std.bytes.Bytes.new()
+    }
+    std.hot.try_with_box_mut<RegExpTableRegistry, std.bytes.Bytes>(table_handle, |mut reg| {
+        std.mem.take(mut reg.last_out_bytes)
+    }) ?? std.bytes.Bytes.new()
+}
+
+/// Runs zero-copy, zero-`memmove` split on `hay` and stashes `(byte_lo, byte_hi)` spans (`NoGC`).
+pub fn js_regex_split_slice_stash(
+    table_handle: u64,
+    handle: u64,
+    hay: [u8],
+    u16_len: u32,
+    limit: u32,
+) -> i32 {
+    if table_handle == 0 || handle == 0 {
+        return -3
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return -3 }
+    let res_opt = std.hot.try_with_box<Vec<FlatRegExpSlot>, Option<Result<Vec<(i64, i64)>, bool>>>(b.slots_box, |slots| {
+        if idx >= slots.len() || !slots[idx].live || slots[idx].gen != hgen {
+            return .None
+        }
+        std.hot.try_with_box<Vec<regex.Matcher>, Option<Result<Vec<(i64, i64)>, bool>>>(b.matchers_box, |matchers| {
+            std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<Result<Vec<(i64, i64)>, bool>>>(b.m_scratches_box, |mut m_scratches| {
+                std.hot.try_with_box<Vec<regex.Pike>, Option<Result<Vec<(i64, i64)>, bool>>>(b.pikes_box, |pikes| {
+                    std.hot.try_with_box_mut<Vec<regex.PikeWork>, Option<Result<Vec<(i64, i64)>, bool>>>(b.p_works_box, |mut p_works| {
+                        std.hot.try_with_box<Vec<JsVmProg>, Option<Result<Vec<(i64, i64)>, bool>>>(b.vm_progs_box, |vm_progs| {
+                            std.hot.try_with_box_mut<Vec<JsVmScratch>, Option<Result<Vec<(i64, i64)>, bool>>>(b.vm_scratches_box, |mut vm_scratches| {
+                                .Some(flat_split_regexp(
+                                    slots[idx],
+                                    matchers.view_of(),
+                                    mut m_scratches,
+                                    pikes.view_of(),
+                                    mut p_works,
+                                    vm_progs.view_of(),
+                                    mut vm_scratches,
+                                    hay,
+                                    u16_len,
+                                    limit,
+                                ))
+                            }) ?? .None
+                        }) ?? .None
+                    }) ?? .None
+                }) ?? .None
+            }) ?? .None
+        }) ?? .None
+    }) ?? .None
+    match res_opt {
+        .Some(.Ok(spans)) => {
+            let _ = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+                reg.last_split_spans = move spans
+                true
+            })
+            1
+        }
+        .Some(.Err(_)) => -2,
+        .None => -3,
+    }
+}
+
+/// Takes stashed split byte spans from `js_regex_split_slice_stash` (`NoGC`).
+pub fn js_regex_take_stashed_split(table_handle: u64) -> Vec<(i64, i64)> {
+    if table_handle == 0 {
+        return []
+    }
+    std.hot.try_with_box_mut<RegExpTableRegistry, Vec<(i64, i64)>>(table_handle, |mut reg| {
+        std.mem.take(mut reg.last_split_spans)
+    }) ?? []
+}
+
+/// Compiles a JS RegExp from two rooted cage `KIND_STRING` handles into `table_handle` (`NoGC`, `R06`).
 pub fn js_regex_compile_rooted(
     mut ctx: vein.abi.VmCtx,
     table_handle: u64,
@@ -151,90 +786,100 @@ pub fn js_regex_compile_rooted(
     js_regex_compile_str(mut ctx, table_handle, pat_str, flags_str)
 }
 
-/// Drops compiled RegExp handle `handle` owned by `table_handle` and retires its generation (`NoGC`).
+/// Frees a compiled RegExp handle belonging to `table_handle`, retiring its generation (`NoGC`).
 pub fn js_regex_free(table_handle: u64, handle: u64) -> bool {
     if table_handle == 0 || handle == 0 {
         return false
     }
-    let owned = std.hot.try_with_box<CompiledJsRegExpEntry, bool>(
-        handle,
-        |e| e.owner_table == table_handle,
-    ) ?? false
-    if !owned {
-        return false
-    }
-    let removed = std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
-        let n = reg.active.len()
-        for i in 0u64..n {
-            if reg.active[i] == handle {
-                if i + 1 < n {
-                    reg.active[i] = reg.active[n - 1]
-                }
-                reg.active.truncate(n - 1)
-                return true
-            }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    std.hot.try_with_box_mut<RegExpTableRegistry, bool>(table_handle, |mut reg| {
+        if reg.table_tag != htag {
+            return false
         }
-        false
+        let sbox = reg.slots_box
+        let freed = std.hot.try_with_box_mut<Vec<FlatRegExpSlot>, bool>(sbox, |mut slots| {
+            if idx >= slots.len() || !slots[idx].live || slots[idx].gen != hgen {
+                return false
+            }
+            slots[idx].live = false
+            let next_gen = (slots[idx].gen + 1) & 0x00ff_ffff
+            slots[idx].gen = if next_gen == 0 { 1 } else { next_gen }
+            true
+        }) ?? false
+        if !freed {
+            return false
+        }
+        reg.free_slots.push(idx.to_u32())
+        if reg.live_count > 0 {
+            reg.live_count -= 1
+        }
+        true
     }) ?? false
-    if !removed {
-        return false
-    }
-    std.hot.try_box_drop<CompiledJsRegExpEntry>(handle)
 }
 
-/// Returns the explicit capture group count of compiled handle `handle` owned by `table_handle` (`NoGC`).
+/// Returns the explicit capture group count of compiled handle `handle` (`0` if invalid/wrong table).
 pub fn js_regex_group_count(table_handle: u64, handle: u64) -> u32 {
     if table_handle == 0 || handle == 0 {
         return 0
     }
-    std.hot.try_with_box<CompiledJsRegExpEntry, u32>(
-        handle,
-        |e| if e.owner_table == table_handle { e.re.num_captures } else { 0 },
-    ) ?? 0
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return 0 }
+    std.hot.try_with_box<Vec<FlatRegExpSlot>, u32>(b.slots_box, |slots| {
+        if idx < slots.len() && slots[idx].live && slots[idx].gen == hgen {
+            slots[idx].num_captures
+        } else {
+            0
+        }
+    }) ?? 0
 }
 
-/// Returns the parsed flag bitmask of compiled handle `handle` owned by `table_handle` (`NoGC`).
+/// Returns the flag bitmask of compiled handle `handle` (`0` if invalid/wrong table).
 pub fn js_regex_flags_mask(table_handle: u64, handle: u64) -> u32 {
     if table_handle == 0 || handle == 0 {
         return 0
     }
-    std.hot.try_with_box<CompiledJsRegExpEntry, u32>(
-        handle,
-        |e| if e.owner_table == table_handle { e.re.flags } else { 0 },
-    ) ?? 0
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return 0 }
+    std.hot.try_with_box<Vec<FlatRegExpSlot>, u32>(b.slots_box, |slots| {
+        if idx < slots.len() && slots[idx].live && slots[idx].gen == hgen {
+            slots[idx].flags
+        } else {
+            0
+        }
+    }) ?? 0
 }
 
-/// Returns true iff compiled handle `handle` owned by `table_handle` routes to linear-time `pkg/regex` `pike_unicode` (`NoGC`).
+/// Returns whether compiled handle `handle` routes through the linear-time `pkg/regex` engine.
 pub fn js_regex_uses_pike(table_handle: u64, handle: u64) -> bool {
     if table_handle == 0 || handle == 0 {
         return false
     }
-    std.hot.try_with_box<CompiledJsRegExpEntry, bool>(
-        handle,
-        |e| e.owner_table == table_handle && e.re.uses_pike,
-    ) ?? false
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return false }
+    std.hot.try_with_box<Vec<FlatRegExpSlot>, bool>(b.slots_box, |slots| {
+        idx < slots.len() && slots[idx].live && slots[idx].gen == hgen && slots[idx].uses_pike
+    }) ?? false
 }
 
-/// Returns a cloned copy of the ES2018 named capture group descriptors for `handle` (`NoGC`).
+/// Returns a copy of the named capture group definitions for compiled handle `handle` (`NoGC`).
 pub fn js_regex_named_groups(table_handle: u64, handle: u64) -> Vec<JsNamedGroup> {
     if table_handle == 0 || handle == 0 {
         return []
     }
-    std.hot.try_with_box<CompiledJsRegExpEntry, Vec<JsNamedGroup>>(
-        handle,
-        |e| {
-            let out: Vec<JsNamedGroup> = []
-            if e.owner_table == table_handle {
-                for i in 0u64..e.re.named_groups.len() {
-                    out.push(JsNamedGroup {
-                        name: e.re.named_groups[i].name.clone(),
-                        group_idx: e.re.named_groups[i].group_idx,
-                    })
-                }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else { return [] }
+    std.hot.try_with_box<Vec<FlatRegExpSlot>, Vec<JsNamedGroup>>(b.slots_box, |slots| {
+        let out: Vec<JsNamedGroup> = []
+        if idx < slots.len() && slots[idx].live && slots[idx].gen == hgen {
+            for i in 0u64..slots[idx].named_groups.len() {
+                out.push(JsNamedGroup {
+                    name: slots[idx].named_groups[i].name.clone(),
+                    group_idx: slots[idx].named_groups[i].group_idx,
+                })
             }
-            out
-        },
-    ) ?? []
+        }
+        out
+    }) ?? []
 }
 
 priv fn js_regex_exec_rooted_impl(
@@ -245,31 +890,62 @@ priv fn js_regex_exec_rooted_impl(
     last_index_u16: u32,
     builtin_mode: bool,
 ) -> vein.abi.Val needs { SysMem, std.Unsafe } {
-    let valid_handle = table_handle != 0
-        && handle != 0
-        && (std.hot.try_with_box<CompiledJsRegExpEntry, bool>(handle, |e| e.owner_table == table_handle) ?? false)
-    if !valid_handle {
+    if table_handle == 0 || handle == 0 {
+        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+        return vein.abi.Val.undefined()
+    }
+    let (htag, hgen, idx) = unpack_re_handle(handle)
+    let .Some(b) = get_table_boxes(table_handle, htag) else {
+        set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
+        return vein.abi.Val.undefined()
+    }
+    let valid = std.hot.try_with_box<Vec<FlatRegExpSlot>, bool>(b.slots_box, |slots| {
+        idx < slots.len() && slots[idx].live && slots[idx].gen == hgen
+    }) ?? false
+    if !valid {
         set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
         return vein.abi.Val.undefined()
     }
     let .Some(str_id) = require_rooted_string(mut ctx, str_root) else {
         return vein.abi.Val.undefined()
     }
+    let u16_len = string_utf16_len(ctx, str_id)
     let hay = string_copy_utf8(ctx, str_id)
     let hay_view = hay.view_of()
-    let exec_opt = std.hot.try_with_box_mut<CompiledJsRegExpEntry, Option<JsExecResult>>(handle, |mut e| {
-        if e.owner_table != table_handle {
-            return .None
-        }
-        if builtin_mode {
-            .Some(exec_js_regexp_builtin(mut e.re, hay_view, last_index_u16))
-        } else {
-            .Some(exec_js_regexp_at(mut e.re, hay_view, last_index_u16))
-        }
-    })
+    let exec_opt = std.hot.try_with_box<Vec<FlatRegExpSlot>, Option<JsExecBytesResult>>(b.slots_box, |slots| {
+        std.hot.try_with_box_mut<Vec<FlatCursor>, Option<JsExecBytesResult>>(b.cursors_box, |mut cursors| {
+            std.hot.try_with_box<Vec<regex.Matcher>, Option<JsExecBytesResult>>(b.matchers_box, |matchers| {
+                std.hot.try_with_box_mut<Vec<regex.Scratch>, Option<JsExecBytesResult>>(b.m_scratches_box, |mut m_scratches| {
+                    std.hot.try_with_box<Vec<regex.Pike>, Option<JsExecBytesResult>>(b.pikes_box, |pikes| {
+                        std.hot.try_with_box_mut<Vec<regex.PikeWork>, Option<JsExecBytesResult>>(b.p_works_box, |mut p_works| {
+                            std.hot.try_with_box<Vec<JsVmProg>, Option<JsExecBytesResult>>(b.vm_progs_box, |vm_progs| {
+                                std.hot.try_with_box_mut<Vec<JsVmScratch>, Option<JsExecBytesResult>>(b.vm_scratches_box, |mut vm_scratches| {
+                                    .Some(flat_exec_regexp_bytes(
+                                        slots[idx],
+                                        mut cursors[idx],
+                                        matchers.view_of(),
+                                        mut m_scratches,
+                                        pikes.view_of(),
+                                        mut p_works,
+                                        vm_progs.view_of(),
+                                        mut vm_scratches,
+                                        hay_view,
+                                        u16_len,
+                                        0,
+                                        last_index_u16,
+                                        builtin_mode,
+                                    ))
+                                }) ?? .None
+                            }) ?? .None
+                        }) ?? .None
+                    }) ?? .None
+                }) ?? .None
+            }) ?? .None
+        }) ?? .None
+    }) ?? .None
     let exec_res = match exec_opt {
-        .Some(.Some(r)) => r,
-        _ => {
+        .Some(r) => r,
+        .None => {
             set_error(mut ctx, ERR_SYNTAX_REGEXP, vein.abi.Val.undefined())
             return vein.abi.Val.undefined()
         }
@@ -298,8 +974,6 @@ priv fn js_regex_exec_rooted_impl(
 }
 
 /// Executes compiled handle `handle` on rooted `KIND_STRING` `str_root` at explicit UTF-16 `last_index_u16` (`MayGC`, `R06`).
-/// Returns a `KIND_ARRAY` of `[start0, end0, start1, end1, ...]` (`-1` for unmatched groups),
-/// `Val.null()` on no-match, or `Val.undefined()` with `ctx.exc_has = 1` on error or budget exhaustion.
 pub fn js_regex_exec_at_rooted(
     mut ctx: vein.abi.VmCtx,
     table_handle: u64,
@@ -343,7 +1017,7 @@ pub fn core_regex_table_free(table_handle: u64) {
     js_regex_table_free(table_handle)
 }
 
-/// C-ABI root compiling a JS `/u` RegExp from external UTF-8 pattern and flags buffers (`NoGC`).
+/// C-ABI root compiling a JS RegExp from external UTF-8 pattern and flags buffers (`NoGC`).
 @export("vein_rt_regex_compile")
 pub fn rt_regex_compile(
     mut ctx: vein.abi.VmCtx,
@@ -378,7 +1052,7 @@ pub fn core_regex_compile(
         js_regex_compile_str(mut ctx, table_handle, pat_str, flags_str)
     }
 
-/// C-ABI root compiling a JS `/u` RegExp from rooted cage `KIND_STRING` handles (`NoGC`).
+/// C-ABI root compiling a JS RegExp from rooted cage `KIND_STRING` handles (`NoGC`).
 @export("vein_rt_regex_compile_rooted")
 pub fn rt_regex_compile_rooted(
     mut ctx: vein.abi.VmCtx,
@@ -439,7 +1113,7 @@ pub fn core_regex_flags_mask(table_handle: u64, handle: u64) -> u32 {
     js_regex_flags_mask(table_handle, handle)
 }
 
-/// C-ABI root querying whether a compiled RegExp handle uses the linear-time `pike_unicode` engine (`NoGC`).
+/// C-ABI root querying whether a compiled RegExp handle uses the linear-time `pkg/regex` engine (`NoGC`).
 @export("vein_rt_regex_uses_pike")
 pub fn rt_regex_uses_pike(table_handle: u64, handle: u64) -> i32 {
     core_regex_uses_pike(table_handle, handle)

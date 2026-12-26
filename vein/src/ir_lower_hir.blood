@@ -283,8 +283,11 @@ priv fn scan_prelude_usage(linked: vein.fe.LinkedProgram) -> PreludeUsage {
                         u.needs_promise_proto = true
                     }
                 }
-                .Class { .. } => {
+                .Class { decl } => {
                     u.needs_object_proto = true
+                    if decl.super_name is .Some(sn) {
+                        scan_ident_usage(mut u, sn)
+                    }
                 }
             }
         }
@@ -2420,7 +2423,14 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         .None
     }
 
-    let r_str_pair: (Option<RegId>, Option<FnId>) = if u.needs_string_proto {
+    let re_fns_opt: Option<RegExpPreludeFns> = if u.needs_regexp {
+        let f_self = iter_self_opt ?? emit_iter_self_fn(mut prog)
+        .Some(emit_regexp_prelude_fns(mut prog, f_self))
+    } else {
+        .None
+    }
+
+    let r_str_proto: Option<RegId> = if u.needs_string_proto {
         let rp = mb_alloc_reg(mut prog, mut b)
         mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
         mb_def_method(mut prog, mut b, rp, "charCodeAt", emit_str_method_fn(mut prog, "String.prototype.charCodeAt", .CharCodeAt, 1))
@@ -2434,7 +2444,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_method(mut prog, mut b, rp, "endsWith", emit_str_method_fn(mut prog, "String.prototype.endsWith", .EndsWith, 2))
         mb_def_method(mut prog, mut b, rp, "trim", emit_str_method_fn(mut prog, "String.prototype.trim", .Trim, 0))
         if u.needs_regexp {
-            mb_def_method(mut prog, mut b, rp, "split", emit_str_split_regexp_fn(mut prog))
+            mb_def_method(mut prog, mut b, rp, "split", emit_str_split_v2_fn(mut prog))
         } else {
             mb_def_method(mut prog, mut b, rp, "split", emit_str_method_fn(mut prog, "String.prototype.split", .Split, 2))
         }
@@ -2443,40 +2453,26 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_method(mut prog, mut b, rp, "toLowerCase", emit_str_method_fn(mut prog, "String.prototype.toLowerCase", .ToLower, 0))
         mb_def_method(mut prog, mut b, rp, "toUpperCase", emit_str_method_fn(mut prog, "String.prototype.toUpperCase", .ToUpper, 0))
         mb_def_method(mut prog, mut b, rp, "toWellFormed", emit_str_method_fn(mut prog, "String.prototype.toWellFormed", .ToStr, 0))
-        let f_re_exec_opt: Option<FnId> = if u.needs_regexp {
-            let f_ex = emit_regexp_exec_fn(mut prog)
-            let f_sub = emit_get_substitution_fn(mut prog)
-            mb_def_method(mut prog, mut b, rp, "search", emit_str_search_fn(mut prog))
-            mb_def_method(mut prog, mut b, rp, "match", emit_str_match_fn(mut prog, f_ex))
-            mb_def_method(mut prog, mut b, rp, "matchAll", emit_str_match_all_fn(mut prog, f_ex))
-            mb_def_method(mut prog, mut b, rp, "replace", emit_str_replace_impl_fn(mut prog, "String.prototype.replace", false, f_ex, f_sub))
-            mb_def_method(mut prog, mut b, rp, "replaceAll", emit_str_replace_impl_fn(mut prog, "String.prototype.replaceAll", true, f_ex, f_sub))
-            .Some(f_ex)
-        } else {
-            .None
+        if re_fns_opt is .Some(rfns) {
+            mb_def_method(mut prog, mut b, rp, "search", emit_str_search_v2_fn(mut prog, rfns.sym_search_fn))
+            mb_def_method(mut prog, mut b, rp, "match", emit_str_match_v2_fn(mut prog, rfns.sym_match_fn))
+            mb_def_method(mut prog, mut b, rp, "matchAll", emit_str_match_all_v2_fn(mut prog, rfns.sym_match_all_fn))
+            mb_def_method(mut prog, mut b, rp, "replace", emit_str_replace_v2_fn(mut prog, "String.prototype.replace", false, rfns.subst_fn))
+            mb_def_method(mut prog, mut b, rp, "replaceAll", emit_str_replace_v2_fn(mut prog, "String.prototype.replaceAll", true, rfns.subst_fn))
         }
         let f_snext = emit_str_iter_next_fn(mut prog)
         let f_sself = iter_self_opt ?? emit_iter_self_fn(mut prog)
         mb_def_sym_method(mut prog, mut b, rp, 1, emit_str_sym_iter_fn(mut prog, f_snext, f_sself))
         mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
         mb_emit(mut prog, b, .SetRealmProto { kind: .String, proto: rp })
-        (Option<RegId>.Some(rp), f_re_exec_opt)
-    } else {
-        (Option<RegId>.None, Option<FnId>.None)
-    }
-    let r_str_proto = r_str_pair.0
-    let f_re_exec_shared = r_str_pair.1
-
-    let r_re_proto: Option<RegId> = if u.needs_regexp {
-        let f_ex = f_re_exec_shared ?? emit_regexp_exec_fn(mut prog)
-        let rp = mb_alloc_reg(mut prog, mut b)
-        mb_emit(mut prog, b, .NewObject { dst: rp, proto: r_obj_proto, sealed_builtin: false })
-        mb_def_method(mut prog, mut b, rp, "exec", f_ex)
-        mb_def_method(mut prog, mut b, rp, "test", emit_regexp_test_fn(mut prog, f_ex))
-        mb_def_method(mut prog, mut b, rp, "toString", emit_regexp_tostring_fn(mut prog))
-        mb_emit(mut prog, b, .SealObject { obj: rp, sealed_builtin: true, sealed_class: false })
-        mb_emit(mut prog, b, .SetRealmProto { kind: .RegExp, proto: rp })
         .Some(rp)
+    } else {
+        .None
+    }
+
+    let r_re_ctor_opt: Option<RegId> = if re_fns_opt is .Some(rfns) {
+        let (_, rre) = install_regexp_prototype(mut prog, mut b, r_obj_proto, rfns)
+        .Some(rre)
     } else {
         .None
     }
@@ -2788,6 +2784,18 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         mb_def_const_prop(mut prog, mut b, rsym, "iterator", r_sit, false)
         let r_stp = mb_const_sym(mut prog, mut b, 2)
         mb_def_const_prop(mut prog, mut b, rsym, "toPrimitive", r_stp, false)
+        let r_sm = mb_const_sym(mut prog, mut b, SYM_MATCH)
+        mb_def_const_prop(mut prog, mut b, rsym, "match", r_sm, false)
+        let r_sma = mb_const_sym(mut prog, mut b, SYM_MATCH_ALL)
+        mb_def_const_prop(mut prog, mut b, rsym, "matchAll", r_sma, false)
+        let r_srep = mb_const_sym(mut prog, mut b, SYM_REPLACE)
+        mb_def_const_prop(mut prog, mut b, rsym, "replace", r_srep, false)
+        let r_ssrch = mb_const_sym(mut prog, mut b, SYM_SEARCH)
+        mb_def_const_prop(mut prog, mut b, rsym, "search", r_ssrch, false)
+        let r_sspl = mb_const_sym(mut prog, mut b, SYM_SPLIT)
+        mb_def_const_prop(mut prog, mut b, rsym, "split", r_sspl, false)
+        let r_sspc = mb_const_sym(mut prog, mut b, SYM_SPECIES)
+        mb_def_const_prop(mut prog, mut b, rsym, "species", r_sspc, false)
         mb_emit(mut prog, b, .SealObject { obj: rsym, sealed_builtin: true, sealed_class: false })
         let sl = add_prelude_slot(mut names, mut slot_map, "Symbol")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rsym })
@@ -2811,14 +2819,7 @@ priv fn emit_prelude_module(mut prog: MirProgram, u: PreludeUsage, embed: bool, 
         }
     }
 
-    if u.needs_regexp {
-        let f_rc = emit_regexp_ctor_fn(mut prog)
-        let rre = mb_alloc_reg(mut prog, mut b)
-        mb_emit(mut prog, b, .MakeClosure { dst: rre, fn_id: f_rc, env: .None })
-        if r_re_proto is .Some(rep) {
-            mb_def_const_prop(mut prog, mut b, rre, "prototype", rep, false)
-        }
-        mb_emit(mut prog, b, .SealObject { obj: rre, sealed_builtin: true, sealed_class: false })
+    if r_re_ctor_opt is .Some(rre) {
         let sl = add_prelude_slot(mut names, mut slot_map, "RegExp")
         mb_emit(mut prog, b, .EsmSetBinding { mod_id: p_mod, slot: sl, val: rre })
         global_regs.push(("RegExp", rre))
@@ -3054,6 +3055,7 @@ priv struct ProgramLowerer {
     pub prelude: PreludeTable
     pub mod_metas: Vec<ModMeta>
     pub next_label_id: u32
+    pub next_regex_lit_id: u32
     pub class_field_counts: std.Map<str, Vec<str>>
     pub uses_new_target: bool
     pub function_metadata: bool
@@ -4403,10 +4405,12 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
         .NullLit => mb_const_null(mut pl.prog, mut st.b),
         .UndefinedLit => mb_const_undef(mut pl.prog, mut st.b),
         .RegexLit { pattern, flags } => {
+            let lit_id = pl.next_regex_lit_id
+            pl.next_regex_lit_id += 1
             let rp = mb_const_str(mut pl.prog, mut st.b, pattern)
             let rf = mb_const_str(mut pl.prog, mut st.b, flags)
             let r = mb_alloc_reg(mut pl.prog, mut st.b)
-            mb_emit(mut pl.prog, st.b, .RegexNew { dst: r, pattern: rp, flags: rf })
+            mb_emit(mut pl.prog, st.b, .RegexOp { dst: r, op: .NewCached { lit_id }, args: [rp, rf] })
             r
         }
         .Ident { name } => fn_read_var(mut pl, mut st, name, false),
@@ -7526,6 +7530,7 @@ priv fn lower_program(
         prelude,
         mod_metas,
         next_label_id: 1,
+        next_regex_lit_id: 1,
         class_field_counts: std.Map.new<str, Vec<str>>(),
         private_scopes: [],
         class_ids: std.Map.new<str, ClassId>(),

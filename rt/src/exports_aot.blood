@@ -11,6 +11,7 @@ pub const SHAPE_BUILTIN_FN: u16 = 0x5708
 pub const SHAPE_STRINGIFY_TASK: u16 = 0x5709
 pub const SHAPE_REVIVE_TASK: u16 = 0x570a
 pub const SHAPE_TASK_FRAME: u16 = 0x570b
+pub const SHAPE_REGEX_MATCH_EXT: u16 = 0x570c
 pub const SHAPE_CLASS_INST_BASE: u16 = vein.abi.SHAPE_CLASS_INST_BASE
 
 priv const REALM_ESM_TABLES: u32 = vein.abi.REALM_SLOT_ESM_TABLES
@@ -311,26 +312,82 @@ priv fn aot_is_prop_readonly(ctx: vein.abi.VmCtx, target: vein.abi.ObjId, key_id
     false
 }
 
+/// Attaches fixed 4-slot RegExp match metadata (`index`, `input`, `groups`, optional `indices`)
+/// to a `KIND_ARRAY` match object in a single 48-byte allocation (`MayGC`).
+pub fn aot_attach_regex_match_ext(
+    mut ctx: vein.abi.VmCtx,
+    arr_root: vein.abi.RootIdx,
+    index_val: vein.abi.Val,
+    input_root: vein.abi.RootIdx,
+    groups_root: vein.abi.RootIdx,
+    has_indices: bool,
+    indices_root: vein.abi.RootIdx,
+) -> bool needs { SysMem, std.Unsafe } {
+    let .Some(ext_id) = alloc_record(mut ctx, SHAPE_REGEX_MATCH_EXT, vein.abi.OBJ_FLAG_INIT_DONE, 4, .None) else {
+        return false
+    }
+    let _ = record_set_slot(mut ctx, ext_id, 0, index_val)
+    let _ = record_set_slot(mut ctx, ext_id, 1, root_get(ctx, input_root))
+    let _ = record_set_slot(mut ctx, ext_id, 2, root_get(ctx, groups_root))
+    if has_indices {
+        let _ = record_set_slot(mut ctx, ext_id, 3, root_get(ctx, indices_root))
+    } else {
+        let _ = record_set_slot(mut ctx, ext_id, 3, vein.abi.Val.tdz_uninit())
+    }
+    let .Some(live_arr) = root_get(ctx, arr_root).as_obj() else { return false }
+    let lhdr = raw_read_header(ctx.heap_base, live_arr)
+    let cap_raw = vein.abi.unpack_hi_u32(lhdr.meta_word)
+    let next_hdr = vein.abi.HeapHeader {
+        tag_word: lhdr.with_flags(lhdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED).tag_word,
+        meta_word: vein.abi.pack_u32_pair(ext_id.raw, cap_raw),
+    }
+    raw_write_header(ctx.heap_base, live_arr, next_hdr)
+    gc_write_barrier_obj(ctx, live_arr, ext_id)
+    true
+}
+
 priv fn aot_get_array_ext_prop(
     ctx: vein.abi.VmCtx,
     arr_id: vein.abi.ObjId,
     key_id: vein.abi.ObjId,
 ) -> Option<vein.abi.Val> needs { std.Unsafe } {
-    let .Some(objs_id) = aot_realm_get(ctx, REALM_ARR_EXT_OBJS).as_obj() else { return .None }
-    let n = array_len(ctx, objs_id)
-    if n == 0 { return .None }
-    let .Some(keys_id) = aot_realm_get(ctx, REALM_ARR_EXT_KEYS).as_obj() else { return .None }
-    let .Some(vals_id) = aot_realm_get(ctx, REALM_ARR_EXT_VALS).as_obj() else { return .None }
-    let i = n
-    while i > 0 {
-        i -= 1
-        if array_get(ctx, objs_id, i).as_obj() is .Some(oid) && oid == arr_id {
-            if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
-                return .Some(array_get(ctx, vals_id, i))
-            }
+    let hdr = raw_read_header(ctx.heap_base, arr_id)
+    if (hdr.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) == 0 {
+        return .None
+    }
+    let ext_raw = vein.abi.unpack_lo_u32(hdr.meta_word)
+    if ext_raw == 0 {
+        return .None
+    }
+    let ext_id = vein.abi.ObjId { raw: ext_raw }
+    let ehdr = raw_read_header(ctx.heap_base, ext_id)
+    if ehdr.kind() == vein.abi.KIND_RECORD && ehdr.shape_id() == SHAPE_REGEX_MATCH_EXT {
+        if string_equals_bytes(ctx, key_id, b"index") {
+            let v = record_get_slot(ctx, ext_id, 0)
+            return if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { .None } else { .Some(v) }
+        }
+        if string_equals_bytes(ctx, key_id, b"input") {
+            let v = record_get_slot(ctx, ext_id, 1)
+            return if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { .None } else { .Some(v) }
+        }
+        if string_equals_bytes(ctx, key_id, b"groups") {
+            let v = record_get_slot(ctx, ext_id, 2)
+            return if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { .None } else { .Some(v) }
+        }
+        if string_equals_bytes(ctx, key_id, b"indices") {
+            let v = record_get_slot(ctx, ext_id, 3)
+            return if v.bits == vein.abi.VAL_TDZ_UNINIT_BITS { .None } else { .Some(v) }
+        }
+        if vein.abi.unpack_hi_u32(ehdr.meta_word) == 0 {
+            return .None
         }
     }
-    .None
+    let desc = js_prop_lookup_str(ctx, ext_id, key_id)
+    if (desc.kind_and_flags & 0xff) == vein.abi.PROP_DATA {
+        .Some(vein.abi.Val { bits: desc.payload_val })
+    } else {
+        .None
+    }
 }
 
 priv fn aot_set_array_ext_prop_rooted(
@@ -340,35 +397,56 @@ priv fn aot_set_array_ext_prop_rooted(
     val_root: vein.abi.RootIdx,
 ) -> bool needs { SysMem, std.Unsafe } {
     let .Some(arr_id) = root_get(ctx, arr_root).as_obj() else { return false }
-    let .Some(key_id) = root_get(ctx, key_root).as_obj() else { return false }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return false }
+    defer frame_leave(mut ctx, base)
+    let r_ext = vein.abi.RootIdx { raw: base }
     let ahdr = raw_read_header(ctx.heap_base, arr_id)
-    if (ahdr.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) == 0 {
-        raw_write_header(ctx.heap_base, arr_id, ahdr.with_flags(ahdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED))
+    let ext_raw = if (ahdr.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) != 0 {
+        vein.abi.unpack_lo_u32(ahdr.meta_word)
+    } else {
+        0u32
     }
-    if aot_realm_get(ctx, REALM_ARR_EXT_OBJS).as_obj() is .Some(objs_id)
-        && aot_realm_get(ctx, REALM_ARR_EXT_KEYS).as_obj() is .Some(keys_id)
-        && aot_realm_get(ctx, REALM_ARR_EXT_VALS).as_obj() is .Some(vals_id)
-    {
-        let n = array_len(ctx, objs_id)
-        for i in 0u32..n {
-            if array_get(ctx, objs_id, i).as_obj() is .Some(oid) && oid == arr_id {
-                if array_get(ctx, keys_id, i).as_obj() is .Some(kid) && string_equals(ctx, kid, key_id) {
-                    let _ = array_set(mut ctx, vals_id, i, root_get(ctx, val_root))
+    if ext_raw != 0 {
+        let ext_id = vein.abi.ObjId { raw: ext_raw }
+        let ehdr = raw_read_header(ctx.heap_base, ext_id)
+        if ehdr.kind() == vein.abi.KIND_RECORD && ehdr.shape_id() == SHAPE_REGEX_MATCH_EXT {
+            if root_get(ctx, key_root).as_obj() is .Some(kid) {
+                if string_equals_bytes(ctx, kid, b"index") {
+                    let _ = record_set_slot(mut ctx, ext_id, 0, root_get(ctx, val_root))
+                    return true
+                }
+                if string_equals_bytes(ctx, kid, b"input") {
+                    let _ = record_set_slot(mut ctx, ext_id, 1, root_get(ctx, val_root))
+                    return true
+                }
+                if string_equals_bytes(ctx, kid, b"groups") {
+                    let _ = record_set_slot(mut ctx, ext_id, 2, root_get(ctx, val_root))
+                    return true
+                }
+                if string_equals_bytes(ctx, kid, b"indices") {
+                    let _ = record_set_slot(mut ctx, ext_id, 3, root_get(ctx, val_root))
                     return true
                 }
             }
         }
-    }
-    if !aot_realm_push_arr(mut ctx, REALM_ARR_EXT_OBJS, arr_root) { return false }
-    if !aot_realm_push_arr(mut ctx, REALM_ARR_EXT_KEYS, key_root) { return false }
-    if !aot_realm_push_arr(mut ctx, REALM_ARR_EXT_VALS, val_root) { return false }
-    if root_get(ctx, arr_root).as_obj() is .Some(live_arr) {
-        let lhdr = raw_read_header(ctx.heap_base, live_arr)
-        if (lhdr.flags() & vein.abi.OBJ_FLAG_ARR_HAS_NAMED) == 0 {
-            raw_write_header(ctx.heap_base, live_arr, lhdr.with_flags(lhdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED))
+        root_set(ctx, r_ext, vein.abi.Val.from_obj(ext_id))
+    } else {
+        let .Some(new_ext) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else {
+            return false
         }
+        root_set(ctx, r_ext, vein.abi.Val.from_obj(new_ext))
+        let .Some(live_arr) = root_get(ctx, arr_root).as_obj() else { return false }
+        let .Some(live_ext) = root_get(ctx, r_ext).as_obj() else { return false }
+        let lhdr = raw_read_header(ctx.heap_base, live_arr)
+        let cap_raw = vein.abi.unpack_hi_u32(lhdr.meta_word)
+        let next_hdr = vein.abi.HeapHeader {
+            tag_word: lhdr.with_flags(lhdr.flags() | vein.abi.OBJ_FLAG_ARR_HAS_NAMED).tag_word,
+            meta_word: vein.abi.pack_u32_pair(live_ext.raw, cap_raw),
+        }
+        raw_write_header(ctx.heap_base, live_arr, next_hdr)
+        gc_write_barrier_obj(ctx, live_arr, live_ext)
     }
-    true
+    js_prop_set_data_rooted(mut ctx, r_ext, false, key_root, val_root)
 }
 
 priv fn aot_get_array_custom_proto(ctx: vein.abi.VmCtx, arr_id: vein.abi.ObjId) -> Option<vein.abi.ObjId> needs { std.Unsafe } {

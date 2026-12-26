@@ -81,26 +81,93 @@ priv fn vm_exec_get_argv(mut vm: MirVm, dst: RegId) {
     frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
 }
 
-priv fn vm_exec_regex_new(
+priv fn vm_to_length_u32(vm: MirVm, v: vein.abi.Val) -> u32 {
+    let f = val_to_number(vm, v)
+    if f.is_nan() || f <= 0.0 {
+        0u32
+    } else if !f.is_finite() || f >= 4_294_967_295.0 {
+        std.u32.MAX
+    } else {
+        f.trunc().to_u32()
+    }
+}
+
+priv fn vm_regex_compile_cached(
+    mut vm: MirVm,
+    pat_str: str,
+    flg_str: str,
+    lit_id: u32,
+    is_clone: bool,
+) -> Result<u64, vein.abi.Val> {
+    if lit_id > 0 {
+        let idx = lit_id.to_u64()
+        if idx < vm.regexp_lit_cache.len() && vm.regexp_lit_cache[idx] != 0 {
+            return .Ok(vm.regexp_lit_cache[idx] - 1)
+        }
+    }
+    let key = "$flg_str\u{0000}$pat_str"
+    if vm.regexp_cache.lookup(key) is .Some(cached_idx) {
+        if lit_id > 0 {
+            let idx = lit_id.to_u64()
+            let need = idx + 1
+            if vm.regexp_lit_cache.len() < need {
+                vm.regexp_lit_cache.reserve(need - vm.regexp_lit_cache.len())
+                while vm.regexp_lit_cache.len() < need {
+                    vm.regexp_lit_cache.push(0)
+                }
+            }
+            vm.regexp_lit_cache[idx] = cached_idx + 1
+        }
+        return .Ok(cached_idx)
+    }
+    let compiled = match vein.rt.compile_js_regexp(pat_str, flg_str) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            return .Err(alloc_error_val(mut vm, .SyntaxError, "Invalid regular expression: /$pat_str/$flg_str"))
+        }
+    }
+    let mask = compiled.flags
+    let canon_flags = vein.rt.js_regex_canonical_flags(mask)
+    let src_escaped = if is_clone && pat_str.len() > 0 { pat_str } else { vein.rt.js_regex_escape_source(pat_str) }
+    let re_idx = vm.regexps.len()
+    vm.regexps.push(move compiled)
+    vm.regexp_sources.push(move src_escaped)
+    vm.regexp_flags_strs.push(move canon_flags)
+    if vm.regexp_cache.len() < 512 {
+        vm.regexp_cache.insert(move key, re_idx)
+    }
+    if lit_id > 0 {
+        let idx = lit_id.to_u64()
+        let need = idx + 1
+        if vm.regexp_lit_cache.len() < need {
+            vm.regexp_lit_cache.reserve(need - vm.regexp_lit_cache.len())
+            while vm.regexp_lit_cache.len() < need {
+                vm.regexp_lit_cache.push(0)
+            }
+        }
+        vm.regexp_lit_cache[idx] = re_idx + 1
+    }
+    .Ok(re_idx)
+}
+
+priv fn vm_exec_regex_new_ex(
     mut vm: MirVm,
     dst: RegId,
     pat_reg: RegId,
     flags_reg: RegId,
+    lit_id: u32,
+    target_opt: Option<RegId>,
 ) -> Option<vein.abi.Val> {
     let pval = frame_read_reg(vm, pat_reg)
     let fval = frame_read_reg(vm, flags_reg)
     let pat_str: str = ""
     let flg_str: str = ""
     let is_clone = false
-    if vm_obj_get_hidden_u64(vm, pval, "re_idx") is .Some(_) {
+    if lit_id == 0 && vm_obj_get_hidden_u64(vm, pval, "re_idx") is .Some(p_idx) && p_idx < vm.regexp_sources.len() {
         is_clone = true
-        if vm_obj_get_str_prop(vm, pval, "source") is .Some(sv) {
-            pat_str = val_to_str(vm, sv)
-        }
+        pat_str = vm.regexp_sources[p_idx].clone()
         if fval.bits == vein.abi.VAL_UNDEFINED_BITS {
-            if vm_obj_get_str_prop(vm, pval, "flags") is .Some(fv) {
-                flg_str = val_to_str(vm, fv)
-            }
+            flg_str = vm.regexp_flags_strs[p_idx].clone()
         } else {
             flg_str = val_to_str(vm, fval)
         }
@@ -113,52 +180,37 @@ priv fn vm_exec_regex_new(
         }
     }
 
-    let compiled = match vein.rt.compile_js_regexp(pat_str, flg_str) {
-        .Ok(c) => move c,
-        .Err(_) => {
-            return .Some(alloc_error_val(mut vm, .SyntaxError, "Invalid regular expression: /$pat_str/$flg_str"))
+    let re_idx = match vm_regex_compile_cached(mut vm, pat_str, flg_str, lit_id, is_clone) {
+        .Ok(i) => i,
+        .Err(ev) => return .Some(ev),
+    }
+
+    let oid: vein.abi.ObjId = if target_opt is .Some(treg)
+        && frame_read_reg(vm, treg).as_obj() is .Some(toid)
+        && get_heap_ref(vm, toid) is .Some(.Obj(_))
+    {
+        toid
+    } else {
+        let proto: Option<vein.abi.ObjId> = if vm.realm_protos.len() > 6 && vm.realm_protos[6] is .Some(rp) {
+            Option<vein.abi.ObjId>.Some(rp)
+        } else {
+            vm.realm_protos[0]
         }
+        alloc_plain_obj(mut vm, proto, false)
     }
-    let mask = compiled.flags
-    let gn_elems: Vec<vein.abi.Val> = []
-    for gi in 0u64..compiled.named_groups.len() {
-        let nm = compiled.named_groups[gi].name.clone()
-        gn_elems.push(alloc_str_val(mut vm, move nm))
-        gn_elems.push(vein.abi.box_f64(compiled.named_groups[gi].group_idx.to_f64()))
-    }
-    let re_idx = vm.regexps.len()
-    vm.regexps.push(move compiled)
-
-    let canon_flags = vein.rt.js_regex_canonical_flags(mask)
-    let src_escaped = if is_clone && pat_str.len() > 0 { pat_str } else { vein.rt.js_regex_escape_source(pat_str) }
-
-    let proto: Option<vein.abi.ObjId> = if vm.realm_protos.len() > 6 && vm.realm_protos[6] is .Some(rp) {
-        Option<vein.abi.ObjId>.Some(rp)
-    } else {
-        vm.realm_protos[0]
-    }
-    let oid = alloc_plain_obj(mut vm, proto, false)
-    let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_idx"), .Data { val: vein.abi.box_f64(re_idx.to_f64()), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "lastIndex", .Data { val: vein.abi.box_f64(0.0), writable: true }, .Field)
-    let sv = alloc_str_val(mut vm, move src_escaped)
-    let fv = alloc_str_val(mut vm, move canon_flags)
-    let _ = define_own_prop_inner(mut vm, oid, "source", .Data { val: sv, writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "flags", .Data { val: fv, writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "global", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_G) != 0), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "ignoreCase", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_I) != 0), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "multiline", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_M) != 0), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "dotAll", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_S) != 0), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "unicode", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_U) != 0), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "sticky", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_Y) != 0), writable: true }, .Field)
-    let _ = define_own_prop_inner(mut vm, oid, "hasIndices", .Data { val: vein.abi.Val.bool_val((mask & vein.rt.REGEXP_FLAG_D) != 0), writable: true }, .Field)
-    if gn_elems.len() == 0 {
-        let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_gn"), .Data { val: vein.abi.Val.null(), writable: true }, .Field)
-    } else {
-        let gaid = alloc_arr(mut vm, .None, move gn_elems)
-        let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_gn"), .Data { val: vein.abi.Val.from_obj(gaid), writable: true }, .Field)
-    }
+    let _ = define_own_prop_inner(mut vm, oid, vm_hidden_key("re_idx"), .Data { val: vein.abi.box_f64(re_idx.to_f64()), writable: true }, .Hidden)
+    let _ = define_own_prop_inner(mut vm, oid, "lastIndex", .Data { val: vein.abi.box_f64(0.0), writable: true }, .Hidden)
     frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(oid))
     .None
+}
+
+priv fn vm_exec_regex_new(
+    mut vm: MirVm,
+    dst: RegId,
+    pat_reg: RegId,
+    flags_reg: RegId,
+) -> Option<vein.abi.Val> {
+    vm_exec_regex_new_ex(mut vm, dst, pat_reg, flags_reg, 0, .None)
 }
 
 priv fn vm_exec_regex_exec(
@@ -178,14 +230,7 @@ priv fn vm_exec_regex_exec(
     }
     let hay_str = val_to_str(vm, frame_read_reg(vm, str_reg))
     let hay_bytes: [u8] = hay_str
-    let li_f = val_to_number(vm, frame_read_reg(vm, li_reg))
-    let li_u32: u32 = if !li_f.is_finite() || li_f <= 0.0 {
-        0u32
-    } else if li_f >= 4_294_967_295.0 {
-        std.u32.MAX
-    } else {
-        li_f.trunc().to_u32()
-    }
+    let li_u32 = vm_to_length_u32(vm, frame_read_reg(vm, li_reg))
     let res = if builtin_mode {
         vein.rt.exec_js_regexp_builtin(mut vm.regexps[re_idx], hay_bytes, li_u32)
     } else {
@@ -211,6 +256,312 @@ priv fn vm_exec_regex_exec(
             }
             let aid = alloc_arr(mut vm, .None, move elems)
             frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+            .None
+        }
+    }
+}
+
+priv fn vm_exec_regex_op(
+    mut vm: MirVm,
+    dst: RegId,
+    op: MirRegexOp,
+    args: Vec<RegId>,
+) -> Option<vein.abi.Val> {
+    match op {
+        .NewCached { lit_id } => {
+            let tgt: Option<RegId> = if args.len() >= 3 { .Some(args[2]) } else { .None }
+            vm_exec_regex_new_ex(mut vm, dst, args[0], args[1], lit_id, tgt)
+        }
+        .GetProp { prop_id } => {
+            let rv = frame_read_reg(vm, args[0])
+            let .Some(oid) = rv.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "RegExp.prototype getter called on incompatible receiver"))
+            }
+            if vm.realm_protos.len() > 6 && vm.realm_protos[6] is .Some(rp) && oid.raw == rp.raw {
+                if prop_id == 0 {
+                    let sv = alloc_str_val(mut vm, "(?:)")
+                    frame_write_reg(mut vm, dst, sv)
+                } else {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.undefined())
+                }
+                return .None
+            }
+            let .Some(re_idx) = vm_obj_get_hidden_u64(vm, rv, "re_idx") else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "RegExp.prototype getter called on incompatible receiver"))
+            }
+            if re_idx >= vm.regexps.len() {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Invalid RegExp handle"))
+            }
+            if prop_id == 0 {
+                let s = vm.regexp_sources[re_idx].clone()
+                let sv = alloc_str_val(mut vm, move s)
+                frame_write_reg(mut vm, dst, sv)
+                return .None
+            }
+            let mask = vm.regexps[re_idx].flags
+            let bit: u32 = if prop_id == 1 {
+                vein.rt.REGEXP_FLAG_G
+            } else if prop_id == 2 {
+                vein.rt.REGEXP_FLAG_I
+            } else if prop_id == 3 {
+                vein.rt.REGEXP_FLAG_M
+            } else if prop_id == 4 {
+                vein.rt.REGEXP_FLAG_S
+            } else if prop_id == 5 {
+                vein.rt.REGEXP_FLAG_U
+            } else if prop_id == 6 {
+                vein.rt.REGEXP_FLAG_V
+            } else if prop_id == 7 {
+                vein.rt.REGEXP_FLAG_Y
+            } else if prop_id == 8 {
+                vein.rt.REGEXP_FLAG_D
+            } else {
+                0u32
+            }
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val((mask & bit) != 0))
+            .None
+        }
+        .IsRegExp => {
+            let v = frame_read_reg(vm, args[0])
+            let ok = vm_obj_get_hidden_u64(vm, v, "re_idx") is .Some(_)
+            frame_write_reg(mut vm, dst, vein.abi.Val.bool_val(ok))
+            .None
+        }
+        .TestFast { builtin_mode, return_start } => {
+            let rv = frame_read_reg(vm, args[0])
+            let li_v = frame_read_reg(vm, args[2])
+            let stateless_sent = builtin_mode && !return_start && li_v.bits == vein.abi.box_f64(-2.0).bits
+            if stateless_sent {
+                let .Some(re_idx_chk) = vm_obj_get_hidden_u64(vm, rv, "re_idx") else {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(-6.0))
+                    return .None
+                }
+                let pristine = if rv.as_obj() is .Some(oid) && get_heap_ref(vm, oid) is .Some(.Obj(oi)) {
+                    let has_own_exec = for pe in vm.objs[oi].props {
+                        if pe.key == "exec" { break true }
+                    } else { false }
+                    let rp_opt: Option<vein.abi.ObjId> = if vm.realm_protos.len() > 6 { vm.realm_protos[6] } else { .None }
+                    let proto_ok = match (vm.objs[oi].proto, rp_opt) {
+                        (.Some(p1), .Some(p2)) => p1.raw == p2.raw,
+                        _ => false,
+                    }
+                    !has_own_exec && proto_ok
+                } else {
+                    false
+                }
+                if !pristine {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(-6.0))
+                    return .None
+                }
+                if (vm.regexps[re_idx_chk].flags & (vein.rt.REGEXP_FLAG_G | vein.rt.REGEXP_FLAG_Y)) != 0 {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(-5.0))
+                    return .None
+                }
+            }
+            let .Some(re_idx) = vm_obj_get_hidden_u64(vm, rv, "re_idx") else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Method RegExp.prototype.exec called on incompatible receiver"))
+            }
+            let hay_str = val_to_str(vm, frame_read_reg(vm, args[1]))
+            let hay_bytes: [u8] = hay_str
+            let u16_len = vein.rt.utf8_bytes_utf16_len(hay_bytes)
+            let li_u32 = vm_to_length_u32(vm, li_v)
+            match vein.rt.test_js_regexp_at_known(
+                mut vm.regexps[re_idx],
+                hay_bytes,
+                u16_len,
+                li_u32,
+                vein.rt.JsTestMode { builtin_mode, need_span: return_start, stateless_only: false },
+            ) {
+                .NoMatch => {
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(-1.0))
+                    .None
+                }
+                .BudgetExceeded => .Some(alloc_error_val(mut vm, .RangeError, "RegExp execution budget exceeded")),
+                .Matched { start_u16, end_u16 } => {
+                    let out_v = if return_start { start_u16.to_f64() } else { end_u16.to_f64() }
+                    frame_write_reg(mut vm, dst, vein.abi.box_f64(out_v))
+                    .None
+                }
+            }
+        }
+        .ExecMatch { builtin_mode } => {
+            let rv = frame_read_reg(vm, args[0])
+            let .Some(re_idx) = vm_obj_get_hidden_u64(vm, rv, "re_idx") else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Method RegExp.prototype.exec called on incompatible receiver"))
+            }
+            let str_val = frame_read_reg(vm, args[1])
+            let hay_str = val_to_str(vm, str_val)
+            let hay_bytes: [u8] = hay_str
+            let u16_len = vein.rt.utf8_bytes_utf16_len(hay_bytes)
+            let li_u32 = vm_to_length_u32(vm, frame_read_reg(vm, args[2]))
+            let res = if builtin_mode {
+                vein.rt.exec_js_regexp_builtin_known(mut vm.regexps[re_idx], hay_bytes, u16_len, li_u32)
+            } else {
+                vein.rt.exec_js_regexp_at_known(mut vm.regexps[re_idx], hay_bytes, u16_len, li_u32)
+            }
+            match res {
+                .NoMatch => {
+                    frame_write_reg(mut vm, dst, vein.abi.Val.null())
+                    .None
+                }
+                .BudgetExceeded => .Some(alloc_error_val(mut vm, .RangeError, "RegExp execution budget exceeded")),
+                .Match { groups } => {
+                    let has_d = (vm.regexps[re_idx].flags & vein.rt.REGEXP_FLAG_D) != 0
+                    let ng_len = vm.regexps[re_idx].named_groups.len()
+                    let ng_names: Vec<str> = Vec.with_capacity<str>(ng_len)
+                    let ng_idxs: Vec<u32> = Vec.with_capacity<u32>(ng_len)
+                    for gi in 0u64..ng_len {
+                        ng_names.push(vm.regexps[re_idx].named_groups[gi].name.clone())
+                        ng_idxs.push(vm.regexps[re_idx].named_groups[gi].group_idx)
+                    }
+                    let elems: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(groups.len())
+                    let ind_elems: Vec<vein.abi.Val> = []
+                    for g in 0u64..groups.len() {
+                        let sp = groups[g]
+                        if sp.matched {
+                            let sub_s = str_slice_utf16_vm(hay_str, sp.start_u16.to_i64(), sp.end_u16.to_i64())
+                            elems.push(alloc_str_val(mut vm, move sub_s))
+                            if has_d {
+                                let pair = alloc_arr(mut vm, .None, [vein.abi.box_f64(sp.start_u16.to_f64()), vein.abi.box_f64(sp.end_u16.to_f64())])
+                                ind_elems.push(vein.abi.Val.from_obj(pair))
+                            }
+                        } else {
+                            elems.push(vein.abi.Val.undefined())
+                            if has_d {
+                                ind_elems.push(vein.abi.Val.undefined())
+                            }
+                        }
+                    }
+                    let arr_id = alloc_arr(mut vm, .None, move elems)
+                    let _ = define_own_prop_inner(mut vm, arr_id, "index", .Data { val: vein.abi.box_f64(groups[0].start_u16.to_f64()), writable: true }, .Field)
+                    let _ = define_own_prop_inner(mut vm, arr_id, "input", .Data { val: str_val, writable: true }, .Field)
+                    let ind_id_opt: Option<vein.abi.ObjId> = if has_d {
+                        .Some(alloc_arr(mut vm, .None, move ind_elems))
+                    } else {
+                        .None
+                    }
+                    if ng_len == 0 {
+                        let _ = define_own_prop_inner(mut vm, arr_id, "groups", .Data { val: vein.abi.Val.undefined(), writable: true }, .Field)
+                        if ind_id_opt is .Some(iid) {
+                            let _ = define_own_prop_inner(mut vm, iid, "groups", .Data { val: vein.abi.Val.undefined(), writable: true }, .Field)
+                        }
+                    } else {
+                        let gobj = alloc_plain_obj(mut vm, .None, false)
+                        let igobj_opt: Option<vein.abi.ObjId> = if has_d { .Some(alloc_plain_obj(mut vm, .None, false)) } else { .None }
+                        let seen: Vec<str> = []
+                        for gi in 0u64..ng_len {
+                            let nm = ng_names[gi]
+                            let dup = for k in 0u64..seen.len() {
+                                if seen[k] == nm { break true }
+                            } else { false }
+                            if dup { continue }
+                            seen.push(nm.clone())
+                            let matched_g: i64 = -1
+                            for gj in gi..ng_len {
+                                if ng_names[gj] == nm {
+                                    let gidx = ng_idxs[gj].to_u64()
+                                    if gidx < groups.len() && groups[gidx].matched {
+                                        matched_g = gidx.to_i64()
+                                        break
+                                    }
+                                }
+                            }
+                            let gv: vein.abi.Val = if matched_g >= 0 {
+                                if get_heap_ref(vm, arr_id) is .Some(.Arr(ai)) {
+                                    vm.arrs[ai].elems[matched_g.to_u64()]
+                                } else {
+                                    vein.abi.Val.undefined()
+                                }
+                            } else {
+                                vein.abi.Val.undefined()
+                            }
+                            let _ = define_own_prop_inner(mut vm, gobj, nm, .Data { val: gv, writable: true }, .Field)
+                            if igobj_opt is .Some(igid) && ind_id_opt is .Some(iid) {
+                                let iv: vein.abi.Val = if matched_g >= 0 {
+                                    if get_heap_ref(vm, iid) is .Some(.Arr(iai)) {
+                                        vm.arrs[iai].elems[matched_g.to_u64()]
+                                    } else {
+                                        vein.abi.Val.undefined()
+                                    }
+                                } else {
+                                    vein.abi.Val.undefined()
+                                }
+                                let _ = define_own_prop_inner(mut vm, igid, nm, .Data { val: iv, writable: true }, .Field)
+                            }
+                        }
+                        let _ = define_own_prop_inner(mut vm, arr_id, "groups", .Data { val: vein.abi.Val.from_obj(gobj), writable: true }, .Field)
+                        if ind_id_opt is .Some(iid) && igobj_opt is .Some(igid) {
+                            let _ = define_own_prop_inner(mut vm, iid, "groups", .Data { val: vein.abi.Val.from_obj(igid), writable: true }, .Field)
+                        }
+                    }
+                    if ind_id_opt is .Some(iid) {
+                        let _ = define_own_prop_inner(mut vm, arr_id, "indices", .Data { val: vein.abi.Val.from_obj(iid), writable: true }, .Field)
+                    }
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(arr_id))
+                    .None
+                }
+            }
+        }
+        .ReplaceStr { global } => {
+            let rv = frame_read_reg(vm, args[0])
+            let .Some(re_idx) = vm_obj_get_hidden_u64(vm, rv, "re_idx") else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Method RegExp.prototype[Symbol.replace] called on incompatible receiver"))
+            }
+            let hay_str = val_to_str(vm, frame_read_reg(vm, args[1]))
+            let repl_str = val_to_str(vm, frame_read_reg(vm, args[2]))
+            let hay_bytes: [u8] = hay_str
+            let repl_bytes: [u8] = repl_str
+            let u16_len = vein.rt.utf8_bytes_utf16_len(hay_bytes)
+            match vein.rt.replace_js_regexp_str_known(mut vm.regexps[re_idx], hay_bytes, u16_len, repl_bytes, global) {
+                .Err(_) => .Some(alloc_error_val(mut vm, .RangeError, "RegExp execution budget exceeded")),
+                .Ok(out_b) => {
+                    let s = std.text.from_utf8_lossy(out_b.view_of())
+                    let sv = alloc_str_val(mut vm, move s)
+                    frame_write_reg(mut vm, dst, sv)
+                    .None
+                }
+            }
+        }
+        .SplitFast => {
+            let rv = frame_read_reg(vm, args[0])
+            let .Some(re_idx) = vm_obj_get_hidden_u64(vm, rv, "re_idx") else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "Method RegExp.prototype[Symbol.split] called on incompatible receiver"))
+            }
+            let hay_str = val_to_str(vm, frame_read_reg(vm, args[1]))
+            let hay_bytes: [u8] = hay_str
+            let u16_len = vein.rt.utf8_bytes_utf16_len(hay_bytes)
+            let lim_f = val_to_number(vm, frame_read_reg(vm, args[2]))
+            let lim_u32: u32 = if !lim_f.is_finite() || lim_f <= 0.0 { 0u32 } else if lim_f >= 4_294_967_295.0 { std.u32.MAX } else { lim_f.trunc().to_u32() }
+            match vein.rt.split_js_regexp_spans_known(mut vm.regexps[re_idx], hay_bytes, u16_len, lim_u32) {
+                .Err(_) => .Some(alloc_error_val(mut vm, .RangeError, "RegExp execution budget exceeded")),
+                .Ok(spans) => {
+                    let elems: Vec<vein.abi.Val> = Vec.with_capacity<vein.abi.Val>(spans.len())
+                    for i in 0u64..spans.len() {
+                        let (lo, hi) = spans[i]
+                        if lo < 0 || hi < lo {
+                            elems.push(vein.abi.Val.undefined())
+                        } else {
+                            let seg = std.text.from_utf8_lossy(hay_bytes[lo.to_u64()..hi.to_u64()])
+                            elems.push(alloc_str_val(mut vm, move seg))
+                        }
+                    }
+                    let aid = alloc_arr(mut vm, .None, move elems)
+                    frame_write_reg(mut vm, dst, vein.abi.Val.from_obj(aid))
+                    .None
+                }
+            }
+        }
+        .Escape => {
+            let v = frame_read_reg(vm, args[0])
+            let .Some(oid) = v.as_obj() else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "RegExp.escape requires a string argument"))
+            }
+            let .Some(.Str(si)) = get_heap_ref(vm, oid) else {
+                return .Some(alloc_error_val(mut vm, .TypeError, "RegExp.escape requires a string argument"))
+            }
+            let esc = vein.rt.js_regexp_escape(vm.strs[si])
+            let sv = alloc_str_val(mut vm, move esc)
+            frame_write_reg(mut vm, dst, sv)
             .None
         }
     }

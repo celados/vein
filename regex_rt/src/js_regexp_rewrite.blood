@@ -18,7 +18,7 @@ pub const REGEXP_FLAG_M: u32 = 4
 /// Dot-matches-all-scalars flag (`/s`).
 pub const REGEXP_FLAG_S: u32 = 8
 
-/// Explicit Unicode scalar mode flag (`/u`; Vein `T3` enforces `/u` semantics on all patterns).
+/// Explicit Unicode scalar mode flag (`/u`, ES2015).
 pub const REGEXP_FLAG_U: u32 = 16
 
 /// Sticky anchored-at-`lastIndex` flag (`/y`).
@@ -26,6 +26,9 @@ pub const REGEXP_FLAG_Y: u32 = 32
 
 /// Match indices flag (`/d`).
 pub const REGEXP_FLAG_D: u32 = 64
+
+/// Unicode sets flag (`/v`, ES2024).
+pub const REGEXP_FLAG_V: u32 = 128
 
 /// Maximum accepted RegExp pattern source byte length (`1 MiB`).
 pub const MAX_REGEXP_PATTERN_BYTES: u64 = 1_048_576
@@ -107,7 +110,7 @@ pub struct JsRegExpError {
     pub message: str
 }
 
-/// Routing and semantic summary computed from a parsed JS `/u` RegExp AST.
+/// Routing and semantic summary computed from a parsed JS RegExp AST.
 @derive(Copy, Eq, Show)
 pub struct JsRegExpFeatures {
     pub has_backref: bool
@@ -119,10 +122,16 @@ pub struct JsRegExpFeatures {
     pub has_nullable_quant: bool
     pub has_large_quant: bool
     pub has_surrogate_literal: bool
+    pub has_alt: bool
+    pub has_ambiguous_alt: bool
+    pub has_lazy: bool
+    pub has_start_anchor: bool
+    pub is_anchored_start: bool
     pub can_use_pike: bool
+    pub can_use_ascii_fast_pike: bool
 }
 
-/// Parsed JS `/u` RegExp AST together with its rewritten `pkg/regex` pattern string and routing metadata.
+/// Parsed JS RegExp AST together with its rewritten `pkg/regex` pattern string and routing metadata.
 pub struct JsRegExpParsed {
     pub flags: u32
     pub root: u32
@@ -134,6 +143,8 @@ pub struct JsRegExpParsed {
     pub backref_names: Vec<str>
     pub features: JsRegExpFeatures
     pub rewritten: str
+    pub rewritten_ascii_fast: str
+    pub ci_ascii_lit: Vec<u8>
 }
 
 priv struct JsUcdCache {
@@ -176,7 +187,7 @@ priv fn ucd_ensure_gc(mut cache: JsUcdCache) {
     }
 }
 
-/// Parses and validates JS RegExp flags (`g`, `i`, `m`, `s`, `u`, `y`, `d`), rejecting unknown or duplicate flags.
+/// Parses and validates JS RegExp flags (`d`, `g`, `i`, `m`, `s`, `u`, `v`, `y`), rejecting unknown, duplicate, or conflicting (`u`+`v`) flags.
 pub fn parse_js_regexp_flags(flags: str) -> Result<u32, JsRegExpError> {
     let bytes: [u8] = flags
     let mask: u32 = 0
@@ -192,6 +203,8 @@ pub fn parse_js_regexp_flags(flags: str) -> Result<u32, JsRegExpError> {
             REGEXP_FLAG_S
         } else if b == 'u' {
             REGEXP_FLAG_U
+        } else if b == 'v' {
+            REGEXP_FLAG_V
         } else if b == 'y' {
             REGEXP_FLAG_Y
         } else if b == 'd' {
@@ -204,7 +217,27 @@ pub fn parse_js_regexp_flags(flags: str) -> Result<u32, JsRegExpError> {
         }
         mask = mask | bit
     }
+    if (mask & REGEXP_FLAG_U) != 0 && (mask & REGEXP_FLAG_V) != 0 {
+        return .Err(JsRegExpError { offset: 0, message: "RegExp flags 'u' and 'v' cannot both be set" })
+    }
     .Ok(mask)
+}
+
+/// Returns true iff `cp` is excluded from ECMA-262 legacy (non-`/u`, non-`/v`) `/i` case folding.
+pub fn is_legacy_i_excluded_cp(cp: u32) -> bool {
+    cp > 0xffff
+        || cp == 0x017f
+        || cp == 0x212a
+        || cp == 0x212b
+        || cp == 0x1e9e
+        || cp == 0x03f4
+        || cp == 0x2126
+        || (cp >= 0x1f88 && cp <= 0x1f8f)
+        || (cp >= 0x1f98 && cp <= 0x1f9f)
+        || (cp >= 0x1fa8 && cp <= 0x1faf)
+        || cp == 0x1fbc
+        || cp == 0x1fcc
+        || cp == 0x1ffc
 }
 
 priv fn ranges_sort(mut rs: Vec<JsCharRange>) {
@@ -313,9 +346,91 @@ priv fn push_usv_clipped(mut out: Vec<JsCharRange>, lo: u32, hi: u32) {
     }
 }
 
-priv fn ranges_fold_iu(rs: [JsCharRange], mut cache: JsUcdCache) -> Vec<JsCharRange> {
+priv fn ranges_intersect(a: [JsCharRange], b: [JsCharRange]) -> Vec<JsCharRange> {
+    let out: Vec<JsCharRange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ra = a[i]
+        let rb = b[j]
+        let lo = if ra.lo > rb.lo { ra.lo } else { rb.lo }
+        let hi = if ra.hi < rb.hi { ra.hi } else { rb.hi }
+        if lo <= hi {
+            out.push(JsCharRange { lo, hi })
+        }
+        if ra.hi < rb.hi {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+priv fn ranges_subtract(a: [JsCharRange], b: [JsCharRange]) -> Vec<JsCharRange> {
+    let out: Vec<JsCharRange> = []
+    let j: u64 = 0
+    for i in 0u64..a.len() {
+        let cur_lo = a[i].lo
+        let cur_hi = a[i].hi
+        while j < b.len() && b[j].hi < cur_lo {
+            j += 1
+        }
+        let k = j
+        while k < b.len() && b[k].lo <= cur_hi {
+            let rb = b[k]
+            if rb.lo > cur_lo {
+                out.push(JsCharRange { lo: cur_lo, hi: rb.lo - 1 })
+            }
+            if rb.hi >= cur_hi {
+                cur_lo = cur_hi + 1
+                break
+            }
+            cur_lo = rb.hi + 1
+            k += 1
+        }
+        if cur_lo <= cur_hi {
+            out.push(JsCharRange { lo: cur_lo, hi: cur_hi })
+        }
+    }
+    out
+}
+
+priv fn ranges_fold_ascii_only(rs: [JsCharRange], unicode_mode: bool) -> Vec<JsCharRange> {
+    let out: Vec<JsCharRange> = Vec.with_capacity<JsCharRange>(rs.len() + 6)
+    let has_k = false
+    let has_s = false
+    for i in 0u64..rs.len() {
+        let r = rs[i]
+        out.push(r)
+        let u_lo = if r.lo > 0x41 { r.lo } else { 0x41u32 }
+        let u_hi = if r.hi < 0x5a { r.hi } else { 0x5au32 }
+        if u_lo <= u_hi {
+            out.push(JsCharRange { lo: u_lo + 32, hi: u_hi + 32 })
+            if u_lo <= 0x4b && u_hi >= 0x4b { has_k = true }
+            if u_lo <= 0x53 && u_hi >= 0x53 { has_s = true }
+        }
+        let l_lo = if r.lo > 0x61 { r.lo } else { 0x61u32 }
+        let l_hi = if r.hi < 0x7a { r.hi } else { 0x7au32 }
+        if l_lo <= l_hi {
+            out.push(JsCharRange { lo: l_lo - 32, hi: l_hi - 32 })
+            if l_lo <= 0x6b && l_hi >= 0x6b { has_k = true }
+            if l_lo <= 0x73 && l_hi >= 0x73 { has_s = true }
+        }
+    }
+    if unicode_mode {
+        if has_k { out.push(JsCharRange { lo: 0x212a, hi: 0x212a }) }
+        if has_s { out.push(JsCharRange { lo: 0x017f, hi: 0x017f }) }
+    }
+    ranges_normalize(mut out)
+}
+
+priv fn ranges_fold_mode(rs: [JsCharRange], unicode_mode: bool, mut cache: JsUcdCache) -> Vec<JsCharRange> {
     if rs.len() == 0 {
         return []
+    }
+    if rs[rs.len() - 1].hi < 128 {
+        return ranges_fold_ascii_only(rs, unicode_mode)
     }
     ucd_ensure_folds(mut cache)
     let folds = cache.folds.view_of()
@@ -328,6 +443,9 @@ priv fn ranges_fold_iu(rs: [JsCharRange], mut cache: JsUcdCache) -> Vec<JsCharRa
         let f = folds[i]
         let p = f.plain.to_u32()
         let fl = f.folded.to_u32()
+        if !unicode_mode && (is_legacy_i_excluded_cp(p) || is_legacy_i_excluded_cp(fl) || (p >= 128 && fl < 128)) {
+            continue
+        }
         if ranges_contains(rs, p) || ranges_contains(rs, fl) {
             active_folded.push(fl)
         }
@@ -344,14 +462,21 @@ priv fn ranges_fold_iu(rs: [JsCharRange], mut cache: JsUcdCache) -> Vec<JsCharRa
     let active_view = active_norm.view_of()
     for i in 0u64..folds.len() {
         let f = folds[i]
+        let p = f.plain.to_u32()
         let fl = f.folded.to_u32()
+        if !unicode_mode && (is_legacy_i_excluded_cp(p) || is_legacy_i_excluded_cp(fl) || (p >= 128 && fl < 128)) {
+            continue
+        }
         if ranges_contains(active_view, fl) {
-            let p = f.plain.to_u32()
             out.push(JsCharRange { lo: p, hi: p })
             out.push(JsCharRange { lo: fl, hi: fl })
         }
     }
     ranges_normalize(mut out)
+}
+
+priv fn ranges_fold_iu(rs: [JsCharRange], mut cache: JsUcdCache) -> Vec<JsCharRange> {
+    ranges_fold_mode(rs, true, mut cache)
 }
 
 priv fn charset_from_ranges(move rs: Vec<JsCharRange>) -> JsCharSet {
@@ -631,10 +756,21 @@ priv fn ucd_chars_to_ranges(raw: buf<regex.Chars>) -> Vec<JsCharRange> {
     ranges_normalize(mut out)
 }
 
+priv fn is_unicode_string_property(expr: str) -> bool {
+    expr == "Basic_Emoji"
+        || expr == "Emoji_Keycap_Sequence"
+        || expr == "RGI_Emoji_Modifier_Sequence"
+        || expr == "RGI_Emoji_Flag_Sequence"
+        || expr == "RGI_Emoji_Tag_Sequence"
+        || expr == "RGI_Emoji_ZWJ_Sequence"
+        || expr == "RGI_Emoji"
+}
+
 priv fn resolve_js_unicode_property(
     expr: str,
     negated: bool,
     icase: bool,
+    is_v: bool,
     mut cache: JsUcdCache,
     offset: u64,
 ) -> Result<Vec<JsCharRange>, JsRegExpError> {
@@ -642,6 +778,12 @@ priv fn resolve_js_unicode_property(
     let n = bytes.len()
     if n == 0 {
         return .Err(JsRegExpError { offset, message: "empty Unicode property escape" })
+    }
+    if is_unicode_string_property(expr) {
+        if !is_v {
+            return .Err(JsRegExpError { offset, message: "Unicode property of strings requires /v flag" })
+        }
+        return .Err(JsRegExpError { offset, message: "Unicode property of strings is not supported in this build" })
     }
     let eq_pos = n
     for i in 0u64..n {
@@ -719,15 +861,28 @@ priv fn resolve_js_unicode_property(
             return .Err(JsRegExpError { offset, message: "unknown Unicode property escape" })
         }
     }
-    let after_neg = if negated {
-        ranges_complement_usv(base.view_of())
+    if is_v {
+        let folded = if icase {
+            ranges_fold_iu(base.view_of(), mut cache)
+        } else {
+            base
+        }
+        if negated {
+            .Ok(ranges_complement_usv(folded.view_of()))
+        } else {
+            .Ok(folded)
+        }
     } else {
-        base
-    }
-    if icase {
-        .Ok(ranges_fold_iu(after_neg.view_of(), mut cache))
-    } else {
-        .Ok(after_neg)
+        let after_neg = if negated {
+            ranges_complement_usv(base.view_of())
+        } else {
+            base
+        }
+        if icase {
+            .Ok(ranges_fold_iu(after_neg.view_of(), mut cache))
+        } else {
+            .Ok(after_neg)
+        }
     }
 }
 
@@ -754,6 +909,10 @@ priv struct JsParser {
     pub bytes: [u8]
     pub pos: u64
     pub flags: u32
+    pub is_u: bool
+    pub is_v: bool
+    pub total_captures: u32
+    pub has_named_groups: bool
     pub nodes: Vec<JsAstNode>
     pub children: Vec<u32>
     pub sets: Vec<JsCharSet>
@@ -761,6 +920,59 @@ priv struct JsParser {
     pub backref_names: Vec<str>
     pub capture_count: u32
     pub cache: JsUcdCache
+}
+
+priv fn parser_is_unicode(p: JsParser) -> bool {
+    p.is_u || p.is_v
+}
+
+priv fn prescan_js_pattern(bytes: [u8], is_v: bool) -> (u32, bool) {
+    let n = bytes.len()
+    let i: u64 = 0
+    let class_depth: u64 = 0
+    let caps: u32 = 0
+    let has_named = false
+    while i < n {
+        let b = bytes[i]
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if class_depth > 0 {
+            if is_v && b == '[' {
+                class_depth += 1
+            } else if b == ']' {
+                class_depth -= 1
+            }
+            i += 1
+            continue
+        }
+        if b == '[' {
+            class_depth = 1
+            i += 1
+            continue
+        }
+        if b == '(' {
+            if i + 1 < n && bytes[i + 1] == '?' {
+                if i + 2 < n && bytes[i + 2] == '<' {
+                    if i + 3 < n && bytes[i + 3] != '=' && bytes[i + 3] != '!' {
+                        if caps < MAX_REGEXP_CAPTURES + 1 {
+                            caps += 1
+                        }
+                        has_named = true
+                    }
+                }
+            } else {
+                if caps < MAX_REGEXP_CAPTURES + 1 {
+                    caps += 1
+                }
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    (caps, has_named)
 }
 
 priv fn parser_add_node(mut p: JsParser, node: JsAstNode) -> Result<u32, JsRegExpError> {
@@ -992,7 +1204,50 @@ priv fn parse_property_braced(mut p: JsParser, negated: bool) -> Result<Vec<JsCh
     let expr = p.src[expr_start..p.pos].clone()
     p.pos += 1
     let icase = (p.flags & REGEXP_FLAG_I) != 0
-    resolve_js_unicode_property(expr, negated, icase, mut p.cache, start)
+    resolve_js_unicode_property(expr, negated, icase, p.is_v, mut p.cache, start)
+}
+
+priv fn parse_legacy_octal(mut p: JsParser, first_digit: u8) -> u32 {
+    let val: u32 = (first_digit - '0').to_u32()
+    if parser_peek(p) is .Some(d1) && d1 >= '0' && d1 <= '7' {
+        val = val * 8 + (d1 - '0').to_u32()
+        p.pos += 1
+        if first_digit <= '3' {
+            if parser_peek(p) is .Some(d2) && d2 >= '0' && d2 <= '7' {
+                val = val * 8 + (d2 - '0').to_u32()
+                p.pos += 1
+            }
+        }
+    }
+    val
+}
+
+priv fn try_parse_legacy_hex(mut p: JsParser, count: u64) -> Option<u32> {
+    let saved = p.pos
+    match parse_hex_fixed(mut p, count) {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            p.pos = saved
+            .None
+        }
+    }
+}
+
+priv fn try_combine_legacy_surrogate(mut p: JsParser, hi: u32, in_class: bool) -> u32 {
+    if hi < 0xd800 || hi > 0xdbff {
+        return hi
+    }
+    if p.pos + 5 < p.bytes.len() && p.bytes[p.pos] == '\\' && p.bytes[p.pos + 1] == 'u' {
+        let saved = p.pos
+        p.pos += 2
+        if try_parse_legacy_hex(mut p, 4) is .Some(lo) && lo >= 0xdc00 && lo <= 0xdfff {
+            if !in_class || parser_peek(p) != .Some('-') {
+                return 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
+            }
+        }
+        p.pos = saved
+    }
+    hi
 }
 
 priv enum ClassAtom {
@@ -1012,71 +1267,143 @@ priv fn parse_class_atom(mut p: JsParser) -> Result<ClassAtom, JsRegExpError> {
     let .Some(esc) = parser_peek(p) else {
         return .Err(JsRegExpError { offset: start, message: "dangling backslash in character class" })
     }
-    p.pos += 1
+    let unicode_mode = parser_is_unicode(p)
     let icase = (p.flags & REGEXP_FLAG_I) != 0
-    if esc == 'b' { return .Ok(.Single { cp: 0x08 }) }
-    if esc == 'f' { return .Ok(.Single { cp: 0x0c }) }
-    if esc == 'n' { return .Ok(.Single { cp: 0x0a }) }
-    if esc == 'r' { return .Ok(.Single { cp: 0x0d }) }
-    if esc == 't' { return .Ok(.Single { cp: 0x09 }) }
-    if esc == 'v' { return .Ok(.Single { cp: 0x0b }) }
-    if esc == '-' || esc == '/' || is_syntax_char(esc) {
-        return .Ok(.Single { cp: esc.to_u32() })
-    }
-    if esc == '0' {
-        if parser_peek(p) is .Some(next_b) && next_b >= '0' && next_b <= '9' {
-            return .Err(JsRegExpError { offset: start, message: "octal escape disallowed in /u mode" })
+    if esc < 0x80 {
+        p.pos += 1
+        if esc == 'b' { return .Ok(.Single { cp: 0x08 }) }
+        if esc == 'f' { return .Ok(.Single { cp: 0x0c }) }
+        if esc == 'n' { return .Ok(.Single { cp: 0x0a }) }
+        if esc == 'r' { return .Ok(.Single { cp: 0x0d }) }
+        if esc == 't' { return .Ok(.Single { cp: 0x09 }) }
+        if esc == 'v' { return .Ok(.Single { cp: 0x0b }) }
+        if esc == '-' || esc == '/' || is_syntax_char(esc) {
+            return .Ok(.Single { cp: esc.to_u32() })
         }
-        return .Ok(.Single { cp: 0 })
-    }
-    if esc == 'c' {
-        let .Some(cb) = parser_peek(p) else {
-            return .Err(JsRegExpError { offset: start, message: "incomplete \\c escape" })
+        if esc == '0' {
+            if unicode_mode {
+                if parser_peek(p) is .Some(next_b) && next_b >= '0' && next_b <= '9' {
+                    return .Err(JsRegExpError { offset: start, message: "octal escape disallowed in /u mode" })
+                }
+                return .Ok(.Single { cp: 0 })
+            }
+            return .Ok(.Single { cp: parse_legacy_octal(mut p, '0') })
         }
-        if (cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z') {
-            p.pos += 1
-            return .Ok(.Single { cp: (cb.to_u32() & 31) })
+        if !unicode_mode && esc >= '1' && esc <= '7' {
+            return .Ok(.Single { cp: parse_legacy_octal(mut p, esc) })
         }
-        return .Err(JsRegExpError { offset: start, message: "invalid \\c control escape" })
+        if !unicode_mode && (esc == '8' || esc == '9') {
+            return .Ok(.Single { cp: esc.to_u32() })
+        }
+        if esc == 'c' {
+            if parser_peek(p) is .Some(cb) {
+                if (cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z') {
+                    p.pos += 1
+                    return .Ok(.Single { cp: cb.to_u32() & 31 })
+                }
+                if !unicode_mode && ((cb >= '0' && cb <= '9') || cb == '_') {
+                    p.pos += 1
+                    return .Ok(.Single { cp: cb.to_u32() & 31 })
+                }
+            }
+            if !unicode_mode {
+                p.pos -= 1
+                return .Ok(.Single { cp: 0x5c })
+            }
+            return .Err(JsRegExpError { offset: start, message: "invalid \\c control escape" })
+        }
+        if esc == 'x' {
+            if unicode_mode {
+                let v = parse_hex_fixed(mut p, 2)?
+                return .Ok(.Single { cp: v })
+            }
+            if try_parse_legacy_hex(mut p, 2) is .Some(v) {
+                return .Ok(.Single { cp: v })
+            }
+            return .Ok(.Single { cp: 0x78u32 })
+        }
+        if esc == 'u' {
+            if unicode_mode {
+                let v = parse_unicode_escape(mut p)?
+                return .Ok(.Single { cp: v })
+            }
+            if try_parse_legacy_hex(mut p, 4) is .Some(hi) {
+                let v = try_combine_legacy_surrogate(mut p, hi, true)
+                return .Ok(.Single { cp: v })
+            }
+            return .Ok(.Single { cp: 0x75u32 })
+        }
+        if esc == 'd' {
+            return .Ok(.Ranges { rs: js_digit_ranges() })
+        }
+        if esc == 'D' {
+            return .Ok(.Ranges { rs: ranges_complement_usv(js_digit_ranges().view_of()) })
+        }
+        if esc == 'w' {
+            return .Ok(.Ranges { rs: js_word_ranges(icase && unicode_mode) })
+        }
+        if esc == 'W' {
+            return .Ok(.Ranges { rs: ranges_complement_usv(js_word_ranges(icase && unicode_mode).view_of()) })
+        }
+        if esc == 's' {
+            return .Ok(.Ranges { rs: js_space_ranges() })
+        }
+        if esc == 'S' {
+            return .Ok(.Ranges { rs: ranges_complement_usv(js_space_ranges().view_of()) })
+        }
+        if esc == 'p' && unicode_mode {
+            let rs = parse_property_braced(mut p, false)?
+            return .Ok(.Ranges { rs })
+        }
+        if esc == 'P' && unicode_mode {
+            let rs = parse_property_braced(mut p, true)?
+            return .Ok(.Ranges { rs })
+        }
+        if !unicode_mode {
+            return .Ok(.Single { cp: esc.to_u32() })
+        }
+        return .Err(JsRegExpError { offset: start, message: "invalid escape inside character class in /u mode" })
     }
-    if esc == 'x' {
-        let v = parse_hex_fixed(mut p, 2)?
-        return .Ok(.Single { cp: v })
-    }
-    if esc == 'u' {
-        let v = parse_unicode_escape(mut p)?
-        return .Ok(.Single { cp: v })
-    }
-    if esc == 'd' {
-        return .Ok(.Ranges { rs: js_digit_ranges() })
-    }
-    if esc == 'D' {
-        return .Ok(.Ranges { rs: ranges_complement_usv(js_digit_ranges().view_of()) })
-    }
-    if esc == 'w' {
-        return .Ok(.Ranges { rs: js_word_ranges(icase) })
-    }
-    if esc == 'W' {
-        return .Ok(.Ranges { rs: ranges_complement_usv(js_word_ranges(icase).view_of()) })
-    }
-    if esc == 's' {
-        return .Ok(.Ranges { rs: js_space_ranges() })
-    }
-    if esc == 'S' {
-        return .Ok(.Ranges { rs: ranges_complement_usv(js_space_ranges().view_of()) })
-    }
-    if esc == 'p' {
-        let rs = parse_property_braced(mut p, false)?
-        return .Ok(.Ranges { rs })
-    }
-    if esc == 'P' {
-        let rs = parse_property_braced(mut p, true)?
-        return .Ok(.Ranges { rs })
+    if !unicode_mode {
+        let (cp, w) = decode_utf8_at(p.bytes, p.pos)
+        p.pos += w
+        return .Ok(.Single { cp })
     }
     .Err(JsRegExpError { offset: start, message: "invalid escape inside character class in /u mode" })
 }
 
+priv fn push_class_atom_into(
+    mut p: JsParser,
+    mut acc: Vec<JsCharRange>,
+    move atom: ClassAtom,
+    icase: bool,
+    unicode_mode: bool,
+) {
+    match atom {
+        .Single { cp } => {
+            let single_range: Vec<JsCharRange> = []
+            push_usv_clipped(mut single_range, cp, cp)
+            let folded = if icase {
+                ranges_fold_mode(single_range.view_of(), unicode_mode, mut p.cache)
+            } else {
+                single_range
+            }
+            for i in 0u64..folded.len() {
+                acc.push(folded[i])
+            }
+        }
+        .Ranges { rs } => {
+            for i in 0u64..rs.len() {
+                acc.push(rs[i])
+            }
+        }
+    }
+}
+
 priv fn parse_char_class(mut p: JsParser) -> Result<u32, JsRegExpError> {
+    if p.is_v {
+        return parse_char_class_v(mut p)
+    }
     let start = p.pos
     p.pos += 1
     let negated = false
@@ -1084,6 +1411,7 @@ priv fn parse_char_class(mut p: JsParser) -> Result<u32, JsRegExpError> {
         negated = true
         p.pos += 1
     }
+    let unicode_mode = parser_is_unicode(p)
     let icase = (p.flags & REGEXP_FLAG_I) != 0
     let acc: Vec<JsCharRange> = []
     let closed = false
@@ -1098,47 +1426,29 @@ priv fn parse_char_class(mut p: JsParser) -> Result<u32, JsRegExpError> {
         if parser_peek(p) == .Some('-') && p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] != ']' {
             p.pos += 1
             let second = parse_class_atom(mut p)?
-            let lo_cp: u32 = match first {
-                .Single { cp } => cp,
-                .Ranges { .. } => return .Err(JsRegExpError { offset: atom_start, message: "character class escape cannot start a range" }),
-            }
-            let hi_cp: u32 = match second {
-                .Single { cp } => cp,
-                .Ranges { .. } => return .Err(JsRegExpError { offset: atom_start, message: "character class escape cannot end a range" }),
-            }
-            if lo_cp > hi_cp {
-                return .Err(JsRegExpError { offset: atom_start, message: "range out of order in character class" })
-            }
-            let single_range: Vec<JsCharRange> = []
-            push_usv_clipped(mut single_range, lo_cp, hi_cp)
-            let folded = if icase {
-                ranges_fold_iu(single_range.view_of(), mut p.cache)
+            if first is .Single { cp: lo_cp } && second is .Single { cp: hi_cp } {
+                if lo_cp > hi_cp {
+                    return .Err(JsRegExpError { offset: atom_start, message: "range out of order in character class" })
+                }
+                let single_range: Vec<JsCharRange> = []
+                push_usv_clipped(mut single_range, lo_cp, hi_cp)
+                let folded = if icase {
+                    ranges_fold_mode(single_range.view_of(), unicode_mode, mut p.cache)
+                } else {
+                    single_range
+                }
+                for i in 0u64..folded.len() {
+                    acc.push(folded[i])
+                }
+            } else if unicode_mode {
+                return .Err(JsRegExpError { offset: atom_start, message: "character class escape cannot be a range bound" })
             } else {
-                single_range
-            }
-            for i in 0u64..folded.len() {
-                acc.push(folded[i])
+                push_class_atom_into(mut p, mut acc, move first, icase, unicode_mode)
+                acc.push(JsCharRange { lo: 0x2d, hi: 0x2d })
+                push_class_atom_into(mut p, mut acc, move second, icase, unicode_mode)
             }
         } else {
-            match first {
-                .Single { cp } => {
-                    let single_range: Vec<JsCharRange> = []
-                    push_usv_clipped(mut single_range, cp, cp)
-                    let folded = if icase {
-                        ranges_fold_iu(single_range.view_of(), mut p.cache)
-                    } else {
-                        single_range
-                    }
-                    for i in 0u64..folded.len() {
-                        acc.push(folded[i])
-                    }
-                }
-                .Ranges { rs } => {
-                    for i in 0u64..rs.len() {
-                        acc.push(rs[i])
-                    }
-                }
-            }
+            push_class_atom_into(mut p, mut acc, move first, icase, unicode_mode)
         }
     }
     if !closed {
@@ -1152,6 +1462,461 @@ priv fn parse_char_class(mut p: JsParser) -> Result<u32, JsRegExpError> {
     }
     let set_id = parser_add_set(mut p, charset_from_ranges(move final_rs))
     parser_add_node(mut p, .CharSet { set_idx: set_id })
+}
+
+priv fn is_v_class_set_syntax_char(b: u8) -> bool {
+    b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '/' || b == '-' || b == '\\' || b == '|'
+}
+
+priv fn is_v_double_punctuator_char(b: u8) -> bool {
+    b == '&' || b == '!' || b == '#' || b == '$' || b == '%' || b == '*' || b == '+' || b == ','
+        || b == '.' || b == ':' || b == ';' || b == '<' || b == '=' || b == '>' || b == '?'
+        || b == '@' || b == '^' || b == '`' || b == '~'
+}
+
+priv fn is_v_class_escape_punctuator(b: u8) -> bool {
+    is_v_class_set_syntax_char(b) || is_v_double_punctuator_char(b)
+}
+
+priv struct VClassValue {
+    pub ranges: Vec<JsCharRange>
+    pub strings: Vec<Vec<u32>>
+}
+
+priv fn v_str_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn v_strings_contains(xs: [Vec<u32>], target: [u32]) -> bool {
+    for i in 0u64..xs.len() {
+        if v_str_eq(xs[i].view_of(), target) { return true }
+    }
+    false
+}
+
+priv fn v_value_union(move a: VClassValue, move b: VClassValue) -> VClassValue {
+    let rs = a.ranges
+    for i in 0u64..b.ranges.len() {
+        rs.push(b.ranges[i])
+    }
+    let norm = ranges_normalize(mut rs)
+    let ss = a.strings
+    for i in 0u64..b.strings.len() {
+        if !v_strings_contains(ss.view_of(), b.strings[i].view_of()) {
+            ss.push(b.strings[i].clone())
+        }
+    }
+    VClassValue { ranges: norm, strings: ss }
+}
+
+priv fn v_value_intersect(a: VClassValue, b: VClassValue) -> VClassValue {
+    let rs = ranges_intersect(a.ranges.view_of(), b.ranges.view_of())
+    let ss: Vec<Vec<u32>> = []
+    for i in 0u64..a.strings.len() {
+        if v_strings_contains(b.strings.view_of(), a.strings[i].view_of()) {
+            ss.push(a.strings[i].clone())
+        }
+    }
+    VClassValue { ranges: rs, strings: ss }
+}
+
+priv fn v_value_subtract(a: VClassValue, b: VClassValue) -> VClassValue {
+    let rs = ranges_subtract(a.ranges.view_of(), b.ranges.view_of())
+    let ss: Vec<Vec<u32>> = []
+    for i in 0u64..a.strings.len() {
+        if !v_strings_contains(b.strings.view_of(), a.strings[i].view_of()) {
+            ss.push(a.strings[i].clone())
+        }
+    }
+    VClassValue { ranges: rs, strings: ss }
+}
+
+priv fn parse_v_class_char_or_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
+    let start = p.pos
+    let b = p.bytes[p.pos]
+    if b == '\\' {
+        p.pos += 1
+        let .Some(esc) = parser_peek(p) else {
+            return .Err(JsRegExpError { offset: start, message: "dangling backslash in /v class" })
+        }
+        p.pos += 1
+        if esc == 'b' { return .Ok(0x08) }
+        if esc == 'f' { return .Ok(0x0c) }
+        if esc == 'n' { return .Ok(0x0a) }
+        if esc == 'r' { return .Ok(0x0d) }
+        if esc == 't' { return .Ok(0x09) }
+        if esc == 'v' { return .Ok(0x0b) }
+        if esc == '0' {
+            if parser_peek(p) is .Some(nb) && nb >= '0' && nb <= '9' {
+                return .Err(JsRegExpError { offset: start, message: "octal escape disallowed in /v mode" })
+            }
+            return .Ok(0)
+        }
+        if esc == 'c' {
+            let .Some(cb) = parser_peek(p) else {
+                return .Err(JsRegExpError { offset: start, message: "incomplete \\c escape" })
+            }
+            if (cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z') {
+                p.pos += 1
+                return .Ok(cb.to_u32() & 31)
+            }
+            return .Err(JsRegExpError { offset: start, message: "invalid \\c control escape" })
+        }
+        if esc == 'x' { return parse_hex_fixed(mut p, 2) }
+        if esc == 'u' { return parse_unicode_escape(mut p) }
+        if is_v_class_escape_punctuator(esc) {
+            return .Ok(esc.to_u32())
+        }
+        return .Err(JsRegExpError { offset: start, message: "invalid escape in /v character class" })
+    }
+    if is_v_class_set_syntax_char(b) {
+        return .Err(JsRegExpError { offset: start, message: "unescaped syntax character in /v character class" })
+    }
+    if is_v_double_punctuator_char(b) && p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] == b {
+        return .Err(JsRegExpError { offset: start, message: "invalid double punctuator in /v character class" })
+    }
+    let (cp, w) = decode_utf8_at(p.bytes, p.pos)
+    p.pos += w
+    .Ok(cp)
+}
+
+priv fn parse_v_string_disjunction(mut p: JsParser) -> Result<VClassValue, JsRegExpError> {
+    let start = p.pos
+    if parser_peek(p) != .Some('{') {
+        return .Err(JsRegExpError { offset: start, message: "expected '{' after \\q" })
+    }
+    p.pos += 1
+    let icase = (p.flags & REGEXP_FLAG_I) != 0
+    let ranges: Vec<JsCharRange> = []
+    let strings: Vec<Vec<u32>> = []
+    let cur: Vec<u32> = []
+    let closed = false
+    while p.pos < p.bytes.len() {
+        let b = p.bytes[p.pos]
+        if b == '|' || b == '}' {
+            p.pos += 1
+            if cur.len() == 1 {
+                let single: Vec<JsCharRange> = []
+                push_usv_clipped(mut single, cur[0], cur[0])
+                let folded = if icase { ranges_fold_iu(single.view_of(), mut p.cache) } else { single }
+                for k in 0u64..folded.len() { ranges.push(folded[k]) }
+            } else {
+                let item: Vec<u32> = Vec.with_capacity<u32>(cur.len())
+                for k in 0u64..cur.len() {
+                    let cp = cur[k]
+                    if icase {
+                        let single: Vec<JsCharRange> = []
+                        push_usv_clipped(mut single, cp, cp)
+                        let folded = ranges_fold_iu(single.view_of(), mut p.cache)
+                        let canon = if folded.len() > 0 { folded[0].lo } else { cp }
+                        item.push(canon)
+                    } else {
+                        item.push(cp)
+                    }
+                }
+                if !v_strings_contains(strings.view_of(), item.view_of()) {
+                    strings.push(move item)
+                }
+            }
+            cur.clear()
+            if b == '}' {
+                closed = true
+                break
+            }
+            continue
+        }
+        let cp = parse_v_class_char_or_escape(mut p)?
+        cur.push(cp)
+    }
+    if !closed {
+        return .Err(JsRegExpError { offset: start, message: "unterminated \\q{...} escape" })
+    }
+    .Ok(VClassValue { ranges: ranges_normalize(mut ranges), strings })
+}
+
+priv const V_OP_NONE: u8 = 0
+priv const V_OP_UNION: u8 = 1
+priv const V_OP_INTERSECT: u8 = 2
+priv const V_OP_SUBTRACT: u8 = 3
+
+priv struct VClassFrame {
+    pub start: u64
+    pub negated: bool
+    pub op: u8
+    pub has_val: bool
+    pub expect_rhs: bool
+    pub acc: VClassValue
+}
+
+priv fn parse_char_class_v(mut p: JsParser) -> Result<u32, JsRegExpError> {
+    let icase = (p.flags & REGEXP_FLAG_I) != 0
+    let frames: Vec<VClassFrame> = []
+    let open_start = p.pos
+    p.pos += 1
+    let root_neg = false
+    if parser_peek(p) == .Some('^') {
+        root_neg = true
+        p.pos += 1
+    }
+    frames.push(VClassFrame {
+        start: open_start,
+        negated: root_neg,
+        op: V_OP_NONE,
+        has_val: false,
+        expect_rhs: false,
+        acc: VClassValue { ranges: [], strings: [] },
+    })
+
+    let final_val = VClassValue { ranges: [], strings: [] }
+    let have_final = false
+
+    while frames.len() > 0 {
+        if p.pos >= p.bytes.len() {
+            return .Err(JsRegExpError { offset: frames[frames.len() - 1].start, message: "unterminated /v character class" })
+        }
+        let top = frames.len() - 1
+        let b = p.bytes[p.pos]
+        if b == ']' {
+            if frames[top].expect_rhs {
+                return .Err(JsRegExpError { offset: p.pos, message: "missing right operand in /v set operation" })
+            }
+            p.pos += 1
+            let neg = frames[top].negated
+            let fstart = frames[top].start
+            let val = VClassValue {
+                ranges: ranges_normalize(mut frames[top].acc.ranges),
+                strings: frames[top].acc.strings.clone(),
+            }
+            frames.truncate(top)
+            if neg {
+                if val.strings.len() > 0 {
+                    return .Err(JsRegExpError { offset: fstart, message: "negated /v character class cannot contain strings" })
+                }
+                let folded = if icase { ranges_fold_iu(val.ranges.view_of(), mut p.cache) } else { val.ranges }
+                val = VClassValue { ranges: ranges_complement_usv(folded.view_of()), strings: [] }
+            }
+            if frames.len() == 0 {
+                final_val = move val
+                have_final = true
+                break
+            }
+            let ptop = frames.len() - 1
+            if !frames[ptop].has_val {
+                frames[ptop].acc = move val
+                frames[ptop].has_val = true
+            } else if frames[ptop].op == V_OP_INTERSECT {
+                if !frames[ptop].expect_rhs {
+                    return .Err(JsRegExpError { offset: fstart, message: "missing '&&' between operands in /v class" })
+                }
+                frames[ptop].acc = v_value_intersect(frames[ptop].acc, val)
+                frames[ptop].expect_rhs = false
+            } else if frames[ptop].op == V_OP_SUBTRACT {
+                if !frames[ptop].expect_rhs {
+                    return .Err(JsRegExpError { offset: fstart, message: "missing '--' between operands in /v class" })
+                }
+                frames[ptop].acc = v_value_subtract(frames[ptop].acc, val)
+                frames[ptop].expect_rhs = false
+            } else {
+                frames[ptop].op = V_OP_UNION
+                let cur_acc = VClassValue {
+                    ranges: frames[ptop].acc.ranges.clone(),
+                    strings: frames[ptop].acc.strings.clone(),
+                }
+                frames[ptop].acc = v_value_union(move cur_acc, move val)
+            }
+            continue
+        }
+
+        if (b == '&' && p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] == '&')
+            || (b == '-' && p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] == '-')
+        {
+            let next_op = if b == '&' { V_OP_INTERSECT } else { V_OP_SUBTRACT }
+            if !frames[top].has_val || frames[top].expect_rhs {
+                return .Err(JsRegExpError { offset: p.pos, message: "invalid set operator position in /v class" })
+            }
+            if frames[top].op != V_OP_NONE && frames[top].op != next_op {
+                return .Err(JsRegExpError { offset: p.pos, message: "cannot mix set operators in /v class" })
+            }
+            frames[top].op = next_op
+            frames[top].expect_rhs = true
+            p.pos += 2
+            continue
+        }
+
+        if b == '[' {
+            if frames.len() >= MAX_REGEXP_NESTING {
+                return .Err(JsRegExpError { offset: p.pos, message: "nested /v character class exceeds depth limit" })
+            }
+            if frames[top].has_val && (frames[top].op == V_OP_INTERSECT || frames[top].op == V_OP_SUBTRACT) && !frames[top].expect_rhs {
+                return .Err(JsRegExpError { offset: p.pos, message: "expected set operator before nested class" })
+            }
+            let nstart = p.pos
+            p.pos += 1
+            let nneg = false
+            if parser_peek(p) == .Some('^') {
+                nneg = true
+                p.pos += 1
+            }
+            frames.push(VClassFrame {
+                start: nstart,
+                negated: nneg,
+                op: V_OP_NONE,
+                has_val: false,
+                expect_rhs: false,
+                acc: VClassValue { ranges: [], strings: [] },
+            })
+            continue
+        }
+
+        if frames[top].has_val && (frames[top].op == V_OP_INTERSECT || frames[top].op == V_OP_SUBTRACT) && !frames[top].expect_rhs {
+            return .Err(JsRegExpError { offset: p.pos, message: "cannot mix union and set operation in /v class" })
+        }
+
+        let operand_start = p.pos
+        let operand: VClassValue = if b == '\\' && p.pos + 1 < p.bytes.len() {
+            let esc = p.bytes[p.pos + 1]
+            if esc == 'd' || esc == 'D' || esc == 'w' || esc == 'W' || esc == 's' || esc == 'S' {
+                p.pos += 2
+                let rs: Vec<JsCharRange> = if esc == 'd' {
+                    js_digit_ranges()
+                } else if esc == 'D' {
+                    ranges_complement_usv(js_digit_ranges().view_of())
+                } else if esc == 'w' {
+                    js_word_ranges(icase)
+                } else if esc == 'W' {
+                    ranges_complement_usv(js_word_ranges(icase).view_of())
+                } else if esc == 's' {
+                    js_space_ranges()
+                } else {
+                    ranges_complement_usv(js_space_ranges().view_of())
+                }
+                VClassValue { ranges: rs, strings: [] }
+            } else if esc == 'p' || esc == 'P' {
+                p.pos += 2
+                let rs = parse_property_braced(mut p, esc == 'P')?
+                VClassValue { ranges: rs, strings: [] }
+            } else if esc == 'q' {
+                p.pos += 2
+                parse_v_string_disjunction(mut p)?
+            } else {
+                let cp1 = parse_v_class_char_or_escape(mut p)?
+                if parser_peek(p) == .Some('-') && !(p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] == '-') {
+                    if frames[top].op == V_OP_INTERSECT || frames[top].op == V_OP_SUBTRACT {
+                        return .Err(JsRegExpError { offset: p.pos, message: "character range cannot be direct operand of && or -- in /v class" })
+                    }
+                    p.pos += 1
+                    if p.pos >= p.bytes.len() || p.bytes[p.pos] == ']' {
+                        return .Err(JsRegExpError { offset: p.pos, message: "unescaped '-' in /v character class" })
+                    }
+                    let cp2 = parse_v_class_char_or_escape(mut p)?
+                    if cp1 > cp2 {
+                        return .Err(JsRegExpError { offset: operand_start, message: "range out of order in /v character class" })
+                    }
+                    let single: Vec<JsCharRange> = []
+                    push_usv_clipped(mut single, cp1, cp2)
+                    let folded = if icase { ranges_fold_iu(single.view_of(), mut p.cache) } else { single }
+                    VClassValue { ranges: folded, strings: [] }
+                } else {
+                    let single: Vec<JsCharRange> = []
+                    push_usv_clipped(mut single, cp1, cp1)
+                    let folded = if icase { ranges_fold_iu(single.view_of(), mut p.cache) } else { single }
+                    VClassValue { ranges: folded, strings: [] }
+                }
+            }
+        } else {
+            let cp1 = parse_v_class_char_or_escape(mut p)?
+            if parser_peek(p) == .Some('-') && !(p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] == '-') {
+                if frames[top].op == V_OP_INTERSECT || frames[top].op == V_OP_SUBTRACT {
+                    return .Err(JsRegExpError { offset: p.pos, message: "character range cannot be direct operand of && or -- in /v class" })
+                }
+                p.pos += 1
+                if p.pos >= p.bytes.len() || p.bytes[p.pos] == ']' {
+                    return .Err(JsRegExpError { offset: p.pos, message: "unescaped '-' in /v character class" })
+                }
+                let cp2 = parse_v_class_char_or_escape(mut p)?
+                if cp1 > cp2 {
+                    return .Err(JsRegExpError { offset: operand_start, message: "range out of order in /v character class" })
+                }
+                let single: Vec<JsCharRange> = []
+                push_usv_clipped(mut single, cp1, cp2)
+                let folded = if icase { ranges_fold_iu(single.view_of(), mut p.cache) } else { single }
+                VClassValue { ranges: folded, strings: [] }
+            } else {
+                let single: Vec<JsCharRange> = []
+                push_usv_clipped(mut single, cp1, cp1)
+                let folded = if icase { ranges_fold_iu(single.view_of(), mut p.cache) } else { single }
+                VClassValue { ranges: folded, strings: [] }
+            }
+        }
+
+        if !frames[top].has_val {
+            frames[top].acc = move operand
+            frames[top].has_val = true
+        } else if frames[top].op == V_OP_INTERSECT {
+            frames[top].acc = v_value_intersect(frames[top].acc, operand)
+            frames[top].expect_rhs = false
+        } else if frames[top].op == V_OP_SUBTRACT {
+            frames[top].acc = v_value_subtract(frames[top].acc, operand)
+            frames[top].expect_rhs = false
+        } else {
+            frames[top].op = V_OP_UNION
+            let cur_acc = VClassValue {
+                ranges: frames[top].acc.ranges.clone(),
+                strings: frames[top].acc.strings.clone(),
+            }
+            frames[top].acc = v_value_union(move cur_acc, move operand)
+        }
+    }
+
+    if !have_final {
+        return .Err(JsRegExpError { offset: open_start, message: "unterminated /v character class" })
+    }
+    if final_val.strings.len() == 0 {
+        let set_id = parser_add_set(mut p, charset_from_ranges(move final_val.ranges))
+        return parser_add_node(mut p, .CharSet { set_idx: set_id })
+    }
+    let strs = final_val.strings
+    let nstr = strs.len()
+    for i in 1u64..nstr {
+        let j = i
+        while j > 0 && strs[j].len() > strs[j - 1].len() {
+            let tmp = strs[j].clone()
+            strs[j] = strs[j - 1].clone()
+            strs[j - 1] = move tmp
+            j -= 1
+        }
+    }
+    let alts: Vec<u32> = []
+    let has_empty_str = false
+    for i in 0u64..nstr {
+        let s = strs[i]
+        if s.len() == 0 {
+            has_empty_str = true
+            continue
+        }
+        let seq_items: Vec<u32> = []
+        for k in 0u64..s.len() {
+            let lid = parser_add_node(mut p, .Literal { cp: s[k], icase })?
+            seq_items.push(lid)
+        }
+        let sid = build_seq_node(mut p, seq_items.view_of())?
+        alts.push(sid)
+    }
+    if final_val.ranges.len() > 0 {
+        let set_id = parser_add_set(mut p, charset_from_ranges(move final_val.ranges))
+        let csid = parser_add_node(mut p, .CharSet { set_idx: set_id })?
+        alts.push(csid)
+    }
+    if has_empty_str {
+        let eid = parser_add_node(mut p, .Empty)?
+        alts.push(eid)
+    }
+    let alt_id = build_alt_node(mut p, alts.view_of())?
+    parser_add_node(mut p, .Group { group_idx: 0, child: alt_id })
 }
 
 priv fn build_seq_node(mut p: JsParser, items: [u32]) -> Result<u32, JsRegExpError> {
@@ -1182,77 +1947,122 @@ priv fn build_alt_node(mut p: JsParser, alts: [u32]) -> Result<u32, JsRegExpErro
     parser_add_node(mut p, .Alt { start, len: alts.len().to_u32() })
 }
 
-priv fn is_quantifiable(node: JsAstNode) -> bool {
+priv fn is_quantifiable(node: JsAstNode, is_legacy: bool) -> bool {
     match node {
-        .Literal { .. } | .Dot | .CharSet { .. } | .Backref { .. } | .NamedBackref { .. } | .Group { .. } => true,
+        .Literal { .. } | .Dot { .. } | .CharSet { .. } | .Backref { .. } | .NamedBackref { .. } | .Group { .. } => true,
+        .Look { kind, .. } => is_legacy && ((kind is .PosAhead) || (kind is .NegAhead)),
         _ => false,
     }
 }
 
-priv fn parse_brace_quantifier(mut p: JsParser) -> Result<(u32, u32, bool), JsRegExpError> {
-    let start = p.pos
+@derive(Copy)
+priv enum BraceQuantResult {
+    Valid { min: u32, max: u32, unbounded: bool }
+    OutOfOrder
+    NotQuantifier
+}
+
+priv fn cmp_dec_digits(bytes: [u8], a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> i32 {
+    let al = a_lo
+    while al < a_hi && bytes[al] == '0' { al += 1 }
+    let bl = b_lo
+    while bl < b_hi && bytes[bl] == '0' { bl += 1 }
+    let alen = a_hi - al
+    let blen = b_hi - bl
+    if alen < blen { return -1 }
+    if alen > blen { return 1 }
+    for i in 0u64..alen {
+        if bytes[al + i] < bytes[bl + i] { return -1 }
+        if bytes[al + i] > bytes[bl + i] { return 1 }
+    }
+    0
+}
+
+priv fn try_parse_brace_quantifier(mut p: JsParser) -> BraceQuantResult {
+    let saved = p.pos
+    if parser_peek(p) != .Some('{') {
+        return .NotQuantifier
+    }
     p.pos += 1
+    let min_start = p.pos
     let min_val: u64 = 0
-    let min_digits: u64 = 0
     while p.pos < p.bytes.len() {
         let b = p.bytes[p.pos]
         if b >= '0' && b <= '9' {
             if min_val < 1_000_000_000 {
                 min_val = min_val * 10 + (b - '0').to_u64()
             }
-            min_digits += 1
             p.pos += 1
         } else {
             break
         }
     }
-    if min_digits == 0 {
-        return .Err(JsRegExpError { offset: start, message: "incomplete quantifier" })
+    let min_end = p.pos
+    if min_end == min_start {
+        p.pos = saved
+        return .NotQuantifier
     }
-    if min_val > 1_000_000 {
-        return .Err(JsRegExpError { offset: start, message: "quantifier bound exceeds limit" })
-    }
+    let min_clamped: u32 = if min_val > 1_000_000 { 1_000_001u32 } else { min_val.to_u32() }
     let .Some(sep) = parser_peek(p) else {
-        return .Err(JsRegExpError { offset: start, message: "unterminated quantifier" })
+        p.pos = saved
+        return .NotQuantifier
     }
     if sep == '}' {
         p.pos += 1
-        let m = min_val.to_u32()
-        return .Ok((m, m, false))
+        return .Valid { min: min_clamped, max: min_clamped, unbounded: false }
     }
     if sep != ',' {
-        return .Err(JsRegExpError { offset: p.pos, message: "invalid character in quantifier" })
+        p.pos = saved
+        return .NotQuantifier
     }
     p.pos += 1
     if parser_peek(p) == .Some('}') {
         p.pos += 1
-        return .Ok((min_val.to_u32(), 0, true))
+        return .Valid { min: min_clamped, max: 0, unbounded: true }
     }
+    let max_start = p.pos
     let max_val: u64 = 0
-    let max_digits: u64 = 0
     while p.pos < p.bytes.len() {
         let b = p.bytes[p.pos]
         if b >= '0' && b <= '9' {
             if max_val < 1_000_000_000 {
                 max_val = max_val * 10 + (b - '0').to_u64()
             }
-            max_digits += 1
             p.pos += 1
         } else {
             break
         }
     }
-    if max_digits == 0 || parser_peek(p) != .Some('}') {
-        return .Err(JsRegExpError { offset: start, message: "invalid quantifier upper bound" })
+    let max_end = p.pos
+    if max_end == max_start || parser_peek(p) != .Some('}') {
+        p.pos = saved
+        return .NotQuantifier
     }
     p.pos += 1
-    if max_val > 1_000_000 {
-        return .Err(JsRegExpError { offset: start, message: "quantifier bound exceeds limit" })
+    if cmp_dec_digits(p.bytes, max_start, max_end, min_start, min_end) < 0 {
+        return .OutOfOrder
     }
-    if max_val < min_val {
-        return .Err(JsRegExpError { offset: start, message: "numbers out of order in {} quantifier" })
+    let max_clamped: u32 = if max_val > 1_000_000 { 1_000_001u32 } else { max_val.to_u32() }
+    .Valid { min: min_clamped, max: max_clamped, unbounded: false }
+}
+
+priv fn peek_is_quantifier(mut p: JsParser) -> bool {
+    let .Some(nb) = parser_peek(p) else {
+        return false
     }
-    .Ok((min_val.to_u32(), max_val.to_u32(), false))
+    if nb == '*' || nb == '+' || nb == '?' {
+        return true
+    }
+    if nb == '{' {
+        if parser_is_unicode(p) {
+            return true
+        }
+        let saved = p.pos
+        let res = try_parse_brace_quantifier(mut p)
+        p.pos = saved
+        return !(res is .NotQuantifier)
+    }
+    false
 }
 
 priv fn maybe_attach_quantifier(
@@ -1267,21 +2077,44 @@ priv fn maybe_attach_quantifier(
     if b != '*' && b != '+' && b != '?' && b != '{' {
         return .Ok(atom_id)
     }
+    let unicode_mode = parser_is_unicode(p)
     let q_start = p.pos
-    if !is_quantifiable(p.nodes[atom_id.to_u64()]) {
-        return .Err(JsRegExpError { offset: q_start, message: "nothing to repeat" })
-    }
     let (min_v, max_v, unbounded) = if b == '*' {
+        if !is_quantifiable(p.nodes[atom_id.to_u64()], !unicode_mode) {
+            return .Err(JsRegExpError { offset: q_start, message: "nothing to repeat" })
+        }
         p.pos += 1
         (0u32, 0u32, true)
     } else if b == '+' {
+        if !is_quantifiable(p.nodes[atom_id.to_u64()], !unicode_mode) {
+            return .Err(JsRegExpError { offset: q_start, message: "nothing to repeat" })
+        }
         p.pos += 1
         (1u32, 0u32, true)
     } else if b == '?' {
+        if !is_quantifiable(p.nodes[atom_id.to_u64()], !unicode_mode) {
+            return .Err(JsRegExpError { offset: q_start, message: "nothing to repeat" })
+        }
         p.pos += 1
         (0u32, 1u32, false)
     } else {
-        parse_brace_quantifier(mut p)?
+        match try_parse_brace_quantifier(mut p) {
+            .NotQuantifier => {
+                if unicode_mode {
+                    return .Err(JsRegExpError { offset: q_start, message: "incomplete quantifier" })
+                }
+                return .Ok(atom_id)
+            }
+            .OutOfOrder => {
+                return .Err(JsRegExpError { offset: q_start, message: "numbers out of order in {} quantifier" })
+            }
+            .Valid { min, max, unbounded: unb } => {
+                if !is_quantifiable(p.nodes[atom_id.to_u64()], !unicode_mode) {
+                    return .Err(JsRegExpError { offset: q_start, message: "nothing to repeat" })
+                }
+                (min, max, unb)
+            }
+        }
     }
     let greedy = true
     if parser_peek(p) == .Some('?') {
@@ -1302,7 +2135,7 @@ priv fn maybe_attach_quantifier(
             cap_hi,
         },
     )?
-    if parser_peek(p) is .Some(nb) && (nb == '*' || nb == '+' || nb == '?' || nb == '{') {
+    if peek_is_quantifier(mut p) {
         return .Err(JsRegExpError { offset: p.pos, message: "nothing to repeat" })
     }
     .Ok(qid)
@@ -1337,10 +2170,19 @@ priv fn parse_outside_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
     let .Some(esc) = parser_peek(p) else {
         return .Err(JsRegExpError { offset: start, message: "\\ at end of pattern" })
     }
-    p.pos += 1
+    let unicode_mode = parser_is_unicode(p)
     let icase = (p.flags & REGEXP_FLAG_I) != 0
-    if esc == 'b' { return parser_add_node(mut p, .WordBound { negate: false, icase }) }
-    if esc == 'B' { return parser_add_node(mut p, .WordBound { negate: true, icase }) }
+    if esc >= 0x80 {
+        if !unicode_mode {
+            let (cp, w) = decode_utf8_at(p.bytes, p.pos)
+            p.pos += w
+            return parser_add_node(mut p, .Literal { cp, icase })
+        }
+        return .Err(JsRegExpError { offset: start, message: "invalid escape in /u mode" })
+    }
+    p.pos += 1
+    if esc == 'b' { return parser_add_node(mut p, .WordBound { negate: false, icase: icase && unicode_mode }) }
+    if esc == 'B' { return parser_add_node(mut p, .WordBound { negate: true, icase: icase && unicode_mode }) }
     if esc == 'f' { return parser_add_node(mut p, .Literal { cp: 0x0c, icase }) }
     if esc == 'n' { return parser_add_node(mut p, .Literal { cp: 0x0a, icase }) }
     if esc == 'r' { return parser_add_node(mut p, .Literal { cp: 0x0d, icase }) }
@@ -1350,12 +2192,17 @@ priv fn parse_outside_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
         return parser_add_node(mut p, .Literal { cp: esc.to_u32(), icase })
     }
     if esc == '0' {
-        if parser_peek(p) is .Some(next_b) && next_b >= '0' && next_b <= '9' {
-            return .Err(JsRegExpError { offset: start, message: "octal escape disallowed in /u mode" })
+        if unicode_mode {
+            if parser_peek(p) is .Some(next_b) && next_b >= '0' && next_b <= '9' {
+                return .Err(JsRegExpError { offset: start, message: "octal escape disallowed in /u mode" })
+            }
+            return parser_add_node(mut p, .Literal { cp: 0, icase })
         }
-        return parser_add_node(mut p, .Literal { cp: 0, icase })
+        let ov = parse_legacy_octal(mut p, '0')
+        return parser_add_node(mut p, .Literal { cp: ov, icase })
     }
     if esc >= '1' && esc <= '9' {
+        let after_first = p.pos
         let num: u64 = (esc - '0').to_u64()
         while p.pos < p.bytes.len() {
             let db = p.bytes[p.pos]
@@ -1368,12 +2215,29 @@ priv fn parse_outside_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
                 break
             }
         }
-        if num > MAX_REGEXP_CAPTURES.to_u64() {
-            return .Err(JsRegExpError { offset: start, message: "backreference out of range" })
+        if unicode_mode {
+            if num > MAX_REGEXP_CAPTURES.to_u64() {
+                return .Err(JsRegExpError { offset: start, message: "backreference out of range" })
+            }
+            return parser_add_node(mut p, .Backref { group: num.to_u32(), icase })
         }
-        return parser_add_node(mut p, .Backref { group: num.to_u32(), icase })
+        if num <= p.total_captures.to_u64() {
+            if num > MAX_REGEXP_CAPTURES.to_u64() {
+                return .Err(JsRegExpError { offset: start, message: "backreference out of range" })
+            }
+            return parser_add_node(mut p, .Backref { group: num.to_u32(), icase })
+        }
+        p.pos = after_first
+        if esc <= '7' {
+            let ov = parse_legacy_octal(mut p, esc)
+            return parser_add_node(mut p, .Literal { cp: ov, icase })
+        }
+        return parser_add_node(mut p, .Literal { cp: esc.to_u32(), icase })
     }
     if esc == 'k' {
+        if !unicode_mode && !p.has_named_groups {
+            return parser_add_node(mut p, .Literal { cp: 0x6bu32, icase })
+        }
         if parser_peek(p) != .Some('<') {
             return .Err(JsRegExpError { offset: start, message: "invalid named capture reference" })
         }
@@ -1384,22 +2248,36 @@ priv fn parse_outside_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
         return parser_add_node(mut p, .NamedBackref { name_idx: nidx, icase })
     }
     if esc == 'c' {
-        let .Some(cb) = parser_peek(p) else {
-            return .Err(JsRegExpError { offset: start, message: "incomplete \\c escape" })
-        }
-        if (cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z') {
+        if parser_peek(p) is .Some(cb) && ((cb >= 'A' && cb <= 'Z') || (cb >= 'a' && cb <= 'z')) {
             p.pos += 1
             return parser_add_node(mut p, .Literal { cp: cb.to_u32() & 31, icase })
+        }
+        if !unicode_mode {
+            p.pos -= 1
+            return parser_add_node(mut p, .Literal { cp: 0x5c, icase })
         }
         return .Err(JsRegExpError { offset: start, message: "invalid \\c control escape" })
     }
     if esc == 'x' {
-        let v = parse_hex_fixed(mut p, 2)?
-        return parser_add_node(mut p, .Literal { cp: v, icase })
+        if unicode_mode {
+            let v = parse_hex_fixed(mut p, 2)?
+            return parser_add_node(mut p, .Literal { cp: v, icase })
+        }
+        if try_parse_legacy_hex(mut p, 2) is .Some(v) {
+            return parser_add_node(mut p, .Literal { cp: v, icase })
+        }
+        return parser_add_node(mut p, .Literal { cp: 0x78u32, icase })
     }
     if esc == 'u' {
-        let v = parse_unicode_escape(mut p)?
-        return parser_add_node(mut p, .Literal { cp: v, icase })
+        if unicode_mode {
+            let v = parse_unicode_escape(mut p)?
+            return parser_add_node(mut p, .Literal { cp: v, icase })
+        }
+        if try_parse_legacy_hex(mut p, 4) is .Some(hi) {
+            let v = try_combine_legacy_surrogate(mut p, hi, false)
+            return parser_add_node(mut p, .Literal { cp: v, icase })
+        }
+        return parser_add_node(mut p, .Literal { cp: 0x75u32, icase })
     }
     if esc == 'd' {
         let sid = parser_add_set(mut p, charset_from_ranges(js_digit_ranges()))
@@ -1410,11 +2288,11 @@ priv fn parse_outside_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
         return parser_add_node(mut p, .CharSet { set_idx: sid })
     }
     if esc == 'w' {
-        let sid = parser_add_set(mut p, charset_from_ranges(js_word_ranges(icase)))
+        let sid = parser_add_set(mut p, charset_from_ranges(js_word_ranges(icase && unicode_mode)))
         return parser_add_node(mut p, .CharSet { set_idx: sid })
     }
     if esc == 'W' {
-        let sid = parser_add_set(mut p, charset_from_ranges(ranges_complement_usv(js_word_ranges(icase).view_of())))
+        let sid = parser_add_set(mut p, charset_from_ranges(ranges_complement_usv(js_word_ranges(icase && unicode_mode).view_of())))
         return parser_add_node(mut p, .CharSet { set_idx: sid })
     }
     if esc == 's' {
@@ -1425,15 +2303,18 @@ priv fn parse_outside_escape(mut p: JsParser) -> Result<u32, JsRegExpError> {
         let sid = parser_add_set(mut p, charset_from_ranges(ranges_complement_usv(js_space_ranges().view_of())))
         return parser_add_node(mut p, .CharSet { set_idx: sid })
     }
-    if esc == 'p' {
+    if esc == 'p' && unicode_mode {
         let rs = parse_property_braced(mut p, false)?
         let sid = parser_add_set(mut p, charset_from_ranges(move rs))
         return parser_add_node(mut p, .CharSet { set_idx: sid })
     }
-    if esc == 'P' {
+    if esc == 'P' && unicode_mode {
         let rs = parse_property_braced(mut p, true)?
         let sid = parser_add_set(mut p, charset_from_ranges(move rs))
         return parser_add_node(mut p, .CharSet { set_idx: sid })
+    }
+    if !unicode_mode {
+        return parser_add_node(mut p, .Literal { cp: esc.to_u32(), icase })
     }
     .Err(JsRegExpError { offset: start, message: "invalid escape in /u mode" })
 }
@@ -1463,6 +2344,123 @@ priv fn validate_backrefs(mut p: JsParser) -> Result<(), JsRegExpError> {
     .Ok(())
 }
 
+priv fn first_char_mask_of_node(
+    nodes: [JsAstNode],
+    children: [u32],
+    sets: [JsCharSet],
+    node_id: u32,
+) -> (bool, u64, u64, bool) {
+    let cur = node_id
+    let depth: u32 = 0
+    while depth < 16 {
+        depth += 1
+        match nodes[cur.to_u64()] {
+            .Group { child, .. } => { cur = child }
+            .Seq { start, len } => {
+                if len == 0 { return (false, 0, 0, false) }
+                cur = children[start.to_u64()]
+            }
+            .Quant { child, min, .. } => {
+                if min == 0 { return (false, 0, 0, false) }
+                cur = child
+            }
+            .Literal { cp, icase } => {
+                if cp < 128 {
+                    let lo: u64 = 0
+                    let hi: u64 = 0
+                    if cp < 64 { lo |= 1u64 << cp.to_u64() } else { hi |= 1u64 << (cp.to_u64() - 64) }
+                    if icase {
+                        if cp >= 65 && cp <= 90 {
+                            let lc = cp + 32
+                            hi |= 1u64 << (lc.to_u64() - 64)
+                        } else if cp >= 97 && cp <= 122 {
+                            let uc = cp - 32
+                            hi |= 1u64 << (uc.to_u64() - 64)
+                        }
+                    }
+                    let may_na = icase && (cp == 107 || cp == 75 || cp == 115 || cp == 83)
+                    return (true, lo, hi, may_na)
+                }
+                return (true, 0, 0, true)
+            }
+            .CharSet { set_idx } => {
+                let cs = sets[set_idx.to_u64()]
+                let may_na = cs.ranges.len() > 0 && cs.ranges[cs.ranges.len() - 1].hi >= 128
+                return (true, cs.ascii_lo, cs.ascii_hi, may_na)
+            }
+            _ => return (false, 0, 0, false),
+        }
+    }
+    (false, 0, 0, false)
+}
+
+priv fn alt_is_provably_disjoint(
+    nodes: [JsAstNode],
+    children: [u32],
+    sets: [JsCharSet],
+    start: u32,
+    len: u32,
+) -> bool {
+    let seen_lo: u64 = 0
+    let seen_hi: u64 = 0
+    let non_ascii_branches: u32 = 0
+    let s = start.to_u64()
+    for k in 0u64..len.to_u64() {
+        let (ok, lo, hi, may_na) = first_char_mask_of_node(nodes, children, sets, children[s + k])
+        if !ok {
+            return false
+        }
+        if (seen_lo & lo) != 0 || (seen_hi & hi) != 0 {
+            return false
+        }
+        if may_na {
+            non_ascii_branches += 1
+            if non_ascii_branches > 1 {
+                return false
+            }
+        }
+        seen_lo |= lo
+        seen_hi |= hi
+    }
+    true
+}
+
+priv fn extract_ci_ascii_literal(nodes: [JsAstNode], children: [u32], root: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match nodes[root.to_u64()] {
+        .Literal { cp, icase } if icase && cp < 128 => {
+            let b = cp.to_u8()
+            out.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+        }
+        .Seq { start, len } if len >= 2 => {
+            let s = start.to_u64()
+            let all_ci_ascii = true
+            let has_alpha = false
+            for k in 0u64..len.to_u64() {
+                match nodes[children[s + k].to_u64()] {
+                    .Literal { cp, icase } if icase && cp < 128 => {
+                        let b = cp.to_u8()
+                        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+                        if lb >= 'a' && lb <= 'z' {
+                            has_alpha = true
+                        }
+                        out.push(lb)
+                    }
+                    _ => {
+                        all_ci_ascii = false
+                        break
+                    }
+                }
+            }
+            if !all_ci_ascii || !has_alpha {
+                out.clear()
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 priv fn analyze_ast(
     nodes: [JsAstNode],
     children: [u32],
@@ -1472,6 +2470,7 @@ priv fn analyze_ast(
     let n = nodes.len()
     let nullable: Vec<bool> = Vec.filled<bool>(n, false)
     let has_cap: Vec<bool> = Vec.filled<bool>(n, false)
+    let anch_start: Vec<bool> = Vec.filled<bool>(n, false)
 
     let stack_node: Vec<u32> = [root]
     let stack_done: Vec<bool> = [false]
@@ -1515,6 +2514,10 @@ priv fn analyze_ast(
     let has_nullable_quant = false
     let has_large_quant = false
     let has_surrogate_literal = false
+    let has_alt = false
+    let has_ambiguous_alt = false
+    let has_lazy = false
+    let has_start_anchor = false
 
     for i in 0u64..order.len() {
         let nid = order[i].to_u64()
@@ -1533,7 +2536,16 @@ priv fn analyze_ast(
                     has_empty_class = true
                 }
             }
-            .AnchorStart { multiline } | .AnchorEnd { multiline } => {
+            .AnchorStart { multiline } => {
+                nullable[nid] = true
+                has_start_anchor = true
+                if multiline {
+                    has_multiline_anchor = true
+                } else {
+                    anch_start[nid] = true
+                }
+            }
+            .AnchorEnd { multiline } => {
                 nullable[nid] = true
                 if multiline {
                     has_multiline_anchor = true
@@ -1562,10 +2574,18 @@ priv fn analyze_ast(
                 }
                 nullable[nid] = all_null
                 has_cap[nid] = any_cap
+                if len > 0 {
+                    anch_start[nid] = anch_start[children[s].to_u64()]
+                }
             }
             .Alt { start, len } => {
+                has_alt = true
+                if !alt_is_provably_disjoint(nodes, children, sets, start, len) {
+                    has_ambiguous_alt = true
+                }
                 let any_null = false
                 let any_cap = false
+                let all_anch = len > 0
                 let s = start.to_u64()
                 for k in 0u64..len.to_u64() {
                     let cid = children[s + k].to_u64()
@@ -1575,14 +2595,19 @@ priv fn analyze_ast(
                     if has_cap[cid] {
                         any_cap = true
                     }
+                    if !anch_start[cid] {
+                        all_anch = false
+                    }
                 }
                 nullable[nid] = any_null
                 has_cap[nid] = any_cap
+                anch_start[nid] = all_anch
             }
             .Group { group_idx, child } => {
                 let cid = child.to_u64()
                 nullable[nid] = nullable[cid]
                 has_cap[nid] = (group_idx > 0) || has_cap[cid]
+                anch_start[nid] = anch_start[cid]
             }
             .Look { child, .. } => {
                 let cid = child.to_u64()
@@ -1590,10 +2615,16 @@ priv fn analyze_ast(
                 has_cap[nid] = has_cap[cid]
                 has_lookaround = true
             }
-            .Quant { child, min, max, unbounded, .. } => {
+            .Quant { child, min, max, unbounded, greedy, .. } => {
                 let cid = child.to_u64()
                 nullable[nid] = (min == 0) || nullable[cid]
                 has_cap[nid] = has_cap[cid]
+                if min >= 1 {
+                    anch_start[nid] = anch_start[cid]
+                }
+                if !greedy {
+                    has_lazy = true
+                }
                 if has_cap[cid] {
                     has_quant_with_captures = true
                 }
@@ -1607,16 +2638,18 @@ priv fn analyze_ast(
         }
     }
 
-    let can_use_pike = !has_backref
+    let base_linear = !has_backref
         && !has_lookaround
         && !has_multiline_anchor
-        && !has_word_bound
         && !has_empty_class
         && !has_quant_with_captures
         && !has_nullable_quant
         && !has_large_quant
         && !has_surrogate_literal
         && sets.len() <= PIKE_MAX_SETS
+
+    let can_use_pike = base_linear && !has_word_bound
+    let can_use_ascii_fast_pike = base_linear && has_word_bound
 
     JsRegExpFeatures {
         has_backref,
@@ -1628,7 +2661,13 @@ priv fn analyze_ast(
         has_nullable_quant,
         has_large_quant,
         has_surrogate_literal,
+        has_alt,
+        has_ambiguous_alt,
+        has_lazy,
+        has_start_anchor,
+        is_anchored_start: anch_start[root.to_u64()],
         can_use_pike,
+        can_use_ascii_fast_pike,
     }
 }
 
@@ -1739,6 +2778,8 @@ priv fn rewrite_ast_to_pkg_regex(
     backref_names: [str],
     named_groups: [JsNamedGroup],
     root: u32,
+    unicode_mode: bool,
+    ascii_word_bounds: bool,
     mut cache: JsUcdCache,
 ) -> str {
     let out = std.bytes.Bytes.new()
@@ -1786,7 +2827,7 @@ priv fn rewrite_ast_to_pkg_regex(
                             out.push_str("(?!)")
                         } else if icase {
                             let single: Vec<JsCharRange> = [JsCharRange { lo: cp, hi: cp }]
-                            let folded = ranges_fold_iu(single.view_of(), mut cache)
+                            let folded = ranges_fold_mode(single.view_of(), unicode_mode, mut cache)
                             if folded.len() == 1 && folded[0].lo == folded[0].hi {
                                 emit_escaped_cp_outside(mut out, folded[0].lo)
                             } else {
@@ -1821,15 +2862,23 @@ priv fn rewrite_ast_to_pkg_regex(
                         }
                     }
                     .WordBound { negate, icase } => {
-                        let w = if icase {
-                            "(?-i:[0-9A-Z_a-z\\x{017F}\\x{212A}])"
+                        if ascii_word_bounds {
+                            if negate {
+                                out.push_str("\\B")
+                            } else {
+                                out.push_str("\\b")
+                            }
                         } else {
-                            "(?-i:[0-9A-Z_a-z])"
-                        }
-                        if negate {
-                            out.push_str("(?:(?<=$w)(?=$w)|(?<!$w)(?!$w))")
-                        } else {
-                            out.push_str("(?:(?<=$w)(?!$w)|(?<!$w)(?=$w))")
+                            let w = if icase {
+                                "(?-i:[0-9A-Z_a-z\\x{017F}\\x{212A}])"
+                            } else {
+                                "(?-i:[0-9A-Z_a-z])"
+                            }
+                            if negate {
+                                out.push_str("(?:(?<=$w)(?=$w)|(?<!$w)(?!$w))")
+                            } else {
+                                out.push_str("(?:(?<=$w)(?!$w)|(?<!$w)(?=$w))")
+                            }
                         }
                     }
                     .Backref { group, .. } => {
@@ -1943,19 +2992,27 @@ priv fn parse_group_modifiers(mut p: JsParser, open_pos: u64) -> Result<(u32, u3
     }
 }
 
-/// Parses a JS `/u` RegExp pattern and flags into a flat AST, validates strict `/u` syntax,
-/// computes engine routing metadata, and produces the dialect-rewritten `pkg/regex` pattern (`T3, R06`).
+/// Parses a JS RegExp pattern and flags (Annex B legacy mode without `u`/`v`, strict `/u`, or ES2024 `/v` unicodeSets),
+/// validates syntax, computes engine routing metadata, and produces the dialect-rewritten `pkg/regex` pattern (`T3, R06`).
 pub fn parse_and_rewrite_js_regexp(pattern: str, flags: str) -> Result<JsRegExpParsed, JsRegExpError> {
     let flag_mask = parse_js_regexp_flags(flags)?
     let bytes: [u8] = pattern
     if bytes.len() > MAX_REGEXP_PATTERN_BYTES {
         return .Err(JsRegExpError { offset: MAX_REGEXP_PATTERN_BYTES, message: "RegExp pattern exceeds 1 MiB limit" })
     }
+    let is_u = (flag_mask & REGEXP_FLAG_U) != 0
+    let is_v = (flag_mask & REGEXP_FLAG_V) != 0
+    let unicode_mode = is_u || is_v
+    let (total_captures, has_named_groups) = prescan_js_pattern(bytes, is_v)
     let p = JsParser {
         src: pattern.clone(),
         bytes,
         pos: 0,
         flags: flag_mask,
+        is_u,
+        is_v,
+        total_captures,
+        has_named_groups,
         nodes: [],
         children: [],
         sets: [],
@@ -2093,8 +3150,24 @@ pub fn parse_and_rewrite_js_regexp(pattern: str, flags: str) -> Result<JsRegExpP
             frames[parent_top].cur_seq.push(final_id)
             continue
         }
-        if b == ']' || b == '{' || b == '}' || b == '*' || b == '+' || b == '?' {
-            return .Err(JsRegExpError { offset: p.pos, message: "unescaped syntax character or quantifier without target" })
+        if b == '*' || b == '+' || b == '?' {
+            return .Err(JsRegExpError { offset: p.pos, message: "nothing to repeat" })
+        }
+        if b == ']' || b == '}' {
+            if unicode_mode {
+                return .Err(JsRegExpError { offset: p.pos, message: "lone syntax character in unicode mode" })
+            }
+        }
+        if b == '{' {
+            if unicode_mode {
+                return .Err(JsRegExpError { offset: p.pos, message: "lone '{' or quantifier without target" })
+            }
+            let saved = p.pos
+            let bq = try_parse_brace_quantifier(mut p)
+            p.pos = saved
+            if !(bq is .NotQuantifier) {
+                return .Err(JsRegExpError { offset: saved, message: "nothing to repeat" })
+            }
         }
         let cap_before = p.capture_count
         let cur_icase = (p.flags & REGEXP_FLAG_I) != 0
@@ -2144,8 +3217,26 @@ pub fn parse_and_rewrite_js_regexp(pattern: str, flags: str) -> Result<JsRegExpP
         p.backref_names.view_of(),
         p.named_groups.view_of(),
         root_id,
+        unicode_mode,
+        false,
         mut p.cache,
     )
+    let rewritten_ascii_fast = if features.can_use_ascii_fast_pike {
+        rewrite_ast_to_pkg_regex(
+            p.nodes.view_of(),
+            p.children.view_of(),
+            p.sets.view_of(),
+            p.backref_names.view_of(),
+            p.named_groups.view_of(),
+            root_id,
+            unicode_mode,
+            true,
+            mut p.cache,
+        )
+    } else {
+        ""
+    }
+    let ci_ascii_lit = extract_ci_ascii_literal(p.nodes.view_of(), p.children.view_of(), root_id)
     .Ok(JsRegExpParsed {
         flags: flag_mask,
         root: root_id,
@@ -2157,5 +3248,77 @@ pub fn parse_and_rewrite_js_regexp(pattern: str, flags: str) -> Result<JsRegExpP
         backref_names: p.backref_names,
         features,
         rewritten,
+        rewritten_ascii_fast,
+        ci_ascii_lit,
     })
+}
+
+priv fn push_lower_hex_fixed(mut out: std.bytes.Bytes, cp: u32, digits: u64) {
+    let hex = b"0123456789abcdef"
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let shift = (i * 4).to_u32()
+        out.push_byte(hex[((cp >> shift) & 0xf).to_u64()])
+    }
+}
+
+priv fn is_regexp_escape_other_punctuator(cp: u32) -> bool {
+    cp == 0x2c || cp == 0x2d || cp == 0x3d || cp == 0x3c || cp == 0x3e
+        || cp == 0x23 || cp == 0x26 || cp == 0x21 || cp == 0x25 || cp == 0x3a
+        || cp == 0x3b || cp == 0x40 || cp == 0x7e || cp == 0x27 || cp == 0x60 || cp == 0x22
+}
+
+priv fn is_regexp_escape_whitespace(cp: u32) -> bool {
+    cp == 0x20 || cp == 0xa0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200a)
+        || cp == 0x2028 || cp == 0x2029
+        || cp == 0x202f || cp == 0x205f || cp == 0x3000 || cp == 0xfeff
+}
+
+/// Implements ECMA-262 ES2025 `RegExp.escape(S)` over valid USV UTF-8 text.
+pub fn js_regexp_escape(input: str) -> str {
+    let bytes: [u8] = input
+    let n = bytes.len()
+    if n == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 16)
+    let pos: u64 = 0
+    let first = true
+    while pos < n {
+        let (cp, w) = decode_utf8_at(bytes, pos)
+        if first && ((cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)) {
+            out.push_str("\\x")
+            push_lower_hex_fixed(mut out, cp, 2)
+        } else if cp < 128 && (cp == 0x2f || is_syntax_char(cp.to_u8())) {
+            out.push_byte('\\')
+            out.push_byte(cp.to_u8())
+        } else if cp == 0x09 {
+            out.push_str("\\t")
+        } else if cp == 0x0a {
+            out.push_str("\\n")
+        } else if cp == 0x0b {
+            out.push_str("\\v")
+        } else if cp == 0x0c {
+            out.push_str("\\f")
+        } else if cp == 0x0d {
+            out.push_str("\\r")
+        } else if is_regexp_escape_other_punctuator(cp) || is_regexp_escape_whitespace(cp) || (cp >= 0xd800 && cp <= 0xdfff) {
+            if cp <= 0xff {
+                out.push_str("\\x")
+                push_lower_hex_fixed(mut out, cp, 2)
+            } else {
+                out.push_str("\\u")
+                push_lower_hex_fixed(mut out, cp, 4)
+            }
+        } else {
+            for k in 0u64..w {
+                out.push_byte(bytes[pos + k])
+            }
+        }
+        first = false
+        pos += w
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => input.clone() }
 }

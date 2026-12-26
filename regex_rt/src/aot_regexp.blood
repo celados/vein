@@ -1,6 +1,6 @@
 namespace vein.rt
 
-/// Formats a parsed RegExp flag bitmask into canonical alphabetical JS flag order (`dgimsuy`).
+/// Formats a parsed RegExp flag bitmask into canonical alphabetical JS flag order (`dgimsuvy`).
 pub fn js_regex_canonical_flags(mask: u32) -> str {
     let out: str = ""
     if (mask & REGEXP_FLAG_D) != 0 { out.push("d") }
@@ -9,6 +9,7 @@ pub fn js_regex_canonical_flags(mask: u32) -> str {
     if (mask & REGEXP_FLAG_M) != 0 { out.push("m") }
     if (mask & REGEXP_FLAG_S) != 0 { out.push("s") }
     if (mask & REGEXP_FLAG_U) != 0 { out.push("u") }
+    if (mask & REGEXP_FLAG_V) != 0 { out.push("v") }
     if (mask & REGEXP_FLAG_Y) != 0 { out.push("y") }
     out
 }
@@ -113,7 +114,7 @@ priv fn aot_regex_set_prop(
     let .Some(kid) = alloc_usv_string(mut ctx, key_bytes) else { return false }
     root_set(ctx, r_k, vein.abi.Val.from_obj(kid))
     root_set(ctx, r_v, val)
-    js_prop_set_data_rooted(mut ctx, obj_root, false, r_k, r_v)
+    core_aot_define_data_prop(mut ctx, obj_root.raw, r_k.raw, r_v.raw, 1, 1, 0) != 0
 }
 
 priv fn aot_regex_set_str_prop(
@@ -134,15 +135,137 @@ priv fn aot_regex_set_str_prop(
     js_prop_set_data_rooted(mut ctx, obj_root, false, r_k, r_v)
 }
 
+priv const KEY_RE_LO: [u8; 6] = [2u8, 114u8, 101u8, 95u8, 108u8, 111u8]
+priv const KEY_RE_HI: [u8; 6] = [2u8, 114u8, 101u8, 95u8, 104u8, 105u8]
+
 priv fn aot_regex_read_handle(ctx: vein.abi.VmCtx, obj_id: vein.abi.ObjId) -> Option<u64> needs { std.Unsafe } {
-    let k_lo = aot_regex_hidden_key_bytes("re_lo")
-    let k_hi = aot_regex_hidden_key_bytes("re_hi")
-    let .Some(vlo) = aot_dyn_get_str_prop(ctx, obj_id, k_lo.view_of()) else { return .None }
-    let .Some(vhi) = aot_dyn_get_str_prop(ctx, obj_id, k_hi.view_of()) else { return .None }
+    let .Some(vlo) = aot_dyn_get_str_prop(ctx, obj_id, KEY_RE_LO) else { return .None }
+    let .Some(vhi) = aot_dyn_get_str_prop(ctx, obj_id, KEY_RE_HI) else { return .None }
     let lo = (vlo.as_f64() ?? 0.0).to_u64() & 0xffff_ffffu64
     let hi = (vhi.as_f64() ?? 0.0).to_u64() & 0xffff_ffffu64
     let h = (hi << 32) | lo
     if h == 0 { .None } else { .Some(h) }
+}
+
+priv fn aot_to_length_u32(mut ctx: vein.abi.VmCtx, v: vein.abi.Val) -> u32 needs { std.Unsafe } {
+    let f = aot_val_to_f64(mut ctx, v)
+    if f.is_nan() || f <= 0.0 {
+        0u32
+    } else if !f.is_finite() || f >= 4_294_967_295.0 {
+        std.u32.MAX
+    } else {
+        f.trunc().to_u32()
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_new_ex")`.
+pub fn core_regex_aot_new_ex(
+    mut ctx: vein.abi.VmCtx,
+    pat_root_raw: u32,
+    flags_root_raw: u32,
+    lit_id: u32,
+    target_root_raw: u32,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let r_pat = vein.abi.RootIdx { raw: pat_root_raw }
+    let r_flg = vein.abi.RootIdx { raw: flags_root_raw }
+    let pval = root_get(ctx, r_pat)
+    let fval = root_get(ctx, r_flg)
+
+    let tbl = aot_regex_ensure_table(mut ctx)
+    if tbl == 0 {
+        aot_raise_js_error(mut ctx, 2, "Failed to initialize RegExp table")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+
+    let handle: u64 = 0
+    if lit_id > 0 {
+        let pat_str = if pval.bits != vein.abi.VAL_UNDEFINED_BITS { aot_val_to_utf8_str(ctx, pval) } else { "" }
+        let flg_str = if fval.bits != vein.abi.VAL_UNDEFINED_BITS { aot_val_to_utf8_str(ctx, fval) } else { "" }
+        handle = js_regex_compile_cached(mut ctx, tbl, pat_str, flg_str, lit_id)
+        if handle == 0 {
+            ctx.exc_has = 0
+            aot_raise_js_error(mut ctx, 3, "Invalid regular expression: /$pat_str/$flg_str")
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+    } else {
+        let pat_str: str = ""
+        let flg_str: str = ""
+        if pval.as_obj() is .Some(poid) && aot_regex_read_handle(ctx, poid) is .Some(ph) {
+            pat_str = js_regex_source_str(tbl, ph)
+            if fval.bits == vein.abi.VAL_UNDEFINED_BITS {
+                flg_str = js_regex_flags_str(tbl, ph)
+            } else {
+                flg_str = aot_val_to_utf8_str(ctx, fval)
+            }
+        } else {
+            if pval.bits != vein.abi.VAL_UNDEFINED_BITS {
+                pat_str = aot_val_to_utf8_str(ctx, pval)
+            }
+            if fval.bits != vein.abi.VAL_UNDEFINED_BITS {
+                flg_str = aot_val_to_utf8_str(ctx, fval)
+            }
+        }
+        handle = js_regex_compile_cached(mut ctx, tbl, pat_str, flg_str, 0)
+        if handle == 0 {
+            ctx.exc_has = 0
+            aot_raise_js_error(mut ctx, 3, "Invalid regular expression: /$pat_str/$flg_str")
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+    }
+
+    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    let r_proto = vein.abi.RootIdx { raw: base }
+    let r_obj = vein.abi.RootIdx { raw: base + 1 }
+
+    let use_target = false
+    if target_root_raw != std.u32.MAX {
+        let tv = root_get(ctx, vein.abi.RootIdx { raw: target_root_raw })
+        if tv.as_obj() is .Some(toid) {
+            let thdr = raw_read_header(ctx.heap_base, toid)
+            if thdr.kind() == vein.abi.KIND_RECORD {
+                root_set(ctx, r_obj, tv)
+                use_target = true
+            }
+        }
+    }
+    if !use_target {
+        let proto_opt: Option<vein.abi.RootIdx> = if aot_realm_proto_of(ctx, 6) is .Some(rp) {
+            root_set(ctx, r_proto, vein.abi.Val.from_obj(rp))
+            .Some(r_proto)
+        } else if aot_realm_proto_of(ctx, 0) is .Some(op) {
+            root_set(ctx, r_proto, vein.abi.Val.from_obj(op))
+            .Some(r_proto)
+        } else {
+            .None
+        }
+        let .Some(oid) = js_alloc_dyn_object(mut ctx, proto_opt, vein.abi.OBJ_FLAG_INIT_DONE) else {
+            return vein.abi.VAL_UNDEFINED_BITS
+        }
+        root_set(ctx, r_obj, vein.abi.Val.from_obj(oid))
+    }
+
+    let lo_f = (handle & 0xffff_ffffu64).to_f64()
+    let hi_f = ((handle >> 32) & 0xffff_ffffu64).to_f64()
+
+    if !aot_regex_set_prop(mut ctx, r_obj, KEY_RE_LO, vein.abi.box_f64(lo_f)) { return vein.abi.VAL_UNDEFINED_BITS }
+    if !aot_regex_set_prop(mut ctx, r_obj, KEY_RE_HI, vein.abi.box_f64(hi_f)) { return vein.abi.VAL_UNDEFINED_BITS }
+    if !aot_regex_set_prop(mut ctx, r_obj, b"lastIndex", vein.abi.box_f64(0.0)) { return vein.abi.VAL_UNDEFINED_BITS }
+    root_get(ctx, r_obj).bits
+}
+
+/// C-ABI root compiling a JS RegExp with literal cache & optional subclass target (`MayGC`, `T1/R06`).
+@export("vein_rt_regex_aot_new_ex")
+pub fn rt_regex_aot_new_ex(
+    mut ctx: vein.abi.VmCtx,
+    pat_root_raw: u32,
+    flags_root_raw: u32,
+    lit_id: u32,
+    target_root_raw: u32,
+) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_new_ex(mut ctx, pat_root_raw, flags_root_raw, lit_id, target_root_raw)
+    }
 }
 
 /// Pure Blood implementation backing `@export("vein_rt_regex_aot_new")`.
@@ -151,116 +274,7 @@ pub fn core_regex_aot_new(
     pat_root_raw: u32,
     flags_root_raw: u32,
 ) -> u64 needs { SysMem, std.Unsafe } {
-    let r_pat = vein.abi.RootIdx { raw: pat_root_raw }
-    let r_flg = vein.abi.RootIdx { raw: flags_root_raw }
-    let pval = root_get(ctx, r_pat)
-    let fval = root_get(ctx, r_flg)
-
-    let pat_str: str = ""
-    let flg_str: str = ""
-    let is_re_clone = false
-    if pval.as_obj() is .Some(poid) && aot_regex_read_handle(ctx, poid) is .Some(_) {
-        is_re_clone = true
-        if aot_dyn_get_str_prop(ctx, poid, b"source") is .Some(sv) {
-            pat_str = aot_val_to_utf8_str(ctx, sv)
-        }
-        if fval.bits == vein.abi.VAL_UNDEFINED_BITS {
-            if aot_dyn_get_str_prop(ctx, poid, b"flags") is .Some(fv) {
-                flg_str = aot_val_to_utf8_str(ctx, fv)
-            }
-        } else {
-            flg_str = aot_val_to_utf8_str(ctx, fval)
-        }
-    } else {
-        if pval.bits != vein.abi.VAL_UNDEFINED_BITS {
-            pat_str = aot_val_to_utf8_str(ctx, pval)
-        }
-        if fval.bits != vein.abi.VAL_UNDEFINED_BITS {
-            flg_str = aot_val_to_utf8_str(ctx, fval)
-        }
-    }
-
-    let tbl = aot_regex_ensure_table(mut ctx)
-    if tbl == 0 {
-        aot_raise_js_error(mut ctx, 2, "Failed to initialize RegExp table")
-        return vein.abi.VAL_UNDEFINED_BITS
-    }
-    let handle = js_regex_compile_str(mut ctx, tbl, pat_str, flg_str)
-    if handle == 0 {
-        ctx.exc_has = 0
-        aot_raise_js_error(mut ctx, 3, "Invalid regular expression: /$pat_str/$flg_str")
-        return vein.abi.VAL_UNDEFINED_BITS
-    }
-
-    let mask = js_regex_flags_mask(tbl, handle)
-    let canon_flags = js_regex_canonical_flags(mask)
-    let src_escaped = if is_re_clone && pat_str.len() > 0 { pat_str } else { js_regex_escape_source(pat_str) }
-
-    let .Some((base, _)) = frame_enter(mut ctx, 2) else { return vein.abi.VAL_UNDEFINED_BITS }
-    defer frame_leave(mut ctx, base)
-    let r_proto = vein.abi.RootIdx { raw: base }
-    let r_obj = vein.abi.RootIdx { raw: base + 1 }
-
-    let proto_opt: Option<vein.abi.RootIdx> = if aot_realm_proto_of(ctx, 6) is .Some(rp) {
-        root_set(ctx, r_proto, vein.abi.Val.from_obj(rp))
-        .Some(r_proto)
-    } else if aot_realm_proto_of(ctx, 0) is .Some(op) {
-        root_set(ctx, r_proto, vein.abi.Val.from_obj(op))
-        .Some(r_proto)
-    } else {
-        .None
-    }
-
-    let .Some(oid) = js_alloc_dyn_object(mut ctx, proto_opt, vein.abi.OBJ_FLAG_INIT_DONE) else {
-        return vein.abi.VAL_UNDEFINED_BITS
-    }
-    root_set(ctx, r_obj, vein.abi.Val.from_obj(oid))
-
-    let k_lo = aot_regex_hidden_key_bytes("re_lo")
-    let k_hi = aot_regex_hidden_key_bytes("re_hi")
-    let lo_f = (handle & 0xffff_ffffu64).to_f64()
-    let hi_f = ((handle >> 32) & 0xffff_ffffu64).to_f64()
-
-    if !aot_regex_set_prop(mut ctx, r_obj, k_lo.view_of(), vein.abi.box_f64(lo_f)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, k_hi.view_of(), vein.abi.box_f64(hi_f)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"lastIndex", vein.abi.box_f64(0.0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_str_prop(mut ctx, r_obj, b"source", src_escaped) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_str_prop(mut ctx, r_obj, b"flags", canon_flags) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"global", vein.abi.Val.bool_val((mask & REGEXP_FLAG_G) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"ignoreCase", vein.abi.Val.bool_val((mask & REGEXP_FLAG_I) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"multiline", vein.abi.Val.bool_val((mask & REGEXP_FLAG_M) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"dotAll", vein.abi.Val.bool_val((mask & REGEXP_FLAG_S) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"unicode", vein.abi.Val.bool_val((mask & REGEXP_FLAG_U) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"sticky", vein.abi.Val.bool_val((mask & REGEXP_FLAG_Y) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-    if !aot_regex_set_prop(mut ctx, r_obj, b"hasIndices", vein.abi.Val.bool_val((mask & REGEXP_FLAG_D) != 0)) { return vein.abi.VAL_UNDEFINED_BITS }
-
-    let k_gn = aot_regex_hidden_key_bytes("re_gn")
-    let ng = js_regex_named_groups(tbl, handle)
-    if ng.len() == 0 {
-        if !aot_regex_set_prop(mut ctx, r_obj, k_gn.view_of(), vein.abi.Val.null()) { return vein.abi.VAL_UNDEFINED_BITS }
-    } else {
-        let .Some((gbase, _)) = frame_enter(mut ctx, 3) else { return vein.abi.VAL_UNDEFINED_BITS }
-        defer frame_leave(mut ctx, gbase)
-        let r_gn_arr = vein.abi.RootIdx { raw: gbase }
-        let r_gn_el = vein.abi.RootIdx { raw: gbase + 1 }
-        let r_gn_k = vein.abi.RootIdx { raw: gbase + 2 }
-        let .Some(gaid) = js_alloc_array_cap(mut ctx, (ng.len() * 2).to_u32()) else { return vein.abi.VAL_UNDEFINED_BITS }
-        root_set(ctx, r_gn_arr, vein.abi.Val.from_obj(gaid))
-        for gi in 0u64..ng.len() {
-            let nb: [u8] = ng[gi].name
-            let .Some(nsid) = alloc_usv_string(mut ctx, nb) else { return vein.abi.VAL_UNDEFINED_BITS }
-            root_set(ctx, r_gn_el, vein.abi.Val.from_obj(nsid))
-            let .Some(na1) = js_array_push_rooted(mut ctx, r_gn_arr, r_gn_el) else { return vein.abi.VAL_UNDEFINED_BITS }
-            root_set(ctx, r_gn_arr, vein.abi.Val.from_obj(na1))
-            root_set(ctx, r_gn_el, vein.abi.box_f64(ng[gi].group_idx.to_f64()))
-            let .Some(na2) = js_array_push_rooted(mut ctx, r_gn_arr, r_gn_el) else { return vein.abi.VAL_UNDEFINED_BITS }
-            root_set(ctx, r_gn_arr, vein.abi.Val.from_obj(na2))
-        }
-        let .Some(gk_id) = alloc_usv_string(mut ctx, k_gn.view_of()) else { return vein.abi.VAL_UNDEFINED_BITS }
-        root_set(ctx, r_gn_k, vein.abi.Val.from_obj(gk_id))
-        if !js_prop_set_data_rooted(mut ctx, r_obj, false, r_gn_k, r_gn_arr) { return vein.abi.VAL_UNDEFINED_BITS }
-    }
-    root_get(ctx, r_obj).bits
+    core_regex_aot_new_ex(mut ctx, pat_root_raw, flags_root_raw, 0, std.u32.MAX)
 }
 
 /// C-ABI root compiling a JS RegExp object into the Realm table (`MayGC`, `T1/R06`).
@@ -268,6 +282,527 @@ pub fn core_regex_aot_new(
 pub fn rt_regex_aot_new(mut ctx: vein.abi.VmCtx, pat_root_raw: u32, flags_root_raw: u32) -> u64 {
     provide { std.Unsafe, SysMem } {
         core_regex_aot_new(mut ctx, pat_root_raw, flags_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_get_prop")`.
+/// `prop_id`: 0=source, 1=global, 2=ignoreCase, 3=multiline, 4=dotAll, 5=unicode, 6=unicodeSets, 7=sticky, 8=hasIndices.
+pub fn core_regex_aot_get_prop(
+    mut ctx: vein.abi.VmCtx,
+    re_root_raw: u32,
+    prop_id: u32,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let r_re = vein.abi.RootIdx { raw: re_root_raw }
+    let v = root_get(ctx, r_re)
+    let .Some(oid) = v.as_obj() else {
+        aot_raise_js_error(mut ctx, 1, "RegExp.prototype getter called on incompatible receiver")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    if aot_realm_proto_of(ctx, 6) is .Some(rp) && oid.raw == rp.raw {
+        if prop_id == 0 {
+            let .Some(sid) = alloc_usv_string(mut ctx, b"(?:)") else { return vein.abi.VAL_UNDEFINED_BITS }
+            return vein.abi.Val.from_obj(sid).bits
+        }
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let .Some(handle) = aot_regex_read_handle(ctx, oid) else {
+        aot_raise_js_error(mut ctx, 1, "RegExp.prototype getter called on incompatible receiver")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        aot_raise_js_error(mut ctx, 1, "RegExp table not initialized")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    if prop_id == 0 {
+        let s = js_regex_source_str(tbl, handle)
+        let sb: [u8] = s
+        let .Some(sid) = alloc_usv_string(mut ctx, sb) else { return vein.abi.VAL_UNDEFINED_BITS }
+        return vein.abi.Val.from_obj(sid).bits
+    }
+    let mask = js_regex_flags_mask(tbl, handle)
+    let bit: u32 = if prop_id == 1 {
+        REGEXP_FLAG_G
+    } else if prop_id == 2 {
+        REGEXP_FLAG_I
+    } else if prop_id == 3 {
+        REGEXP_FLAG_M
+    } else if prop_id == 4 {
+        REGEXP_FLAG_S
+    } else if prop_id == 5 {
+        REGEXP_FLAG_U
+    } else if prop_id == 6 {
+        REGEXP_FLAG_V
+    } else if prop_id == 7 {
+        REGEXP_FLAG_Y
+    } else if prop_id == 8 {
+        REGEXP_FLAG_D
+    } else {
+        0u32
+    }
+    vein.abi.Val.bool_val((mask & bit) != 0).bits
+}
+
+/// C-ABI root reading RegExp.prototype accessor properties (`MayGC`, `T1/R06`).
+@export("vein_rt_regex_aot_get_prop")
+pub fn rt_regex_aot_get_prop(mut ctx: vein.abi.VmCtx, re_root_raw: u32, prop_id: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_get_prop(mut ctx, re_root_raw, prop_id)
+    }
+}
+
+priv fn aot_regex_is_pristine_exec(ctx: vein.abi.VmCtx, re_oid: vein.abi.ObjId) -> bool needs { std.Unsafe } {
+    if ctx.proto_epoch != 0 {
+        return false
+    }
+    let hdr = raw_read_header(ctx.heap_base, re_oid)
+    if hdr.kind() != vein.abi.KIND_RECORD || hdr.shape_id() != SHAPE_DYN_OBJECT {
+        return false
+    }
+    let .Some(rp) = aot_realm_proto_of(ctx, 6) else {
+        return false
+    }
+    if vein.abi.unpack_lo_u32(hdr.meta_word) != rp.raw {
+        return false
+    }
+    aot_dyn_get_str_prop(ctx, re_oid, b"exec") is .None
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_test_slice")` (`NoGC`).
+/// Returns `>= 0` (`end_u16`, or `start_u16` if `return_start != 0`), `-1` (NoMatch), `-2` (BudgetExceeded),
+/// `-3` (bad receiver), `-5` (stateful regex when called with stateless-only sentinel `-2.0`),
+/// `-6` (non-pristine `exec` / custom receiver when called with sentinel `-2.0`).
+pub fn core_regex_aot_test_slice(
+    mut ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    li_bits: u64,
+    builtin_mode: i32,
+    return_start: i32,
+) -> i64 needs { std.Unsafe } {
+    let stateless_only = builtin_mode != 0 && return_start == 0 && li_bits == vein.abi.box_f64(-2.0).bits
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        return if stateless_only { -6 } else { -3 }
+    }
+    let .Some(re_oid) = (vein.abi.Val { bits: re_bits }).as_obj() else {
+        return if stateless_only { -6 } else { -3 }
+    }
+    if stateless_only && !aot_regex_is_pristine_exec(ctx, re_oid) {
+        return -6
+    }
+    let .Some(handle) = aot_regex_read_handle(ctx, re_oid) else {
+        return if stateless_only { -6 } else { -3 }
+    }
+    let li_u32 = if stateless_only { 0u32 } else { aot_to_length_u32(mut ctx, vein.abi.Val { bits: li_bits }) }
+    js_regex_test_slice_ex(
+        tbl,
+        handle,
+        hay,
+        u16_len,
+        0,
+        li_u32,
+        JsTestMode { builtin_mode: builtin_mode != 0, need_span: return_start != 0, stateless_only },
+    )
+}
+
+/// C-ABI root running zero-allocation `.test()` / `.search()` on a zero-copy UTF-8 slice (`NoGC`).
+@export("vein_rt_regex_aot_test_slice")
+pub fn rt_regex_aot_test_slice(
+    mut ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    li_bits: u64,
+    builtin_mode: i32,
+    return_start: i32,
+) -> i64 {
+    provide { std.Unsafe } {
+        core_regex_aot_test_slice(mut ctx, re_bits, hay, u16_len, li_bits, builtin_mode, return_start)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_exec_slice_run")` (`NoGC`).
+pub fn core_regex_aot_exec_slice_run(
+    mut ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    str_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    li_bits: u64,
+    builtin_mode: i32,
+) -> i64 needs { std.Unsafe } {
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        return -3
+    }
+    let .Some(re_oid) = (vein.abi.Val { bits: re_bits }).as_obj() else {
+        return -3
+    }
+    let .Some(handle) = aot_regex_read_handle(ctx, re_oid) else {
+        return -3
+    }
+    let li_u32 = aot_to_length_u32(mut ctx, vein.abi.Val { bits: li_bits })
+    let hay_tag = (str_bits & 0xffff_ffff) | ((ctx.gc_count & 0xffff_ffff) << 32)
+    js_regex_exec_slice_stash(tbl, handle, hay, u16_len, hay_tag, li_u32, builtin_mode != 0)
+}
+
+/// C-ABI root running zero-copy `exec` on a UTF-8 slice and stashing spans (`NoGC`).
+@export("vein_rt_regex_aot_exec_slice_run")
+pub fn rt_regex_aot_exec_slice_run(
+    mut ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    str_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    li_bits: u64,
+    builtin_mode: i32,
+) -> i64 {
+    provide { std.Unsafe } {
+        core_regex_aot_exec_slice_run(mut ctx, re_bits, str_bits, hay, u16_len, li_bits, builtin_mode)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_exec_materialize")` (`MayGC`).
+/// Materializes the complete JS match result array `[m0, m1, ...]` with `.index`, `.input`, `.groups`
+/// (with ES2025 duplicate named group resolution), and `.indices` (when `/d` is set) using O(match_len)
+/// byte slicing and a single 48-byte `SHAPE_REGEX_MATCH_EXT` metadata record.
+pub fn core_regex_aot_exec_materialize(
+    mut ctx: vein.abi.VmCtx,
+    str_root_raw: u32,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        aot_raise_js_error(mut ctx, 1, "RegExp table not initialized")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let (handle, groups) = js_regex_take_stashed_exec_bytes(tbl)
+    if groups.len() == 0 {
+        return vein.abi.VAL_NULL_BITS
+    }
+    let mask = js_regex_flags_mask(tbl, handle)
+    let has_indices = (mask & REGEXP_FLAG_D) != 0
+    let ng = js_regex_named_groups(tbl, handle)
+
+    let r_str = vein.abi.RootIdx { raw: str_root_raw }
+    let .Some((base, _)) = frame_enter(mut ctx, 6) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    let r_res = vein.abi.RootIdx { raw: base }
+    let r_ind = vein.abi.RootIdx { raw: base + 1 }
+    let r_tmp = vein.abi.RootIdx { raw: base + 2 }
+    let r_gobj = vein.abi.RootIdx { raw: base + 3 }
+    let r_igobj = vein.abi.RootIdx { raw: base + 4 }
+    let r_key = vein.abi.RootIdx { raw: base + 5 }
+
+    let n = groups.len().to_u32()
+    let .Some(res_id) = alloc_array(mut ctx, n, vein.abi.Val.undefined()) else { return vein.abi.VAL_UNDEFINED_BITS }
+    root_set(ctx, r_res, vein.abi.Val.from_obj(res_id))
+
+    if has_indices {
+        let .Some(ind_id) = alloc_array(mut ctx, n, vein.abi.Val.undefined()) else { return vein.abi.VAL_UNDEFINED_BITS }
+        root_set(ctx, r_ind, vein.abi.Val.from_obj(ind_id))
+    }
+
+    for g in 0u64..groups.len() {
+        let sp = groups[g]
+        if sp.matched {
+            let .Some(sub_id) = string_slice_utf8_bytes_rooted(mut ctx, r_str, sp.start_byte, sp.end_byte, sp.end_u16 - sp.start_u16) else {
+                return vein.abi.VAL_UNDEFINED_BITS
+            }
+            let .Some(live_res) = root_get(ctx, r_res).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+            let _ = array_set(mut ctx, live_res, g.to_u32(), vein.abi.Val.from_obj(sub_id))
+            if has_indices {
+                let .Some(pair_id) = alloc_array(mut ctx, 2, vein.abi.Val.undefined()) else { return vein.abi.VAL_UNDEFINED_BITS }
+                let _ = array_set(mut ctx, pair_id, 0, vein.abi.box_f64(sp.start_u16.to_f64()))
+                let _ = array_set(mut ctx, pair_id, 1, vein.abi.box_f64(sp.end_u16.to_f64()))
+                let .Some(live_ind) = root_get(ctx, r_ind).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+                let _ = array_set(mut ctx, live_ind, g.to_u32(), vein.abi.Val.from_obj(pair_id))
+            }
+        }
+    }
+
+    if ng.len() == 0 {
+        root_set(ctx, r_gobj, vein.abi.Val.undefined())
+        if has_indices {
+            if !aot_regex_set_prop(mut ctx, r_ind, b"groups", vein.abi.Val.undefined()) { return vein.abi.VAL_UNDEFINED_BITS }
+        }
+    } else {
+        let .Some(goid) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else { return vein.abi.VAL_UNDEFINED_BITS }
+        root_set(ctx, r_gobj, vein.abi.Val.from_obj(goid))
+        if has_indices {
+            let .Some(igoid) = js_alloc_dyn_object(mut ctx, .None, vein.abi.OBJ_FLAG_INIT_DONE) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r_igobj, vein.abi.Val.from_obj(igoid))
+        }
+        let seen_names: Vec<str> = []
+        for gi in 0u64..ng.len() {
+            let nm = ng[gi].name
+            let already = for k in 0u64..seen_names.len() {
+                if seen_names[k] == nm { break true }
+            } else { false }
+            if already { continue }
+            seen_names.push(nm.clone())
+            let matched_idx: i64 = -1
+            for gj in gi..ng.len() {
+                if ng[gj].name == nm {
+                    let gidx = ng[gj].group_idx.to_u64()
+                    if gidx < groups.len() && groups[gidx].matched {
+                        matched_idx = gidx.to_i64()
+                        break
+                    }
+                }
+            }
+            let nb: [u8] = nm
+            let .Some(kid) = alloc_usv_string(mut ctx, nb) else { return vein.abi.VAL_UNDEFINED_BITS }
+            root_set(ctx, r_key, vein.abi.Val.from_obj(kid))
+            if matched_idx >= 0 {
+                let .Some(res_live) = root_get(ctx, r_res).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+                let mv = array_get(ctx, res_live, matched_idx.to_u32())
+                root_set(ctx, r_tmp, mv)
+                if !js_prop_set_data_rooted(mut ctx, r_gobj, false, r_key, r_tmp) { return vein.abi.VAL_UNDEFINED_BITS }
+                if has_indices {
+                    let .Some(ind_live) = root_get(ctx, r_ind).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+                    let iv = array_get(ctx, ind_live, matched_idx.to_u32())
+                    root_set(ctx, r_tmp, iv)
+                    if !js_prop_set_data_rooted(mut ctx, r_igobj, false, r_key, r_tmp) { return vein.abi.VAL_UNDEFINED_BITS }
+                }
+            } else {
+                root_set(ctx, r_tmp, vein.abi.Val.undefined())
+                if !js_prop_set_data_rooted(mut ctx, r_gobj, false, r_key, r_tmp) { return vein.abi.VAL_UNDEFINED_BITS }
+                if has_indices {
+                    if !js_prop_set_data_rooted(mut ctx, r_igobj, false, r_key, r_tmp) { return vein.abi.VAL_UNDEFINED_BITS }
+                }
+            }
+        }
+        if has_indices {
+            if !aot_regex_set_prop(mut ctx, r_ind, b"groups", root_get(ctx, r_igobj)) { return vein.abi.VAL_UNDEFINED_BITS }
+        }
+    }
+
+    if !aot_attach_regex_match_ext(
+        mut ctx,
+        r_res,
+        vein.abi.box_f64(groups[0].start_u16.to_f64()),
+        r_str,
+        r_gobj,
+        has_indices,
+        r_ind,
+    ) {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    root_get(ctx, r_res).bits
+}
+
+/// C-ABI root materializing a JS match array from stashed zero-copy spans (`MayGC`, `T1/R06`).
+@export("vein_rt_regex_aot_exec_materialize")
+pub fn rt_regex_aot_exec_materialize(mut ctx: vein.abi.VmCtx, str_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_exec_materialize(mut ctx, str_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_replace_slice_run")` (`NoGC`).
+pub fn core_regex_aot_replace_slice_run(
+    ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    repl: [u8],
+    global: i32,
+) -> i32 needs { std.Unsafe } {
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        return -3
+    }
+    let .Some(re_oid) = (vein.abi.Val { bits: re_bits }).as_obj() else {
+        return -3
+    }
+    let .Some(handle) = aot_regex_read_handle(ctx, re_oid) else {
+        return -3
+    }
+    js_regex_replace_slice_stash(tbl, handle, hay, u16_len, repl, global != 0)
+}
+
+/// C-ABI root running zero-copy string replacement and stashing output bytes (`NoGC`).
+@export("vein_rt_regex_aot_replace_slice_run")
+pub fn rt_regex_aot_replace_slice_run(
+    ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    repl: [u8],
+    global: i32,
+) -> i32 {
+    provide { std.Unsafe } {
+        core_regex_aot_replace_slice_run(ctx, re_bits, hay, u16_len, repl, global)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_replace_materialize")` (`MayGC`).
+pub fn core_regex_aot_replace_materialize(mut ctx: vein.abi.VmCtx) -> u64 needs { SysMem, std.Unsafe } {
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        aot_raise_js_error(mut ctx, 1, "RegExp table not initialized")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let out_b = js_regex_take_stashed_bytes(tbl)
+    let .Some(sid) = alloc_usv_string(mut ctx, out_b.view_of()) else {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    vein.abi.Val.from_obj(sid).bits
+}
+
+/// C-ABI root allocating the output `KIND_STRING` from stashed replacement bytes (`MayGC`).
+@export("vein_rt_regex_aot_replace_materialize")
+pub fn rt_regex_aot_replace_materialize(mut ctx: vein.abi.VmCtx) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_replace_materialize(mut ctx)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_split_slice_run")` (`NoGC`).
+pub fn core_regex_aot_split_slice_run(
+    ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    limit: u32,
+) -> i32 needs { std.Unsafe } {
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        return -3
+    }
+    let .Some(re_oid) = (vein.abi.Val { bits: re_bits }).as_obj() else {
+        return -3
+    }
+    let .Some(handle) = aot_regex_read_handle(ctx, re_oid) else {
+        return -3
+    }
+    js_regex_split_slice_stash(tbl, handle, hay, u16_len, limit)
+}
+
+/// C-ABI root running zero-copy split and stashing byte spans (`NoGC`).
+@export("vein_rt_regex_aot_split_slice_run")
+pub fn rt_regex_aot_split_slice_run(
+    ctx: vein.abi.VmCtx,
+    re_bits: u64,
+    hay: [u8],
+    u16_len: u32,
+    limit: u32,
+) -> i32 {
+    provide { std.Unsafe } {
+        core_regex_aot_split_slice_run(ctx, re_bits, hay, u16_len, limit)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_split_materialize")` (`MayGC`).
+pub fn core_regex_aot_split_materialize(
+    mut ctx: vein.abi.VmCtx,
+    str_root_raw: u32,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let tbl = aot_realm_get_ext_handle(ctx, 0)
+    if tbl == 0 {
+        aot_raise_js_error(mut ctx, 1, "RegExp table not initialized")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let spans = js_regex_take_stashed_split(tbl)
+    let r_str = vein.abi.RootIdx { raw: str_root_raw }
+    let .Some((base, _)) = frame_enter(mut ctx, 1) else { return vein.abi.VAL_UNDEFINED_BITS }
+    defer frame_leave(mut ctx, base)
+    let r_arr = vein.abi.RootIdx { raw: base }
+
+    let n = spans.len().to_u32()
+    let .Some(aid) = alloc_array(mut ctx, n, vein.abi.Val.undefined()) else { return vein.abi.VAL_UNDEFINED_BITS }
+    root_set(ctx, r_arr, vein.abi.Val.from_obj(aid))
+
+    let src_is_ascii = if root_get(ctx, r_str).as_obj() is .Some(sid) {
+        let shdr = raw_read_header(ctx.heap_base, sid)
+        shdr.aux_len() == vein.abi.unpack_lo_u32(shdr.meta_word)
+    } else {
+        false
+    }
+
+    let seg_buf: Vec<u8> = []
+    for i in 0u64..spans.len() {
+        let (lo, hi) = spans[i]
+        if lo >= 0 && hi >= lo {
+            let sub_id_opt = if src_is_ascii {
+                string_slice_utf8_bytes_rooted(mut ctx, r_str, lo.to_u64(), hi.to_u64(), (hi - lo).to_u32())
+            } else {
+                let .Some(live_sid) = root_get(ctx, r_str).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+                let seg_len = (hi - lo).to_u64()
+                seg_buf.clear()
+                let addr = string_payload(ctx, live_sid) + lo.to_u64()
+                for k in 0u64..seg_len {
+                    seg_buf.push(raw_read_u8(addr, k))
+                }
+                alloc_usv_string(mut ctx, seg_buf.view_of())
+            }
+            let .Some(sub_id) = sub_id_opt else { return vein.abi.VAL_UNDEFINED_BITS }
+            let .Some(live_arr) = root_get(ctx, r_arr).as_obj() else { return vein.abi.VAL_UNDEFINED_BITS }
+            let _ = array_set(mut ctx, live_arr, i.to_u32(), vein.abi.Val.from_obj(sub_id))
+        }
+    }
+    root_get(ctx, r_arr).bits
+}
+
+/// C-ABI root materializing the split result array from stashed spans (`MayGC`).
+@export("vein_rt_regex_aot_split_materialize")
+pub fn rt_regex_aot_split_materialize(mut ctx: vein.abi.VmCtx, str_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_split_materialize(mut ctx, str_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_escape")` (`MayGC`).
+pub fn core_regex_aot_escape(
+    mut ctx: vein.abi.VmCtx,
+    val_root_raw: u32,
+) -> u64 needs { SysMem, std.Unsafe } {
+    let r_val = vein.abi.RootIdx { raw: val_root_raw }
+    let v = root_get(ctx, r_val)
+    let .Some(oid) = v.as_obj() else {
+        aot_raise_js_error(mut ctx, 1, "RegExp.escape requires a string argument")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let hdr = raw_read_header(ctx.heap_base, oid)
+    if hdr.kind() != vein.abi.KIND_STRING {
+        aot_raise_js_error(mut ctx, 1, "RegExp.escape requires a string argument")
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    let s = aot_val_to_utf8_str(ctx, v)
+    let esc = js_regexp_escape(s)
+    let eb: [u8] = esc
+    let .Some(sid) = alloc_usv_string(mut ctx, eb) else {
+        return vein.abi.VAL_UNDEFINED_BITS
+    }
+    vein.abi.Val.from_obj(sid).bits
+}
+
+/// C-ABI root implementing ECMA-262 ES2025 `RegExp.escape(S)` (`MayGC`).
+@export("vein_rt_regex_aot_escape")
+pub fn rt_regex_aot_escape(mut ctx: vein.abi.VmCtx, val_root_raw: u32) -> u64 {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_escape(mut ctx, val_root_raw)
+    }
+}
+
+/// Pure Blood implementation backing `@export("vein_rt_regex_aot_raise_err")` (`MayGC`).
+pub fn core_regex_aot_raise_err(mut ctx: vein.abi.VmCtx, code: i32) needs { SysMem, std.Unsafe } {
+    if code == -2 {
+        aot_raise_js_error(mut ctx, 2, "RegExp execution budget exceeded")
+    } else if code == -3 {
+        aot_raise_js_error(mut ctx, 1, "Method RegExp.prototype.exec called on incompatible receiver")
+    } else {
+        aot_raise_js_error(mut ctx, 3, "RegExp execution failed")
+    }
+}
+
+/// C-ABI root raising a JS RangeError/TypeError from a `NoGC` slice error code (`MayGC`).
+@export("vein_rt_regex_aot_raise_err")
+pub fn rt_regex_aot_raise_err(mut ctx: vein.abi.VmCtx, code: i32) {
+    provide { std.Unsafe, SysMem } {
+        core_regex_aot_raise_err(mut ctx, code)
     }
 }
 
@@ -294,14 +829,7 @@ pub fn core_regex_aot_exec(
         aot_raise_js_error(mut ctx, 1, "RegExp table not initialized")
         return vein.abi.VAL_UNDEFINED_BITS
     }
-    let li_f = aot_val_to_f64(mut ctx, vein.abi.Val { bits: last_index_bits })
-    let li_u32: u32 = if !li_f.is_finite() || li_f <= 0.0 {
-        0u32
-    } else if li_f >= 4_294_967_295.0 {
-        std.u32.MAX
-    } else {
-        li_f.trunc().to_u32()
-    }
+    let li_u32 = aot_to_length_u32(mut ctx, vein.abi.Val { bits: last_index_bits })
     let res = if builtin_mode != 0 {
         js_regex_exec_builtin_rooted(mut ctx, tbl, handle, r_str, li_u32)
     } else {

@@ -70,7 +70,7 @@ pub struct JsFoldEntry {
     pub folded: u32
 }
 
-/// Compiled pure-Blood bytecode program for JS `/u` patterns requiring backreferences,
+/// Compiled pure-Blood bytecode program for JS patterns requiring backreferences,
 /// lookarounds, multiline JS line terminators, JS word boundaries, or loop-reset captures.
 pub struct JsVmProg {
     pub ops: Vec<JsVmOp>
@@ -81,6 +81,13 @@ pub struct JsVmProg {
     pub num_captures: u32
     pub num_loops: u32
     pub flags: u32
+    pub is_anchored_start: bool
+    pub pf_kind: u8
+    pub pf_byte: u8
+    pub pf_byte_alt: u8
+    pub pf_lo: u64
+    pub pf_hi: u64
+    pub lb_lit: Vec<u8>
 }
 
 @derive(Copy)
@@ -137,6 +144,71 @@ pub struct JsCaptureSpanU16 {
     pub end_u16: u32
 }
 
+/// Match span carrying both UTF-16 offsets and exact UTF-8 byte offsets for O(match_len) slicing.
+@derive(Copy, Eq, Show)
+pub struct JsCaptureSpanBytes {
+    pub matched: bool
+    pub start_u16: u32
+    pub end_u16: u32
+    pub start_byte: u64
+    pub end_byte: u64
+}
+
+/// Outcome of a single-step `RegExp` execution carrying both UTF-16 and UTF-8 byte offsets.
+pub enum JsExecBytesResult {
+    Match { groups: Vec<JsCaptureSpanBytes> }
+    NoMatch
+    BudgetExceeded
+}
+
+/// Immutable compiled RegExp program borrowed read-only during execution (zero `memmove`).
+pub struct CompiledRegExpProg {
+    pub flags: u32
+    pub num_captures: u32
+    pub named_groups: Vec<JsNamedGroup>
+    pub rewritten: str
+    pub is_anchored_start: bool
+    pub has_ambiguous_alt: bool
+    pub has_lazy: bool
+    pub can_direct_dfa_span: bool
+    pub uses_pike: bool
+    pub uses_ascii_fast_pike: bool
+    pub ci_ascii_lit: Vec<u8>
+    pub matcher: Option<regex.Matcher>
+    pub sticky_matcher: Option<regex.Matcher>
+    pub pike: Option<regex.Pike>
+    pub sticky_pike: Option<regex.Pike>
+    pub vm_prog: Option<JsVmProg>
+}
+
+/// Mutable per-RegExp scratch buffers + O(1) UTF-16<->UTF-8 cursor cache.
+pub struct CompiledRegExpScratch {
+    pub matcher_scratch: Option<regex.Scratch>
+    pub sticky_matcher_scratch: Option<regex.Scratch>
+    pub pike_work: Option<regex.PikeWork>
+    pub vm_scratch: Option<JsVmScratch>
+    pub cur_hay_tag: u64
+    pub cur_hay_len: u64
+    pub cur_u16_len: u32
+    pub cur_u16: u32
+    pub cur_byte: u64
+}
+
+/// Creates an empty zero-allocation `CompiledRegExpScratch` placeholder for freed slots.
+pub fn CompiledRegExpScratch.empty() -> CompiledRegExpScratch {
+    CompiledRegExpScratch {
+        matcher_scratch: .None,
+        sticky_matcher_scratch: .None,
+        pike_work: .None,
+        vm_scratch: .None,
+        cur_hay_tag: 0,
+        cur_hay_len: 0,
+        cur_u16_len: 0,
+        cur_u16: 0,
+        cur_byte: 0,
+    }
+}
+
 /// Outcome of a single-step `RegExp` execution at a UTF-16 `lastIndex`.
 pub enum JsExecResult {
     Match { groups: Vec<JsCaptureSpanU16> }
@@ -144,13 +216,38 @@ pub enum JsExecResult {
     BudgetExceeded
 }
 
-/// Compiled JS `/u` regular expression owning its selected backend, metadata, and named groups.
+/// Execution mode flags for zero-allocation `.test()` and `.search()` entry points.
+@derive(Copy, Eq)
+pub struct JsTestMode {
+    pub builtin_mode: bool
+    pub need_span: bool
+    pub stateless_only: bool
+}
+
+/// Outcome of a zero-allocation boolean `.test()` / span-0 execution.
+@derive(Copy, Eq, Show)
+pub enum JsTestOutcome {
+    Matched { start_u16: u32, end_u16: u32 }
+    NoMatch
+    BudgetExceeded
+}
+
+/// Compiled JS regular expression owning its selected backend(s), metadata, and named groups.
 pub struct CompiledRegExp {
     pub flags: u32
     pub num_captures: u32
     pub named_groups: Vec<JsNamedGroup>
     pub rewritten: str
+    pub is_anchored_start: bool
+    pub has_alt: bool
+    pub has_lazy: bool
+    pub can_direct_dfa_span: bool
     pub uses_pike: bool
+    pub uses_ascii_fast_pike: bool
+    pub matcher: Option<regex.Matcher>
+    pub matcher_scratch: Option<regex.Scratch>
+    pub sticky_matcher: Option<regex.Matcher>
+    pub sticky_pike: Option<regex.Pike>
     pub pike: Option<regex.Pike>
     pub pike_work: Option<regex.PikeWork>
     pub vm_prog: Option<JsVmProg>
@@ -192,14 +289,19 @@ priv fn vm_scratch_new(num_captures: u32, num_loops: u32) -> JsVmScratch {
     }
 }
 
-priv fn build_sorted_folds() -> Vec<JsFoldEntry> {
+priv fn build_sorted_folds(unicode_mode: bool) -> Vec<JsFoldEntry> {
     let raw = regex.ucd.simple_folds()
     let out: Vec<JsFoldEntry> = Vec.with_capacity<JsFoldEntry>(raw.len())
     for i in 0u64..raw.len() {
         let f = raw.get(i)
+        let p = f.plain.to_u32()
+        let fl = f.folded.to_u32()
+        if !unicode_mode && (is_legacy_i_excluded_cp(p) || is_legacy_i_excluded_cp(fl) || (p >= 128 && fl < 128)) {
+            continue
+        }
         out.push(JsFoldEntry {
-            plain: f.plain.to_u32(),
-            folded: f.folded.to_u32(),
+            plain: p,
+            folded: fl,
         })
     }
     let n = out.len()
@@ -282,8 +384,115 @@ priv struct PendingLook {
     pub backward: bool
 }
 
-/// Compiles a parsed JS `/u` AST into flat `JsVmProg` bytecode without recursion.
+priv fn compute_vm_first_byte_prefilter(parsed: JsRegExpParsed) -> (u8, u8, u8, u64, u64) {
+    let cur = parsed.root
+    let steps: u32 = 0
+    while steps < 64 {
+        steps += 1
+        match parsed.nodes[cur.to_u64()] {
+            .Group { child, .. } => {
+                cur = child
+            }
+            .Quant { child, min, .. } => {
+                if min >= 1 {
+                    cur = child
+                } else {
+                    return (0u8, 0u8, 0u8, 0u64, 0u64)
+                }
+            }
+            .Seq { start, len } => {
+                let found_next = false
+                let s = start.to_u64()
+                for k in 0u64..len.to_u64() {
+                    let cid = parsed.children[s + k]
+                    match parsed.nodes[cid.to_u64()] {
+                        .Empty | .AnchorStart { .. } | .WordBound { .. } | .Look { .. } => {}
+                        _ => {
+                            cur = cid
+                            found_next = true
+                            break
+                        }
+                    }
+                }
+                if !found_next {
+                    return (0u8, 0u8, 0u8, 0u64, 0u64)
+                }
+            }
+            .Literal { cp, icase } => {
+                if cp < 128 {
+                    let b = cp.to_u8()
+                    if icase {
+                        let unicode_mode = (parsed.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+                        if unicode_mode && (b == 'k' || b == 'K' || b == 's' || b == 'S') {
+                            return (0u8, 0u8, 0u8, 0u64, 0u64)
+                        }
+                        if b >= 'A' && b <= 'Z' {
+                            return (1u8, b, b + 32, 0u64, 0u64)
+                        }
+                        if b >= 'a' && b <= 'z' {
+                            return (1u8, b - 32, b, 0u64, 0u64)
+                        }
+                    }
+                    return (1u8, b, b, 0u64, 0u64)
+                }
+                return (0u8, 0u8, 0u8, 0u64, 0u64)
+            }
+            .CharSet { set_idx } => {
+                let cs = parsed.sets[set_idx.to_u64()]
+                if cs.ranges.len() > 0 && cs.ranges[cs.ranges.len() - 1].hi < 128 {
+                    return (2u8, 0u8, 0u8, cs.ascii_lo, cs.ascii_hi)
+                }
+                return (0u8, 0u8, 0u8, 0u64, 0u64)
+            }
+            _ => return (0u8, 0u8, 0u8, 0u64, 0u64),
+        }
+    }
+    (0u8, 0u8, 0u8, 0u64, 0u64)
+}
+
+priv fn extract_vm_lb_lit(parsed: JsRegExpParsed) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let lb_child: Option<u32> = match parsed.nodes[parsed.root.to_u64()] {
+        .Seq { start, len } if len > 0 => {
+            let cid = parsed.children[start.to_u64()]
+            match parsed.nodes[cid.to_u64()] {
+                .Look { kind: .PosBehind, child } => .Some(child),
+                _ => .None,
+            }
+        }
+        .Look { kind: .PosBehind, child } => .Some(child),
+        _ => .None,
+    }
+    let .Some(ch) = lb_child else { return out }
+    match parsed.nodes[ch.to_u64()] {
+        .Literal { cp, icase } if !icase && cp < 128 => {
+            out.push(cp.to_u8())
+        }
+        .Seq { start, len } if len >= 1 && len <= 16 => {
+            let s = start.to_u64()
+            let ok = for k in 0u64..len.to_u64() {
+                match parsed.nodes[parsed.children[s + k].to_u64()] {
+                    .Literal { cp, icase } if !icase && cp < 128 => {
+                        out.push(cp.to_u8())
+                    }
+                    _ => break false,
+                }
+            } else {
+                true
+            }
+            if !ok {
+                out.clear()
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Compiles a parsed JS AST into flat `JsVmProg` bytecode without recursion.
 pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
+    let lb_lit = extract_vm_lb_lit(parsed)
+    let unicode_mode = (parsed.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
     let needs_folds = for i in 0u64..parsed.nodes.len() {
         match parsed.nodes[i] {
             .Literal { icase, .. } | .WordBound { icase, .. } | .Backref { icase, .. } | .NamedBackref { icase, .. } => {
@@ -294,7 +503,8 @@ pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
             _ => {}
         }
     } else { false }
-    let folds = if needs_folds { build_sorted_folds() } else { [] }
+    let folds = if needs_folds { build_sorted_folds(unicode_mode) } else { [] }
+    let (pf_kind, pf_byte, pf_byte_alt, pf_lo, pf_hi) = compute_vm_first_byte_prefilter(parsed)
 
     let sets: Vec<JsVmSetDesc> = Vec.with_capacity<JsVmSetDesc>(parsed.sets.len())
     let ranges: Vec<JsCharRange> = []
@@ -629,6 +839,13 @@ pub fn compile_ast_to_js_vm(parsed: JsRegExpParsed) -> JsVmProg {
         num_captures: parsed.num_captures,
         num_loops,
         flags: parsed.flags,
+        is_anchored_start: parsed.features.is_anchored_start,
+        pf_kind,
+        pf_byte,
+        pf_byte_alt,
+        pf_lo,
+        pf_hi,
+        lb_lit,
     }
 }
 
@@ -1244,16 +1461,154 @@ pub fn js_vm_search_at(
     sticky: bool,
     mut sc: JsVmScratch,
 ) -> VmAttemptOutcome {
-    if start_byte > hay.len() {
+    js_vm_search_at_pf(
+        ops,
+        sets,
+        ranges,
+        named_ref_groups,
+        folds,
+        num_captures,
+        num_loops,
+        false,
+        0,
+        0,
+        0,
+        0,
+        0,
+        b"",
+        hay,
+        start_byte,
+        sticky,
+        mut sc,
+    )
+}
+
+priv fn js_vm_search_at_pf(
+    ops: [JsVmOp],
+    sets: [JsVmSetDesc],
+    ranges: [JsCharRange],
+    named_ref_groups: [u32],
+    folds: [JsFoldEntry],
+    num_captures: u32,
+    num_loops: u32,
+    is_anchored_start: bool,
+    pf_kind: u8,
+    pf_byte: u8,
+    pf_byte_alt: u8,
+    pf_lo: u64,
+    pf_hi: u64,
+    lb_lit: [u8],
+    hay: [u8],
+    start_byte: u64,
+    sticky: bool,
+    mut sc: JsVmScratch,
+) -> VmAttemptOutcome {
+    let n = hay.len()
+    if start_byte > n {
         return .NoMatch
+    }
+    if is_anchored_start && start_byte > 0 {
+        return .NoMatch
+    }
+    let lb_len = lb_lit.len()
+    if lb_len > 0 && sticky {
+        if start_byte < lb_len {
+            return .NoMatch
+        }
+        for k in 0u64..lb_len {
+            if hay[start_byte - lb_len + k] != lb_lit[k] {
+                return .NoMatch
+            }
+        }
     }
     sc.total_steps = 0
     sc.total_insns = 0
-    sc.step_ceiling = JS_VM_SEARCH_STEP_BASE + hay.len() * JS_VM_SEARCH_PER_BYTE
-    sc.insn_ceiling = JS_VM_SEARCH_INSN_BASE + hay.len() * JS_VM_SEARCH_PER_BYTE
+    sc.step_ceiling = JS_VM_SEARCH_STEP_BASE + n * JS_VM_SEARCH_PER_BYTE
+    sc.insn_ceiling = JS_VM_SEARCH_INSN_BASE + n * JS_VM_SEARCH_PER_BYTE
 
     let pos = start_byte
+    if !sticky && !is_anchored_start && lb_len > 0 && pos < lb_len {
+        pos = lb_len
+    }
     loop {
+        if !sticky && !is_anchored_start && lb_len > 0 {
+            let lb_last = lb_lit[lb_len - 1]
+            let found_lb = false
+            while pos <= n {
+                if hay[pos - 1] == lb_last {
+                    let pf_ok = if pf_kind == 0 {
+                        true
+                    } else if pos >= n {
+                        false
+                    } else if pf_kind == 1 {
+                        let b = hay[pos]
+                        b == pf_byte || b == pf_byte_alt
+                    } else {
+                        let b = hay[pos]
+                        if b < 64 {
+                            ((pf_lo >> b.to_u64()) & 1u64) != 0
+                        } else if b < 128 {
+                            ((pf_hi >> (b - 64).to_u64()) & 1u64) != 0
+                        } else {
+                            false
+                        }
+                    }
+                    if pf_ok {
+                        let eq = for k in 0u64..(lb_len - 1) {
+                            if hay[pos - lb_len + k] != lb_lit[k] {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if eq {
+                            found_lb = true
+                            break
+                        }
+                    }
+                }
+                pos += 1
+            }
+            if !found_lb {
+                return .NoMatch
+            }
+        } else if !sticky && !is_anchored_start && pf_kind != 0 {
+            if pf_kind == 1 {
+                if pf_byte == pf_byte_alt {
+                    while pos < n && hay[pos] != pf_byte {
+                        pos += 1
+                    }
+                } else {
+                    while pos < n {
+                        let b = hay[pos]
+                        if b == pf_byte || b == pf_byte_alt {
+                            break
+                        }
+                        pos += 1
+                    }
+                }
+                if pos >= n {
+                    return .NoMatch
+                }
+            } else if pf_kind == 2 {
+                while pos < n {
+                    let b = hay[pos]
+                    if b < 64 {
+                        if ((pf_lo >> b.to_u64()) & 1u64) != 0 {
+                            break
+                        }
+                    } else if b < 128 {
+                        if ((pf_hi >> (b - 64).to_u64()) & 1u64) != 0 {
+                            break
+                        }
+                    }
+                    pos += 1
+                }
+                if pos >= n {
+                    return .NoMatch
+                }
+            }
+        }
         let res = js_vm_run_attempt(
             ops,
             sets,
@@ -1276,11 +1631,16 @@ pub fn js_vm_search_at(
         if sc.total_steps >= sc.step_ceiling || sc.total_insns >= sc.insn_ceiling {
             return .BudgetExceeded
         }
-        if sticky || pos >= hay.len() {
+        if sticky || is_anchored_start || pos >= n {
             return .NoMatch
         }
-        let (_, w) = vm_decode_fwd(hay, pos)
-        pos += if w > 0 { w } else { 1 }
+        let b0 = hay[pos]
+        if b0 < 0x80 {
+            pos += 1
+        } else {
+            let (_, w) = vm_decode_fwd(hay, pos)
+            pos += if w > 0 { w } else { 1 }
+        }
     }
 }
 
@@ -1308,9 +1668,17 @@ pub fn utf8_bytes_utf16_len(hay: [u8]) -> u32 {
     u16_len
 }
 
-/// Maps a UTF-16 `lastIndex` in valid USV UTF-8 bytes to the starting scalar byte offset per ECMA-262 `/u`.
-/// Mid-surrogate indices snap backward to the lead byte of the enclosing 4-byte scalar.
-pub fn utf16_index_to_utf8_scalar_start(hay: [u8], u16_len: u32, u16_idx: u32) -> Option<u64> {
+/// Maps a UTF-16 `lastIndex` in valid USV UTF-8 bytes to a starting scalar byte offset.
+/// In `/u`/`/v` mode, mid-surrogate indices snap backward to the lead byte of the enclosing scalar.
+/// In legacy (non-`/u`/`/v`) mode under T3 USV UTF-8, mid-surrogate indices fail sticky matches
+/// and snap forward to the next scalar for non-sticky searches so global empty-match loops always progress.
+priv fn utf16_index_to_utf8_scalar_start_mode(
+    hay: [u8],
+    u16_len: u32,
+    u16_idx: u32,
+    unicode_mode: bool,
+    sticky: bool,
+) -> Option<u64> {
     if u16_idx > u16_len {
         return .None
     }
@@ -1327,13 +1695,28 @@ pub fn utf16_index_to_utf8_scalar_start(hay: [u8], u16_len: u32, u16_idx: u32) -
         let b0 = hay[pos]
         let seq_len: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
         let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
-        if cur_u16 == u16_idx || (u16_step == 2 && cur_u16 + 1 == u16_idx) {
+        if cur_u16 == u16_idx {
             return .Some(pos)
+        }
+        if u16_step == 2 && cur_u16 + 1 == u16_idx {
+            if unicode_mode {
+                return .Some(pos)
+            }
+            if sticky {
+                return .None
+            }
+            return .Some(pos + seq_len)
         }
         pos += seq_len
         cur_u16 += u16_step
     }
     .Some(n)
+}
+
+/// Maps a UTF-16 `lastIndex` in valid USV UTF-8 bytes to the starting scalar byte offset per ECMA-262 `/u`.
+/// Mid-surrogate indices snap backward to the lead byte of the enclosing 4-byte scalar.
+pub fn utf16_index_to_utf8_scalar_start(hay: [u8], u16_len: u32, u16_idx: u32) -> Option<u64> {
+    utf16_index_to_utf8_scalar_start_mode(hay, u16_len, u16_idx, true, false)
 }
 
 /// Converts a UTF-8 byte boundary offset in valid USV UTF-8 bytes into its UTF-16 code unit offset.
@@ -1430,25 +1813,73 @@ pub fn js_advance_string_index_utf16(
     }
 }
 
-/// Compiles a JS `/u` RegExp pattern and flags, routing the linear-time subset to `pkg/regex` `pike_unicode`
+priv fn compile_pkg_matcher(pat: str) -> Option<regex.Matcher> {
+    let opts = regex.CompileOptions {
+        unicode: true,
+        ucp: false,
+        word: false,
+        budget: regex.BudgetMode.Runtime,
+        longest: false,
+        dialect: regex.Dialect.Default,
+    }
+    try {
+        let m = regex.Matcher.compile(pat, opts)?
+        Option<regex.Matcher>.Some(move m)
+    } catch {
+        regex.Refused { .. } => Option<regex.Matcher>.None,
+    }
+}
+
+priv fn compile_pkg_pike(pat: str) -> Option<regex.Pike> {
+    try {
+        let p = regex.pike_unicode(pat)?
+        Option<regex.Pike>.Some(move p)
+    } catch {
+        regex.Refused { .. } => Option<regex.Pike>.None,
+    }
+}
+
+/// Compiles a JS RegExp pattern and flags (Annex B legacy, `/u`, or `/v`), routing the linear-time subset
+/// to `pkg/regex` `Matcher` (DFA/Teddy) + `Pike`, ASCII-fast `\b`/`\B` to `Matcher` + `Pike` with VM fallback,
 /// and backref/lookaround/JS-semantic patterns to the bounded-step pure-Blood JS backtracking VM (`R06`).
 pub fn compile_js_regexp(pattern: str, flags: str) -> Result<CompiledRegExp, JsRegExpError> {
     let parsed = parse_and_rewrite_js_regexp(pattern, flags)?
+    let can_direct_dfa_span = parsed.num_captures == 0 && !parsed.features.has_alt && !parsed.features.has_lazy
+    let is_sticky = (parsed.flags & REGEXP_FLAG_Y) != 0
+
     if parsed.features.can_use_pike {
-        let pike_res = try {
-            let p = regex.pike_unicode(parsed.rewritten)?
-            Option<regex.Pike>.Some(move p)
-        } catch {
-            regex.Refused { .. } => Option<regex.Pike>.None,
-        }
-        if pike_res is .Some(pike_prog) {
+        if compile_pkg_pike(parsed.rewritten) is .Some(pike_prog) {
             let work = pike_prog.work()
+            let matcher_opt = compile_pkg_matcher(parsed.rewritten)
+            let mscratch_opt: Option<regex.Scratch> = if matcher_opt is .Some(m) {
+                .Some(m.scratch())
+            } else {
+                .None
+            }
+            let sticky_matcher: Option<regex.Matcher> = .None
+            let sticky_pike: Option<regex.Pike> = .None
+            if is_sticky && !parsed.features.has_start_anchor {
+                let anch_pat = "\\A(?:${parsed.rewritten})"
+                sticky_matcher = compile_pkg_matcher(anch_pat)
+                if !can_direct_dfa_span || sticky_matcher is .None {
+                    sticky_pike = compile_pkg_pike(anch_pat)
+                }
+            }
             return .Ok(CompiledRegExp {
                 flags: parsed.flags,
                 num_captures: parsed.num_captures,
                 named_groups: parsed.named_groups,
                 rewritten: parsed.rewritten,
+                is_anchored_start: parsed.features.is_anchored_start,
+                has_alt: parsed.features.has_alt,
+                has_lazy: parsed.features.has_lazy,
+                can_direct_dfa_span,
                 uses_pike: true,
+                uses_ascii_fast_pike: false,
+                matcher: move matcher_opt,
+                matcher_scratch: move mscratch_opt,
+                sticky_matcher: move sticky_matcher,
+                sticky_pike: move sticky_pike,
                 pike: .Some(move pike_prog),
                 pike_work: .Some(move work),
                 vm_prog: .None,
@@ -1456,6 +1887,28 @@ pub fn compile_js_regexp(pattern: str, flags: str) -> Result<CompiledRegExp, JsR
             })
         }
     }
+
+    let ascii_fast_pike = false
+    let matcher_opt: Option<regex.Matcher> = .None
+    let mscratch_opt: Option<regex.Scratch> = .None
+    let pike_opt: Option<regex.Pike> = .None
+    let work_opt: Option<regex.PikeWork> = .None
+    if parsed.features.can_use_ascii_fast_pike && parsed.rewritten_ascii_fast.len() > 0 {
+        if compile_pkg_pike(parsed.rewritten_ascii_fast) is .Some(p_prog) {
+            let w = p_prog.work()
+            matcher_opt = compile_pkg_matcher(parsed.rewritten_ascii_fast)
+            if matcher_opt is .Some(m) {
+                mscratch_opt = .Some(m.scratch())
+            }
+            pike_opt = .Some(move p_prog)
+            work_opt = .Some(move w)
+            ascii_fast_pike = true
+        }
+    }
+
+    let is_anch = parsed.features.is_anchored_start
+    let has_alt = parsed.features.has_alt
+    let has_lazy = parsed.features.has_lazy
     let vm_prog = compile_ast_to_js_vm(parsed)
     let scratch = vm_scratch_new(vm_prog.num_captures, vm_prog.num_loops)
     .Ok(CompiledRegExp {
@@ -1463,24 +1916,129 @@ pub fn compile_js_regexp(pattern: str, flags: str) -> Result<CompiledRegExp, JsR
         num_captures: parsed.num_captures,
         named_groups: parsed.named_groups,
         rewritten: parsed.rewritten,
+        is_anchored_start: is_anch,
+        has_alt,
+        has_lazy,
+        can_direct_dfa_span,
         uses_pike: false,
-        pike: .None,
-        pike_work: .None,
+        uses_ascii_fast_pike: ascii_fast_pike,
+        matcher: move matcher_opt,
+        matcher_scratch: move mscratch_opt,
+        sticky_matcher: .None,
+        sticky_pike: .None,
+        pike: move pike_opt,
+        pike_work: move work_opt,
         vm_prog: .Some(move vm_prog),
         vm_scratch: .Some(move scratch),
     })
 }
 
-/// Executes a single-step `captures_at` search from UTF-16 `last_index_u16` on valid USV UTF-8 bytes (`R06`).
-pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32) -> JsExecResult {
-    let u16_len = utf8_bytes_utf16_len(hay)
-    let .Some(start_byte) = utf16_index_to_utf8_scalar_start(hay, u16_len, last_index_u16) else {
+priv enum ByteMatchOutcome {
+    Matched { lo: u64, hi: u64, from_pike: bool, pike_caps: Option<regex.Captures>, sub_offset: u64 }
+    NoMatch
+    BudgetExceeded
+}
+
+priv fn exec_bytes_raw(
+    mut re: CompiledRegExp,
+    hay: [u8],
+    is_ascii: bool,
+    start_byte: u64,
+    sticky: bool,
+    need_captures: bool,
+) -> ByteMatchOutcome {
+    if re.is_anchored_start && start_byte > 0 {
         return .NoMatch
     }
-    let sticky = (re.flags & REGEXP_FLAG_Y) != 0
-    let total_groups = re.num_captures.to_u64() + 1
+    if start_byte > hay.len() {
+        return .NoMatch
+    }
 
-    if re.uses_pike {
+    let use_linear = re.uses_pike || (re.uses_ascii_fast_pike && is_ascii)
+    if use_linear {
+        if sticky {
+            if std.mem.take(mut re.sticky_matcher) is .Some(sm) {
+                let sub = hay[start_byte..hay.len()]
+                let sc = std.mem.take(mut re.matcher_scratch) ?? sm.scratch()
+                if re.can_direct_dfa_span || (!need_captures && !re.has_alt && !re.has_lazy) {
+                    let sp_opt = regex.Matcher.find_bytes_at_scratch(sm, sub, 0, mut sc)
+                    re.sticky_matcher = .Some(move sm)
+                    re.matcher_scratch = .Some(move sc)
+                    if sp_opt is .Some(sp) {
+                        return .Matched {
+                            lo: start_byte + sp.lo,
+                            hi: start_byte + sp.hi,
+                            from_pike: false,
+                            pike_caps: .None,
+                            sub_offset: 0,
+                        }
+                    }
+                    return .NoMatch
+                }
+                let hit = regex.Matcher.is_match_bytes_at_scratch(sm, sub, 0, mut sc)
+                re.sticky_matcher = .Some(move sm)
+                re.matcher_scratch = .Some(move sc)
+                if !hit {
+                    return .NoMatch
+                }
+                if std.mem.take(mut re.sticky_pike) is .Some(sp_prog) {
+                    let work = std.mem.take(mut re.pike_work) ?? sp_prog.work()
+                    let cap_opt = regex.captures_bytes(sp_prog, mut work, sub, 0)
+                    re.sticky_pike = .Some(move sp_prog)
+                    re.pike_work = .Some(move work)
+                    let .Some(caps) = cap_opt else { return .NoMatch }
+                    let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                    return .Matched {
+                        lo: start_byte + sp0.lo,
+                        hi: start_byte + sp0.hi,
+                        from_pike: true,
+                        pike_caps: .Some(move caps),
+                        sub_offset: start_byte,
+                    }
+                }
+            }
+            if std.mem.take(mut re.sticky_pike) is .Some(sp_prog) {
+                let sub = hay[start_byte..hay.len()]
+                let work = std.mem.take(mut re.pike_work) ?? sp_prog.work()
+                let cap_opt = regex.captures_bytes(sp_prog, mut work, sub, 0)
+                re.sticky_pike = .Some(move sp_prog)
+                re.pike_work = .Some(move work)
+                let .Some(caps) = cap_opt else { return .NoMatch }
+                let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                return .Matched {
+                    lo: start_byte + sp0.lo,
+                    hi: start_byte + sp0.hi,
+                    from_pike: true,
+                    pike_caps: .Some(move caps),
+                    sub_offset: start_byte,
+                }
+            }
+        }
+
+        let search_from = start_byte
+        if std.mem.take(mut re.matcher) is .Some(m) {
+            let sc = std.mem.take(mut re.matcher_scratch) ?? m.scratch()
+            let sp_opt = regex.Matcher.find_bytes_at_scratch(m, hay, start_byte, mut sc)
+            re.matcher = .Some(move m)
+            re.matcher_scratch = .Some(move sc)
+            let .Some(sp) = sp_opt else {
+                return .NoMatch
+            }
+            if sticky && sp.lo != start_byte {
+                return .NoMatch
+            }
+            if re.can_direct_dfa_span || (!need_captures && !re.has_alt && !re.has_lazy) {
+                return .Matched {
+                    lo: sp.lo,
+                    hi: sp.hi,
+                    from_pike: false,
+                    pike_caps: .None,
+                    sub_offset: 0,
+                }
+            }
+            search_from = sp.lo
+        }
+
         let .Some(prog) = std.mem.take(mut re.pike) else {
             return .NoMatch
         }
@@ -1488,7 +2046,7 @@ pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32)
             re.pike = .Some(move prog)
             return .NoMatch
         }
-        let cap_opt = regex.captures_bytes(prog, mut work, hay, start_byte)
+        let cap_opt = regex.captures_bytes(prog, mut work, hay, search_from)
         re.pike = .Some(move prog)
         re.pike_work = .Some(move work)
         let .Some(caps) = cap_opt else {
@@ -1500,19 +2058,13 @@ pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32)
         if sticky && sp0.lo != start_byte {
             return .NoMatch
         }
-        let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
-        for g in 0u64..total_groups {
-            if caps.get(g) is .Some(sp) {
-                out.push(JsCaptureSpanU16 {
-                    matched: true,
-                    start_u16: utf8_byte_to_utf16_offset(hay, u16_len, sp.lo),
-                    end_u16: utf8_byte_to_utf16_offset(hay, u16_len, sp.hi),
-                })
-            } else {
-                out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
-            }
+        return .Matched {
+            lo: sp0.lo,
+            hi: sp0.hi,
+            from_pike: true,
+            pike_caps: .Some(move caps),
+            sub_offset: 0,
         }
-        return .Match { groups: out }
     }
 
     let .Some(prog) = std.mem.take(mut re.vm_prog) else {
@@ -1522,7 +2074,7 @@ pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32)
         re.vm_prog = .Some(move prog)
         return .NoMatch
     }
-    let outcome = js_vm_search_at(
+    let outcome = js_vm_search_at_pf(
         prog.ops.view_of(),
         prog.sets.view_of(),
         prog.ranges.view_of(),
@@ -1530,35 +2082,415 @@ pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32)
         prog.folds.view_of(),
         prog.num_captures,
         prog.num_loops,
+        prog.is_anchored_start,
+        prog.pf_kind,
+        prog.pf_byte,
+        prog.pf_byte_alt,
+        prog.pf_lo,
+        prog.pf_hi,
+        prog.lb_lit.view_of(),
         hay,
         start_byte,
         sticky,
         mut scratch,
     )
-    let result: JsExecResult = match outcome {
-        .NoMatch => .NoMatch,
-        .BudgetExceeded => .BudgetExceeded,
-        .Matched => {
-            let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
-            for g in 0u64..total_groups {
-                let lo = scratch.caps[g * 2]
-                let hi = scratch.caps[g * 2 + 1]
-                if lo != UNSET_POS && hi != UNSET_POS && lo <= hi {
-                    out.push(JsCaptureSpanU16 {
-                        matched: true,
-                        start_u16: utf8_byte_to_utf16_offset(hay, u16_len, lo),
-                        end_u16: utf8_byte_to_utf16_offset(hay, u16_len, hi),
-                    })
-                } else {
-                    out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
-                }
-            }
-            .Match { groups: out }
-        }
-    }
+    let lo = scratch.caps[0]
+    let hi = scratch.caps[1]
     re.vm_prog = .Some(move prog)
     re.vm_scratch = .Some(move scratch)
-    result
+    match outcome {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched => .Matched { lo, hi, from_pike: false, pike_caps: .None, sub_offset: 0 },
+    }
+}
+
+/// Executes a single-step `captures_at` search from UTF-16 `last_index_u16` with known `u16_len` (`R06`).
+pub fn exec_js_regexp_at_known(
+    mut re: CompiledRegExp,
+    hay: [u8],
+    u16_len: u32,
+    last_index_u16: u32,
+) -> JsExecResult {
+    let unicode_mode = (re.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+    let sticky = (re.flags & REGEXP_FLAG_Y) != 0
+    let .Some(start_byte) = utf16_index_to_utf8_scalar_start_mode(hay, u16_len, last_index_u16, unicode_mode, sticky) else {
+        return .NoMatch
+    }
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let total_groups = re.num_captures.to_u64() + 1
+    let need_caps = re.num_captures > 0
+
+    match exec_bytes_raw(mut re, hay, is_ascii, start_byte, sticky, need_caps) {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+            let out: Vec<JsCaptureSpanU16> = Vec.with_capacity<JsCaptureSpanU16>(total_groups)
+            if total_groups == 1 {
+                let s0 = if is_ascii { lo.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, lo) }
+                let e0 = if is_ascii { hi.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, hi) }
+                out.push(JsCaptureSpanU16 { matched: true, start_u16: s0, end_u16: e0 })
+                return .Match { groups: out }
+            }
+            if from_pike {
+                if pike_caps is .Some(caps) {
+                    for g in 0u64..total_groups {
+                        if caps.get(g) is .Some(sp) {
+                            let glo = sp.lo + sub_offset
+                            let ghi = sp.hi + sub_offset
+                            out.push(JsCaptureSpanU16 {
+                                matched: true,
+                                start_u16: if is_ascii { glo.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, glo) },
+                                end_u16: if is_ascii { ghi.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, ghi) },
+                            })
+                        } else {
+                            out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
+                        }
+                    }
+                    return .Match { groups: out }
+                }
+            }
+            if std.mem.take(mut re.vm_scratch) is .Some(sc) {
+                for g in 0u64..total_groups {
+                    let glo = sc.caps[g * 2]
+                    let ghi = sc.caps[g * 2 + 1]
+                    if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                        out.push(JsCaptureSpanU16 {
+                            matched: true,
+                            start_u16: if is_ascii { glo.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, glo) },
+                            end_u16: if is_ascii { ghi.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, ghi) },
+                        })
+                    } else {
+                        out.push(JsCaptureSpanU16 { matched: false, start_u16: 0, end_u16: 0 })
+                    }
+                }
+                re.vm_scratch = .Some(move sc)
+                return .Match { groups: out }
+            }
+            .NoMatch
+        }
+    }
+}
+
+/// Zero-allocation boolean `.test()` / span-0 match against `hay` with known `u16_len`.
+pub fn test_js_regexp_at_known(
+    mut re: CompiledRegExp,
+    hay: [u8],
+    u16_len: u32,
+    last_index_u16: u32,
+    mode: JsTestMode,
+) -> JsTestOutcome {
+    let stateful = (re.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+    let eff_u16 = if mode.builtin_mode && !stateful { 0u32 } else { last_index_u16 }
+    let unicode_mode = (re.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+    let sticky = (re.flags & REGEXP_FLAG_Y) != 0
+    let .Some(start_byte) = utf16_index_to_utf8_scalar_start_mode(hay, u16_len, eff_u16, unicode_mode, sticky) else {
+        return .NoMatch
+    }
+    let is_ascii = hay.len() == u16_len.to_u64()
+    if !stateful && !mode.need_span && (re.uses_pike || (re.uses_ascii_fast_pike && is_ascii)) {
+        if re.is_anchored_start && start_byte > 0 {
+            return .NoMatch
+        }
+        if std.mem.take(mut re.matcher) is .Some(m) {
+            let sc = std.mem.take(mut re.matcher_scratch) ?? m.scratch()
+            let hit = regex.Matcher.is_match_bytes_at_scratch(m, hay, start_byte, mut sc)
+            re.matcher = .Some(move m)
+            re.matcher_scratch = .Some(move sc)
+            return if hit { .Matched { start_u16: 0, end_u16: 0 } } else { .NoMatch }
+        }
+    }
+    match exec_bytes_raw(mut re, hay, is_ascii, start_byte, sticky, false) {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched { lo, hi, .. } => {
+            let s0 = if is_ascii { lo.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, lo) }
+            let e0 = if is_ascii { hi.to_u32() } else { utf8_byte_to_utf16_offset(hay, u16_len, hi) }
+            .Matched { start_u16: s0, end_u16: e0 }
+        }
+    }
+}
+
+priv fn expand_js_repl_bytes(
+    mut out: std.bytes.Bytes,
+    hay: [u8],
+    repl: [u8],
+    m_lo: u64,
+    m_hi: u64,
+    num_captures: u32,
+    named_groups: [JsNamedGroup],
+    from_pike: bool,
+    pike_caps: Option<regex.Captures>,
+    sub_offset: u64,
+    vm_caps: [u64],
+) {
+    let rlen = repl.len()
+    let i: u64 = 0
+    while i < rlen {
+        let b = repl[i]
+        if b != '$' || i + 1 >= rlen {
+            let start = i
+            i += 1
+            while i < rlen && repl[i] != '$' {
+                i += 1
+            }
+            out.push_bytes(repl[start..i])
+            continue
+        }
+        let nx = repl[i + 1]
+        if nx == '$' {
+            out.push_byte('$')
+            i += 2
+            continue
+        }
+        if nx == '&' {
+            out.push_bytes(hay[m_lo..m_hi])
+            i += 2
+            continue
+        }
+        if nx == '`' {
+            out.push_bytes(hay[0..m_lo])
+            i += 2
+            continue
+        }
+        if nx == '\'' {
+            out.push_bytes(hay[m_hi..hay.len()])
+            i += 2
+            continue
+        }
+        if nx == '<' && named_groups.len() > 0 {
+            let gt = i + 2
+            while gt < rlen && repl[gt] != '>' {
+                gt += 1
+            }
+            if gt < rlen {
+                let target_bytes = repl[(i + 2)..gt]
+                let target_str = std.text.from_utf8_lossy(target_bytes)
+                for ng in 0u64..named_groups.len() {
+                    if named_groups[ng].name == target_str {
+                        let gidx = named_groups[ng].group_idx.to_u64()
+                        if from_pike {
+                            if pike_caps is .Some(caps) && caps.get(gidx) is .Some(sp) {
+                                out.push_bytes(hay[(sp.lo + sub_offset)..(sp.hi + sub_offset)])
+                                break
+                            }
+                        } else if gidx * 2 + 1 < vm_caps.len() {
+                            let glo = vm_caps[gidx * 2]
+                            let ghi = vm_caps[gidx * 2 + 1]
+                            if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                                out.push_bytes(hay[glo..ghi])
+                                break
+                            }
+                        }
+                    }
+                }
+                i = gt + 1
+                continue
+            }
+        }
+        if nx >= '0' && nx <= '9' {
+            let d1 = (nx - '0').to_u32()
+            let cap_n = d1
+            let step: u64 = 2
+            if i + 2 < rlen && repl[i + 2] >= '0' && repl[i + 2] <= '9' {
+                let nn = d1 * 10 + (repl[i + 2] - '0').to_u32()
+                if nn > 0 && nn <= num_captures {
+                    cap_n = nn
+                    step = 3
+                }
+            }
+            if cap_n >= 1 && cap_n <= num_captures {
+                let gidx = cap_n.to_u64()
+                if from_pike {
+                    if pike_caps is .Some(caps) && caps.get(gidx) is .Some(sp) {
+                        out.push_bytes(hay[(sp.lo + sub_offset)..(sp.hi + sub_offset)])
+                    }
+                } else if gidx * 2 + 1 < vm_caps.len() {
+                    let glo = vm_caps[gidx * 2]
+                    let ghi = vm_caps[gidx * 2 + 1]
+                    if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                        out.push_bytes(hay[glo..ghi])
+                    }
+                }
+                i += step
+                continue
+            }
+        }
+        out.push_byte('$')
+        i += 1
+    }
+}
+
+/// Performs single or global string replacement directly in Blood without intermediate JS allocations.
+/// Returns `.Ok(bytes)` on success or `.Err(true)` on backtracking budget exhaustion.
+pub fn replace_js_regexp_str_known(
+    mut re: CompiledRegExp,
+    hay: [u8],
+    u16_len: u32,
+    repl: [u8],
+    global: bool,
+) -> Result<std.bytes.Bytes, bool> {
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let has_dollar = for i in 0u64..repl.len() {
+        if repl[i] == '$' { break true }
+    } else { false }
+    let need_caps = has_dollar && re.num_captures > 0
+    let out = std.bytes.Bytes.with_capacity(hay.len() + 32)
+    let prev_end: u64 = 0
+    let search_pos: u64 = 0
+    let n = hay.len()
+    let sticky = (re.flags & REGEXP_FLAG_Y) != 0
+
+    loop {
+        if search_pos > n {
+            break
+        }
+        match exec_bytes_raw(mut re, hay, is_ascii, search_pos, sticky, need_caps) {
+            .NoMatch => break,
+            .BudgetExceeded => return .Err(true),
+            .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+                if lo >= prev_end {
+                    out.push_bytes(hay[prev_end..lo])
+                    if !has_dollar {
+                        out.push_bytes(repl)
+                    } else {
+                        let vm_caps_buf: Vec<u64> = if std.mem.take(mut re.vm_scratch) is .Some(sc) {
+                            let c = sc.caps.clone()
+                            re.vm_scratch = .Some(move sc)
+                            c
+                        } else {
+                            []
+                        }
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            re.num_captures,
+                            re.named_groups.view_of(),
+                            from_pike,
+                            pike_caps,
+                            sub_offset,
+                            vm_caps_buf.view_of(),
+                        )
+                    }
+                    prev_end = hi
+                }
+                if !global {
+                    break
+                }
+                if lo == hi {
+                    if hi >= n {
+                        break
+                    }
+                    let b0 = hay[hi]
+                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                    search_pos = hi + step
+                } else {
+                    search_pos = hi
+                }
+            }
+        }
+    }
+    if prev_end < n {
+        out.push_bytes(hay[prev_end..n])
+    }
+    .Ok(move out)
+}
+
+/// Splits `hay` by `re` up to `limit` elements, returning `(byte_lo, byte_hi)` spans (`(-1, -1)` for unmatched captures).
+/// Uses unanchored linear search instead of per-character sticky retries.
+pub fn split_js_regexp_spans_known(
+    mut re: CompiledRegExp,
+    hay: [u8],
+    u16_len: u32,
+    limit: u32,
+) -> Result<Vec<(i64, i64)>, bool> {
+    let out: Vec<(i64, i64)> = []
+    if limit == 0 {
+        return .Ok(move out)
+    }
+    let lim = limit.to_u64()
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let n = hay.len()
+    let need_caps = re.num_captures > 0
+
+    if n == 0 {
+        match exec_bytes_raw(mut re, hay, true, 0, false, false) {
+            .BudgetExceeded => return .Err(true),
+            .Matched { .. } => return .Ok(move out),
+            .NoMatch => {
+                out.push((0i64, 0i64))
+                return .Ok(move out)
+            }
+        }
+    }
+
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < n {
+        match exec_bytes_raw(mut re, hay, is_ascii, q, false, need_caps) {
+            .BudgetExceeded => return .Err(true),
+            .NoMatch => break,
+            .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+                if lo >= n {
+                    break
+                }
+                if hi == p {
+                    let b0 = hay[lo]
+                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                    q = lo + step
+                    continue
+                }
+                out.push((p.to_i64(), lo.to_i64()))
+                if out.len() >= lim {
+                    return .Ok(move out)
+                }
+                p = hi
+                if need_caps {
+                    if from_pike {
+                        if pike_caps is .Some(caps) {
+                            for g in 1u64..(re.num_captures.to_u64() + 1) {
+                                if caps.get(g) is .Some(sp) {
+                                    out.push(((sp.lo + sub_offset).to_i64(), (sp.hi + sub_offset).to_i64()))
+                                } else {
+                                    out.push((-1i64, -1i64))
+                                }
+                                if out.len() >= lim {
+                                    return .Ok(move out)
+                                }
+                            }
+                        }
+                    } else if std.mem.take(mut re.vm_scratch) is .Some(sc) {
+                        for g in 1u64..(re.num_captures.to_u64() + 1) {
+                            let glo = sc.caps[g * 2]
+                            let ghi = sc.caps[g * 2 + 1]
+                            if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                                out.push((glo.to_i64(), ghi.to_i64()))
+                            } else {
+                                out.push((-1i64, -1i64))
+                            }
+                            if out.len() >= lim {
+                                re.vm_scratch = .Some(move sc)
+                                return .Ok(move out)
+                            }
+                        }
+                        re.vm_scratch = .Some(move sc)
+                    }
+                }
+                q = p
+            }
+        }
+    }
+    out.push((p.to_i64(), n.to_i64()))
+    .Ok(move out)
+}
+
+/// Executes a single-step `captures_at` search from UTF-16 `last_index_u16` on valid USV UTF-8 bytes (`R06`).
+pub fn exec_js_regexp_at(mut re: CompiledRegExp, hay: [u8], last_index_u16: u32) -> JsExecResult {
+    let u16_len = utf8_bytes_utf16_len(hay)
+    exec_js_regexp_at_known(mut re, hay, u16_len, last_index_u16)
 }
 
 /// Implements ECMA-262 `RegExpBuiltinExec` single-step matching (`!g && !y` starts at `0`, `R06`).
@@ -1569,6 +2501,21 @@ pub fn exec_js_regexp_builtin(mut re: CompiledRegExp, hay: [u8], last_index_u16:
         last_index_u16
     }
     exec_js_regexp_at(mut re, hay, effective_start)
+}
+
+/// Implements ECMA-262 `RegExpBuiltinExec` with known `u16_len`.
+pub fn exec_js_regexp_builtin_known(
+    mut re: CompiledRegExp,
+    hay: [u8],
+    u16_len: u32,
+    last_index_u16: u32,
+) -> JsExecResult {
+    let effective_start = if (re.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) == 0 {
+        0u32
+    } else {
+        last_index_u16
+    }
+    exec_js_regexp_at_known(mut re, hay, u16_len, effective_start)
 }
 
 /// Inserts a compiled `CompiledRegExp` into `tbl`, reusing freed slots, returning a 1-based handle ID.
@@ -1656,4 +2603,1545 @@ pub fn RegExpTable.exec_builtin(mut tbl: RegExpTable, handle_id: u32, hay: [u8],
     let res = exec_js_regexp_builtin(mut re, hay, last_index_u16)
     tbl.slots[idx] = .Some(move re)
     res
+}
+
+
+priv fn scan_ci_ascii_lit(hay: [u8], pat: [u8], start_byte: u64, sticky: bool) -> Option<(u64, u64)> {
+    let n = hay.len()
+    let m = pat.len()
+    if m == 0 {
+        return if start_byte <= n { .Some((start_byte, start_byte)) } else { .None }
+    }
+    if start_byte + m > n {
+        return .None
+    }
+    let p0 = pat[0]
+    let p0_alpha = p0 >= 'a' && p0 <= 'z'
+    let end_pos = if sticky { start_byte } else { n - m }
+    let pos = start_byte
+    while pos <= end_pos {
+        let b0 = hay[pos]
+        let ok0 = if p0_alpha { (b0 | 0x20u8) == p0 } else { b0 == p0 }
+        if ok0 {
+            let matched = for k in 1u64..m {
+                let pk = pat[k]
+                let bk = hay[pos + k]
+                let okk = if pk >= 'a' && pk <= 'z' { (bk | 0x20u8) == pk } else { bk == pk }
+                if !okk {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matched {
+                return .Some((pos, pos + m))
+            }
+        }
+        pos += 1
+    }
+    .None
+}
+
+priv fn utf16_to_byte_cached(
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    u16_idx: u32,
+    unicode_mode: bool,
+    sticky: bool,
+    mut sc: CompiledRegExpScratch,
+) -> Option<u64> {
+    if u16_idx > u16_len {
+        return .None
+    }
+    if u16_idx == u16_len {
+        return .Some(hay.len())
+    }
+    if hay.len() == u16_len.to_u64() {
+        return .Some(u16_idx.to_u64())
+    }
+    let pos: u64 = 0
+    let cur_u16: u32 = 0
+    if hay_tag != 0 && sc.cur_hay_tag == hay_tag && sc.cur_hay_len == hay.len() && sc.cur_u16_len == u16_len && u16_idx >= sc.cur_u16 && sc.cur_byte <= hay.len() {
+        pos = sc.cur_byte
+        cur_u16 = sc.cur_u16
+    }
+    let n = hay.len()
+    while pos < n {
+        if cur_u16 == u16_idx {
+            if hay_tag != 0 {
+                sc.cur_hay_tag = hay_tag
+                sc.cur_hay_len = n
+                sc.cur_u16_len = u16_len
+                sc.cur_u16 = cur_u16
+                sc.cur_byte = pos
+            }
+            return .Some(pos)
+        }
+        let b0 = hay[pos]
+        let seq_len: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
+        if cur_u16 + u16_step > u16_idx {
+            if unicode_mode {
+                return .Some(pos)
+            }
+            if sticky {
+                return .None
+            }
+            return .Some(pos + seq_len)
+        }
+        pos += seq_len
+        cur_u16 += u16_step
+    }
+    .Some(n)
+}
+
+priv fn byte_to_utf16_from(hay: [u8], base_byte: u64, base_u16: u32, target_byte: u64) -> u32 {
+    let pos = base_byte
+    let cur = base_u16
+    let lim = if target_byte < hay.len() { target_byte } else { hay.len() }
+    while pos < lim {
+        let b0 = hay[pos]
+        if b0 < 0x80 {
+            pos += 1
+            cur += 1
+        } else if b0 < 0xe0 {
+            pos += 2
+            cur += 1
+        } else if b0 < 0xf0 {
+            pos += 3
+            cur += 1
+        } else {
+            pos += 4
+            cur += 2
+        }
+    }
+    cur
+}
+
+/// Compiles a JS RegExp into an immutable `CompiledRegExpProg` + mutable `CompiledRegExpScratch` pair
+/// so hot execution borrows `prog` read-only with zero `memmove` of `Matcher`/`Pike`/`JsVmProg`.
+pub fn compile_js_regexp_split(pattern: str, flags: str) -> Result<(CompiledRegExpProg, CompiledRegExpScratch), JsRegExpError> {
+    let parsed = parse_and_rewrite_js_regexp(pattern, flags)?
+    let can_direct_dfa_span = parsed.num_captures == 0 && !parsed.features.has_ambiguous_alt && !parsed.features.has_lazy
+    let is_sticky = (parsed.flags & REGEXP_FLAG_Y) != 0
+    let need_anchored_pike = !can_direct_dfa_span && !parsed.features.is_anchored_start
+
+    if parsed.features.can_use_pike {
+        if compile_pkg_pike(parsed.rewritten) is .Some(pike_prog) {
+            let work = pike_prog.work()
+            let matcher_opt = compile_pkg_matcher(parsed.rewritten)
+            let mscratch_opt: Option<regex.Scratch> = if matcher_opt is .Some(m) {
+                .Some(m.scratch())
+            } else {
+                .None
+            }
+            let sticky_matcher: Option<regex.Matcher> = .None
+            let sm_scratch: Option<regex.Scratch> = .None
+            let sticky_pike: Option<regex.Pike> = .None
+            if is_sticky && !parsed.features.has_start_anchor {
+                let anch_pat = "\\A(?:${parsed.rewritten})"
+                sticky_matcher = compile_pkg_matcher(anch_pat)
+                if sticky_matcher is .Some(sm) {
+                    sm_scratch = .Some(sm.scratch())
+                }
+                if !can_direct_dfa_span || sticky_matcher is .None {
+                    sticky_pike = compile_pkg_pike(anch_pat)
+                }
+            } else if need_anchored_pike {
+                let anch_pat = "\\A(?:${parsed.rewritten})"
+                sticky_pike = compile_pkg_pike(anch_pat)
+            }
+            let prog = CompiledRegExpProg {
+                flags: parsed.flags,
+                num_captures: parsed.num_captures,
+                named_groups: parsed.named_groups,
+                rewritten: parsed.rewritten,
+                is_anchored_start: parsed.features.is_anchored_start,
+                has_ambiguous_alt: parsed.features.has_ambiguous_alt,
+                has_lazy: parsed.features.has_lazy,
+                can_direct_dfa_span,
+                uses_pike: true,
+                uses_ascii_fast_pike: false,
+                ci_ascii_lit: parsed.ci_ascii_lit,
+                matcher: move matcher_opt,
+                sticky_matcher: move sticky_matcher,
+                pike: .Some(move pike_prog),
+                sticky_pike: move sticky_pike,
+                vm_prog: .None,
+            }
+            let sc = CompiledRegExpScratch {
+                matcher_scratch: move mscratch_opt,
+                sticky_matcher_scratch: move sm_scratch,
+                pike_work: .Some(move work),
+                vm_scratch: .None,
+                cur_hay_tag: 0,
+                cur_hay_len: 0,
+                cur_u16_len: 0,
+                cur_u16: 0,
+                cur_byte: 0,
+            }
+            return .Ok((move prog, move sc))
+        }
+    }
+
+    let ascii_fast_pike = false
+    let matcher_opt: Option<regex.Matcher> = .None
+    let mscratch_opt: Option<regex.Scratch> = .None
+    let pike_opt: Option<regex.Pike> = .None
+    let sticky_pike: Option<regex.Pike> = .None
+    let work_opt: Option<regex.PikeWork> = .None
+    if parsed.features.can_use_ascii_fast_pike && parsed.rewritten_ascii_fast.len() > 0 {
+        if compile_pkg_pike(parsed.rewritten_ascii_fast) is .Some(p_prog) {
+            let w = p_prog.work()
+            matcher_opt = compile_pkg_matcher(parsed.rewritten_ascii_fast)
+            if matcher_opt is .Some(m) {
+                mscratch_opt = .Some(m.scratch())
+            }
+            if need_anchored_pike {
+                sticky_pike = compile_pkg_pike("\\A(?:${parsed.rewritten_ascii_fast})")
+            }
+            pike_opt = .Some(move p_prog)
+            work_opt = .Some(move w)
+            ascii_fast_pike = true
+        }
+    }
+
+    let is_anch = parsed.features.is_anchored_start
+    let has_amb = parsed.features.has_ambiguous_alt
+    let has_lazy = parsed.features.has_lazy
+    let ci_lit = parsed.ci_ascii_lit.clone()
+    let vm_prog = compile_ast_to_js_vm(parsed)
+    let vm_sc = vm_scratch_new(vm_prog.num_captures, vm_prog.num_loops)
+    let prog = CompiledRegExpProg {
+        flags: vm_prog.flags,
+        num_captures: vm_prog.num_captures,
+        named_groups: parsed.named_groups,
+        rewritten: parsed.rewritten,
+        is_anchored_start: is_anch,
+        has_ambiguous_alt: has_amb,
+        has_lazy,
+        can_direct_dfa_span,
+        uses_pike: false,
+        uses_ascii_fast_pike: ascii_fast_pike,
+        ci_ascii_lit: move ci_lit,
+        matcher: move matcher_opt,
+        sticky_matcher: .None,
+        pike: move pike_opt,
+        sticky_pike: move sticky_pike,
+        vm_prog: .Some(move vm_prog),
+    }
+    let sc = CompiledRegExpScratch {
+        matcher_scratch: move mscratch_opt,
+        sticky_matcher_scratch: .None,
+        pike_work: move work_opt,
+        vm_scratch: .Some(move vm_sc),
+        cur_hay_tag: 0,
+        cur_hay_len: 0,
+        cur_u16_len: 0,
+        cur_u16: 0,
+        cur_byte: 0,
+    }
+    .Ok((move prog, move sc))
+}
+
+priv fn exec_bytes_raw_split(
+    prog: CompiledRegExpProg,
+    mut sc: CompiledRegExpScratch,
+    hay: [u8],
+    is_ascii: bool,
+    start_byte: u64,
+    sticky: bool,
+    need_captures: bool,
+) -> ByteMatchOutcome {
+    if is_ascii && prog.ci_ascii_lit.len() > 0 {
+        return match scan_ci_ascii_lit(hay, prog.ci_ascii_lit.view_of(), start_byte, sticky) {
+            .Some((lo, hi)) => .Matched { lo, hi, from_pike: false, pike_caps: .None, sub_offset: 0 },
+            .None => .NoMatch,
+        }
+    }
+
+    let use_linear = prog.uses_pike || (prog.uses_ascii_fast_pike && is_ascii)
+    if use_linear {
+        if prog.is_anchored_start && start_byte > 0 {
+            return .NoMatch
+        }
+        if sticky {
+            if prog.sticky_matcher is .Some(sm) {
+                let sub = hay[start_byte..hay.len()]
+                let ms = std.mem.take(mut sc.sticky_matcher_scratch) ?? sm.scratch()
+                if prog.can_direct_dfa_span || (!need_captures && !prog.has_ambiguous_alt && !prog.has_lazy) {
+                    let sp_opt = regex.Matcher.find_bytes_at_scratch(sm, sub, 0, mut ms)
+                    sc.sticky_matcher_scratch = .Some(move ms)
+                    if sp_opt is .Some(sp) && sp.lo == 0 {
+                        return .Matched {
+                            lo: start_byte,
+                            hi: start_byte + sp.hi,
+                            from_pike: false,
+                            pike_caps: .None,
+                            sub_offset: 0,
+                        }
+                    }
+                    return .NoMatch
+                }
+                let hit = regex.Matcher.is_match_bytes_at_scratch(sm, sub, 0, mut ms)
+                sc.sticky_matcher_scratch = .Some(move ms)
+                if !hit {
+                    return .NoMatch
+                }
+                if prog.sticky_pike is .Some(sp_prog) {
+                    let work = std.mem.take(mut sc.pike_work) ?? sp_prog.work()
+                    let cap_opt = regex.captures_bytes(sp_prog, mut work, sub, 0)
+                    sc.pike_work = .Some(move work)
+                    let .Some(caps) = cap_opt else { return .NoMatch }
+                    let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                    return .Matched {
+                        lo: start_byte + sp0.lo,
+                        hi: start_byte + sp0.hi,
+                        from_pike: true,
+                        pike_caps: .Some(move caps),
+                        sub_offset: start_byte,
+                    }
+                }
+            }
+            if prog.sticky_pike is .Some(sp_prog) {
+                let sub = hay[start_byte..hay.len()]
+                let work = std.mem.take(mut sc.pike_work) ?? sp_prog.work()
+                let cap_opt = regex.captures_bytes(sp_prog, mut work, sub, 0)
+                sc.pike_work = .Some(move work)
+                let .Some(caps) = cap_opt else { return .NoMatch }
+                let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                return .Matched {
+                    lo: start_byte + sp0.lo,
+                    hi: start_byte + sp0.hi,
+                    from_pike: true,
+                    pike_caps: .Some(move caps),
+                    sub_offset: start_byte,
+                }
+            }
+        }
+
+        let search_from = start_byte
+        if prog.matcher is .Some(m) {
+            let ms = std.mem.take(mut sc.matcher_scratch) ?? m.scratch()
+            let sp_opt = regex.Matcher.find_bytes_at_scratch(m, hay, start_byte, mut ms)
+            sc.matcher_scratch = .Some(move ms)
+            let .Some(sp) = sp_opt else {
+                return .NoMatch
+            }
+            if sticky && sp.lo != start_byte {
+                return .NoMatch
+            }
+            if prog.can_direct_dfa_span || (!need_captures && !prog.has_ambiguous_alt && !prog.has_lazy) {
+                return .Matched {
+                    lo: sp.lo,
+                    hi: sp.hi,
+                    from_pike: false,
+                    pike_caps: .None,
+                    sub_offset: 0,
+                }
+            }
+            search_from = sp.lo
+            if prog.sticky_pike is .Some(sp_prog) {
+                let sub = hay[search_from..hay.len()]
+                let work = std.mem.take(mut sc.pike_work) ?? sp_prog.work()
+                let cap_opt = regex.captures_bytes(sp_prog, mut work, sub, 0)
+                sc.pike_work = .Some(move work)
+                let .Some(caps) = cap_opt else { return .NoMatch }
+                let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                return .Matched {
+                    lo: search_from + sp0.lo,
+                    hi: search_from + sp0.hi,
+                    from_pike: true,
+                    pike_caps: .Some(move caps),
+                    sub_offset: search_from,
+                }
+            }
+        }
+
+        if prog.pike is .Some(p_prog) {
+            let work = std.mem.take(mut sc.pike_work) ?? p_prog.work()
+            let cap_opt = regex.captures_bytes(p_prog, mut work, hay, search_from)
+            sc.pike_work = .Some(move work)
+            let .Some(caps) = cap_opt else { return .NoMatch }
+            let .Some(sp0) = caps.get(0) else { return .NoMatch }
+            if sticky && sp0.lo != start_byte {
+                return .NoMatch
+            }
+            return .Matched {
+                lo: sp0.lo,
+                hi: sp0.hi,
+                from_pike: true,
+                pike_caps: .Some(move caps),
+                sub_offset: 0,
+            }
+        }
+        return .NoMatch
+    }
+
+    let .Some(vp) = prog.vm_prog else {
+        return .NoMatch
+    }
+    let .Some(vsc) = std.mem.take(mut sc.vm_scratch) else {
+        return .NoMatch
+    }
+    let outcome = js_vm_search_at_pf(
+        vp.ops.view_of(),
+        vp.sets.view_of(),
+        vp.ranges.view_of(),
+        vp.named_ref_groups.view_of(),
+        vp.folds.view_of(),
+        vp.num_captures,
+        vp.num_loops,
+        vp.is_anchored_start,
+        vp.pf_kind,
+        vp.pf_byte,
+        vp.pf_byte_alt,
+        vp.pf_lo,
+        vp.pf_hi,
+        vp.lb_lit.view_of(),
+        hay,
+        start_byte,
+        sticky,
+        mut vsc,
+    )
+    let lo = vsc.caps[0]
+    let hi = vsc.caps[1]
+    sc.vm_scratch = .Some(move vsc)
+    match outcome {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched => .Matched { lo, hi, from_pike: false, pike_caps: .None, sub_offset: 0 },
+    }
+}
+
+/// Zero-allocation boolean `.test()` / `.search()` on split `(prog, mut sc)` with zero `Matcher` moves.
+pub fn test_js_regexp_split(
+    prog: CompiledRegExpProg,
+    mut sc: CompiledRegExpScratch,
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    last_index_u16: u32,
+    mode: JsTestMode,
+) -> JsTestOutcome {
+    let stateful = (prog.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+    let eff_u16 = if mode.builtin_mode && !stateful { 0u32 } else { last_index_u16 }
+    let unicode_mode = (prog.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+    let sticky = (prog.flags & REGEXP_FLAG_Y) != 0
+    let .Some(start_byte) = utf16_to_byte_cached(hay, u16_len, hay_tag, eff_u16, unicode_mode, sticky, mut sc) else {
+        return .NoMatch
+    }
+    let is_ascii = hay.len() == u16_len.to_u64()
+    if !stateful && !mode.need_span && (prog.uses_pike || (prog.uses_ascii_fast_pike && is_ascii)) {
+        if prog.is_anchored_start && start_byte > 0 {
+            return .NoMatch
+        }
+        if is_ascii && prog.ci_ascii_lit.len() > 0 {
+            return match scan_ci_ascii_lit(hay, prog.ci_ascii_lit.view_of(), start_byte, false) {
+                .Some(_) => .Matched { start_u16: 0, end_u16: 0 },
+                .None => .NoMatch,
+            }
+        }
+        if prog.matcher is .Some(m) {
+            let ms = std.mem.take(mut sc.matcher_scratch) ?? m.scratch()
+            let hit = regex.Matcher.is_match_bytes_at_scratch(m, hay, start_byte, mut ms)
+            sc.matcher_scratch = .Some(move ms)
+            return if hit { .Matched { start_u16: 0, end_u16: 0 } } else { .NoMatch }
+        }
+    }
+    match exec_bytes_raw_split(prog, mut sc, hay, is_ascii, start_byte, sticky, false) {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched { lo, hi, .. } => {
+            if is_ascii {
+                .Matched { start_u16: lo.to_u32(), end_u16: hi.to_u32() }
+            } else {
+                let s0 = byte_to_utf16_from(hay, start_byte, eff_u16, lo)
+                let e0 = byte_to_utf16_from(hay, lo, s0, hi)
+                if hay_tag != 0 {
+                    sc.cur_hay_tag = hay_tag
+                    sc.cur_hay_len = hay.len()
+                    sc.cur_u16_len = u16_len
+                    sc.cur_u16 = e0
+                    sc.cur_byte = hi
+                }
+                .Matched { start_u16: s0, end_u16: e0 }
+            }
+        }
+    }
+}
+
+/// Zero-copy `exec` on split `(prog, mut sc)` returning both UTF-16 offsets and exact UTF-8 byte spans.
+pub fn exec_js_regexp_split_bytes(
+    prog: CompiledRegExpProg,
+    mut sc: CompiledRegExpScratch,
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    last_index_u16: u32,
+    builtin_mode: bool,
+) -> JsExecBytesResult {
+    let stateful = (prog.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+    let eff_u16 = if builtin_mode && !stateful { 0u32 } else { last_index_u16 }
+    let unicode_mode = (prog.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+    let sticky = (prog.flags & REGEXP_FLAG_Y) != 0
+    let .Some(start_byte) = utf16_to_byte_cached(hay, u16_len, hay_tag, eff_u16, unicode_mode, sticky, mut sc) else {
+        return .NoMatch
+    }
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let total_groups = prog.num_captures.to_u64() + 1
+    let need_caps = prog.num_captures > 0
+
+    match exec_bytes_raw_split(prog, mut sc, hay, is_ascii, start_byte, sticky, need_caps) {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+            let out: Vec<JsCaptureSpanBytes> = Vec.with_capacity<JsCaptureSpanBytes>(total_groups)
+            let s0 = if is_ascii { lo.to_u32() } else { byte_to_utf16_from(hay, start_byte, eff_u16, lo) }
+            let e0 = if is_ascii { hi.to_u32() } else { byte_to_utf16_from(hay, lo, s0, hi) }
+            if !is_ascii && hay_tag != 0 {
+                sc.cur_hay_tag = hay_tag
+                sc.cur_hay_len = hay.len()
+                sc.cur_u16_len = u16_len
+                sc.cur_u16 = e0
+                sc.cur_byte = hi
+            }
+            if total_groups == 1 {
+                out.push(JsCaptureSpanBytes { matched: true, start_u16: s0, end_u16: e0, start_byte: lo, end_byte: hi })
+                return .Match { groups: out }
+            }
+            if from_pike {
+                if pike_caps is .Some(caps) {
+                    for g in 0u64..total_groups {
+                        if g == 0 {
+                            out.push(JsCaptureSpanBytes { matched: true, start_u16: s0, end_u16: e0, start_byte: lo, end_byte: hi })
+                        } else if caps.get(g) is .Some(sp) {
+                            let glo = sp.lo + sub_offset
+                            let ghi = sp.hi + sub_offset
+                            let gs = if is_ascii { glo.to_u32() } else if glo >= lo { byte_to_utf16_from(hay, lo, s0, glo) } else { utf8_byte_to_utf16_offset(hay, u16_len, glo) }
+                            let ge = if is_ascii { ghi.to_u32() } else { byte_to_utf16_from(hay, glo, gs, ghi) }
+                            out.push(JsCaptureSpanBytes { matched: true, start_u16: gs, end_u16: ge, start_byte: glo, end_byte: ghi })
+                        } else {
+                            out.push(JsCaptureSpanBytes { matched: false, start_u16: 0, end_u16: 0, start_byte: 0, end_byte: 0 })
+                        }
+                    }
+                    return .Match { groups: out }
+                }
+            }
+            if sc.vm_scratch is .Some(vsc) {
+                for g in 0u64..total_groups {
+                    if g == 0 {
+                        out.push(JsCaptureSpanBytes { matched: true, start_u16: s0, end_u16: e0, start_byte: lo, end_byte: hi })
+                    } else {
+                        let glo = vsc.caps[g * 2]
+                        let ghi = vsc.caps[g * 2 + 1]
+                        if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                            let gs = if is_ascii { glo.to_u32() } else if glo >= lo { byte_to_utf16_from(hay, lo, s0, glo) } else { utf8_byte_to_utf16_offset(hay, u16_len, glo) }
+                            let ge = if is_ascii { ghi.to_u32() } else { byte_to_utf16_from(hay, glo, gs, ghi) }
+                            out.push(JsCaptureSpanBytes { matched: true, start_u16: gs, end_u16: ge, start_byte: glo, end_byte: ghi })
+                        } else {
+                            out.push(JsCaptureSpanBytes { matched: false, start_u16: 0, end_u16: 0, start_byte: 0, end_byte: 0 })
+                        }
+                    }
+                }
+                return .Match { groups: out }
+            }
+            .NoMatch
+        }
+    }
+}
+
+/// Fast single or global string replacement on split `(prog, mut sc)`.
+pub fn replace_js_regexp_split(
+    prog: CompiledRegExpProg,
+    mut sc: CompiledRegExpScratch,
+    hay: [u8],
+    u16_len: u32,
+    repl: [u8],
+    global: bool,
+) -> Result<std.bytes.Bytes, bool> {
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let has_dollar = for i in 0u64..repl.len() {
+        if repl[i] == '$' { break true }
+    } else { false }
+    let need_caps = has_dollar && prog.num_captures > 0
+    let out = std.bytes.Bytes.with_capacity(hay.len() + 32)
+    let prev_end: u64 = 0
+    let search_pos: u64 = 0
+    let n = hay.len()
+    let sticky = (prog.flags & REGEXP_FLAG_Y) != 0
+
+    loop {
+        if search_pos > n {
+            break
+        }
+        match exec_bytes_raw_split(prog, mut sc, hay, is_ascii, search_pos, sticky, need_caps) {
+            .NoMatch => break,
+            .BudgetExceeded => return .Err(true),
+            .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+                if lo >= prev_end {
+                    out.push_bytes(hay[prev_end..lo])
+                    if !has_dollar {
+                        out.push_bytes(repl)
+                    } else if from_pike {
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            prog.num_captures,
+                            prog.named_groups.view_of(),
+                            true,
+                            pike_caps,
+                            sub_offset,
+                            [],
+                        )
+                    } else if sc.vm_scratch is .Some(vsc) {
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            prog.num_captures,
+                            prog.named_groups.view_of(),
+                            false,
+                            .None,
+                            0,
+                            vsc.caps.view_of(),
+                        )
+                    } else {
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            prog.num_captures,
+                            prog.named_groups.view_of(),
+                            false,
+                            .None,
+                            0,
+                            [],
+                        )
+                    }
+                    prev_end = hi
+                }
+                if !global {
+                    break
+                }
+                if hi == lo {
+                    if hi >= n {
+                        break
+                    }
+                    let b0 = hay[hi]
+                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                    search_pos = hi + step
+                } else {
+                    search_pos = hi
+                }
+            }
+        }
+    }
+    if prev_end <= n {
+        out.push_bytes(hay[prev_end..n])
+    }
+    .Ok(move out)
+}
+
+/// Fast O(N) unanchored split on split `(prog, mut sc)`.
+pub fn split_js_regexp_split(
+    prog: CompiledRegExpProg,
+    mut sc: CompiledRegExpScratch,
+    hay: [u8],
+    u16_len: u32,
+    limit: u32,
+) -> Result<Vec<(i64, i64)>, bool> {
+    let out: Vec<(i64, i64)> = []
+    if limit == 0 {
+        return .Ok(move out)
+    }
+    let lim_u64 = limit.to_u64()
+    let n = hay.len()
+    let is_ascii = n == u16_len.to_u64()
+    let need_caps = prog.num_captures > 0
+
+    if n == 0 {
+        match exec_bytes_raw_split(prog, mut sc, hay, true, 0, false, false) {
+            .NoMatch => {
+                out.push((0i64, 0i64))
+                return .Ok(move out)
+            }
+            .BudgetExceeded => return .Err(true),
+            .Matched { .. } => return .Ok(move out),
+        }
+    }
+
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < n {
+        match exec_bytes_raw_split(prog, mut sc, hay, is_ascii, q, false, need_caps) {
+            .NoMatch => break,
+            .BudgetExceeded => return .Err(true),
+            .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+                if hi == p && hi == lo {
+                    let b0 = hay[lo]
+                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                    q = lo + step
+                    continue
+                }
+                out.push((p.to_i64(), lo.to_i64()))
+                if out.len() >= lim_u64 {
+                    return .Ok(move out)
+                }
+                p = hi
+                if need_caps {
+                    let nc = prog.num_captures.to_u64()
+                    if from_pike {
+                        if pike_caps is .Some(caps) {
+                            for g in 1u64..(nc + 1) {
+                                if caps.get(g) is .Some(sp) {
+                                    out.push(((sp.lo + sub_offset).to_i64(), (sp.hi + sub_offset).to_i64()))
+                                } else {
+                                    out.push((-1i64, -1i64))
+                                }
+                                if out.len() >= lim_u64 {
+                                    return .Ok(move out)
+                                }
+                            }
+                        }
+                    } else if sc.vm_scratch is .Some(vsc) {
+                        for g in 1u64..(nc + 1) {
+                            let glo = vsc.caps[g * 2]
+                            let ghi = vsc.caps[g * 2 + 1]
+                            if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                                out.push((glo.to_i64(), ghi.to_i64()))
+                            } else {
+                                out.push((-1i64, -1i64))
+                            }
+                            if out.len() >= lim_u64 {
+                                return .Ok(move out)
+                            }
+                        }
+                    }
+                }
+                q = p
+            }
+        }
+    }
+    out.push((p.to_i64(), n.to_i64()))
+    .Ok(move out)
+}
+
+
+/// Sentinel index indicating an absent engine entry in flat `Vec` stores.
+pub const FLAT_NONE: u32 = 0xFFFF_FFFF
+
+/// Tiny copyable UTF-16 <-> UTF-8 cursor cache per compiled RegExp slot.
+@derive(Copy, Eq)
+pub struct FlatCursor {
+    pub hay_tag: u64
+    pub hay_len: u64
+    pub u16_len: u32
+    pub u16: u32
+    pub byte: u64
+}
+
+pub fn FlatCursor.zero() -> FlatCursor {
+    FlatCursor { hay_tag: 0, hay_len: 0, u16_len: 0, u16: 0, byte: 0 }
+}
+
+/// Compact compiled RegExp descriptor referencing flat engine `Vec` indices (zero inline `Matcher`/`Pike`/`JsVmProg`).
+pub struct FlatRegExpSlot {
+    pub live: bool
+    pub gen: u32
+    pub flags: u32
+    pub num_captures: u32
+    pub named_groups: Vec<JsNamedGroup>
+    pub source_escaped: str
+    pub canonical_flags: str
+    pub is_anchored_start: bool
+    pub has_ambiguous_alt: bool
+    pub has_lazy: bool
+    pub can_direct_dfa_span: bool
+    pub uses_pike: bool
+    pub uses_ascii_fast_pike: bool
+    pub ci_ascii_lit: Vec<u8>
+    pub matcher_id: u32
+    pub sticky_matcher_id: u32
+    pub pike_id: u32
+    pub sticky_pike_id: u32
+    pub vm_id: u32
+}
+
+/// Compiles a JS RegExp directly into flat parallel engine `Vec`s so hot execution borrows in place with zero `memmove`.
+pub fn compile_js_regexp_flat(
+    pattern: str,
+    flags: str,
+    mut matchers: Vec<regex.Matcher>,
+    mut m_scratches: Vec<regex.Scratch>,
+    mut pikes: Vec<regex.Pike>,
+    mut p_works: Vec<regex.PikeWork>,
+    mut vm_progs: Vec<JsVmProg>,
+    mut vm_scratches: Vec<JsVmScratch>,
+) -> Result<FlatRegExpSlot, JsRegExpError> {
+    let parsed = parse_and_rewrite_js_regexp(pattern, flags)?
+    let src_esc = js_regex_escape_source(pattern)
+    let flg_can = js_regex_canonical_flags(parsed.flags)
+    let can_direct_dfa_span = parsed.num_captures == 0 && !parsed.features.has_ambiguous_alt && !parsed.features.has_lazy
+    let is_sticky = (parsed.flags & REGEXP_FLAG_Y) != 0
+    let need_anchored_pike = !can_direct_dfa_span && !parsed.features.is_anchored_start
+
+    let matcher_id = FLAT_NONE
+    let sticky_matcher_id = FLAT_NONE
+    let pike_id = FLAT_NONE
+    let sticky_pike_id = FLAT_NONE
+    let vm_id = FLAT_NONE
+
+    if parsed.features.can_use_pike {
+        if compile_pkg_pike(parsed.rewritten) is .Some(pike_prog) {
+            let work = pike_prog.work()
+            pike_id = pikes.len().to_u32()
+            pikes.push(move pike_prog)
+            p_works.push(move work)
+
+            if compile_pkg_matcher(parsed.rewritten) is .Some(m) {
+                let ms = m.scratch()
+                matcher_id = matchers.len().to_u32()
+                matchers.push(move m)
+                m_scratches.push(move ms)
+            }
+            if is_sticky && !parsed.features.has_start_anchor {
+                let anch_pat = "\\A(?:${parsed.rewritten})"
+                if compile_pkg_matcher(anch_pat) is .Some(sm) {
+                    let sms = sm.scratch()
+                    sticky_matcher_id = matchers.len().to_u32()
+                    matchers.push(move sm)
+                    m_scratches.push(move sms)
+                }
+                if !can_direct_dfa_span || sticky_matcher_id == FLAT_NONE {
+                    if compile_pkg_pike(anch_pat) is .Some(sp) {
+                        let spw = sp.work()
+                        sticky_pike_id = pikes.len().to_u32()
+                        pikes.push(move sp)
+                        p_works.push(move spw)
+                    }
+                }
+            } else if need_anchored_pike {
+                let anch_pat = "\\A(?:${parsed.rewritten})"
+                if compile_pkg_pike(anch_pat) is .Some(sp) {
+                    let spw = sp.work()
+                    sticky_pike_id = pikes.len().to_u32()
+                    pikes.push(move sp)
+                    p_works.push(move spw)
+                }
+            }
+            return .Ok(FlatRegExpSlot {
+                live: true,
+                gen: 1,
+                flags: parsed.flags,
+                num_captures: parsed.num_captures,
+                named_groups: parsed.named_groups,
+                source_escaped: move src_esc,
+                canonical_flags: move flg_can,
+                is_anchored_start: parsed.features.is_anchored_start,
+                has_ambiguous_alt: parsed.features.has_ambiguous_alt,
+                has_lazy: parsed.features.has_lazy,
+                can_direct_dfa_span,
+                uses_pike: true,
+                uses_ascii_fast_pike: false,
+                ci_ascii_lit: parsed.ci_ascii_lit,
+                matcher_id,
+                sticky_matcher_id,
+                pike_id,
+                sticky_pike_id,
+                vm_id: FLAT_NONE,
+            })
+        }
+    }
+
+    let ascii_fast_pike = false
+    if parsed.features.can_use_ascii_fast_pike && parsed.rewritten_ascii_fast.len() > 0 {
+        if compile_pkg_pike(parsed.rewritten_ascii_fast) is .Some(p_prog) {
+            let w = p_prog.work()
+            pike_id = pikes.len().to_u32()
+            pikes.push(move p_prog)
+            p_works.push(move w)
+            if compile_pkg_matcher(parsed.rewritten_ascii_fast) is .Some(m) {
+                let ms = m.scratch()
+                matcher_id = matchers.len().to_u32()
+                matchers.push(move m)
+                m_scratches.push(move ms)
+            }
+            if need_anchored_pike {
+                if compile_pkg_pike("\\A(?:${parsed.rewritten_ascii_fast})") is .Some(sp) {
+                    let spw = sp.work()
+                    sticky_pike_id = pikes.len().to_u32()
+                    pikes.push(move sp)
+                    p_works.push(move spw)
+                }
+            }
+            ascii_fast_pike = true
+        }
+    }
+
+    let is_anch = parsed.features.is_anchored_start
+    let has_amb = parsed.features.has_ambiguous_alt
+    let has_lazy = parsed.features.has_lazy
+    let ci_lit = parsed.ci_ascii_lit.clone()
+    let vp = compile_ast_to_js_vm(parsed)
+    let vsc = vm_scratch_new(vp.num_captures, vp.num_loops)
+    let out_flags = vp.flags
+    let out_caps = vp.num_captures
+    vm_id = vm_progs.len().to_u32()
+    vm_progs.push(move vp)
+    vm_scratches.push(move vsc)
+
+    .Ok(FlatRegExpSlot {
+        live: true,
+        gen: 1,
+        flags: out_flags,
+        num_captures: out_caps,
+        named_groups: parsed.named_groups,
+        source_escaped: move src_esc,
+        canonical_flags: move flg_can,
+        is_anchored_start: is_anch,
+        has_ambiguous_alt: has_amb,
+        has_lazy,
+        can_direct_dfa_span,
+        uses_pike: false,
+        uses_ascii_fast_pike: ascii_fast_pike,
+        ci_ascii_lit: move ci_lit,
+        matcher_id,
+        sticky_matcher_id,
+        pike_id,
+        sticky_pike_id,
+        vm_id,
+    })
+}
+
+priv fn utf16_to_byte_flat(
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    u16_idx: u32,
+    unicode_mode: bool,
+    sticky: bool,
+    mut cur: FlatCursor,
+) -> Option<(u64, u32)> {
+    if u16_idx > u16_len {
+        return .None
+    }
+    if u16_idx == u16_len {
+        return .Some((hay.len(), u16_len))
+    }
+    if hay.len() == u16_len.to_u64() {
+        return .Some((u16_idx.to_u64(), u16_idx))
+    }
+    let pos: u64 = 0
+    let cur_u16: u32 = 0
+    if hay_tag != 0 && cur.hay_tag == hay_tag && cur.hay_len == hay.len() && cur.u16_len == u16_len && u16_idx >= cur.u16 && cur.byte <= hay.len() {
+        pos = cur.byte
+        cur_u16 = cur.u16
+    }
+    let n = hay.len()
+    while pos < n {
+        if cur_u16 == u16_idx {
+            if hay_tag != 0 {
+                cur.hay_tag = hay_tag
+                cur.hay_len = n
+                cur.u16_len = u16_len
+                cur.u16 = cur_u16
+                cur.byte = pos
+            }
+            return .Some((pos, cur_u16))
+        }
+        let b0 = hay[pos]
+        let seq_len: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+        let u16_step: u32 = if seq_len == 4 { 2 } else { 1 }
+        if cur_u16 + u16_step > u16_idx {
+            if unicode_mode {
+                return .Some((pos, cur_u16))
+            }
+            if sticky {
+                return .None
+            }
+            return .Some((pos + seq_len, cur_u16 + u16_step))
+        }
+        pos += seq_len
+        cur_u16 += u16_step
+    }
+    .Some((n, u16_len))
+}
+
+priv fn flat_exec_bytes_raw(
+    slot: FlatRegExpSlot,
+    matchers: [regex.Matcher],
+    mut m_scratches: [regex.Scratch],
+    pikes: [regex.Pike],
+    mut p_works: [regex.PikeWork],
+    vm_progs: [JsVmProg],
+    mut vm_scratches: [JsVmScratch],
+    hay: [u8],
+    is_ascii: bool,
+    start_byte: u64,
+    sticky: bool,
+    need_captures: bool,
+) -> ByteMatchOutcome {
+    if is_ascii && slot.ci_ascii_lit.len() > 0 {
+        return match scan_ci_ascii_lit(hay, slot.ci_ascii_lit.view_of(), start_byte, sticky) {
+            .Some((lo, hi)) => .Matched { lo, hi, from_pike: false, pike_caps: .None, sub_offset: 0 },
+            .None => .NoMatch,
+        }
+    }
+
+    let use_linear = slot.uses_pike || (slot.uses_ascii_fast_pike && is_ascii)
+    if use_linear {
+        if slot.is_anchored_start && start_byte > 0 {
+            return .NoMatch
+        }
+        if sticky {
+            if slot.sticky_matcher_id != FLAT_NONE {
+                let smid = slot.sticky_matcher_id.to_u64()
+                let sub = hay[start_byte..hay.len()]
+                if slot.can_direct_dfa_span || (!need_captures && !slot.has_ambiguous_alt && !slot.has_lazy) {
+                    if regex.Matcher.find_bytes_at_scratch(matchers[smid], sub, 0, mut m_scratches[smid]) is .Some(sp) && sp.lo == 0 {
+                        return .Matched {
+                            lo: start_byte,
+                            hi: start_byte + sp.hi,
+                            from_pike: false,
+                            pike_caps: .None,
+                            sub_offset: 0,
+                        }
+                    }
+                    return .NoMatch
+                }
+                if !regex.Matcher.is_match_bytes_at_scratch(matchers[smid], sub, 0, mut m_scratches[smid]) {
+                    return .NoMatch
+                }
+                if slot.sticky_pike_id != FLAT_NONE {
+                    let spid = slot.sticky_pike_id.to_u64()
+                    let .Some(caps) = regex.captures_bytes(pikes[spid], mut p_works[spid], sub, 0) else { return .NoMatch }
+                    let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                    return .Matched {
+                        lo: start_byte + sp0.lo,
+                        hi: start_byte + sp0.hi,
+                        from_pike: true,
+                        pike_caps: .Some(move caps),
+                        sub_offset: start_byte,
+                    }
+                }
+            }
+            if slot.sticky_pike_id != FLAT_NONE {
+                let spid = slot.sticky_pike_id.to_u64()
+                let sub = hay[start_byte..hay.len()]
+                let .Some(caps) = regex.captures_bytes(pikes[spid], mut p_works[spid], sub, 0) else { return .NoMatch }
+                let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                return .Matched {
+                    lo: start_byte + sp0.lo,
+                    hi: start_byte + sp0.hi,
+                    from_pike: true,
+                    pike_caps: .Some(move caps),
+                    sub_offset: start_byte,
+                }
+            }
+        }
+
+        let search_from = start_byte
+        if slot.matcher_id != FLAT_NONE {
+            let mid = slot.matcher_id.to_u64()
+            let .Some(sp) = regex.Matcher.find_bytes_at_scratch(matchers[mid], hay, start_byte, mut m_scratches[mid]) else {
+                return .NoMatch
+            }
+            if sticky && sp.lo != start_byte {
+                return .NoMatch
+            }
+            if slot.can_direct_dfa_span || (!need_captures && !slot.has_ambiguous_alt && !slot.has_lazy) {
+                return .Matched {
+                    lo: sp.lo,
+                    hi: sp.hi,
+                    from_pike: false,
+                    pike_caps: .None,
+                    sub_offset: 0,
+                }
+            }
+            search_from = sp.lo
+            if slot.sticky_pike_id != FLAT_NONE {
+                let spid = slot.sticky_pike_id.to_u64()
+                let sub = hay[search_from..hay.len()]
+                let .Some(caps) = regex.captures_bytes(pikes[spid], mut p_works[spid], sub, 0) else { return .NoMatch }
+                let .Some(sp0) = caps.get(0) else { return .NoMatch }
+                return .Matched {
+                    lo: search_from + sp0.lo,
+                    hi: search_from + sp0.hi,
+                    from_pike: true,
+                    pike_caps: .Some(move caps),
+                    sub_offset: search_from,
+                }
+            }
+        }
+
+        if slot.pike_id != FLAT_NONE {
+            let pid = slot.pike_id.to_u64()
+            let .Some(caps) = regex.captures_bytes(pikes[pid], mut p_works[pid], hay, search_from) else { return .NoMatch }
+            let .Some(sp0) = caps.get(0) else { return .NoMatch }
+            if sticky && sp0.lo != start_byte {
+                return .NoMatch
+            }
+            return .Matched {
+                lo: sp0.lo,
+                hi: sp0.hi,
+                from_pike: true,
+                pike_caps: .Some(move caps),
+                sub_offset: 0,
+            }
+        }
+        return .NoMatch
+    }
+
+    if slot.vm_id == FLAT_NONE {
+        return .NoMatch
+    }
+    let vid = slot.vm_id.to_u64()
+    let outcome = js_vm_search_at_pf(
+        vm_progs[vid].ops.view_of(),
+        vm_progs[vid].sets.view_of(),
+        vm_progs[vid].ranges.view_of(),
+        vm_progs[vid].named_ref_groups.view_of(),
+        vm_progs[vid].folds.view_of(),
+        vm_progs[vid].num_captures,
+        vm_progs[vid].num_loops,
+        vm_progs[vid].is_anchored_start,
+        vm_progs[vid].pf_kind,
+        vm_progs[vid].pf_byte,
+        vm_progs[vid].pf_byte_alt,
+        vm_progs[vid].pf_lo,
+        vm_progs[vid].pf_hi,
+        vm_progs[vid].lb_lit.view_of(),
+        hay,
+        start_byte,
+        sticky,
+        mut vm_scratches[vid],
+    )
+    match outcome {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched => .Matched {
+            lo: vm_scratches[vid].caps[0],
+            hi: vm_scratches[vid].caps[1],
+            from_pike: false,
+            pike_caps: .None,
+            sub_offset: 0,
+        },
+    }
+}
+
+/// Zero-`memmove`, zero-allocation `.test()` / `.search()` directly over flat engine slices.
+pub fn flat_test_regexp(
+    slot: FlatRegExpSlot,
+    mut cur: FlatCursor,
+    matchers: [regex.Matcher],
+    mut m_scratches: [regex.Scratch],
+    pikes: [regex.Pike],
+    mut p_works: [regex.PikeWork],
+    vm_progs: [JsVmProg],
+    mut vm_scratches: [JsVmScratch],
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    last_index_u16: u32,
+    mode: JsTestMode,
+) -> JsTestOutcome {
+    let stateful = (slot.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+    let eff_u16 = if mode.builtin_mode && !stateful { 0u32 } else { last_index_u16 }
+    let unicode_mode = (slot.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+    let sticky = (slot.flags & REGEXP_FLAG_Y) != 0
+    let .Some((start_byte, start_u16)) = utf16_to_byte_flat(hay, u16_len, hay_tag, eff_u16, unicode_mode, sticky, mut cur) else {
+        return .NoMatch
+    }
+    let is_ascii = hay.len() == u16_len.to_u64()
+    if !stateful && !mode.need_span && (slot.uses_pike || (slot.uses_ascii_fast_pike && is_ascii)) {
+        if slot.is_anchored_start && start_byte > 0 {
+            return .NoMatch
+        }
+        if is_ascii && slot.ci_ascii_lit.len() > 0 {
+            return match scan_ci_ascii_lit(hay, slot.ci_ascii_lit.view_of(), start_byte, false) {
+                .Some(_) => .Matched { start_u16: 0, end_u16: 0 },
+                .None => .NoMatch,
+            }
+        }
+        if slot.matcher_id != FLAT_NONE {
+            let mid = slot.matcher_id.to_u64()
+            let hit = regex.Matcher.is_match_bytes_at_scratch(matchers[mid], hay, start_byte, mut m_scratches[mid])
+            return if hit { .Matched { start_u16: 0, end_u16: 0 } } else { .NoMatch }
+        }
+    }
+    match flat_exec_bytes_raw(
+        slot,
+        matchers,
+        mut m_scratches,
+        pikes,
+        mut p_works,
+        vm_progs,
+        mut vm_scratches,
+        hay,
+        is_ascii,
+        start_byte,
+        sticky,
+        false,
+    ) {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched { lo, hi, .. } => {
+            if is_ascii {
+                .Matched { start_u16: lo.to_u32(), end_u16: hi.to_u32() }
+            } else {
+                let s0 = byte_to_utf16_from(hay, start_byte, start_u16, lo)
+                let e0 = byte_to_utf16_from(hay, lo, s0, hi)
+                if hay_tag != 0 {
+                    cur.hay_tag = hay_tag
+                    cur.hay_len = hay.len()
+                    cur.u16_len = u16_len
+                    cur.u16 = e0
+                    cur.byte = hi
+                }
+                .Matched { start_u16: s0, end_u16: e0 }
+            }
+        }
+    }
+}
+
+/// Zero-`memmove` `exec` directly over flat engine slices returning UTF-16 + UTF-8 byte spans.
+pub fn flat_exec_regexp_bytes(
+    slot: FlatRegExpSlot,
+    mut cur: FlatCursor,
+    matchers: [regex.Matcher],
+    mut m_scratches: [regex.Scratch],
+    pikes: [regex.Pike],
+    mut p_works: [regex.PikeWork],
+    vm_progs: [JsVmProg],
+    mut vm_scratches: [JsVmScratch],
+    hay: [u8],
+    u16_len: u32,
+    hay_tag: u64,
+    last_index_u16: u32,
+    builtin_mode: bool,
+) -> JsExecBytesResult {
+    let stateful = (slot.flags & (REGEXP_FLAG_G | REGEXP_FLAG_Y)) != 0
+    let eff_u16 = if builtin_mode && !stateful { 0u32 } else { last_index_u16 }
+    let unicode_mode = (slot.flags & (REGEXP_FLAG_U | REGEXP_FLAG_V)) != 0
+    let sticky = (slot.flags & REGEXP_FLAG_Y) != 0
+    let .Some((start_byte, start_u16)) = utf16_to_byte_flat(hay, u16_len, hay_tag, eff_u16, unicode_mode, sticky, mut cur) else {
+        return .NoMatch
+    }
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let total_groups = slot.num_captures.to_u64() + 1
+    let need_caps = slot.num_captures > 0
+
+    match flat_exec_bytes_raw(
+        slot,
+        matchers,
+        mut m_scratches,
+        pikes,
+        mut p_works,
+        vm_progs,
+        mut vm_scratches,
+        hay,
+        is_ascii,
+        start_byte,
+        sticky,
+        need_caps,
+    ) {
+        .NoMatch => .NoMatch,
+        .BudgetExceeded => .BudgetExceeded,
+        .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+            let out: Vec<JsCaptureSpanBytes> = Vec.with_capacity<JsCaptureSpanBytes>(total_groups)
+            let s0 = if is_ascii { lo.to_u32() } else { byte_to_utf16_from(hay, start_byte, start_u16, lo) }
+            let e0 = if is_ascii { hi.to_u32() } else { byte_to_utf16_from(hay, lo, s0, hi) }
+            if !is_ascii && hay_tag != 0 {
+                cur.hay_tag = hay_tag
+                cur.hay_len = hay.len()
+                cur.u16_len = u16_len
+                cur.u16 = e0
+                cur.byte = hi
+            }
+            if total_groups == 1 {
+                out.push(JsCaptureSpanBytes { matched: true, start_u16: s0, end_u16: e0, start_byte: lo, end_byte: hi })
+                return .Match { groups: out }
+            }
+            if from_pike {
+                if pike_caps is .Some(caps) {
+                    for g in 0u64..total_groups {
+                        if g == 0 {
+                            out.push(JsCaptureSpanBytes { matched: true, start_u16: s0, end_u16: e0, start_byte: lo, end_byte: hi })
+                        } else if caps.get(g) is .Some(sp) {
+                            let glo = sp.lo + sub_offset
+                            let ghi = sp.hi + sub_offset
+                            let gs = if is_ascii { glo.to_u32() } else if glo >= lo { byte_to_utf16_from(hay, lo, s0, glo) } else { utf8_byte_to_utf16_offset(hay, u16_len, glo) }
+                            let ge = if is_ascii { ghi.to_u32() } else { byte_to_utf16_from(hay, glo, gs, ghi) }
+                            out.push(JsCaptureSpanBytes { matched: true, start_u16: gs, end_u16: ge, start_byte: glo, end_byte: ghi })
+                        } else {
+                            out.push(JsCaptureSpanBytes { matched: false, start_u16: 0, end_u16: 0, start_byte: 0, end_byte: 0 })
+                        }
+                    }
+                    return .Match { groups: out }
+                }
+            }
+            if slot.vm_id != FLAT_NONE {
+                let vid = slot.vm_id.to_u64()
+                for g in 0u64..total_groups {
+                    if g == 0 {
+                        out.push(JsCaptureSpanBytes { matched: true, start_u16: s0, end_u16: e0, start_byte: lo, end_byte: hi })
+                    } else {
+                        let glo = vm_scratches[vid].caps[g * 2]
+                        let ghi = vm_scratches[vid].caps[g * 2 + 1]
+                        if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                            let gs = if is_ascii { glo.to_u32() } else if glo >= lo { byte_to_utf16_from(hay, lo, s0, glo) } else { utf8_byte_to_utf16_offset(hay, u16_len, glo) }
+                            let ge = if is_ascii { ghi.to_u32() } else { byte_to_utf16_from(hay, glo, gs, ghi) }
+                            out.push(JsCaptureSpanBytes { matched: true, start_u16: gs, end_u16: ge, start_byte: glo, end_byte: ghi })
+                        } else {
+                            out.push(JsCaptureSpanBytes { matched: false, start_u16: 0, end_u16: 0, start_byte: 0, end_byte: 0 })
+                        }
+                    }
+                }
+                return .Match { groups: out }
+            }
+            .NoMatch
+        }
+    }
+}
+
+/// Zero-`memmove` single or global string replacement directly over flat engine slices.
+pub fn flat_replace_regexp(
+    slot: FlatRegExpSlot,
+    matchers: [regex.Matcher],
+    mut m_scratches: [regex.Scratch],
+    pikes: [regex.Pike],
+    mut p_works: [regex.PikeWork],
+    vm_progs: [JsVmProg],
+    mut vm_scratches: [JsVmScratch],
+    hay: [u8],
+    u16_len: u32,
+    repl: [u8],
+    global: bool,
+) -> Result<std.bytes.Bytes, bool> {
+    let is_ascii = hay.len() == u16_len.to_u64()
+    let has_dollar = for i in 0u64..repl.len() {
+        if repl[i] == '$' { break true }
+    } else { false }
+    let need_caps = has_dollar && slot.num_captures > 0
+    let out = std.bytes.Bytes.with_capacity(hay.len() + 32)
+    let prev_end: u64 = 0
+    let search_pos: u64 = 0
+    let n = hay.len()
+    let sticky = (slot.flags & REGEXP_FLAG_Y) != 0
+
+    loop {
+        if search_pos > n {
+            break
+        }
+        match flat_exec_bytes_raw(
+            slot,
+            matchers,
+            mut m_scratches,
+            pikes,
+            mut p_works,
+            vm_progs,
+            mut vm_scratches,
+            hay,
+            is_ascii,
+            search_pos,
+            sticky,
+            need_caps,
+        ) {
+            .NoMatch => break,
+            .BudgetExceeded => return .Err(true),
+            .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+                if lo >= prev_end {
+                    out.push_bytes(hay[prev_end..lo])
+                    if !has_dollar {
+                        out.push_bytes(repl)
+                    } else if from_pike {
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            slot.num_captures,
+                            slot.named_groups.view_of(),
+                            true,
+                            pike_caps,
+                            sub_offset,
+                            [],
+                        )
+                    } else if slot.vm_id != FLAT_NONE {
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            slot.num_captures,
+                            slot.named_groups.view_of(),
+                            false,
+                            .None,
+                            0,
+                            vm_scratches[slot.vm_id.to_u64()].caps.view_of(),
+                        )
+                    } else {
+                        expand_js_repl_bytes(
+                            mut out,
+                            hay,
+                            repl,
+                            lo,
+                            hi,
+                            slot.num_captures,
+                            slot.named_groups.view_of(),
+                            false,
+                            .None,
+                            0,
+                            [],
+                        )
+                    }
+                    prev_end = hi
+                }
+                if !global {
+                    break
+                }
+                if hi == lo {
+                    if hi >= n {
+                        break
+                    }
+                    let b0 = hay[hi]
+                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                    search_pos = hi + step
+                } else {
+                    search_pos = hi
+                }
+            }
+        }
+    }
+    if prev_end <= n {
+        out.push_bytes(hay[prev_end..n])
+    }
+    .Ok(move out)
+}
+
+/// Zero-`memmove` O(N) unanchored split directly over flat engine slices.
+pub fn flat_split_regexp(
+    slot: FlatRegExpSlot,
+    matchers: [regex.Matcher],
+    mut m_scratches: [regex.Scratch],
+    pikes: [regex.Pike],
+    mut p_works: [regex.PikeWork],
+    vm_progs: [JsVmProg],
+    mut vm_scratches: [JsVmScratch],
+    hay: [u8],
+    u16_len: u32,
+    limit: u32,
+) -> Result<Vec<(i64, i64)>, bool> {
+    let out: Vec<(i64, i64)> = []
+    if limit == 0 {
+        return .Ok(move out)
+    }
+    let lim_u64 = limit.to_u64()
+    let n = hay.len()
+    let is_ascii = n == u16_len.to_u64()
+    let need_caps = slot.num_captures > 0
+
+    if n == 0 {
+        match flat_exec_bytes_raw(
+            slot,
+            matchers,
+            mut m_scratches,
+            pikes,
+            mut p_works,
+            vm_progs,
+            mut vm_scratches,
+            hay,
+            true,
+            0,
+            false,
+            false,
+        ) {
+            .NoMatch => {
+                out.push((0i64, 0i64))
+                return .Ok(move out)
+            }
+            .BudgetExceeded => return .Err(true),
+            .Matched { .. } => return .Ok(move out),
+        }
+    }
+
+    let p: u64 = 0
+    let q: u64 = 0
+    while q < n {
+        match flat_exec_bytes_raw(
+            slot,
+            matchers,
+            mut m_scratches,
+            pikes,
+            mut p_works,
+            vm_progs,
+            mut vm_scratches,
+            hay,
+            is_ascii,
+            q,
+            false,
+            need_caps,
+        ) {
+            .NoMatch => break,
+            .BudgetExceeded => return .Err(true),
+            .Matched { lo, hi, from_pike, pike_caps, sub_offset } => {
+                if hi == p && hi == lo {
+                    let b0 = hay[lo]
+                    let step: u64 = if b0 < 0x80 { 1 } else if b0 < 0xe0 { 2 } else if b0 < 0xf0 { 3 } else { 4 }
+                    q = lo + step
+                    continue
+                }
+                out.push((p.to_i64(), lo.to_i64()))
+                if out.len() >= lim_u64 {
+                    return .Ok(move out)
+                }
+                p = hi
+                if need_caps {
+                    let nc = slot.num_captures.to_u64()
+                    if from_pike {
+                        if pike_caps is .Some(caps) {
+                            for g in 1u64..(nc + 1) {
+                                if caps.get(g) is .Some(sp) {
+                                    out.push(((sp.lo + sub_offset).to_i64(), (sp.hi + sub_offset).to_i64()))
+                                } else {
+                                    out.push((-1i64, -1i64))
+                                }
+                                if out.len() >= lim_u64 {
+                                    return .Ok(move out)
+                                }
+                            }
+                        }
+                    } else if slot.vm_id != FLAT_NONE {
+                        let vid = slot.vm_id.to_u64()
+                        for g in 1u64..(nc + 1) {
+                            let glo = vm_scratches[vid].caps[g * 2]
+                            let ghi = vm_scratches[vid].caps[g * 2 + 1]
+                            if glo != UNSET_POS && ghi != UNSET_POS && glo <= ghi {
+                                out.push((glo.to_i64(), ghi.to_i64()))
+                            } else {
+                                out.push((-1i64, -1i64))
+                            }
+                            if out.len() >= lim_u64 {
+                                return .Ok(move out)
+                            }
+                        }
+                    }
+                }
+                q = p
+            }
+        }
+    }
+    out.push((p.to_i64(), n.to_i64()))
+    .Ok(move out)
 }
