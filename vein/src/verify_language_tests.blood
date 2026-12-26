@@ -2,7 +2,71 @@ namespace vein.verify
 
 priv fn language_cases() -> Vec<DiffCase> {
     [
-        single_ts("more", r#"
+        single_ts("frozen_site", r#"
+"use strict";
+function tag(parts){try{parts[0]='m'}catch(e){console.log(e instanceof TypeError)} console.log(parts[0]); try{parts.raw.push("a")}catch(e){console.log(e instanceof TypeError)}console.log(parts.raw.length)}
+tag`s`
+"#),
+        single_ts("constructor_exits", r#"
+class A { n = 3 }
+class B extends A { constructor(){ const f = () => this.n; { let v = 1; super(); this.read=f } } }
+console.log(new B().read())
+class C extends A { constructor(){super(); return 2} }
+try{ new C() }catch(e){ console.log(e instanceof TypeError) }
+class N extends null {}
+try{ new N() }catch(e){ console.log(e instanceof TypeError) }
+"#),
+        single_ts("private_factories", r#"
+function make() { return class { #x = 2; static has(o){return #x in o} } }
+const A=make(), B=make()
+console.log(A.has(new B()))
+class Hidden { static #m(){return 3} static get #v(){return this.#m()} static read(){return this.#v} }
+class D extends Hidden {}
+console.log(Hidden.read())
+try { D.read() } catch(e){console.log(e instanceof TypeError)}
+class Flag { x = 2; m() { return this.x } }
+for (const k in new Flag()) console.log(k)
+let o = {a:1,b:2}
+for (const k in o) { console.log(k); delete o.b }
+const f = function named(){return named}
+console.log(f()===f)
+"#),
+        single_ts("async_rest", r#"
+"use strict";
+function g() { try { arguments.callee } catch (e) {console.log(e instanceof TypeError)} }
+g(2,3)
+async function as(...rest){ await 0; console.log(rest.length,arguments.length, arguments[0]); return rest[1] }
+console.log(await as(1,2))
+"#),
+        single_ts("destructure_order", r#"
+let x, rest
+;({x, ...rest} = {x:1,y:2})
+console.log(x, rest.y)
+let mark = ""
+function key() { mark += "k";return "x" }
+const src = {get x() { mark += "v";return undefined }}
+let out = {}
+;({x:out[key()]=5} = src)
+console.log(out.x, mark)
+"#),
+        single_ts("specialized", r#"
+class Sample {
+    n = 2
+    #p = 3
+    get x() { return this.n }
+    set x(v) { this.n = v }
+    hold = () => this
+    calc(v:number) { this.n += v; return this.n }
+    thunk() { return 0 }
+    get thunk() { return () => this.n + this.#p }
+    run(v:number) { this.x **= v; return this.thunk() }
+    async getN() { return this.n }
+}
+const s = new Sample()
+console.log(s.calc(1), s.run(2), s.hold() === s)
+console.log(await s.getN())
+"#),
+        single_ts("escaped_names", r#"
 const obj = {cl\u0061ss:1}
 class C { #\u0078 = 3; get() { return this.#x } }
 console.log(new C().get(),obj.class)
@@ -21,7 +85,7 @@ function f(x = y, y = 1) { console.log(x) }
 try { f() } catch(e) { console.log(e instanceof ReferenceError) }
 try { const {} = null } catch(e) { console.log(e instanceof TypeError) }
 let count = 0
-outer: inner: for(let i = 0; i<3; i++){ count++; continue outer }
+outer: inner: for(let i = 0; i<3; i++){ count++; continue outer; count += 10 }
 console.log(count)
 class N extends null { constructor(){ return Object.create(new.target.prototype) } }
 console.log(Object.getPrototypeOf(N.prototype) === null, new N() instanceof N)
@@ -140,6 +204,8 @@ f(3, 4)
 const proto = {z:1, x:4}
 const a = {__proto__:proto, x:2, y:3}
 for (const key in a) console.log(key)
+const b = {a:1, b:2}
+for (const k in b) { console.log(k); delete b.b }
 for (const key in null) console.log("bad")
 for (const key in [5, 6]) console.log(key, typeof key)
 "#),
@@ -149,6 +215,7 @@ const o = {x: 2, m(v) { return this.x + v }}
 let nil = null
 console.log(nil?.x.y, nil?.m(count++), o.m?.(1), delete nil?.[count++], count)
 o.x **= 3
+console.log(o.x)
 o.x ||= count++
 o.x &&= 4
 o.x ??= 5
@@ -165,7 +232,7 @@ class Parent {
 class Sub extends Parent {
     static n = 5
     static test() { return super.foo() }
-    bump() { super.x += 2; return super["m"]() }
+    bump() { super.x++; ++super["x"]; return super["m"]() }
 }
 const o = {__proto__: {m() { return this.n }}, n: 7, f() { return super.m() }}
 console.log(new Sub().bump(), Sub.test(), o.f())
@@ -188,6 +255,32 @@ console.log(f.name, f.length, C.name, C.prototype.m.name, C.prototype.m.length)
     ]
 }
 
+test "language_class_dispatch" {
+    provide { std.sys.Host } {
+        check_language_dispatch()
+    }
+}
+
+priv fn check_language_dispatch() needs { std.sys.Stdio } {
+    for c in language_cases() {
+        if c.name != "specialized" { continue }
+        let .Ok(files) = parse_map_mem(c.files) else { check_ok(false, "parse failed"); return }
+        let .Ok(lp) = vein.fe.link_modules_in_memory(c.entry_file, files) else { check_ok(false, "link failed"); return }
+        let .Ok(prog) = vein.ir.lower_linked_program(move lp) else { check_ok(false, "lower failed"); return }
+        let spec = vein.ir.analyze_program_spec(prog)
+        check_ok(spec.classes.len() == 1 && spec.classes[0].specializable, "class must specialize")
+        let direct = false
+        for i in 0u64..prog.strings.len() {
+            let dispatch = spec.method_specs.lookup(i.to_u32())
+            if prog.strings[i] == "calc" { direct = dispatch is .Some(.Direct { .. }) }
+            if prog.strings[i] == "thunk" { check_ok(dispatch is .None, "getter overrides method") }
+        }
+        check_ok(direct, "direct method specialization")
+        return
+    }
+    check_ok(false, "specialized case missing")
+}
+
 test "l2_language_core" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("vein_language_")?
@@ -205,6 +298,29 @@ test "l2_language_core" {
         match run_diff_batch("language", cases, dir, rt_lib, runner) {
             .Ok(n) => check_ok(n == cases.len(), "missing language cases"),
             .Err(e) => check_ok(false, e),
+        }
+    }
+}
+
+test "language_early_errors" {
+    provide { std.sys.Host } {
+        let errors = [
+            ("const n = 123n", "BigInt"),
+            ("using resource = get()", "using"),
+            ("await using resource = get()", "using"),
+            ("for await (const x of xs) {}", "for await"),
+            ("import(specifier)", "dynamic import"),
+            ("class A { f(o) { return o.#missing } }", "private"),
+            ("class A { #x; static #x }", "private"),
+            ("class A { #x; f(){ delete this.#x } }", "private"),
+            ("class A { get x(a) {} }", "getter"),
+            ("class A { constructor(){} constructor(){} }", "constructor"),
+        ]
+        for (src, feature) in errors {
+            match vein.fe.parse_module("entry.ts", src) {
+                .Ok(_) => check_ok(false, "missing diagnostic: $src"),
+                .Err(e) => check_ok(e.message.contains(feature), "unexpected diagnostic: ${e.message}"),
+            }
         }
     }
 }

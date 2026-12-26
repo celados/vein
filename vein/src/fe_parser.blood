@@ -15,6 +15,7 @@ priv struct FullCheckpoint {
     patterns_len: u64
     scope_nodes_len: u64
     cur_scope: u32
+    private_refs_len: u64
     fn_scopes_len: u64
     binding_events_len: u64
     pending_checks_len: u64
@@ -84,6 +85,8 @@ priv struct Parser {
     scope_nodes: Vec<ScopeNode>
     cur_scope: u32
     fn_scope_stack: Vec<u32>
+    class_depth: u32
+    private_refs: Vec<Token>
     controls: Vec<ParseControl>
     binding_events: Vec<(u32, str)>
     pending_scope_checks: Vec<PendingScopeCheck>
@@ -116,6 +119,7 @@ priv fn save_full_cp(p: Parser) -> FullCheckpoint {
         patterns_len: p.mod_out.patterns.len(),
         scope_nodes_len: p.scope_nodes.len(),
         cur_scope: p.cur_scope,
+        private_refs_len: p.private_refs.len(),
         fn_scopes_len: p.fn_scope_stack.len(),
         binding_events_len: p.binding_events.len(),
         pending_checks_len: p.pending_scope_checks.len(),
@@ -132,6 +136,7 @@ priv fn restore_full_cp(mut p: Parser, fcp: FullCheckpoint) {
     p.mod_out.patterns.truncate(fcp.patterns_len)
     p.scope_nodes.truncate(fcp.scope_nodes_len)
     p.cur_scope = fcp.cur_scope
+    p.private_refs.truncate(fcp.private_refs_len)
     p.fn_scope_stack.truncate(fcp.fn_scopes_len)
     p.binding_events.truncate(fcp.binding_events_len)
     p.pending_scope_checks.truncate(fcp.pending_checks_len)
@@ -1779,6 +1784,13 @@ priv fn parse_unary_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             expr = push_expr(mut p, .AwaitExpr { arg: expr })
         } else {
             if item.op == .Delete {
+                let ref = match p.mod_out.exprs[expr.idx.to_u64()] {
+                    .OptionalChain { expr: inner } => inner,
+                    _ => expr,
+                }
+                if p.mod_out.exprs[ref.idx.to_u64()] is .Member { prop, .. } && prop.starts_with("#") {
+                    return .Err(parse_err(p, "cannot delete a private member", "assign to a private field instead"))
+                }
                 let is_bare_ident = match p.mod_out.exprs[expr.idx.to_u64()] {
                     .Ident { .. } => true,
                     .UndefinedLit => true,
@@ -1907,6 +1919,9 @@ priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             if !is_word_or_keyword(peek_kind(p)) {
                 return .Err(parse_err(p, "expected property name after `.`", "provide a property identifier"))
             }
+            if peek_kind(p) == .PrivateIdent {
+                if note_private_use(mut p) is .Err(e) { return .Err(e) }
+            }
             let prop = advance(mut p).text
             let next_expr = push_expr(mut p, .Member { object: expr, prop, optional: false })
             note_cjs_exports_if_target(mut p, next_expr)
@@ -1945,6 +1960,9 @@ priv fn parse_postfix_expr(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             }
             if !is_word_or_keyword(nk) {
                 return .Err(parse_err(p, "expected property name after `?.`", "provide a property name, `[index]`, or `(args)`"))
+            }
+            if peek_kind(p) == .PrivateIdent {
+                if note_private_use(mut p) is .Err(e) { return .Err(e) }
             }
             let prop = advance(mut p).text
             expr = push_expr(mut p, .Member { object: expr, prop, optional: true })
@@ -2049,6 +2067,9 @@ priv fn parse_new_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> {
             let _ = advance(mut p)
             if !is_word_or_keyword(peek_kind(p)) {
                 return .Err(parse_err(p, "expected property name after `.`", "provide a property name"))
+            }
+            if peek_kind(p) == .PrivateIdent {
+                if note_private_use(mut p) is .Err(e) { return .Err(e) }
             }
             let prop = advance(mut p).text
             callee = push_expr(mut p, .Member { object: callee, prop, optional: false })
@@ -2314,7 +2335,7 @@ priv fn parse_obj_prop(mut p: Parser) -> Result<HirObjProp, FeDiagnostic> {
             },
         })
         let final_kind = if kind == .Init { PropKind.Method } else { kind }
-        let val = push_expr(mut p, .FnExpr { decl: decl_id })
+        let val = push_expr(mut p, .FnExpr { decl: decl_id, named: false })
         return .Ok(HirObjProp { key, kind: final_kind, value: val, is_spread: false })
     }
 
@@ -2459,7 +2480,8 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
             .Ok(d) => d,
             .Err(e) => return .Err(e),
         }
-        return .Ok(push_expr(mut p, .FnExpr { decl: decl_id }))
+        let named = if p.mod_out.decls[decl_id.idx.to_u64()] is .Func { decl: fd } { !fd.name.is_empty() } else { false }
+        return .Ok(push_expr(mut p, .FnExpr { decl: decl_id, named }))
     }
     if is_contextual(p, "async") && peek_kind_at(p, 1) == .KwFunction && !p.tokens[(p.pos + 1).to_u64()].line_before {
         let _ = advance(mut p)
@@ -2467,7 +2489,8 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
             .Ok(d) => d,
             .Err(e) => return .Err(e),
         }
-        return .Ok(push_expr(mut p, .FnExpr { decl: decl_id }))
+        let named = if p.mod_out.decls[decl_id.idx.to_u64()] is .Func { decl: fd } { !fd.name.is_empty() } else { false }
+        return .Ok(push_expr(mut p, .FnExpr { decl: decl_id, named }))
     }
     if k == .KwClass {
         let decl_id = match parse_class_decl(mut p, false) {
@@ -2477,6 +2500,10 @@ priv fn parse_primary_expr_inner(mut p: Parser) -> Result<ExprId, FeDiagnostic> 
         return .Ok(push_expr(mut p, .ClassExpr { decl: decl_id }))
     }
     if k == .Ident || k == .PrivateIdent {
+        if k == .PrivateIdent {
+            if peek_kind_at(p, 1) != .KwIn { return .Err(parse_err(p, "invalid private identifier", "use a member reference or a private brand check")) }
+            if note_private_use(mut p) is .Err(e) { return .Err(e) }
+        }
         let t = advance(mut p)
         if t.text == "undefined" {
             return .Ok(push_expr(mut p, .UndefinedLit))
@@ -2994,7 +3021,10 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
         push_scope(mut p)
         bind_lexical(mut p, name)
     }
+    let first_ref = p.private_refs.len()
+    p.class_depth += 1
     let members_res = parse_class_body_members(mut p)
+    p.class_depth -= 1
     if has_expr_name_scope {
         pop_scope(mut p)
     }
@@ -3002,6 +3032,7 @@ priv fn parse_class_decl(mut p: Parser, require_name: bool) -> Result<DeclId, Fe
         .Ok(ms) => ms,
         .Err(e) => return .Err(e),
     }
+    if resolve_private_uses(mut p, first_ref, members) is .Err(e) { return .Err(e) }
     .Ok(push_decl(mut p, .Class {
         decl: HirClassDecl {
             name,
@@ -3130,6 +3161,12 @@ priv fn parse_class_body_members(mut p: Parser) -> Result<Vec<HirClassMember>, F
                     pop_fn_scope(mut p)
                     return .Err(e)
                 }
+            }
+            if accessor_kind is .Some(.Getter) && !params.is_empty() {
+                return .Err(parse_err(p, "getter cannot take parameters", "remove the parameters"))
+            }
+            if accessor_kind is .Some(.Setter) && (params.len() != 1 || params[0].is_rest) {
+                return .Err(parse_err(p, "setter requires one parameter", "provide one non-rest parameter"))
             }
             let ret_hint = ShallowTypeHint.Any
             if peek_kind(p) == .Colon {
@@ -4123,7 +4160,7 @@ priv fn parse_if_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
 priv fn parse_for_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
     let _ = advance(mut p)
     if is_contextual(p, "await") {
-        let _ = advance(mut p)
+        return .Err(parse_err(p, "for await...of is not supported yet", "use explicit asynchronous iteration"))
     }
     let _ = match expect_kind(mut p, .LParen, "`(` after `for`") {
         .Ok(t) => t,
@@ -4136,6 +4173,9 @@ priv fn parse_for_stmt(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
 }
 
 priv fn parse_for_stmt_body(mut p: Parser) -> Result<StmtId, FeDiagnostic> {
+    if is_contextual(p, "using") && peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text != "of" {
+        return .Err(parse_err(p, "using declarations are not supported yet", "use try/finally for explicit cleanup"))
+    }
     let k = peek_kind(p)
     if k == .Ident && (peek_kind_at(p, 1) == .KwIn || (peek_kind_at(p, 1) == .Ident && p.tokens[p.pos.to_u64() + 1].text == "of")) {
         let tok = advance(mut p)
@@ -4840,6 +4880,8 @@ pub fn parse_module(path: str, source: str) -> Result<ParsedModule, FeDiagnostic
         scope_nodes: [ScopeNode { parent: .None, bindings: std.Set.new<str>() }],
         cur_scope: 0u32,
         fn_scope_stack: [0u32],
+        class_depth: 0,
+        private_refs: [],
         controls: [],
         binding_events: [],
         pending_scope_checks: [],
@@ -4890,7 +4932,7 @@ pub fn parse_modules_parallel(sources: Vec<(str, str)>) -> Vec<Result<ParsedModu
 
 priv fn infer_function_name(mut p: Parser, value: ExprId, name: str) {
     let did = match p.mod_out.exprs[value.idx.to_u64()] {
-        .ArrowFn { decl } | .FnExpr { decl } => decl,
+        .ArrowFn { decl } | .FnExpr { decl, .. } => decl,
         _ => return,
     }
     if p.mod_out.decls[did.idx.to_u64()] is .Func { decl: fd } && fd.name.is_empty() {

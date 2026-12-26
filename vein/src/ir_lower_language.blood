@@ -26,23 +26,13 @@ priv fn bind_arguments(mut pl: ProgramLowerer, mut st: FnLowerState, args: RegId
     let iter = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: iter, obj: args, key })
     mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key, val: iter, writable: true, allow_sealed_setup: true })
-    let i = mb_const_f64(mut pl.prog, mut st.b, 0.0)
-    let one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
-    let head = mb_new_block(mut pl.prog, st.b)
-    let body = mb_new_block(mut pl.prog, st.b)
-    let done = mb_new_block(mut pl.prog, st.b)
-    mb_term(mut pl.prog, mut st.b, .Jump { target: head })
-    mb_switch_block(mut st.b, head)
-    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .Lt, lhs: i, rhs: len })
-    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: body, else_block: done })
-    mb_switch_block(mut st.b, body)
-    let val = mb_alloc_reg(mut pl.prog, mut st.b)
-    mb_emit(mut pl.prog, st.b, .ArrayGet { dst: val, arr: args, idx: i })
-    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, allow_sealed_setup: true })
-    mb_emit(mut pl.prog, st.b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
-    mb_term(mut pl.prog, mut st.b, .Jump { target: head })
-    mb_switch_block(mut st.b, done)
+    let thrower = mb_new(mut pl.prog, "ThrowTypeError", 0)
+    mb_throw_err(mut pl.prog, mut thrower, .TypeError, "Restricted arguments property")
+    let poison = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .MakeClosure { dst: poison, fn_id: thrower.fn_id, env: .None })
+    let callee = mb_const_str(mut pl.prog, mut st.b, "callee")
+    mb_emit(mut pl.prog, st.b, .DefineAccessor { obj, key: callee, getter: .Some(poison), setter: .Some(poison), allow_sealed_setup: true })
+    copy_args(mut pl, mut st, obj, args, len, 0, false)
     fn_write_var(mut pl, mut st, "arguments", obj, true)
     next
 }
@@ -74,7 +64,14 @@ priv fn class_member_key(mut pl: ProgramLowerer, mut st: FnLowerState, member: v
     if member.computed is .Some(expr) {
         return fn_read_var(mut pl, mut st, "*key${expr.idx}", false)
     }
-    mb_const_str(mut pl.prog, mut st.b, mangle_private_prop(id, member.name))
+    private_key(mut pl, mut st, mangle_private_prop(id, member.name))
+}
+
+priv fn private_key(mut pl: ProgramLowerer, mut st: FnLowerState, name: str) -> RegId {
+    if name.starts_with("\u{2}#") && fn_lookup_var(pl, st, name) is .Some(_) {
+        return fn_read_var(mut pl, mut st, name, false)
+    }
+    mb_const_str(mut pl.prog, mut st.b, name)
 }
 
 priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.ClassMemberKind, obj: RegId, key: RegId, method: RegId) {
@@ -92,7 +89,7 @@ priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.Cl
 
 priv fn checked_key(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, prop: str) -> RegId {
     let name = mangle_member_in_state(pl, prop)
-    let key = mb_const_str(mut pl.prog, mut st.b, name)
+    let key = private_key(mut pl, mut st, name)
     if prop.starts_with("#") { let _ = check_private(mut pl, mut st, obj, key, false) }
     key
 }
@@ -342,4 +339,84 @@ priv fn class_new_target(mut pl: ProgramLowerer, mut st: FnLowerState) -> RegId 
     mb_term(mut pl.prog, mut st.b, .Jump { target: done })
     mb_switch_block(mut st.b, done)
     target
+}
+
+priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId, excluded_regs: Vec<RegId>) -> RegId {
+    let r_rest = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .NewObject { dst: r_rest, proto: .None, sealed_builtin: false })
+    let r_keys = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .OwnKeys { inherited: false, dst: r_keys, obj: val_reg })
+    let r_len = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayLen { dst: r_len, arr: r_keys })
+    let r_i = mb_const_f64(mut pl.prog, mut st.b, 0.0)
+    let r_one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
+    let b_cond = mb_new_block(mut pl.prog, st.b)
+    let b_body = mb_new_block(mut pl.prog, st.b)
+    let b_next = mb_new_block(mut pl.prog, st.b)
+    let b_done = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Jump { target: b_cond })
+    mb_switch_block(mut st.b, b_cond)
+    let r_lt = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_lt, op: .Lt, lhs: r_i, rhs: r_len })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond: r_lt, then_block: b_body, else_block: b_done })
+    mb_switch_block(mut st.b, b_body)
+    let r_k = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayGet { dst: r_k, arr: r_keys, idx: r_i })
+    for ex_r in excluded_regs {
+        let r_eq = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .BinOp { dst: r_eq, op: .StrictEq, lhs: r_k, rhs: ex_r })
+        let b_cont = mb_new_block(mut pl.prog, st.b)
+        mb_term(mut pl.prog, mut st.b, .Branch { cond: r_eq, then_block: b_next, else_block: b_cont })
+        mb_switch_block(mut st.b, b_cont)
+    }
+    let r_v = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .GetProp { dst: r_v, obj: val_reg, key: r_k })
+    mb_emit(mut pl.prog, st.b, .DefineDataProp { obj: r_rest, key: r_k, val: r_v, writable: true, allow_sealed_setup: false })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: b_next })
+    mb_switch_block(mut st.b, b_next)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: r_i, op: .Add, lhs: r_i, rhs: r_one })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: b_cond })
+    mb_switch_block(mut st.b, b_done)
+    r_rest
+}
+
+priv fn assignment_reference(mut pl: ProgramLowerer, mut st: FnLowerState, target: vein.fe.ExprId) -> Option<(RegId, RegId)> {
+    let pm = pl.linked.modules[st.mod_idx.to_u64()].module
+    match pm.exprs[target.idx.to_u64()] {
+        .Member { object, prop, .. } => {
+            let obj = lower_expr(mut pl, mut st, object)
+            let key = checked_key(mut pl, mut st, obj, prop)
+            .Some((obj, key))
+        }
+        .Index { object, index, .. } => {
+            let obj = lower_expr(mut pl, mut st, object)
+            let key = lower_expr(mut pl, mut st, index)
+            .Some((obj, key))
+        }
+        _ => .None,
+    }
+}
+
+priv fn copy_args(mut pl: ProgramLowerer, mut st: FnLowerState, obj: RegId, args: RegId, len: RegId, start: u32, rest: bool) {
+    let i = mb_const_f64(mut pl.prog, mut st.b, start.to_f64())
+    let one = mb_const_f64(mut pl.prog, mut st.b, 1.0)
+    let head = mb_new_block(mut pl.prog, st.b)
+    let body = mb_new_block(mut pl.prog, st.b)
+    let done = mb_new_block(mut pl.prog, st.b)
+    mb_term(mut pl.prog, mut st.b, .Jump { target: head })
+    mb_switch_block(mut st.b, head)
+    let cond = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: cond, op: .Lt, lhs: i, rhs: len })
+    mb_term(mut pl.prog, mut st.b, .Branch { cond, then_block: body, else_block: done })
+    mb_switch_block(mut st.b, body)
+    let val = mb_alloc_reg(mut pl.prog, mut st.b)
+    mb_emit(mut pl.prog, st.b, .ArrayGet { dst: val, arr: args, idx: i })
+    if rest {
+        mb_emit(mut pl.prog, st.b, .ArrayPush { arr: obj, val })
+    } else {
+        mb_emit(mut pl.prog, st.b, .DefineDataProp { obj, key: i, val, writable: true, allow_sealed_setup: true })
+    }
+    mb_emit(mut pl.prog, st.b, .BinOp { dst: i, op: .Add, lhs: i, rhs: one })
+    mb_term(mut pl.prog, mut st.b, .Jump { target: head })
+    mb_switch_block(mut st.b, done)
 }
