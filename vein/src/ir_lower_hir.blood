@@ -3254,6 +3254,7 @@ priv fn collect_idents_in_expr_tree(
             let eid = try { ework.pop()? } catch { std.NotFound { .. } => break }
             match pm.exprs[eid.idx.to_u64()] {
                 .ThisExpr => { let _ = names.insert("*this*") }
+                .SuperExpr => { let _ = names.insert("*home*") }
                 .Ident { name } => { let _ = names.insert(name.clone()) }
                 .TemplateLit { exprs, .. } => { for e in exprs { ework.push(e) } }
                 .ArrayLit { elems, .. } => { for eo in elems { if eo is .Some(e) { ework.push(e) } } }
@@ -4499,10 +4500,17 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                         .Ident { name } => mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(name)),
                         .Computed { expr } => lower_expr(mut pl, mut st, expr),
                     }
-                    let method = pr.kind != .Init
+                    let method = if pr.kind != .Init && pm.exprs[pr.value.idx.to_u64()] is .FnExpr { decl, .. }
+                        && pm.decls[decl.idx.to_u64()] is .Func { decl: fd } {
+                        uses_implicit(pm, fd, "*home*")
+                    } else { false }
                     if method { push_capture(mut pl, mut st, "*home*", r_obj) }
                     let rv = lower_expr(mut pl, mut st, pr.value)
                     if method { st.scopes.truncate(st.scopes.len() - 1) }
+                    if pl.function_metadata && pr.kind != .Init && (pr.key is .Computed { .. } || pr.kind == .Getter || pr.kind == .Setter) {
+                        let prefix = if pr.kind == .Getter { "get " } else if pr.kind == .Setter { "set " } else { "" }
+                        computed_function_name(mut pl.prog, mut st.b, rv, rk, prefix)
+                    }
                     match pr.kind {
                         .Getter => {
                             mb_emit(mut pl.prog, st.b, .DefineAccessor {
@@ -4727,6 +4735,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                         mb_emit(mut pl.prog, st.b, .GetProp { dst: r_fn, obj: r_this, key })
                     }
                 }
+                .OptionalChain { expr } => { r_fn = lower_optional_chain(mut pl, mut st, expr, false, .Some(r_this)) }
                 _ => { r_fn = lower_expr(mut pl, mut st, callee) }
             }
             let r_dst = mb_const_undef(mut pl.prog, mut st.b)
@@ -4823,7 +4832,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
                 }
                 .Delete => {
                     match pm.exprs[arg.idx.to_u64()] {
-                        .OptionalChain { expr } => lower_optional_chain(mut pl, mut st, expr, true),
+                        .OptionalChain { expr } => lower_optional_chain(mut pl, mut st, expr, true, .None),
                         .Member { object, prop, .. } => {
                             let ro = lower_expr(mut pl, mut st, object)
                             let rk = mb_const_str(mut pl.prog, mut st.b, mangle_prop_name(prop))
@@ -4923,7 +4932,7 @@ priv fn lower_expr(mut pl: ProgramLowerer, mut st: FnLowerState, eid: vein.fe.Ex
         .Assign { op, target, value } => {
             lower_assign_expr(mut pl, mut st, op, target, value)
         }
-        .OptionalChain { expr } => lower_optional_chain(mut pl, mut st, expr, false),
+        .OptionalChain { expr } => lower_optional_chain(mut pl, mut st, expr, false, .None),
         .Sequence { exprs } => {
             let r_last = mb_const_undef(mut pl.prog, mut st.b)
             for e in exprs {
@@ -5921,7 +5930,8 @@ priv fn lower_class_decl(
         let count: u32 = if ctor_decl_opt is .Some(d) && pm.decls[d.idx.to_u64()] is .Func { decl: fd } {
             expected_arguments(fd)
         } else { 0 }
-        function_properties(mut pl.prog, mut st.b, r_ctor, cd.name, count)
+        let display = if cd.name.is_empty() { cd.inferred_name.clone() } else { cd.name.clone() }
+        function_properties(mut pl.prog, mut st.b, r_ctor, display, count)
     }
     let r_true_cls = mb_const_bool(mut pl.prog, mut st.b, true)
     mb_def_const_prop(mut pl.prog, mut st.b, r_ctor, CLASS_MARKER_KEY, r_true_cls, false)
@@ -5949,7 +5959,7 @@ priv fn lower_class_decl(
                 let r_home = mb_alloc_reg(mut pl.prog, mut bm)
                 mb_emit(mut pl.prog, bm, .EnvLoad { dst: r_home, env: r_me, depth: 0, slot: if m.is_static { 2 } else { 0 } })
                 let cc = ClassCtx {
-            captures_this: false,
+                    captures_this: false,
                     is_derived: super_ctor_opt is .Some(_),
                     is_constructor: false,
                     is_static: m.is_static,
@@ -5976,6 +5986,10 @@ priv fn lower_class_decl(
             if pl.function_metadata {
                 let name = if m.kind == .Getter { "get ${m.name}" } else if m.kind == .Setter { "set ${m.name}" } else { m.name.clone() }
                 function_properties(mut pl.prog, mut st.b, r_mcls, name, expected_arguments(mfd))
+                if m.computed is .Some(_) {
+                    let prefix = if m.kind == .Getter { "get " } else if m.kind == .Setter { "set " } else { "" }
+                    computed_function_name(mut pl.prog, mut st.b, r_mcls, mkey, prefix)
+                }
             }
             if !m.is_static && m.name.starts_with("#") {
                 fn_write_var(mut pl, mut st, "*method${fdid.idx}", r_mcls, true)
