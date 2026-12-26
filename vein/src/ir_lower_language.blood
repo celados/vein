@@ -55,7 +55,7 @@ priv fn push_capture(mut pl: ProgramLowerer, mut st: FnLowerState, name: str, va
     st.next_env_id += 1
     let vars = std.Map.new<str, VarStorage>()
     vars.insert(name.clone(), .EnvSlot { env_id: id, slot: 0, is_const: true, is_tdz: false })
-    st.scopes.push(ScopeFrame { env_id: .Some(id), env_reg: .Some(env), vars })
+    st.scopes.push(ScopeFrame { classes: [], env_id: .Some(id), env_reg: .Some(env), vars })
 }
 
 priv fn class_member_key(mut pl: ProgramLowerer, mut st: FnLowerState, member: vein.fe.HirClassMember, id: ClassId) -> RegId {
@@ -72,11 +72,25 @@ priv fn private_key(mut pl: ProgramLowerer, mut st: FnLowerState, name: str) -> 
     mb_const_str(mut pl.prog, mut st.b, name)
 }
 
-priv fn install_method(mut prog: MirProgram, mut b: MirBuilder, kind: vein.fe.ClassMemberKind, obj: RegId, key: RegId, method: RegId) {
+priv fn install_method(
+    mut prog: MirProgram, mut b: MirBuilder, member: vein.fe.HirClassMember,
+    members: Vec<vein.fe.HirClassMember>, obj: RegId, key: RegId, method: RegId,
+) {
+    let kind = member.kind
     if kind == .Getter || kind == .Setter {
+        let getter: Option<RegId> = if kind == .Getter { .Some(method) } else { .None }
+        if kind == .Setter && member.name.starts_with("#") {
+            let paired = for m in members { if m.kind == .Getter && m.name == member.name { break true } } else { false }
+            if !paired {
+                let fail = mb_new(mut prog, "private:get", 0)
+                mb_throw_err(mut prog, mut fail, .TypeError, "Private accessor has no getter")
+                let dst = mb_alloc_reg(mut prog, mut b)
+                mb_emit(mut prog, b, .MakeClosure { dst, fn_id: fail.fn_id, env: .None })
+                getter = .Some(dst)
+            }
+        }
         mb_emit(mut prog, b, .DefineAccessor {
-            obj, key,
-            getter: if kind == .Getter { .Some(method) } else { .None },
+            obj, key, getter,
             setter: if kind == .Setter { .Some(method) } else { .None },
             setup: .Hidden,
         })
@@ -385,7 +399,7 @@ priv fn class_new_target(mut pl: ProgramLowerer, mut st: FnLowerState) -> RegId 
     mb_switch_block(mut st.b, inherited)
     let proto = mb_alloc_reg(mut pl.prog, mut st.b)
     mb_emit(mut pl.prog, st.b, .GetPrototypeOf { dst: proto, obj: raw })
-    let key = mb_const_str(mut pl.prog, mut st.b, "constructor")
+    let key = mb_const_str(mut pl.prog, mut st.b, ORIGINAL_TARGET)
     mb_emit(mut pl.prog, st.b, .GetProp { dst: target, obj: proto, key })
     mb_term(mut pl.prog, mut st.b, .Jump { target: done })
     mb_switch_block(mut st.b, done)
@@ -431,20 +445,38 @@ priv fn object_rest(mut pl: ProgramLowerer, mut st: FnLowerState, val_reg: RegId
     r_rest
 }
 
-priv fn assignment_reference(mut pl: ProgramLowerer, mut st: FnLowerState, target: vein.fe.ExprId) -> Option<(RegId, RegId)> {
+@derive(Copy)
+priv struct StoreReference {
+    pub base: RegId
+    pub key: RegId
+    pub receiver: Option<RegId>
+    pub private: bool
+}
+
+priv fn assignment_reference(mut pl: ProgramLowerer, mut st: FnLowerState, target: vein.fe.ExprId) -> Option<StoreReference> {
     let pm = pl.linked.modules[st.mod_idx.to_u64()].module
-    match pm.exprs[target.idx.to_u64()] {
-        .Member { object, prop, .. } => {
-            let obj = lower_expr(mut pl, mut st, object)
-            let key = checked_key(mut pl, mut st, obj, prop)
-            .Some((obj, key))
-        }
-        .Index { object, index, .. } => {
-            let obj = lower_expr(mut pl, mut st, object)
-            let key = lower_expr(mut pl, mut st, index)
-            .Some((obj, key))
-        }
-        _ => .None,
+    let object = match pm.exprs[target.idx.to_u64()] {
+        .Member { object, .. } | .Index { object, .. } => object,
+        _ => return .None,
+    }
+    let is_super = pm.exprs[object.idx.to_u64()] is .SuperExpr
+    let obj = if is_super { fn_load_this_checked(mut pl, mut st) } else { lower_expr(mut pl, mut st, object) }
+    let (key, hidden) = match pm.exprs[target.idx.to_u64()] {
+        .Member { prop, .. } => (private_key(mut pl, mut st, mangle_member_in_state(pl, prop)), prop.starts_with("#")),
+        .Index { index, .. } => (lower_expr(mut pl, mut st, index), false),
+        _ => return .None,
+    }
+    let base = if is_super { super_target(mut pl, mut st) } else { obj }
+    .Some(StoreReference { base, key, receiver: if is_super { .Some(obj) } else { .None }, private: hidden })
+}
+
+priv fn store_reference(mut pl: ProgramLowerer, mut st: FnLowerState, dest: StoreReference, val: RegId) {
+    if dest.receiver is .Some(receiver) {
+        let dst = mb_alloc_reg(mut pl.prog, mut st.b)
+        mb_emit(mut pl.prog, st.b, .SetPropReceiver { dst, target: dest.base, key: dest.key, receiver, val })
+    } else {
+        if dest.private { let _ = check_private(mut pl, mut st, dest.base, dest.key, false) }
+        mb_emit(mut pl.prog, st.b, .SetProp { obj: dest.base, key: dest.key, val })
     }
 }
 
